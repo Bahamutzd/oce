@@ -184,7 +184,7 @@ where
                 Value::Null,
             ))
         })?;
-        let parsed: T = serde_json::from_value(value.clone())
+        let parsed: T = serde_path_to_error::deserialize(&value)
             .map_err(|err| ApiError::validation(serde_error_to_field(&err, &value)))?;
         let mut errors = Vec::new();
         parsed.validate(&mut errors);
@@ -196,18 +196,112 @@ where
     }
 }
 
-/// serde 错误没有结构化位置，只能从文案里识别缺失字段；其余归为 `body` 级类型错误。
-fn serde_error_to_field(err: &serde_json::Error, input: &Value) -> FieldError {
-    let text = err.to_string();
-    if let Some(rest) = text.strip_prefix("missing field `") {
-        if let Some(name) = rest.split('`').next() {
-            return FieldError::new(
-                "missing",
-                vec!["body".into(), name.into()],
-                "Field required",
-                input.clone(),
-            );
+/// 按字段路径把 serde 错误转成 FastAPI 风格的单条错误。
+///
+/// `input` 只回显出错字段自己的值（与 pydantic 一致），并对敏感字段脱敏，
+/// 绝不能把整个请求体（可能含 `api_key`）放进响应。
+fn serde_error_to_field(
+    err: &serde_path_to_error::Error<serde_json::Error>,
+    root: &Value,
+) -> FieldError {
+    use serde_path_to_error::Segment;
+    let mut loc: Vec<Value> = vec!["body".into()];
+    let mut target = Some(root);
+    let mut sensitive = false;
+    for segment in err.path().iter() {
+        match segment {
+            Segment::Map { key } => {
+                sensitive |= is_sensitive_key(key);
+                loc.push(key.as_str().into());
+                target = target.and_then(|v| v.get(key.as_str()));
+            }
+            Segment::Seq { index } => {
+                loc.push((*index).into());
+                target = target.and_then(|v| v.get(*index));
+            }
+            Segment::Enum { .. } | Segment::Unknown => {}
         }
     }
-    FieldError::new("value_error", vec!["body".into()], text, input.clone())
+    let text = err.inner().to_string();
+    let input_of = |value: Option<&Value>| -> Value {
+        match value {
+            _ if sensitive => Value::String(REDACTED.into()),
+            Some(v) => redact(v),
+            None => Value::Null,
+        }
+    };
+    // serde 的缺失字段错误指向父对象：loc 补上字段名，input 为（脱敏后的）父对象。
+    if let Some(rest) = text.strip_prefix("missing field `") {
+        if let Some(name) = rest.split('`').next() {
+            loc.push(name.into());
+            return FieldError::new("missing", loc, "Field required", input_of(target));
+        }
+    }
+    let input = input_of(target);
+    let is_string = matches!(target, Some(Value::String(_)));
+    let (kind, msg) = if text.starts_with("Input should be a valid integer") {
+        (if is_string { "int_parsing" } else { "int_type" }, text)
+    } else if text.starts_with("Input should be a valid number") {
+        (
+            if is_string {
+                "float_parsing"
+            } else {
+                "float_type"
+            },
+            text,
+        )
+    } else if text.starts_with("Input should be a valid boolean") {
+        (
+            if is_string {
+                "bool_parsing"
+            } else {
+                "bool_type"
+            },
+            text,
+        )
+    } else if text.starts_with("invalid type: ") && text.contains("expected a string") {
+        ("string_type", "Input should be a valid string".to_string())
+    } else if text.starts_with("unknown variant") {
+        ("enum", "Input should be a valid enum value".to_string())
+    } else if text.starts_with("invalid type: ") && text.contains("expected a sequence") {
+        ("list_type", "Input should be a valid list".to_string())
+    } else if text.starts_with("invalid type: ") && text.contains("expected struct") {
+        (
+            "model_attributes_type",
+            "Input should be a valid dictionary or object".to_string(),
+        )
+    } else {
+        // 其余文案可能夹带输入原值（如 invalid type: string "..."），只给通用描述。
+        ("value_error", "Input is invalid".to_string())
+    };
+    FieldError::new(kind, loc, msg, input)
+}
+
+const REDACTED: &str = "***";
+
+fn is_sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    ["api_key", "token", "secret", "password", "authorization"]
+        .iter()
+        .any(|needle| key.contains(needle))
+}
+
+/// 递归脱敏：敏感键的值整体替换为 `***`。
+fn redact(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    let v = if is_sensitive_key(k) {
+                        Value::String(REDACTED.into())
+                    } else {
+                        redact(v)
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        other => other.clone(),
+    }
 }

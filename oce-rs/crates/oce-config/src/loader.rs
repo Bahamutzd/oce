@@ -42,9 +42,10 @@ impl From<ConfigError> for oce_core::OceError {
 type Parsed<T> = Result<T, String>;
 
 pub(crate) fn parse_bool(raw: &str) -> Parsed<bool> {
+    // pydantic 词表（大小写不敏感）。
     match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
+        "1" | "true" | "t" | "yes" | "y" | "on" => Ok(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Ok(false),
         _ => Err("Input should be a valid boolean, unable to interpret input".into()),
     }
 }
@@ -311,23 +312,61 @@ pub(crate) fn group_fields<G: Group>() -> &'static [&'static str] {
 // ---------------------------------------------------------------------------
 
 /// 读取单个 `.env` 文件；文件不存在返回空表。键统一转大写。
+///
+/// 解析错误只报告文件与行号：dotenvy 的 `LineParse` 文本含整行原文（可能是密钥），不能外泄。
 pub(crate) fn read_dotenv_file(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
     let mut out = HashMap::new();
     if !path.is_file() {
         return Ok(out);
     }
-    let iter = dotenvy::from_path_iter(path).map_err(|e| ConfigError::EnvFile {
+    let env_file_err = |message: String| ConfigError::EnvFile {
         path: path.display().to_string(),
-        message: e.to_string(),
-    })?;
+        message,
+    };
+    let iter =
+        dotenvy::from_path_iter(path).map_err(|e| env_file_err(sanitize_dotenv_error(&e, path)))?;
     for item in iter {
-        let (k, v) = item.map_err(|e| ConfigError::EnvFile {
-            path: path.display().to_string(),
-            message: e.to_string(),
-        })?;
+        let (k, v) = item.map_err(|e| env_file_err(sanitize_dotenv_error(&e, path)))?;
         out.insert(k.to_ascii_uppercase(), v);
     }
     Ok(out)
+}
+
+/// 生成不含配置原文的错误描述；`LineParse` 反查原文所在行号后丢弃原文。
+fn sanitize_dotenv_error(err: &dotenvy::Error, path: &Path) -> String {
+    match err {
+        dotenvy::Error::LineParse(text, _) => {
+            let line = std::fs::read_to_string(path).ok().and_then(|content| {
+                content
+                    .lines()
+                    .position(|l| l.trim() == text.trim())
+                    .map(|i| i + 1)
+            });
+            match line {
+                Some(n) => format!("syntax error at line {n}"),
+                None => "syntax error".to_string(),
+            }
+        }
+        dotenvy::Error::Io(e) => format!("io error: {}", e.kind()),
+        _ => "unreadable env file".to_string(),
+    }
+}
+
+/// 进程环境变量名统一转大写（pydantic-settings 大小写不敏感）。
+/// 同名冲突时已是大写的原始变量优先，保证结果与遍历顺序无关。
+pub(crate) fn normalize_env_keys(env: HashMap<String, String>) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::with_capacity(env.len());
+    let mut exact: Vec<(String, String)> = Vec::new();
+    for (k, v) in env {
+        let up = k.to_ascii_uppercase();
+        if up == k {
+            exact.push((up, v));
+        } else {
+            out.entry(up).or_insert(v);
+        }
+    }
+    out.extend(exact);
+    out
 }
 
 fn dotenv_disabled(process_env: &HashMap<String, String>) -> bool {
@@ -341,6 +380,7 @@ pub(crate) fn collect_vars_from(
     process_env: HashMap<String, String>,
     dir: &Path,
 ) -> Result<HashMap<String, String>, ConfigError> {
+    let process_env = normalize_env_keys(process_env);
     let mut vars = HashMap::new();
     if !dotenv_disabled(&process_env) {
         vars.extend(read_dotenv_file(&dir.join(".env"))?);
@@ -456,7 +496,7 @@ mod tests {
 
     #[test]
     fn bool_parsing() {
-        for t in ["true", "TRUE", "1", "yes", "On"] {
+        for t in ["true", "TRUE", "1", "yes", "On", "t", "Y"] {
             let s =
                 Settings::from_vars(&vars(&[("WORKER_ENABLED", "x"), ("LLM_RERANK_ENABLED", t)]));
             // WORKER_ENABLED=x 非法
@@ -464,7 +504,7 @@ mod tests {
             let s = Settings::from_vars(&vars(&[("LLM_RERANK_ENABLED", t)])).unwrap();
             assert!(s.llm.rerank_enabled, "{t}");
         }
-        for f in ["false", "False", "0", "no", "OFF"] {
+        for f in ["false", "False", "0", "no", "OFF", "f", "N"] {
             let s = Settings::from_vars(&vars(&[("WORKER_ENABLED", f)])).unwrap();
             assert!(!s.worker.enabled, "{f}");
         }
@@ -536,6 +576,40 @@ mod tests {
         let merged = collect_vars_from(vars(&[(DISABLE_DOTENV_ENV, "1")]), &dir).unwrap();
         let s = Settings::from_vars(&merged).unwrap();
         assert_eq!(s.api_key, "sk-opencontextengine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_env_keys_are_case_insensitive() {
+        let merged = collect_vars_from(
+            vars(&[("api_key", "lower"), ("Admin_Api_Key", "adm")]),
+            Path::new("/nonexistent-oce-dir"),
+        )
+        .unwrap();
+        let s = Settings::from_vars(&merged).unwrap();
+        assert_eq!(s.api_key, "lower");
+        assert_eq!(s.admin_api_key, "adm");
+        // 真实环境（即便小写）仍高于 dotenv。
+        let dir = std::env::temp_dir().join(format!("oce-config-case-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "API_KEY=file\n").unwrap();
+        let merged = collect_vars_from(vars(&[("api_key", "proc")]), &dir).unwrap();
+        assert_eq!(merged["API_KEY"], "proc");
+        // 同时存在大写与小写时大写优先。
+        let n = normalize_env_keys(vars(&[("api_key", "a"), ("API_KEY", "b")]));
+        assert_eq!(n["API_KEY"], "b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dotenv_parse_error_does_not_leak_line() {
+        let dir = std::env::temp_dir().join(format!("oce-config-leak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".env");
+        std::fs::write(&path, "LOG_LEVEL=INFO\nEMBED_API_KEY=\"sk-secret-value\n").unwrap();
+        let err = read_dotenv_file(&path).unwrap_err().to_string();
+        assert!(!err.contains("sk-secret"), "{err}");
+        assert!(err.contains(".env") && err.contains("line 2"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

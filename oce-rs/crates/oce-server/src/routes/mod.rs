@@ -31,7 +31,8 @@ impl QueryParams {
     pub fn int(&self, name: &str, default: i64) -> Result<i64, ApiError> {
         match self.0.get(name) {
             None => Ok(default),
-            Some(raw) => raw.trim().parse::<i64>().map_err(|_| {
+            // 与 pydantic 一致：接受无小数部分的浮点文本（`24.0`），非零小数部分仍 422。
+            Some(raw) => crate::lenient::parse_int_str(raw).ok_or_else(|| {
                 ApiError::validation(FieldError::new(
                     "int_parsing",
                     vec!["query".into(), name.into()],

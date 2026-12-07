@@ -29,8 +29,8 @@ pub fn personal_defaults(data_dir: &Path) -> Vec<(String, String)> {
 }
 
 impl Settings {
-    /// 个人模式加载。优先级（低到高）：个人默认值 < CWD `.env`/`.env.local` < `<data_dir>/.env`
-    /// < 进程环境 < `--env-file`（显式指定，覆盖进程环境）。
+    /// 个人模式加载。优先级（低到高）：CWD `.env`/`.env.local` < 个人默认值 < `<data_dir>/.env`
+    /// < 进程环境 < `--env-file`（显式指定，覆盖进程环境；指定后不再读 `<data_dir>/.env`）。
     pub fn load_personal(
         data_dir: &Path,
         env_file: Option<&Path>,
@@ -48,9 +48,10 @@ impl Settings {
         data_dir: &Path,
         env_file: Option<&Path>,
     ) -> Result<Settings, ConfigError> {
-        let mut vars: HashMap<String, String> = personal_defaults(data_dir).into_iter().collect();
-        // 此处 process_env 已含进程环境；先合并 CWD dotenv，再叠 data_dir/.env，再叠进程环境。
-        let cwd_layer = collect_vars_from(
+        let process_env = crate::loader::normalize_env_keys(process_env);
+        // 与 Python 一致：CWD dotenv（pydantic 读取）< 个人默认值（os.environ.setdefault）
+        // < <data_dir>/.env（override=False 先于 setdefault 注入）< 真实环境 < --env-file（override=True）。
+        let mut vars: HashMap<String, String> = collect_vars_from(
             // 只借用其 dotenv 开关与文件读取逻辑，进程环境稍后单独叠加。
             process_env
                 .get(crate::loader::DISABLE_DOTENV_ENV)
@@ -60,8 +61,11 @@ impl Settings {
                 .unwrap_or_default(),
             cwd,
         )?;
-        vars.extend(cwd_layer);
-        vars.extend(read_dotenv_file(&data_dir.join(".env"))?);
+        vars.extend(personal_defaults(data_dir));
+        // 指定 --env-file 时不再读取 <data_dir>/.env（Python `_load_personal_env` 直接返回）。
+        if env_file.is_none() {
+            vars.extend(read_dotenv_file(&data_dir.join(".env"))?);
+        }
         vars.extend(process_env);
         if let Some(path) = env_file {
             if !path.is_file() {
@@ -245,6 +249,52 @@ mod tests {
 
         let missing = data.join("nope.env");
         assert!(Settings::load_personal_from(HashMap::new(), &cwd, &data, Some(&missing)).is_err());
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn personal_defaults_beat_cwd_dotenv() {
+        let data = tmp("pd-data");
+        let cwd = tmp("pd-cwd");
+        std::fs::write(
+            cwd.join(".env"),
+            "DB_URL=postgresql+asyncpg://x/y\nMILVUS_ENDPOINT=http://milvus:19530\nWORKER_ENABLED=true\n",
+        )
+        .unwrap();
+        let s = Settings::load_personal_from(HashMap::new(), &cwd, &data, None).unwrap();
+        assert!(s.database.url.starts_with("sqlite+aiosqlite:///"));
+        assert_eq!(
+            s.milvus.endpoint,
+            data.join("oce_vectors.db").to_string_lossy()
+        );
+        assert!(!s.worker.enabled);
+        // 个人 .env 与真实环境（小写名）仍可覆盖默认值。
+        std::fs::write(data.join(".env"), "WORKER_ENABLED=true\n").unwrap();
+        let s = Settings::load_personal_from(
+            HashMap::from([("db_url".to_string(), "sqlite+aiosqlite:///z.db".to_string())]),
+            &cwd,
+            &data,
+            None,
+        )
+        .unwrap();
+        assert!(s.worker.enabled);
+        assert_eq!(s.database.url, "sqlite+aiosqlite:///z.db");
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn env_file_skips_data_dir_dotenv() {
+        let data = tmp("ef-data");
+        let cwd = tmp("ef-cwd");
+        // 默认文件既有旧值又有语法错误：指定 --env-file 后都不应生效。
+        std::fs::write(data.join(".env"), "API_KEY=old\nBROKEN=\"unterminated\n").unwrap();
+        let ef = data.join("x.env");
+        std::fs::write(&ef, "LOG_LEVEL=DEBUG\n").unwrap();
+        let s = Settings::load_personal_from(HashMap::new(), &cwd, &data, Some(&ef)).unwrap();
+        assert_eq!(s.api_key, "sk-opencontextengine");
+        assert_eq!(s.log.level, "DEBUG");
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&cwd);
     }

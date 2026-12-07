@@ -7,6 +7,7 @@ pub mod auth;
 pub mod cli;
 pub mod dto;
 pub mod errors;
+pub mod lenient;
 pub mod logging;
 pub mod middleware;
 pub mod routes;
@@ -15,8 +16,9 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderName, HeaderValue, Method, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::from_fn_with_state;
+use axum::response::{IntoResponse, Response};
 use oce_app::Container;
 use oce_app::api::{AdminApi, RetrievalApi};
 use oce_config::Settings;
@@ -54,16 +56,23 @@ pub fn parse_cors_origins(value: &str) -> Vec<String> {
 }
 
 fn cors_layer(cors_origins: &str) -> Option<CorsLayer> {
-    let origins: Vec<HeaderValue> = parse_cors_origins(cors_origins)
-        .iter()
-        .filter_map(|origin| HeaderValue::from_str(origin).ok())
-        .collect();
-    if origins.is_empty() {
-        return None;
-    }
+    let parsed = parse_cors_origins(cors_origins);
+    // `AllowOrigin::list` 禁止通配符（会 panic）：含 `*` 的配置按 Starlette 语义放行任意来源。
+    let allow_origin = if parsed.iter().any(|origin| origin == "*") {
+        AllowOrigin::any()
+    } else {
+        let origins: Vec<HeaderValue> = parsed
+            .iter()
+            .filter_map(|origin| HeaderValue::from_str(origin).ok())
+            .collect();
+        if origins.is_empty() {
+            return None;
+        }
+        AllowOrigin::list(origins)
+    };
     Some(
         CorsLayer::new()
-            .allow_origin(AllowOrigin::list(origins))
+            .allow_origin(allow_origin)
             .allow_methods([
                 Method::GET,
                 Method::POST,
@@ -76,6 +85,68 @@ fn cors_layer(cors_origins: &str) -> Option<CorsLayer> {
     )
 }
 
+/// 已注册的路由模板（`{x}` 匹配任意单段）；仅用于尾斜杠重定向的判定，需与 `routes::*` 保持一致。
+const KNOWN_ROUTES: [&str; 25] = [
+    "/health",
+    "/version",
+    "/find-missing",
+    "/batch-upload",
+    "/checkpoint-blobs",
+    "/agents/blob-status",
+    "/agents/codebase-retrieval",
+    "/admin/stats",
+    "/admin/gc",
+    "/admin/queue",
+    "/admin/queue/reset",
+    "/admin/queue/requeue-stale",
+    "/admin/credentials",
+    "/admin/credentials/reload",
+    "/admin/credentials/{credential_id}",
+    "/admin/credentials/{credential_id}/duplicate",
+    "/admin/bench/retrieval-config",
+    "/admin/reports/api-calls",
+    "/admin/reports/index-inventory",
+    "/admin/reports/resources",
+    "/admin/reports/retrieval",
+    "/admin/reports/retrieval/empty-queries",
+    "/admin/reports/retrieval/slow-queries",
+    "/admin/reports/storage",
+    "/admin/reports/tokens",
+];
+
+fn is_known_path(path: &str) -> bool {
+    let segments: Vec<&str> = path.split('/').collect();
+    KNOWN_ROUTES.iter().any(|template| {
+        let pattern: Vec<&str> = template.split('/').collect();
+        pattern.len() == segments.len()
+            && pattern
+                .iter()
+                .zip(&segments)
+                .all(|(p, s)| (p.starts_with('{') && !s.is_empty()) || p == s)
+    })
+}
+
+/// 未匹配路由的兜底：已知路由的尾斜杠变体 307 重定向到规范路径（FastAPI `redirect_slashes`，
+/// 307 让客户端保留方法与请求体，查询串原样保留）；其余 404。
+async fn fallback(uri: Uri) -> Response {
+    let path = uri.path();
+    if path.len() > 1 && path.ends_with('/') {
+        let canonical = path.trim_end_matches('/');
+        if is_known_path(canonical) {
+            let location = match uri.query() {
+                Some(query) => format!("{canonical}?{query}"),
+                None => canonical.to_string(),
+            };
+            if let Ok(value) = HeaderValue::from_str(&location) {
+                let mut response = StatusCode::TEMPORARY_REDIRECT.into_response();
+                response.headers_mut().insert(header::LOCATION, value);
+                return response;
+            }
+        }
+    }
+    errors::not_found().await
+}
+
 pub fn build_router(state: AppState) -> Router {
     let data = routes::data::router()
         .route_layer(from_fn_with_state(state.clone(), auth::require_api_key));
@@ -86,7 +157,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(routes::meta::router())
         .merge(data)
         .merge(admin)
-        .fallback(errors::not_found)
+        .fallback(fallback)
         .method_not_allowed_fallback(errors::method_not_allowed)
         // 上传的代码库快照可能很大：不设请求体上限（与 Python 版一致）。
         .layer(DefaultBodyLimit::disable())

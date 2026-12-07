@@ -1144,3 +1144,143 @@ async fn stats_window_is_not_clamped() {
     admin_get(&h, "/admin/stats").await;
     assert_eq!(h.admin.last(), "stats 24");
 }
+
+// ---------------------------------------------------------------- 第三轮审阅修复
+
+#[tokio::test]
+async fn cors_wildcard_does_not_panic_and_allows_any_origin() {
+    for value in ["*", "https://a.example, *"] {
+        let h = harness_with(|s| s.cors_origins = value.into());
+        let request = Request::builder()
+            .method("OPTIONS")
+            .uri("/find-missing")
+            .header("origin", "https://anything.example")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        let (s, headers, _) = raw(&h, request).await;
+        assert_eq!(s, StatusCode::OK, "{value}");
+        assert_eq!(headers.get("access-control-allow-origin").unwrap(), "*");
+    }
+}
+
+#[tokio::test]
+async fn validation_error_does_not_echo_whole_body() {
+    let h = harness();
+    let (s, _, v) = send(
+        &h,
+        Method::POST,
+        "/admin/credentials",
+        Some(ADMIN_KEY),
+        Some(json!({"kind": "embed", "name": "n", "api_key": "sk-very-secret-1234", "priority": "bad"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let text = v.to_string();
+    assert!(!text.contains("sk-very-secret"), "{text}");
+    let err = &v["detail"][0];
+    assert_eq!(err["loc"], json!(["body", "priority"]));
+    assert_eq!(err["input"], "bad");
+    assert_eq!(err["type"], "int_parsing");
+
+    // 缺失字段时 input 为父对象，其中的密钥同样脱敏。
+    let (_, _, v) = send(
+        &h,
+        Method::POST,
+        "/admin/credentials",
+        Some(ADMIN_KEY),
+        Some(json!({"kind": "embed", "api_key": "sk-very-secret-1234"})),
+    )
+    .await;
+    assert!(!v.to_string().contains("sk-very-secret"), "{v}");
+    assert_eq!(v["detail"][0]["loc"], json!(["body", "name"]));
+}
+
+#[tokio::test]
+async fn scalar_fields_accept_pydantic_lax_values() {
+    let h = harness();
+    let (s, _) = admin_post(
+        &h,
+        "/admin/gc",
+        json!({"ttl_days": "7", "dry_run": "false", "limit": 50.0}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "gc 7 false 50");
+    admin_post(&h, "/admin/queue/reset", json!({"requeue": "no"})).await;
+    assert_eq!(h.admin.last(), "reset Sync false");
+    admin_post(
+        &h,
+        "/admin/queue/requeue-stale",
+        json!({"stale_hours": "12", "limit": "5"}),
+    )
+    .await;
+    assert_eq!(h.admin.last(), "requeue_stale 12 5");
+
+    let (s, _) = admin_post(
+        &h,
+        "/admin/credentials",
+        json!({"kind": "embed", "name": "n", "api_key": "k", "priority": "5", "timeout_seconds": "45", "min_score": "0.3"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // 真正非法的输入仍是 422。
+    for body in [
+        json!({"ttl_days": "abc"}),
+        json!({"dry_run": "maybe"}),
+        json!({"limit": 1.5}),
+    ] {
+        let (s, _) = admin_post(&h, "/admin/gc", body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
+
+#[tokio::test]
+async fn query_ints_accept_integral_floats() {
+    let h = harness();
+    let (s, _) = admin_get(&h, "/admin/reports/api-calls?window_hours=24.0").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "api_calls 24 hour");
+    admin_get(&h, "/admin/reports/retrieval/slow-queries?limit=50.0").await;
+    assert_eq!(h.admin.last(), "slow 24 50");
+    let (s, v) = admin_get(&h, "/admin/reports/api-calls?window_hours=24.5").await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["detail"][0]["loc"], json!(["query", "window_hours"]));
+}
+
+#[tokio::test]
+async fn trailing_slash_redirects_with_307() {
+    let h = harness();
+    let (s, headers, _) = send(
+        &h,
+        Method::POST,
+        "/find-missing/",
+        Some(KEY),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(headers.get("location").unwrap(), "/find-missing");
+
+    let (s, headers, _) = send(
+        &h,
+        Method::GET,
+        "/admin/reports/retrieval/?window_hours=5&bucket=day",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        headers.get("location").unwrap(),
+        "/admin/reports/retrieval?window_hours=5&bucket=day"
+    );
+    let (s, headers, _) = send(&h, Method::DELETE, "/admin/credentials/7/", None, None).await;
+    assert_eq!(s, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(headers.get("location").unwrap(), "/admin/credentials/7");
+
+    // 未知路由的尾斜杠仍是 404。
+    let (s, _, _) = send(&h, Method::GET, "/nope/", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

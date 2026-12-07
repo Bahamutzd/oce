@@ -185,25 +185,38 @@ pub struct CredentialCreateRequest {
     pub provider: Option<String>,
     #[serde(default = "default_status")]
     pub status: CredentialStatus,
-    #[serde(default = "default_priority")]
+    #[serde(default = "default_priority", deserialize_with = "crate::lenient::int")]
     pub priority: i64,
     pub endpoint: Option<String>,
     pub model: Option<String>,
-    #[serde(default = "default_timeout")]
+    #[serde(default = "default_timeout", deserialize_with = "crate::lenient::int")]
     pub timeout_seconds: i64,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub rate_limit: Option<i64>,
     pub note: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub dimensions: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_batch_size: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_batch_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_input_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub input_overlap_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub top_n: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_float")]
     pub min_score: Option<f64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub tpm_limit: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_candidates: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub output_top_k: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub snippet_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub num_rewrites: Option<i64>,
 }
 
@@ -256,23 +269,38 @@ pub struct CredentialPatchRequest {
     pub api_key: Option<String>,
     pub provider: Option<String>,
     pub status: Option<CredentialStatus>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub priority: Option<i64>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub timeout_seconds: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub rate_limit: Option<i64>,
     pub note: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub dimensions: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_batch_size: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_batch_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_input_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub input_overlap_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub top_n: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_float")]
     pub min_score: Option<f64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub tpm_limit: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub max_candidates: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub output_top_k: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub snippet_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub num_rewrites: Option<i64>,
 }
 
@@ -345,7 +373,7 @@ pub enum QueueResetMode {
 pub struct QueueResetRequest {
     #[serde(default = "default_reset_mode")]
     pub mode: QueueResetMode,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "crate::lenient::boolean")]
     pub requeue: bool,
 }
 fn default_reset_mode() -> QueueResetMode {
@@ -360,9 +388,15 @@ impl Validate for QueueResetRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct RequeueStaleRequest {
-    #[serde(default = "default_stale_hours")]
+    #[serde(
+        default = "default_stale_hours",
+        deserialize_with = "crate::lenient::int"
+    )]
     pub stale_hours: i64,
-    #[serde(default = "default_requeue_limit")]
+    #[serde(
+        default = "default_requeue_limit",
+        deserialize_with = "crate::lenient::int"
+    )]
     pub limit: i64,
 }
 fn default_stale_hours() -> i64 {
@@ -377,11 +411,11 @@ impl Validate for RequeueStaleRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct GcRequest {
-    #[serde(default = "default_ttl_days")]
+    #[serde(default = "default_ttl_days", deserialize_with = "crate::lenient::int")]
     pub ttl_days: i64,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "crate::lenient::boolean")]
     pub dry_run: bool,
-    #[serde(default = "default_gc_limit")]
+    #[serde(default = "default_gc_limit", deserialize_with = "crate::lenient::int")]
     pub limit: i64,
 }
 fn default_ttl_days() -> i64 {

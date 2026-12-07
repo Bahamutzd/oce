@@ -99,3 +99,21 @@ fn serve_accepts_reload_flag_syntax() {
     ]);
     assert_eq!(out.status.code(), Some(1));
 }
+
+#[test]
+fn serve_dotenv_syntax_error_does_not_leak_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = dir.path().join("bad.env");
+    std::fs::write(&env_file, "EMBED_API_KEY=\"sk-leak-me-123\n").unwrap();
+    let out = oce(&[
+        "serve",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--env-file",
+        env_file.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("sk-leak-me"), "{stderr}");
+    assert!(stderr.contains("bad.env"), "{stderr}");
+}
