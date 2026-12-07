@@ -83,6 +83,16 @@ impl QueryCache {
     }
 }
 
+/// 指令感知嵌入模型（Qwen3-Embedding）的默认查询前缀：查询侧必须带任务指令，文档侧不带。
+/// 缺省时模型把自然语言问题当普通句子编码，对代码仓库检索掉分明显；其它模型返回空串（不加前缀）。
+pub fn default_query_instruction(model: &str) -> &'static str {
+    if model.to_lowercase().contains("qwen3-embedding") {
+        "Instruct: Given a natural language question about a source code repository, retrieve the code file or snippet that implements or answers it\nQuery: "
+    } else {
+        ""
+    }
+}
+
 pub struct OpenAIEmbedder {
     client: Client,
     config: EmbedderConfig,
@@ -107,6 +117,10 @@ impl OpenAIEmbedder {
             return Err(OceError::infra(
                 "Embedding input overlap must be smaller than its window",
             ));
+        }
+        let mut config = config;
+        if config.query_instruction.is_empty() {
+            config.query_instruction = default_query_instruction(&config.model).to_owned();
         }
         let client = client_for_proxy(config.proxy.as_deref())?;
         let usage = UsageReporter::new(metrics, config.credential_id);
@@ -513,6 +527,12 @@ mod tests {
         let segments = embedder.split_input(&text);
         assert_eq!(segments[0], format!("{} ", "a".repeat(15)));
         assert!(segments.len() >= 2);
+    }
+
+    #[test]
+    fn default_query_instruction_only_for_instruction_aware_models() {
+        assert!(default_query_instruction("Qwen/Qwen3-Embedding-0.6B").starts_with("Instruct:"));
+        assert!(default_query_instruction("text-embedding-3-small").is_empty());
     }
 
     #[tokio::test]
