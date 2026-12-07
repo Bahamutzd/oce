@@ -1,0 +1,80 @@
+name: Rust
+
+on:
+  push:
+    branches: [master, "rust/**"]
+    paths: ["oce-rs/**", ".github/workflows/rust.yml"]
+  pull_request:
+    branches: [master]
+    paths: ["oce-rs/**", ".github/workflows/rust.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: rust-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # CI 每次全新构建，增量编译只增加缓存体积。
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    working-directory: oce-rs
+
+jobs:
+  check:
+    name: fmt + clippy + test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: oce-rs
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      # --locked：Cargo.lock 与 Cargo.toml 不一致直接失败，保证测试机复现同一依赖树。
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
+  build:
+    name: release binary (linux x86_64)
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: oce-rs
+          key: release
+
+      - name: cargo build --release
+        run: cargo build --release --locked --bin oce
+
+      - name: Smoke run
+        run: ./target/release/oce --version
+
+      # 测试机按 run id 下载该产物做集成/性能测试，以 CI 产物为准而非本地编译。
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: oce-linux-x86_64
+          path: oce-rs/target/release/oce
+          if-no-files-found: error
+          retention-days: 14

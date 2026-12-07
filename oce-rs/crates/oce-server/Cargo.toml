@@ -1,0 +1,18 @@
+[package]
+name = "oce-server"
+description = "OpenContextEngine 服务与 CLI（bin: oce）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "oce"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true
