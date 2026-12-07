@@ -76,3 +76,7 @@ bge-small-en-v1.5-Q8_0、jina-reranker-v1-{tiny,turbo}-en、jina-reranker-v2-bas
 llama-server 接受 OCE 请求体里的 `dimensions` 字段（忽略之，不报错）；其 `/v1/rerank` 返回原始 logit（可为负），
 需 sigmoid 代理（`local-llama/rerank_proxy.py`）才能配合 `RERANK_MIN_SCORE`。这一路只留下 Rust flask 的两组数据
 （测试机 `results/local-bge-rust-flask-{embed,rerank}`，bge-small 54.2 分、加 jina-turbo 重排 55.0 分、重排 p50 17.5 s），不作为基线。所有 llama-server / 代理进程已按 PID 关闭。
+
+## 质量优化实验
+检索质量改进（嵌入/重排任务指令、重排预算、词面通道等）的消融表见 `quality-experiments.md`；
+评测用 `run-quality.sh`（可指定二进制、复用索引）与 `qcmp.py`（按类别对比）。
