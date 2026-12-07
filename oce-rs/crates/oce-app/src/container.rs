@@ -42,6 +42,11 @@ pub struct BuildOptions {
     pub queue: Option<Arc<dyn Queue>>,
     /// 热改闸门；默认读 `OCE_BENCH_HOT_CONFIG` 环境变量。
     pub hot_config: HotConfigGate,
+    /// 注入嵌入器（性能基准用进程内确定性实现）；`None` 时用凭据驱动的 HTTP 嵌入器。
+    pub embedder: Option<Arc<dyn Embedder>>,
+    /// 注入指标 sink（基准据此收集检索审计）；`Some` 时视为开启检索审计，监控后台任务仍按
+    /// `monitoring.enabled` 装配。`None` 保持原行为。
+    pub metrics_sink: Option<Arc<dyn MetricsSink>>,
 }
 
 /// 需要随进程启停的后台部件（私有：HTTP 层只通过 `start/shutdown` 管理）。
@@ -91,9 +96,11 @@ impl Container {
         let sink_service = monitoring
             .enabled
             .then(|| MetricsSinkService::new(metrics_writer.clone(), monitoring));
-        let sink: Arc<dyn MetricsSink> = match &sink_service {
-            Some(service) => service.clone(),
-            None => Arc::new(NoopMetricsSink),
+        let audit_forced = options.metrics_sink.is_some();
+        let sink: Arc<dyn MetricsSink> = match (&options.metrics_sink, &sink_service) {
+            (Some(injected), _) => injected.clone(),
+            (None, Some(service)) => service.clone(),
+            (None, None) => Arc::new(NoopMetricsSink),
         };
         let sampler = monitoring.enabled.then(|| {
             ResourceSampler::new(
@@ -126,6 +133,7 @@ impl Container {
                 pool: pool.clone(),
                 resolver,
                 embedder: embedder.clone(),
+                embedder_override: options.embedder.clone(),
                 chunk_lookup: chunk_lookup.clone(),
                 backend: backend.clone(),
                 sink: sink.clone(),
@@ -137,7 +145,10 @@ impl Container {
         let indexing = Arc::new(IndexingService::new(
             uow_factory.clone(),
             build_chunker(&settings.chunking),
-            embedder as Arc<dyn Embedder>,
+            options
+                .embedder
+                .clone()
+                .unwrap_or(embedder as Arc<dyn Embedder>),
             backend.index.clone(),
             path_index_available.then(|| backend.paths.clone()),
             settings.embedding.enabled,
@@ -184,7 +195,8 @@ impl Container {
             runtime: runtime.clone(),
             queue: queue.clone(),
             sink: sink.clone(),
-            audit_enabled: monitoring.enabled && monitoring.retrieval_audit_enabled,
+            audit_enabled: audit_forced
+                || (monitoring.enabled && monitoring.retrieval_audit_enabled),
             store_query_text: monitoring.store_query_text,
         });
         let vector_file =

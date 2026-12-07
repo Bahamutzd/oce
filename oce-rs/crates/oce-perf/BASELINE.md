@@ -1,0 +1,182 @@
+# oce-perf 基线与热点分析
+
+测量环境：8 核测试机（x86_64，16G，ext4），release + debug 符号；SQLite 文件库 + 嵌入式向量库（1024 维）；
+进程内零延迟确定性 embedder（特征哈希，`oce-fake-model::embed`），rerank / LLM / 意图 provider / 改写全部关闭，
+即只测我们自己的代码。测量前机器空闲（`load average` 0.6，见 `/data/oce-bench/results/perf/load*.txt`）；
+首次跑 cc-switch 索引时（36s）与之后重跑（25.6s）差异明显，说明单次测量有 ±30% 抖动，对比优化效果请至少跑 3 次。
+
+原始结果：测试机 `/data/oce-bench/results/perf/`（各 `*.json`），剖析数据与文本报告在 `.../perf/prof/`
+（`index.svg` 为索引火焰图；`search.data`/`index.data` 为 perf 原始数据，`*-flat.txt`、`*-children.txt` 为文本报告，
+副本在 `.../perf/txt/`）。
+
+## 复现
+
+```bash
+# 构建（带符号）
+CARGO_PROFILE_RELEASE_DEBUG=true CARGO_PROFILE_RELEASE_STRIP=false cargo build --release -p oce-perf
+# 索引 / 检索
+oce-perf index  --repo /data/oce-bench/corpora/cc-switch --scale 20 [--batch 20] [--concurrency 1] [--data-dir DIR]
+oce-perf search --repo /data/oce-bench/corpora/cc-switch --scale 20 --queries /data/oce-bench/oce-py/bench/datasets/cc-switch-retrieval-benchmark.jsonl \
+    --search-concurrency 8 --iterations 3 [--data-dir DIR --reuse-index]
+```
+
+stdout 是一行 JSON；`index.stages` 是 `idx.*` span 的**墙钟累计**（跨并发任务求和，可超过总耗时）。
+检索输出 `added`（added_blobs 声明工作集）与 `checkpoint` 两种方式各一组；`audit_stage_mean_ms` 来自
+`RetrievalAudit`（整毫秒，亚毫秒阶段会被截成 0；按全部请求数求均值）。
+
+语料口径：`--scale 20` = 20 份拷贝（路径加 `copyK/`，内容追加一行注释使 blob 名不同）共 20600 个 blob。
+chunk 按内容寻址去重（注释行落在同一个 chunk 里的会各自成新 chunk，其余共享），所以
+**chunk 行 26058，而向量行（blob-chunk 关联）= 165270**（检索实际扫描的规模，向量库文件 1.2 GB，符号行 50.7 万）。
+
+## 基线：索引（batch=20，个人模式同步嵌入）
+
+| 场景 | 文件 | chunk（去重） | 向量行 | 耗时 s | files/s | chunks/s |
+|---|---|---|---|---|---|---|
+| flask，并发 1 | 226 | 559 | - | 1.85 | 122 | 302 |
+| cc-switch，并发 1 | 1030 | 8227 | - | 25.6（首次 36.1） | 40 | 321 |
+| cc-switch，并发 4 | 1030 | 8227 | - | 16.4 | 63 | 502 |
+| cc-switch scale 20，并发 1 | 20600 | 26058 | 165270 | 727.6 | 28.3 | 36（向量行 227/s） |
+
+注意并发 4 只快 1.5 倍：向量库 `write_gate` 与 SQLite 单写者把并发串行化了（并发 4 时 `idx.upsert` 累计 24.7s、
+`idx.chunk_write` 累计 15.6s，都是在排队）。
+
+### 索引阶段耗时分解（`idx.*` 墙钟累计，ms；并发 1 时可直接看占比）
+
+| 阶段 | flask | cc-switch | cc-switch scale20（727.6s） | scale20 占比 |
+|---|---|---|---|---|
+| idx.ingest（元数据+staging 写入） | 90 | 713 | 22230 | 3.1% |
+| idx.chunk_read（读 pending + staging） | 189 | 195 | 5909 | 0.8% |
+| idx.chunk_cpu（tree-sitter 切块，含 spawn_blocking 排队） | 337 | 5159 | 98415 | 13.5% |
+| idx.chunk_write（chunk/blob_chunks/符号写 SQL + `extract_symbols`） | 476 | 9876 | **380349** | **52.3%** |
+| idx.embed_read | 15 | 266 | 6054 | 0.8% |
+| idx.embed（嵌入，进程内 hash） | 93 | 793 | 14147 | 1.9% |
+| idx.upsert（向量库写 SQLite + 内存表） | 366 | 5860 | **138691** | **19.1%** |
+| idx.mark_ready | 91 | 1220 | 15705 | 2.2% |
+| idx.paths（路径向量写） | 106 | 1156 | 29045 | 4.0% |
+
+结论：真实嵌入服务不在这里，剩下的全是本地开销；**chunk_write + upsert 合计 71%，切块 13.5%**。
+
+### 索引 CPU 剖析（scale 3，3090 文件，131.8s 墙钟，`perf -F 199 --call-graph dwarf`）
+
+总 CPU 样本 31.0s / 131.8s 墙钟 ≈ **23% 单核**：进程大部分时间在等（串行 await 链 + SQLite 写 I/O/锁），不是 CPU 瓶颈。
+CPU 内的占比（inclusive，`index-children.txt`）：
+
+| 符号 | inclusive |
+|---|---|
+| `sqlite3_step`（全部 SQLite 执行） | 32.2% |
+| `ts_parser_parse`（tree-sitter 解析，`oce_chunk::parsers::parse` 21.0%） | 19.3% |
+| `pwrite`/`unixWrite`（SQLite 写盘；含 WAL 提交 7%、checkpoint 4.7%） | 13.0% |
+| `BtreeInsert` / 索引 `BtreeIndexMoveto` | 11.1% / 6.8% |
+| regex `BoundedBacktracker::search`（self 7.3%，来自 `extract_symbols`，在 async 线程内同步执行） | 7.6% |
+| malloc/free 合计 | ≈ 12% |
+| `compress256`（sha256：chunk_id/content_hash/blob_name） | 2.2% |
+| `oce_fake_model::embed`（基准里替身，不计） | ≈ 2.6% |
+
+## 基线：检索（评测题 100 条 × 迭代，工作集 = 全部 blob）
+
+延迟单位 ms。`added` = added_blobs 传全部 blob 名；`checkpoint` = 先 `checkpoint()` 再用 token。
+“审计合计”= `RetrievalAudit.total_ms`，不含 scope 解析、blob 状态查询、格式化。
+
+| 语料 / 并发 | 方式 | p50 | p95 | p99 | max | qps | 审计合计 | dense | exact | fuse | intent |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| flask(226) c1 | added | 5.6 | 75.0 | 77.8 | 82.1 | 61 | 8.8 | 6.0 | 1.9 | 0.5 | 0.7 |
+| flask c1 | checkpoint | 4.4 | 73.0 | 76.7 | 81.3 | 75 | 9.6 | 6.7 | 1.6 | 0.3 | 0 |
+| flask c8 | added | 81.8 | 101.2 | 190.0 | 201.9 | 130 | 32.0 | 18.8 | 11.3 | 3.4 | 1.3 |
+| flask c8 | checkpoint | 16.2 | 90.5 | 94.4 | 99.5 | 187 | 21.1 | 13.9 | 5.8 | 1.8 | 1.6 |
+| cc-switch(1030) c1 | added | 74.2 | 94.8 | 100.0 | 170.4 | 18.3 | 35.7 | 31.8 | 3.8 | 1.8 | 0.7 |
+| cc-switch c1 | checkpoint | 18.2 | 89.2 | 94.3 | 172.0 | 23.4 | 32.5 | 27.9 | 3.3 | 2.2 | 0.4 |
+| cc-switch c8 | added | 211.9 | 393.2 | 487.4 | 580.3 | 32.6 | 103.3 | 84.6 | 22.8 | 8.8 | 1.7 |
+| cc-switch c8 | checkpoint | 178.9 | 299.8 | 389.7 | 477.5 | 47.6 | 105.8 | 92.3 | 13.6 | 8.6 | 1.2 |
+| **cc-switch ×20 (165k 向量行)** c1 | added | **1501** | 1998 | 2391 | 3895 | 0.7 | 619 | 590 | 0（超 `exact_max_scope_blobs` 被跳过） | 11.4 | 5.4 |
+| cc-switch ×20 c1 | checkpoint | **804** | 999 | 1099 | 1286 | 1.2 | 641 | 618 | 0 | 7.9 | 3.1 |
+| cc-switch ×20 c8 | added | **5323** | 7103 | 8011 | 9016 | 1.5 | 1125 | 901 | 0 | 205 | 4.6 |
+| cc-switch ×20 c8 | checkpoint | **2391** | 3222 | 3602 | 3795 | 3.2 | 1220 | 1147 | 0 | 46.5 | 2.3 |
+
+观察：
+1. 检索是**“全量暴力扫描”**，延迟随向量行数线性增长，并发 8 几乎没有吞吐收益（×20 时 qps 0.7→1.5 / 1.2→3.2），
+   因为每个请求内部又用 rayon 铺满所有核（8 个请求各开 8 路并行，互相抢核 + 锁争用）。
+2. `added` 比 `checkpoint` 慢：c1 下 ×20 慢约 700ms，cc-switch 慢约 56ms —— 额外成本在审计之外：
+   对 2 万个 blob 名做 `blob_statuses`（分批 IN 查询）+ 排序去重 + 每请求 `to_vec`。
+3. checkpoint 路径也有约 160ms（×20）在审计之外：`chain_members` 读全部成员行进 `BTreeSet<String>` + 排序去重 + 格式化。
+4. flask 小库 p95≈75ms 而 p50≈5ms，说明有一小部分题目（疑似命中路径通道/精确通道）触发了慢路径，值得单独定位（审计里看不出来）。
+
+### 检索 CPU 剖析（×20，并发 4，200 请求，`perf -F 499 --call-graph dwarf`，`search-children.txt`）
+
+| 符号 | self | inclusive |
+|---|---|---|
+| `oce_vector::embedded::dot`（点积） | **25.6%** | 26.2% |
+| 候选集合构造：`HashSet<&String>::iter` + flatten/filter_map（`top_k` 里按 blob 取行 id） | 6.0% + 1.2% | 10.1% |
+| `memcmp`（HashMap<String,_> 键比较） | 6.8% | 7.0% |
+| SipHash（`DefaultHasher` 对 String 键哈希） | 5.0% | 5.1% |
+| rayon `bridge_producer_consumer`（并行调度） | 4.2% | - |
+| futex / pthread mutex / lll_lock（rayon 线程争用 + sqlite3 全局 malloc 锁） | ≈ 10%（inclusive 7.5% futex） | - |
+| SQLite（`blob_statuses`、`chain_members` 等） | - | 13.7% |
+| malloc / malloc_consolidate / `clear_page_erms`（大量 `Vec<String>` 克隆与缺页） | ≈ 6% | - |
+| `compress256`（sha256） | 1.2% | - |
+
+## 热点与优化建议（按预期收益排序）
+
+**检索（现在最大的瓶颈：×20 单请求 0.8–1.5s、并发无扩展）**
+
+1. **向量扫描改为紧凑连续存储 + 批量点积（预期 3–10×）**。`Table.rows: HashMap<String, Row{vector: Vec<f32>}>`
+   每行一次堆分配，扫描时随机访问、按 String 键哈希；`dot` 占 25.6%，候选构造 + 哈希 + memcmp + 调度 ≈ 25%。
+   建议：按 blob 的行范围存成 `Vec<f32>` 连续大数组（行号 = slot）、`by_blob: HashMap<blob, Range/Vec<u32>>`，
+   scope 先转成 blob 位图/`Vec<u32>` 行号列表（一次性，不克隆 String）；点积用 `chunks_exact` + 显式 AVX2/AVX-512
+   （x86 目标 `target-cpu` 或运行时检测 `std::arch`）一次算多行（分块 4 行共享 query 寄存器）。
+2. **量化 / 降维**：f32→int8（每行 scale）或 f16，内存与带宽降 4×/2×，扫描是带宽受限（165k×4KB=680MB，每请求读一遍）。
+   int8 粗排取 top 100 → f32 精排 top-k 可保持召回。也可预先把整个库的内存带宽摊到多 query 上（见 5）。
+3. **top-k 用定长小顶堆而不是 `Vec<(f32,&String,&Row)>` + `select_nth`**：现在先物化全部候选再选，
+   165k 个 24 字节元组 + 排序比较里还有字符串主键比较；改成每线程局部堆再合并，避免全量分配。
+4. **并发模型**：每请求内 rayon 铺满全部核，8 并发互相踩（futex/lock 占 ~10%，qps 几乎不增）。
+   建议用专用的、容量受限的扫描线程池（或同一请求内按 `num_cpus / in_flight` 动态切分），
+   并把 `spawn_blocking` + rayon 嵌套改为单层。
+5. **同批 query 合并扫描**：检索 pipeline 里一个请求可能有多路 query（分解/改写/路径），若干 query 共用同一次库扫描
+   （一次读内存、算 N 个点积），对多 query 和并发请求都有收益。
+6. **scope 开销（审计之外 160–880ms @×20）**：
+   - `added_blobs`：`blob_statuses` 对 2 万名字分批 IN 查询每次请求都做；`search_impl` 又 `to_vec + sort + dedup`，
+     `EmbeddedVectorStore::search` 再 `to_vec`、再建 `HashSet`。去重/排序/克隆各只留一次（用 `Arc<[String]>`）。
+   - checkpoint：`chain_members` 读全部成员进 `BTreeSet<String>`，随后又 `into_iter().collect()` 成 Vec；
+     建议按 chain 缓存解析后的成员（`Arc<[String]>`，以 `chain_id + version`/`last_modified` 失效），
+     并让向量库直接接受“已排序去重”的 scope。更进一步：向量库内维护 chain→行位图缓存。
+7. **exact 通道在大 scope 被跳过**（`exact_max_scope_blobs`），×20 时 exact=0：这是特性不是性能，但意味着
+   符号检索 SQL（`symbol_occurrences` 50 万行）在大库上目前没有被测到；优化 exact 前需调高阈值再测。
+8. **query embedding 缓存**：真实环境里 embedding 是网络调用（几十~几百 ms），`EmbedCache` 目前只在单个请求内去重。
+   建议进程级 LRU（key = model+instruction+query 文本），评测/Agent 常有重复或高度相似查询。本基准用零延迟 embedder，
+   所以此项在这里看不出收益，但对真实延迟影响最大。
+9. formatter / selector / fuse：×20 时 fuse 在 c8 下 46–205ms（候选列表克隆 + 排序，随并发被 CPU 争用拉高），
+   单请求仅 8–11ms；等 1–4 项完成后再看，优先级低。
+
+**索引（×20：727s，28 files/s；进程仅用 ~23% 单核，是串行等待型）**
+
+1. **chunk_write 占 52%（380s）——每 blob 一串 SQL + 同步符号提取**：`chunk_pending` 的写阶段对每个 blob 依次做
+   `chunks().save_many`、`blobs().save`（写 blob 行与 blob_chunks）、`save_symbols`（先 DELETE 再批量 INSERT），
+   并且 `extract_symbols`（regex `BoundedBacktracker`，CPU 剖析 7.6%）在 async 线程里同步执行。建议：
+   - 整批（20 个 blob）合并成：一次 chunk 批量 INSERT、一次 blob_chunks 批量 INSERT、一次符号批量 INSERT（只对
+     需要的 blob 先批量 DELETE）；
+   - `extract_symbols` 与切块一起放进 `spawn_blocking`（切块线程里算完再回来），不在 runtime 线程跑；
+   - 预编译/复用 regex，或把符号提取改成 tree-sitter 节点遍历（已有语法树）。
+2. **切块并行度**：现在逐 blob 串行 `spawn_blocking(...).await`（`idx.chunk_cpu` 累计 98s，占 13.5%），一批 20 个 blob 里
+   只有 1 个在跑。改为 `join_all` / `FuturesUnordered`（或 rayon `par_iter`）并行切一整批；tree-sitter 约占索引 CPU 的 21%。
+   8 核机上预期把这一段缩到 1/6 以内。
+3. **向量库 upsert（19%，139s）**：每批 64 个向量一个事务，单连接 `max_connections(1)` + `write_gate` 串行；内存表更新在持有写锁下
+   `normalized(&vector)` + 克隆。建议：(a) 多批合并成一次大事务（上限几千行），(b) 向量先做归一化再入库，
+   内存表 upsert 在写锁外准备好行数据，(c) 4KB 向量 BLOB 的 `INSERT OR REPLACE` 会触发整行重写，考虑
+   向量分表（元数据与向量分开）或追加式文件 + 内存索引，SQLite 只存元数据；(d) 评估 `PRAGMA synchronous=OFF`/更大的
+   `wal_autocheckpoint`（checkpoint 占索引 CPU 4.7%，pwrite 13%）。
+4. **嵌入流水线与并发**：同步模式下 `embed_chunks` 对一批 blob 内的所有 chunk 串行 `embed → upsert`（每 64 个一批），
+   嵌入网络调用期间 SQLite 空转，反之亦然。建议两级流水线：嵌入批次并发（`embedding.max_concurrency`）+ 嵌入与 upsert
+   用 channel 重叠；批次大小也可从 64 上调（真实 embedding 服务 batch 可到数百）。本基准嵌入为零延迟，
+   因此真实环境这一块会比这里的 1.9% 大得多。
+5. **每 blob 的 SQL 往返**：`ingest` 对每个 item 依次 `blobs().get`（1 次）+ `save` + `save_staging`（共 ≥3 次往返，
+   重复上传已就绪 blob 时仍有 get+save，×20 重跑 ingest 用时 100–131s，≈ 5–6 ms/blob）。改成：批量
+   `get_many` 一次、批量 upsert 一次、批量 staging 一次；已就绪 blob 只做一条批量 `UPDATE last_seen`。
+6. **client 并发**：`--concurrency 4` 仅 1.5× —— SQLite 单写者 + 向量库写门串行；先做 1–3 再测并发才有意义。
+   此外 `idx.paths`（4%）每批对路径做一次嵌入 + 插入，可并入主嵌入批次。
+7. 小项：`mark_ready` 逐 blob `delete_staging`（可改批量 DELETE IN）；`compute_blob_name`/`chunk_id`/`content_hash`
+   的 sha256 合计 ~2.2%，可忽略；malloc/free ~12%，批量化后会自然下降，必要时换 mimalloc。
+
+## 对 oce-app 的改动（仅为注入点与计时，默认行为不变）
+
+- `BuildOptions` 新增 `embedder: Option<Arc<dyn Embedder>>`（注入后索引与检索管线都用它，凭据重载不影响它）、
+  `metrics_sink: Option<Arc<dyn MetricsSink>>`（注入后视为开启检索审计，基准据此收集 `RetrievalAudit`）。
+- `StackDeps` 增加私有字段 `embedder_override`；`IndexingService` 内加 `info_span!("idx.*")`（`Instrument`），不改变行为。

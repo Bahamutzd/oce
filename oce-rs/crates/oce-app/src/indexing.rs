@@ -22,7 +22,7 @@ use oce_core::ports::{
 use oce_core::symbols::SymbolOccurrence;
 use oce_core::{OceError, OceResult};
 use tokio::sync::Notify;
-use tracing::{info, warn};
+use tracing::{Instrument, info, info_span, warn};
 
 /// 一批送去嵌入的 chunk 数（与 Python `embed_batch_size` 一致）。
 const EMBED_BATCH_SIZE: usize = 64;
@@ -141,6 +141,12 @@ impl IndexingService {
         if items.is_empty() {
             return Ok(Vec::new());
         }
+        self.ingest_inner(items)
+            .instrument(info_span!("idx.ingest"))
+            .await
+    }
+
+    async fn ingest_inner(&self, items: &[IngestItem]) -> OceResult<Vec<String>> {
         let mut pending: Vec<String> = Vec::new();
         let mut stale_vectors: Vec<String> = Vec::new();
         let uow = self.uow_factory.begin().await?;
@@ -254,6 +260,7 @@ impl IndexingService {
         };
 
         // 阶段 3：标记 embedded / ready 并清理 staging。
+        async {
         let uow = self.uow_factory.begin().await?;
         let hashes: Vec<String> = embedded
             .iter()
@@ -272,17 +279,23 @@ impl IndexingService {
             uow.blobs().delete_staging(&blob.blob_name).await?;
         }
         uow.commit().await?;
+        OceResult::Ok(())
+        }
+        .instrument(info_span!("idx.mark_ready"))
+        .await?;
         ready.extend(pending);
 
         // 路径索引写入失败不影响主索引，仅记日志。
-        self.index_paths(&ready).await;
+        self.index_paths(&ready)
+            .instrument(info_span!("idx.paths"))
+            .await;
         Ok(embedded.len())
     }
 
     /// 阶段 1：读 pending blob，必要时从 staging 取原文切块并落库。
     async fn chunk_pending(&self, blob_names: &[String]) -> OceResult<(Vec<Blob>, Vec<Blob>)> {
         // 读：blob + 需要切块的 staging 原文。
-        let (blobs, contents) = {
+        let (blobs, contents) = async {
             let uow = self.uow_factory.begin().await?;
             let blobs = uow.blobs().find_pending(Some(blob_names)).await?;
             let mut contents: Vec<Option<String>> = Vec::with_capacity(blobs.len());
@@ -293,8 +306,10 @@ impl IndexingService {
                     contents.push(None);
                 }
             }
-            (blobs, contents)
-        };
+            OceResult::Ok((blobs, contents))
+        }
+        .instrument(info_span!("idx.chunk_read"))
+        .await?;
         if blobs.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -308,13 +323,26 @@ impl IndexingService {
             };
             let chunker = self.chunker.clone();
             let (content, path) = (content.clone(), blob.path.clone());
-            let chunks = tokio::task::spawn_blocking(move || chunker.chunk(&content, &path))
-                .await
+            let chunks = tokio::task::spawn_blocking(move || {
+                let _guard = info_span!("idx.chunk_cpu").entered();
+                chunker.chunk(&content, &path)
+            })
+            .await
                 .map_err(|e| OceError::infra(format!("chunking task failed: {e}")))?;
             chunked.push(Some(chunks));
         }
 
         // 写：chunk、blob_chunks、符号、状态。
+        self.write_chunked(blobs, chunked)
+            .instrument(info_span!("idx.chunk_write"))
+            .await
+    }
+
+    async fn write_chunked(
+        &self,
+        blobs: Vec<Blob>,
+        chunked: Vec<Option<Vec<Chunk>>>,
+    ) -> OceResult<(Vec<Blob>, Vec<Blob>)> {
         let uow = self.uow_factory.begin().await?;
         let mut pending = Vec::new();
         let mut ready = Vec::new();
@@ -385,15 +413,21 @@ impl IndexingService {
 
     /// 阶段 2：嵌入 pending blob 的全部 chunk 并写入向量库，返回已嵌入的 chunk。
     async fn embed_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>> {
-        let located = {
+        let located = async {
             let uow = self.uow_factory.begin().await?;
             uow.chunks()
                 .find_pending_for_blobs(blob_names, None)
-                .await?
-        };
+                .await
+        }
+        .instrument(info_span!("idx.embed_read"))
+        .await?;
         for batch in located.chunks(EMBED_BATCH_SIZE) {
             let texts: Vec<String> = batch.iter().map(LocatedChunk::embedding_text).collect();
-            let vectors = self.embedder.embed_documents(&texts).await?;
+            let vectors = self
+                .embedder
+                .embed_documents(&texts)
+                .instrument(info_span!("idx.embed"))
+                .await?;
             if vectors.len() != batch.len() {
                 return Err(OceError::infra(format!(
                     "Embedding count mismatch: expected {}, got {}",
@@ -415,7 +449,10 @@ impl IndexingService {
                     dense_vector: vector,
                 })
                 .collect();
-            self.vector_index.upsert(&items).await?;
+            self.vector_index
+                .upsert(&items)
+                .instrument(info_span!("idx.upsert"))
+                .await?;
         }
         Ok(located)
     }

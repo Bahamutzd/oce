@@ -37,6 +37,8 @@ pub(crate) struct StackDeps {
     pub pool: DbPool,
     pub resolver: Arc<dyn CredentialResolver>,
     pub embedder: Arc<CredentialConfiguredEmbedder>,
+    /// 注入的嵌入器（基准/测试用）；`Some` 时检索管线用它代替 `embedder`，凭据重载不影响它。
+    pub embedder_override: Option<Arc<dyn Embedder>>,
     pub chunk_lookup: Arc<dyn ChunkLookup>,
     pub backend: VectorBackend,
     pub sink: Arc<dyn MetricsSink>,
@@ -157,7 +159,10 @@ pub(crate) fn build_stack(
         .then(|| deps.backend.paths.clone());
 
     let pipeline_deps = RetrievalDeps {
-        embedder: deps.embedder.clone() as Arc<dyn Embedder>,
+        embedder: deps
+            .embedder_override
+            .clone()
+            .unwrap_or_else(|| deps.embedder.clone() as Arc<dyn Embedder>),
         store: search.clone(),
         exact_store: Some(exact_store),
         path_store,
@@ -496,6 +501,7 @@ mod tests {
                     pool: pool.clone(),
                     resolver: resolver_dyn,
                     embedder,
+                    embedder_override: None,
                     chunk_lookup: Arc::new(SqlChunkLookup::new(pool)),
                     backend,
                     sink,
