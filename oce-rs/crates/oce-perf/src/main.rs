@@ -423,6 +423,19 @@ fn round3(v: f64) -> f64 {
 }
 
 /// `mode`：`added` 用 added_blobs 声明工作集；`checkpoint` 用 checkpoint 声明。
+/// 诊断开关：慢请求阈值（毫秒）。
+fn trace_slow_ms() -> Option<f64> {
+    std::env::var("OCE_PERF_TRACE_SLOW_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+}
+
+/// 最近一条检索审计：(管线总耗时 ms, 各阶段耗时)。
+fn sink_last(sink: &AuditSink) -> Option<(i64, Vec<(String, i64)>)> {
+    let records = sink.records.lock().ok()?;
+    records.last().map(|r| (r.total_ms, r.stages.clone()))
+}
+
 async fn run_search_mode(
     env: &Env,
     mode: &str,
@@ -463,6 +476,7 @@ async fn run_search_mode(
     let start = Instant::now();
     let mut tasks = Vec::new();
     for _ in 0..concurrency.max(1) {
+        let sink = env.sink.clone();
         let (api, work, next, lat, errors, checkpoint, added) = (
             api.clone(),
             work.clone(),
@@ -481,6 +495,17 @@ async fn run_search_mode(
                     .retrieve(q, (*checkpoint).clone(), (*added).clone(), Vec::new())
                     .await;
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
+                // 诊断：OCE_PERF_TRACE_SLOW_MS=<阈值> 时打印慢请求（单并发下审计记录与请求一一对应）。
+                if let Some(threshold) = trace_slow_ms() {
+                    if ms >= threshold {
+                        let audit = sink_last(&sink);
+                        eprintln!(
+                            "slow request {ms:.1}ms (pipeline {:?}ms) stages={:?} query={q:?}",
+                            audit.as_ref().map(|a| a.0),
+                            audit.map(|a| a.1).unwrap_or_default()
+                        );
+                    }
+                }
                 if r.is_ok() {
                     if let Ok(mut l) = lat.lock() {
                         l.push(ms);
