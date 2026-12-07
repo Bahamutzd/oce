@@ -57,11 +57,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # macOS 用 Intel runner：托管的 arm64 runner 时常因容量不足领不到任务（与代码无关）。
+        # 发布流程仍在 arm64 上构建并测试 aarch64-apple-darwin 产物。
+        os: [windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
-    # GitHub 托管的 macOS arm64 runner 时常因容量不足领不到任务（与代码无关），不阻断整体结论；
-    # 发布流程中的 macOS 构建仍是硬门槛。
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     defaults:
       run:
         working-directory: oce-rs
