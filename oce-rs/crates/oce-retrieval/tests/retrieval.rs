@@ -170,6 +170,12 @@ impl ChunkLookup for FakeLookup {
     async fn chain_members(&self, _chain_id: &str) -> OceResult<Option<BTreeSet<String>>> {
         Ok(None)
     }
+    async fn blob_statuses(
+        &self,
+        _blob_names: &[String],
+    ) -> OceResult<std::collections::BTreeMap<String, oce_core::BlobStatus>> {
+        Ok(Default::default())
+    }
 }
 
 /// 模拟 API reranker：只保留前 n 个（真实实现按 top_n 截断）。

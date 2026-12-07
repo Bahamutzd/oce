@@ -31,7 +31,7 @@ use tracing::{info, warn};
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
 use crate::api::{AdminApi, RetrievalApi};
 use crate::indexing::IndexingService;
-use crate::retrieval_service::RetrievalService;
+use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
 use crate::runtime::{RetrievalRuntime, StackDeps};
 use crate::worker::EmbedWorker;
 
@@ -126,7 +126,7 @@ impl Container {
                 pool: pool.clone(),
                 resolver,
                 embedder: embedder.clone(),
-                chunk_lookup,
+                chunk_lookup: chunk_lookup.clone(),
                 backend: backend.clone(),
                 sink: sink.clone(),
                 path_index_available,
@@ -177,15 +177,16 @@ impl Container {
         });
 
         let reports: Arc<dyn ReportsReader> = Arc::new(SqlReportsReader::new(pool.clone()));
-        let retrieval = RetrievalService::new(
+        let retrieval = RetrievalService::new(RetrievalServiceDeps {
             uow_factory,
-            indexing.clone(),
-            runtime.clone(),
-            queue.clone(),
-            sink.clone(),
-            monitoring.enabled && monitoring.retrieval_audit_enabled,
-            monitoring.store_query_text,
-        );
+            lookup: chunk_lookup.clone(),
+            indexing: indexing.clone(),
+            runtime: runtime.clone(),
+            queue: queue.clone(),
+            sink: sink.clone(),
+            audit_enabled: monitoring.enabled && monitoring.retrieval_audit_enabled,
+            store_query_text: monitoring.store_query_text,
+        });
         let vector_file =
             (!settings.milvus.is_remote()).then(|| PathBuf::from(&settings.milvus.endpoint));
         let admin = AdminService::new(AdminDeps {

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::blob::Blob;
+use crate::blob::{Blob, BlobStatus};
 use crate::chain::Chain;
 use crate::chunk::{Chunk, LocatedChunk};
 use crate::errors::OceResult;
@@ -97,6 +97,9 @@ pub trait ChunkLookup: Send + Sync {
     async fn first_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>>;
     /// 检索工作集：checkpoint 链成员（链不存在返回 `None`）。
     async fn chain_members(&self, chain_id: &str) -> OceResult<Option<BTreeSet<String>>>;
+    /// 已登记 blob 的状态；不存在的名字不出现在结果里。
+    /// 检索/查询路径用它代替工作单元：SQLite 的工作单元以 `BEGIN IMMEDIATE` 开启，会和后台索引抢写锁。
+    async fn blob_statuses(&self, blob_names: &[String]) -> OceResult<BTreeMap<String, BlobStatus>>;
 }
 
 /// 工作单元：一个事务内的三个仓储。`commit` 之前的写入对其它连接不可见；

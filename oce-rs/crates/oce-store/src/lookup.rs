@@ -1,10 +1,10 @@
 //! 事务外只读查询：`ChunkLookup`。对应 Python `retrieval._fetch_content_for_paths` 的取数部分
 //! 与检索期的 chain 成员读取。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use oce_core::OceResult;
+use oce_core::{BlobStatus, OceResult};
 use oce_core::chunk::LocatedChunk;
 use oce_core::ports::ChunkLookup;
 use oce_db::DbPool;
@@ -84,5 +84,33 @@ impl ChunkLookup for SqlChunkLookup {
             }
             Ok(Some(load_members(&mut conn, chain_id).await?))
         })
+    }
+
+    async fn blob_statuses(&self, blob_names: &[String]) -> OceResult<BTreeMap<String, BlobStatus>> {
+        let mut out = BTreeMap::new();
+        if blob_names.is_empty() {
+            return Ok(out);
+        }
+        let names = dedup_names(blob_names);
+        with_pool_conn!(&self.pool, conn, {
+            for group in batches(&names, IN_BATCH) {
+                let rows: Vec<(String, String)> = on!(&mut conn, |c, Db| {
+                    let mut qb =
+                        QueryBuilder::<Db>::new("SELECT blob_name, status FROM blobs WHERE blob_name IN ");
+                    push_in_list(&mut qb, group);
+                    let rows = qb.build().fetch_all(&mut *c).await?;
+                    let mut parsed = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        parsed.push((r.try_get("blob_name")?, r.try_get("status")?));
+                    }
+                    Ok::<_, sqlx::Error>(parsed)
+                })?;
+                for (name, status) in rows {
+                    // 未知状态字符串按 pending 处理：宁可多做一次嵌入检查，也不把它当成已就绪。
+                    out.insert(name, BlobStatus::parse(&status).unwrap_or(BlobStatus::Pending));
+                }
+            }
+        });
+        Ok(out)
     }
 }

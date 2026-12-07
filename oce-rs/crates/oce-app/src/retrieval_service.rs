@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use oce_core::blob::Blob;
+use oce_core::blob::BlobStatus;
 use oce_core::chain::Chain;
 use oce_core::metrics::MetricsSink;
-use oce_core::ports::{Queue, UnitOfWorkFactory};
+use oce_core::ports::{ChunkLookup, Queue, UnitOfWorkFactory};
 use oce_core::usage::collect_usage;
 use oce_core::{OceError, OceResult};
 use oce_retrieval::format_retrieval;
@@ -35,6 +35,9 @@ pub fn compute_blob_name(path: &str, content: &str) -> String {
 
 pub struct RetrievalService {
     uow_factory: Arc<dyn UnitOfWorkFactory>,
+    /// 只读查询（状态、链成员）走事务外连接：SQLite 工作单元以 `BEGIN IMMEDIATE` 开启，
+    /// 读路径若用工作单元会和后台索引抢写锁，索引期间检索尾延迟被拉长。
+    lookup: Arc<dyn ChunkLookup>,
     indexing: Arc<IndexingService>,
     runtime: Arc<RetrievalRuntime>,
     /// 有队列 = 有后台 worker，上传只入队；否则同步嵌入。
@@ -45,18 +48,33 @@ pub struct RetrievalService {
     store_query_text: bool,
 }
 
+/// `RetrievalService` 的装配依赖。
+pub(crate) struct RetrievalServiceDeps {
+    pub uow_factory: Arc<dyn UnitOfWorkFactory>,
+    pub lookup: Arc<dyn ChunkLookup>,
+    pub indexing: Arc<IndexingService>,
+    pub runtime: Arc<RetrievalRuntime>,
+    pub queue: Option<Arc<dyn Queue>>,
+    pub sink: Arc<dyn MetricsSink>,
+    pub audit_enabled: bool,
+    pub store_query_text: bool,
+}
+
 impl RetrievalService {
-    pub(crate) fn new(
-        uow_factory: Arc<dyn UnitOfWorkFactory>,
-        indexing: Arc<IndexingService>,
-        runtime: Arc<RetrievalRuntime>,
-        queue: Option<Arc<dyn Queue>>,
-        sink: Arc<dyn MetricsSink>,
-        audit_enabled: bool,
-        store_query_text: bool,
-    ) -> Self {
+    pub(crate) fn new(deps: RetrievalServiceDeps) -> Self {
+        let RetrievalServiceDeps {
+            uow_factory,
+            lookup,
+            indexing,
+            runtime,
+            queue,
+            sink,
+            audit_enabled,
+            store_query_text,
+        } = deps;
         Self {
             uow_factory,
+            lookup,
             indexing,
             runtime,
             queue,
@@ -146,32 +164,27 @@ impl RetrievalService {
     }
 
     async fn chain_members_or_reset(&self, chain_id: &str) -> OceResult<BTreeSet<String>> {
-        let uow = self.uow_factory.begin().await?;
-        if !uow.chains().exists(chain_id).await? {
-            return Err(OceError::NeedsReset(
-                "checkpoint chain not found (server state lost)".into(),
-            ));
-        }
-        uow.chains().get_members(chain_id).await
+        self.lookup.chain_members(chain_id).await?.ok_or_else(|| {
+            OceError::NeedsReset("checkpoint chain not found (server state lost)".into())
+        })
     }
 
     async fn classify(&self, blob_names: &[String]) -> OceResult<FindMissingResult> {
         if blob_names.is_empty() {
             return Ok(FindMissingResult::default());
         }
-        let uow = self.uow_factory.begin().await?;
-        let exists = uow.blobs().exists_many(blob_names).await?;
-        let (known, unknown): (Vec<&String>, Vec<&String>) = blob_names
-            .iter()
-            .partition(|n| exists.get(*n).copied().unwrap_or(false));
-        let known: Vec<String> = known.into_iter().cloned().collect();
-        let blobs = uow.blobs().get_many(&known).await?;
-        let nonindexed = known
-            .into_iter()
-            .filter(|n| blobs.get(n).is_none_or(|b: &Blob| !b.is_ready()))
-            .collect();
+        let statuses = self.lookup.blob_statuses(blob_names).await?;
+        let mut unknown = Vec::new();
+        let mut nonindexed = Vec::new();
+        for name in blob_names {
+            match statuses.get(name) {
+                None => unknown.push(name.clone()),
+                Some(BlobStatus::Ready) => {}
+                Some(_) => nonindexed.push(name.clone()),
+            }
+        }
         Ok(FindMissingResult {
-            unknown: unknown.into_iter().cloned().collect(),
+            unknown,
             nonindexed,
         })
     }
@@ -183,9 +196,18 @@ impl RetrievalService {
         added: &[String],
         deleted: &[String],
     ) -> OceResult<RetrieveResultInner> {
-        // 同步模式：先把 added 里仍 pending 的 blob 嵌入完（已 ready 的不会被重复处理）。
+        // 同步模式：先把 added 里仍 pending 的 blob 嵌入完。先用只读查询筛出 pending，
+        // 绝大多数检索的工作集早已就绪，不必进入会开写事务的嵌入流程。
         if !added.is_empty() && self.queue.is_none() {
-            self.embed_sync(added).await?;
+            let statuses = self.lookup.blob_statuses(added).await?;
+            let pending: Vec<String> = added
+                .iter()
+                .filter(|name| statuses.get(*name) == Some(&BlobStatus::Pending))
+                .cloned()
+                .collect();
+            if !pending.is_empty() {
+                self.embed_sync(&pending).await?;
+            }
         }
         let scope = self.resolve_scope(checkpoint_id, added, deleted).await?;
         // 取一次栈快照：热改换栈不影响本次请求。
@@ -290,10 +312,7 @@ impl RetrievalApi for RetrievalService {
         if let Some(token) = checkpoint_id.filter(|c| !c.is_empty()) {
             checkpoint_not_found = match Chain::parse_checkpoint_token(&token) {
                 None => true,
-                Some((chain_id, _)) => {
-                    let uow = self.uow_factory.begin().await?;
-                    !uow.chains().exists(&chain_id).await?
-                }
+                Some((chain_id, _)) => self.lookup.chain_members(&chain_id).await?.is_none(),
             };
         }
         Ok(BlobStatusResult {

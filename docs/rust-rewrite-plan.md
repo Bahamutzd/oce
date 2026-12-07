@@ -175,10 +175,10 @@ bench（`oce bench`）**保留为 Python 工具**，仅通过 HTTP 驱动 Rust �
 - 门禁：`tests/contract` 对 Rust 服务全绿。
 
 ### P6 端到端验证与切换（约 4 天）
-- [ ] P6.1 bench 解耦：`oce bench` 去掉对服务端内部模块的 import，`serve` 改为拉起 Rust 二进制；`reset` 改为调用服务提供的清理能力。
+- [x] P6.1 bench 解耦：`oce bench` 去掉对服务端内部模块的 import，`serve` 改为拉起 Rust 二进制；`reset` 改为调用服务提供的清理能力。
 - [x] P6.2 两份基准在 8 核测试机上 Python vs Rust 同配置对跑：分数（Top-1 / nDCG@10）**不低于 Python 基线**。
 - [x] P6.3 性能对比报告：空载/索引峰值 RSS、索引耗时、并发检索 p50/p99（索引进行中）。
-- [ ] P6.4 Dockerfile（多阶段构建，distroless/slim）、release workflow（二进制 + 镜像）、README 更新。
+- [x] P6.4 Dockerfile（多阶段构建，distroless/slim）、release workflow（二进制 + 镜像）、README 更新。
 
 **合计约 34 人日**（不含评审与返工缓冲；建议按 1.3 系数预留）。P2 与 P3 可并行。
 
@@ -201,8 +201,29 @@ workspace 280 个测试全绿，clippy `-D warnings` 通过；HTTP 契约测试�
 说明：模型替身是本机特征哈希，分数只用于两版横向对比，不代表真实嵌入模型的检索质量；
 Python 的 3 个报错是 SQLite 单连接下并发提交失败（`cannot commit transaction - SQL statements in progress`）。
 
-待办（后续迭代）：P0.2 产物在 CI 上验证、P6.1 bench 解耦、P6.4 Docker/发布、Redis 队列与 PostgreSQL 路径真机验证
-（测试机无这两个服务）、真实嵌入模型下的质量对比、codex 审阅。
+### 8.1 索引进行中的检索尾延迟（2026-12-07）
+
+先索引 flask 作为工作集，再一边持续上传 cc-switch（1030 个非空文本文件，每批 20 个）一边用 8 路并发检索，
+统计窗口内的检索延迟（脚本 `oce-rs/tools/baseline/run-concurrency.sh`，窗口上限 180 秒）：
+
+| 实现 | 上传完成 | 检索吞吐 | p50 / p95 / p99 | 最大 | 错误 | 峰值 RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Python（监控关闭） | 60 / 1030（184 s） | 0.6 qps | 11291 / 18297 / 22119 ms | 23.5 s | 97×500 | 521 MB |
+| Rust（读路径修复前） | 1030 / 1030（58 s） | 59 qps | 92 / 421 / 1000 ms | 2.8 s | 0 | 227 MB |
+| **Rust** | **1030 / 1030（77 s）** | **124 qps** | **84 / 101 / 113 ms** | **0.2 s** | **0** | **230 MB** |
+
+读路径修复：检索、`find-missing`、`blob-status` 的只读查询改走事务外连接（`ChunkLookup::blob_statuses` /
+`chain_members`），不再用以 `BEGIN IMMEDIATE` 开启的工作单元与后台索引抢 SQLite 写锁。
+
+压测中发现的 Python 版现存缺陷（Rust 版均不存在）：
+- 空白文件切出 0 块后不置 ready，blob 永远 nonindexed，客户端等待索引会无限等待。
+- SQLite StaticPool 单连接被所有会话共享：监控 sink 定时 flush 的提交会打断进行中的入库事务，出现
+  `chunk ... content not found` 与 SQLAlchemy identity map 警告，部分 blob 永远停在未就绪（开启监控时压测预热 30 分钟未完成）。
+- 并发检索与同步索引同处一个事件循环：索引期间检索 p50 超过 11 秒，并伴随大量 500。
+
+待办（后续迭代）：真实嵌入模型下的质量对比、Windows/macOS 构建、Milvus REST 对真实 Milvus 的验证、codex 审阅。
+已完成：CI 产物验证、bench 解耦（`oce bench serve --server-bin`）、Docker/发布流程、PostgreSQL 16 + Redis 7 真机验证
+（门控测试全过；服务模式契约测试除「个人模式队列关闭」预期差异外全过；参数对齐后 flask 得分与个人模式一致）。
 
 ## 9. 编译、测试与审阅流程
 
