@@ -24,6 +24,7 @@ use crate::runtime::RetrievalRuntime;
 
 /// 同步嵌入时每组 blob 数（对应 Python `EmbedPendingCommandHandler(blob_batch_size=32)`）。
 const SYNC_EMBED_BLOB_BATCH: usize = 32;
+const SYNC_EMBED_GROUP_CONCURRENCY: usize = 2;
 
 /// 与 ACE 客户端一致的内容地址：`sha256(path + content)` 小写 hex。
 pub fn compute_blob_name(path: &str, content: &str) -> String {
@@ -84,10 +85,16 @@ impl RetrievalService {
         }
     }
 
-    /// 同步模式下把 pending blob 嵌入完（分组，避免一次占用过多连接/请求）。
+    /// 同步模式下把 pending blob 嵌入完。分组避免一次装载过多原文；相邻两组并发，
+    /// 让一组的切块与写库和另一组的嵌入网络等待重叠（组内嵌入并发已受 max_concurrency 约束，
+    /// 只开两组，避免对上游模型服务的总并发翻倍以上）。
     async fn embed_sync(&self, names: &[String]) -> OceResult<()> {
-        for group in names.chunks(SYNC_EMBED_BLOB_BATCH) {
-            self.indexing.embed_pending(group, true).await?;
+        use futures::StreamExt;
+        let mut runs = futures::stream::iter(names.chunks(SYNC_EMBED_BLOB_BATCH))
+            .map(|group| self.indexing.embed_pending(group, true))
+            .buffer_unordered(SYNC_EMBED_GROUP_CONCURRENCY);
+        while let Some(result) = runs.next().await {
+            result?;
         }
         Ok(())
     }
