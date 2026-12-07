@@ -65,16 +65,22 @@ jobs:
           key: release
 
       - name: cargo build --release
-        run: cargo build --release --locked --bin oce
+        run: cargo build --release --locked --bin oce --bin oce-fake-model
 
-      - name: Smoke run
-        run: ./target/release/oce --version
+      # upload-artifact 不保留文件权限，裸二进制下载后会变成 0644；打成 tar 保住可执行位。
+      # 冒烟在解包后的副本上跑，验证的正是测试机拿到的产物。
+      - name: Package
+        run: |
+          tar -C target/release -czf oce-linux-x86_64.tar.gz oce oce-fake-model
+          mkdir -p /tmp/smoke && tar -C /tmp/smoke -xzf oce-linux-x86_64.tar.gz
+          /tmp/smoke/oce --version
+          /tmp/smoke/oce-fake-model --help > /dev/null
 
       # 测试机按 run id 下载该产物做集成/性能测试，以 CI 产物为准而非本地编译。
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
           name: oce-linux-x86_64
-          path: oce-rs/target/release/oce
+          path: oce-rs/oce-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 14
