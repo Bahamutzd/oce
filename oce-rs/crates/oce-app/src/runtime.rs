@@ -19,6 +19,7 @@ use oce_core::ports::{ChunkLookup, Embedder, LLMClient, SearchStore};
 use oce_core::{OceError, OceResult};
 use oce_db::DbPool;
 use oce_intent::IntentResolver;
+use oce_lexical::LexicalSearchStore;
 use oce_providers::{
     CredentialConfiguredEmbedder, CredentialConfiguredIntentProvider,
     CredentialConfiguredLLMClient, CredentialConfiguredReranker,
@@ -40,6 +41,8 @@ pub(crate) struct StackDeps {
     /// 注入的嵌入器（基准/测试用）；`Some` 时检索管线用它代替 `embedder`，凭据重载不影响它。
     pub embedder_override: Option<Arc<dyn Embedder>>,
     pub chunk_lookup: Arc<dyn ChunkLookup>,
+    /// 词面召回（BM25）：由 chunk 表惰性重建的内存索引，跨热改复用。
+    pub lexical_store: Arc<dyn LexicalSearchStore>,
     pub backend: VectorBackend,
     pub sink: Arc<dyn MetricsSink>,
     /// 启动时路径索引是否开启。关闭时没有任何路径向量在写，之后热开只会静默无效，必须拒绝。
@@ -166,6 +169,7 @@ pub(crate) fn build_stack(
         store: search.clone(),
         exact_store: Some(exact_store),
         path_store,
+        lexical_store: Some(deps.lexical_store.clone()),
         chunk_lookup: Some(deps.chunk_lookup.clone()),
         reranker: reranker.clone(),
         llm_reranker,
@@ -365,6 +369,7 @@ mod tests {
     use oce_core::credentials::ActiveCredential;
     use oce_core::metrics::NoopMetricsSink;
     use oce_db::connect_and_migrate;
+    use oce_lexical::SqlLexicalSearchStore;
     use oce_store::SqlChunkLookup;
     use oce_vector::open_vector_backend;
 
@@ -502,7 +507,8 @@ mod tests {
                     resolver: resolver_dyn,
                     embedder,
                     embedder_override: None,
-                    chunk_lookup: Arc::new(SqlChunkLookup::new(pool)),
+                    chunk_lookup: Arc::new(SqlChunkLookup::new(pool.clone())),
+                    lexical_store: Arc::new(SqlLexicalSearchStore::new(pool)),
                     backend,
                     sink,
                     path_index_available: true,

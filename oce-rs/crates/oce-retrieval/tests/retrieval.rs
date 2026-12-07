@@ -237,6 +237,7 @@ fn deps_with(store: FakeStore, exact: Option<FakeExact>, path: Option<FakePath>)
         store: store.clone(),
         exact_store: exact.clone().map(|e| e as Arc<dyn ExactSearchStore>),
         path_store: path.map(|p| Arc::new(p) as Arc<dyn PathSearchStore>),
+        lexical_store: None,
         chunk_lookup: Some(lookup.clone()),
         reranker: Arc::new(NoopReranker),
         llm_reranker: None,

@@ -19,6 +19,7 @@ use oce_core::reports::{MetricsWriter, ReportsReader};
 use oce_core::{OceError, OceResult};
 use oce_credentials::SqlCredentialStore;
 use oce_db::{DbPool, connect_and_migrate};
+use oce_lexical::SqlLexicalSearchStore;
 use oce_metrics::{
     MetricsSinkService, MonitoringCleaner, ResourceSampler, SqlMetricsWriter, SqlReportsReader,
 };
@@ -135,6 +136,7 @@ impl Container {
                 embedder: embedder.clone(),
                 embedder_override: options.embedder.clone(),
                 chunk_lookup: chunk_lookup.clone(),
+                lexical_store: Arc::new(SqlLexicalSearchStore::new(pool.clone())),
                 backend: backend.clone(),
                 sink: sink.clone(),
                 path_index_available,

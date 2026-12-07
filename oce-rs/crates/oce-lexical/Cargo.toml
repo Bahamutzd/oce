@@ -1,0 +1,22 @@
+[package]
+name = "oce-lexical"
+description = "词面（BM25）召回通道：代码感知分词 + 内存倒排索引，按 blob_chunks 指纹惰性重建"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+oce-db.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

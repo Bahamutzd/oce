@@ -1352,6 +1352,7 @@ dependencies = [
  "oce-db",
  "oce-fake-model",
  "oce-intent",
+ "oce-lexical",
  "oce-metrics",
  "oce-providers",
  "oce-queue",
@@ -1470,6 +1471,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oce-lexical"
+version = "0.3.1"
+dependencies = [
+ "async-trait",
+ "oce-core",
+ "oce-db",
+ "sqlx",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "oce-metrics"
 version = "0.3.1"
 dependencies = [
@@ -1541,6 +1554,7 @@ dependencies = [
  "oce-config",
  "oce-core",
  "oce-intent",
+ "oce-lexical",
  "regex",
  "serde_json",
  "tokio",

@@ -112,7 +112,7 @@ pub struct RerankSettings {
     pub top_n: usize,
     pub min_score: f64,
     pub timeout_seconds: f64,
-    /// Qwen3-Reranker 等指令感知模型的任务指令（请求体 `instruction` 字段）；空 = 使用模型默认指令。
+    /// Qwen3-Reranker 等指令感知模型的任务指令（请求体 `instruction` 字段）；空 = 不发送。
     pub instruct: Option<String>,
 }
 
@@ -206,6 +206,10 @@ pub struct RetrievalSettings {
     pub query_rewrite_num: usize,
     pub path_index_enabled: bool,
     pub path_boost_weight: f64,
+    /// 词面（BM25）召回通道：开关、RRF 权重、每次召回条数。
+    pub lexical_enabled: bool,
+    pub lexical_weight: f64,
+    pub lexical_top_k: usize,
     pub intent_classification_enabled: bool,
     pub intent_provider_enabled: bool,
     pub intent_provider_base_url: String,
@@ -240,6 +244,9 @@ impl Default for RetrievalSettings {
             query_rewrite_num: 3,
             path_index_enabled: true,
             path_boost_weight: 0.5,
+            lexical_enabled: false,
+            lexical_weight: 0.3,
+            lexical_top_k: 30,
             intent_classification_enabled: true,
             intent_provider_enabled: true,
             intent_provider_base_url: "https://api.typesafe.ai".into(),

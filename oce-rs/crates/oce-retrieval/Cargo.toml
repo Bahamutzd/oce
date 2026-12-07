@@ -11,6 +11,7 @@ repository.workspace = true
 oce-core.workspace = true
 oce-config.workspace = true
 oce-intent.workspace = true
+oce-lexical = { path = "../oce-lexical" }
 async-trait.workspace = true
 futures.workspace = true
 regex.workspace = true

@@ -20,6 +20,7 @@ use oce_intent::{
     HeuristicQueryPlanner, IntentResolver, RetrievalStrategy, extract_symbols, get_strategy,
     should_use_path_index, split_independent_clauses,
 };
+use oce_lexical::LexicalSearchStore;
 use tokio::sync::OnceCell;
 use tracing::{debug, info, warn};
 
@@ -39,6 +40,8 @@ pub struct RetrievalDeps {
     pub store: Arc<dyn SearchStore>,
     pub exact_store: Option<Arc<dyn ExactSearchStore>>,
     pub path_store: Option<Arc<dyn PathSearchStore>>,
+    /// 词面（BM25）召回；缺失或 `lexical_enabled=false` 时不启用。
+    pub lexical_store: Option<Arc<dyn LexicalSearchStore>>,
     /// 路径召回回填首个 chunk 用；缺失时路径召回只对内容命中加权。
     pub chunk_lookup: Option<Arc<dyn ChunkLookup>>,
     pub reranker: Arc<dyn Reranker>,
@@ -297,20 +300,25 @@ impl RetrievalPipeline {
             let result = self.recall_exact(query, scope).await;
             (result, elapsed_ms(t))
         };
-        let ((dense_result, dense_ms), (exact_hits, exact_ms)) = futures::join!(dense, exact);
+        let lexical = async {
+            let t = Instant::now();
+            let result = self.recall_lexical(query, scope).await;
+            (result, elapsed_ms(t))
+        };
+        let ((dense_result, dense_ms), (exact_hits, exact_ms), (lexical_hits, lexical_ms)) =
+            futures::join!(dense, exact, lexical);
         audit.add_stage("dense", dense_ms);
         audit.add_stage("exact", exact_ms);
+        if self.lexical_active() {
+            audit.add_stage("lexical", lexical_ms);
+        }
         let result_lists = dense_result?;
-        if result_lists.is_empty() && exact_hits.is_empty() {
+        if result_lists.is_empty() && exact_hits.is_empty() && lexical_hits.is_empty() {
             return Ok(Vec::new());
         }
 
         let t = Instant::now();
-        let fused = if result_lists.is_empty() {
-            Vec::new()
-        } else {
-            self.fuse(result_lists)
-        };
+        let fused = self.fuse_channels(result_lists, lexical_hits);
         let hits = self.merge_exact_hits(exact_hits, fused, detected);
         audit.add_stage("fuse", elapsed_ms(t));
 
@@ -541,18 +549,77 @@ impl RetrievalPipeline {
         })
     }
 
+    fn lexical_active(&self) -> bool {
+        self.settings.lexical_enabled && self.deps.lexical_store.is_some()
+    }
+
+    /// 词面召回：失败降级为空，不影响其它通道。
+    async fn recall_lexical(&self, query: &str, scope: &[String]) -> Vec<SearchHit> {
+        let Some(store) = self
+            .deps
+            .lexical_store
+            .as_ref()
+            .filter(|_| self.lexical_active())
+        else {
+            return Vec::new();
+        };
+        let mut hits = store
+            .search_lexical(query, scope, self.settings.lexical_top_k)
+            .await
+            .unwrap_or_else(|error| {
+                warn!("Lexical recall failed; using other channels: {error}");
+                Vec::new()
+            });
+        // 词面命中先按源码优先先验重排：文档/测试里词频再高也不应挤掉实现文件。
+        for h in &mut hits {
+            h.score *= source_priority_factor(&h.path);
+        }
+        sort_by_score_desc(&mut hits);
+        hits
+    }
+
+    /// dense 各路 + 词面一路统一进加权 RRF；没有词面命中时与原行为完全一致。
+    fn fuse_channels(
+        &self,
+        mut dense_lists: Vec<Vec<SearchHit>>,
+        lexical_hits: Vec<SearchHit>,
+    ) -> Vec<SearchHit> {
+        if lexical_hits.is_empty() {
+            return if dense_lists.is_empty() {
+                Vec::new()
+            } else {
+                self.fuse(dense_lists)
+            };
+        }
+        let weights_tail = self.settings.lexical_weight;
+        dense_lists.push(lexical_hits);
+        self.fuse_weighted(dense_lists, Some(weights_tail))
+    }
+
+    fn fuse(&self, result_lists: Vec<Vec<SearchHit>>) -> Vec<SearchHit> {
+        self.fuse_weighted(result_lists, None)
+    }
+
     /// 加权 RRF 融合：原查询权重 1，其余子查询 `query_facet_weight`；分数归一到 [0, 1]。
-    fn fuse(&self, mut result_lists: Vec<Vec<SearchHit>>) -> Vec<SearchHit> {
+    /// `lexical_weight` 为 `Some` 时，最后一路是词面召回，用该权重；其余路按原规则。
+    fn fuse_weighted(
+        &self,
+        mut result_lists: Vec<Vec<SearchHit>>,
+        lexical_weight: Option<f64>,
+    ) -> Vec<SearchHit> {
         if result_lists.len() == 1 {
             return result_lists.swap_remove(0);
         }
         let rrf_k = f64::from(self.settings.rrf_k);
-        let weights: Vec<f64> = std::iter::once(1.0)
+        let dense_count = result_lists.len() - usize::from(lexical_weight.is_some());
+        let mut weights: Vec<f64> = std::iter::once(1.0)
             .chain(std::iter::repeat_n(
                 self.settings.query_facet_weight,
-                result_lists.len() - 1,
+                dense_count.saturating_sub(1),
             ))
+            .take(dense_count)
             .collect();
+        weights.extend(lexical_weight);
         let max_score: f64 = weights.iter().map(|w| w / (rrf_k + 1.0)).sum();
 
         let mut scores: HashMap<HitKey, f64> = HashMap::new();
@@ -657,12 +724,13 @@ impl RetrievalPipeline {
         let t = Instant::now();
         let path_fut = self.recall_paths(&variants, scope, cache);
         let content_fut = self.recall_dense(&queries, scope, cache);
-        let (path_scores, content_lists) = futures::join!(path_fut, content_fut);
+        let lexical_fut = self.recall_lexical(query, scope);
+        let (path_scores, content_lists, lexical_hits) =
+            futures::join!(path_fut, content_fut, lexical_fut);
         audit.add_stage("dense", elapsed_ms(t));
 
         let content_hits = match content_lists {
-            Ok(lists) if lists.is_empty() => Vec::new(),
-            Ok(lists) => self.fuse(lists),
+            Ok(lists) => self.fuse_channels(lists, lexical_hits),
             // 路径索引有结果时内容检索失败可降级；两边都没有就必须把错误交还调用方。
             Err(error) if !path_scores.is_empty() => {
                 warn!("Content search failed: {error}");
