@@ -1125,6 +1125,33 @@ async fn llm_rerank_does_not_resurrect_min_score_rejected_candidates() {
 }
 
 #[tokio::test]
+async fn all_candidates_rejected_by_min_score_falls_back_to_fused_order() {
+    let mut h = deps_with(
+        FakeStore {
+            default: five_hits(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    // 全部候选都被 min_score 淘汰：不能返回空，回退到重排前的顺序。
+    h.deps.reranker = Arc::new(MinScoreReranker {
+        top_n: 10,
+        rejected: vec!["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"],
+    });
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), false);
+    let blobs = all_blobs(&["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"]);
+    let out = pipeline
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    assert_eq!(
+        paths(&out.hits),
+        vec!["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"]
+    );
+}
+
+#[tokio::test]
 async fn selector_uses_settings_max_chunks_per_path_without_intent() {
     let same_file = vec![
         hit("a.rs", 1, 5, 0.9),

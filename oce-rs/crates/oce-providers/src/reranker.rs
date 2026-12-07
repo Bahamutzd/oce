@@ -63,21 +63,24 @@ impl OpenAIReranker {
     }
 
     /// 按总字符预算削减发送候选，返回 (文档文本, 对应的原始下标)。
+    /// 预算超限时给每个候选按「水位线」均分：短文档原样保留，省下的额度让给长文档，
+    /// 每个候选截断时保留开头（含 `File:` 头），保证全部候选都能被评分，而不是只发前几个。
     /// 远端 `results[].index` 相对【发送列表】，必须经下标映射回原 hit，否则会静默取错文档。
     fn slim_documents(&self, hits: &[SearchHit]) -> (Vec<String>, Vec<usize>) {
+        let texts: Vec<String> = hits.iter().map(document_text).collect();
+        let lengths: Vec<usize> = texts.iter().map(|t| t.chars().count()).collect();
+        let cap = per_document_cap(&lengths, self.config.char_budget);
         let mut documents = Vec::new();
         let mut keep = Vec::new();
-        let mut budget = self.config.char_budget;
-        for (i, hit) in hits.iter().enumerate() {
-            if budget == 0 {
+        for (i, text) in texts.into_iter().enumerate() {
+            if cap == 0 {
                 break;
             }
-            let mut text = document_text(hit);
-            if text.chars().count() > budget {
-                text = truncate(&text, budget);
-            }
-            budget -= text.chars().count();
-            documents.push(text);
+            documents.push(if lengths[i] > cap {
+                truncate(&text, cap)
+            } else {
+                text
+            });
             keep.push(i);
         }
         if documents.len() < hits.len() {
@@ -85,7 +88,7 @@ impl OpenAIReranker {
                 budget = self.config.char_budget,
                 sent = documents.len(),
                 total = hits.len(),
-                "Rerank 字符预算用尽，只发送部分候选"
+                "Rerank 字符预算过小，只发送部分候选"
             );
         }
         (documents, keep)
@@ -118,6 +121,24 @@ impl OpenAIReranker {
         }
         response.json::<Value>().await.map_err(|e| e.to_string())
     }
+}
+
+/// 水位线：使 `sum(min(len, cap)) <= budget` 的最大 cap；总长不超预算时返回 `usize::MAX`。
+fn per_document_cap(lengths: &[usize], budget: usize) -> usize {
+    if lengths.iter().sum::<usize>() <= budget {
+        return usize::MAX;
+    }
+    let mut sorted: Vec<usize> = lengths.to_vec();
+    sorted.sort_unstable();
+    let mut remaining = budget;
+    for (i, len) in sorted.iter().enumerate() {
+        let left = sorted.len() - i;
+        if len * left > remaining {
+            return remaining / left;
+        }
+        remaining -= len;
+    }
+    usize::MAX
 }
 
 fn document_text(hit: &SearchHit) -> String {
@@ -285,7 +306,7 @@ mod tests {
         )
         .await;
         let mut cfg = RerankerConfig::new(url, "k".into(), "rm".into());
-        cfg.char_budget = 40;
+        cfg.char_budget = 60;
         let r = OpenAIReranker::new(cfg, None).unwrap();
         let hits = vec![
             hit("a", &"x".repeat(10)),
@@ -296,12 +317,14 @@ mod tests {
         assert_eq!(out[0].blob_name, "b");
         let req = mock.requests.lock().unwrap()[0].clone();
         let docs = req["documents"].as_array().unwrap();
-        assert_eq!(docs.len(), 2); // c 因预算耗尽被丢弃
-        let total: usize = docs
+        // 预算不够时每个候选均分截短（保留开头），三个候选都要发送，不再丢弃 c。
+        assert_eq!(docs.len(), 3);
+        let lens: Vec<usize> = docs
             .iter()
             .map(|d| d.as_str().unwrap().chars().count())
-            .sum();
-        assert_eq!(total, 40);
+            .collect();
+        assert!(lens.iter().all(|l| *l <= 20), "{lens:?}");
+        assert!(docs[1].as_str().unwrap().starts_with("File: b.rs"));
     }
 
     #[tokio::test]

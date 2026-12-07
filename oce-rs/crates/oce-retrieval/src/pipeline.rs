@@ -345,7 +345,8 @@ impl RetrievalPipeline {
         // 某一轮返回空即说明剩余候选全被 min_score 淘汰，不再恢复；仍有返回说明是 top_n 截断，
         // 继续评分。这样被明确淘汰的候选不会带着旧分数回流给 LLM。
         let t = Instant::now();
-        let (reranked, tail) = match self.deps.reranker.rerank(query, hits.clone()).await {
+        let fused_order = hits.clone();
+        let (mut reranked, tail) = match self.deps.reranker.rerank(query, hits.clone()).await {
             Ok(first) if use_llm => self.rerank_until_exhausted(query, hits, first).await,
             Ok(first) => (first, Vec::new()),
             Err(error) => {
@@ -353,6 +354,10 @@ impl RetrievalPipeline {
                 (hits, Vec::new())
             }
         };
+        // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
+        if reranked.is_empty() && tail.is_empty() {
+            reranked = fused_order;
+        }
         audit.add_stage("rerank", elapsed_ms(t));
 
         let mut hits = apply_source_priority(reranked, factor);
