@@ -148,6 +148,25 @@ pub trait SearchStore: Send + Sync {
         top_k: usize,
         vector_threshold: f64,
     ) -> OceResult<Vec<SearchHit>>;
+
+    /// 同一工作集上的多条查询（子查询 / 改写变体）一次性检索，返回与 `queries` 一一对应的结果。
+    /// 实现可以只扫一遍库同时计算多条查询的相似度；默认逐条调用 `search`。
+    async fn search_batch(
+        &self,
+        queries: &[(String, Vec<f32>)],
+        allowed_blob_names: Option<&[String]>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        let mut out = Vec::with_capacity(queries.len());
+        for (query, vector) in queries {
+            out.push(
+                self.search(query, vector, allowed_blob_names, top_k, vector_threshold)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
 }
 
 #[async_trait]
