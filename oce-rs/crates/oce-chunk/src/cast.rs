@@ -440,6 +440,39 @@ mod tests {
     }
 
     #[test]
+    fn 深层嵌套不栈溢出且满足不变量() {
+        let depth = 20_000;
+        let cases = [
+            (
+                "deep.py",
+                format!("x = {}1{}\n", "(".repeat(depth), ")".repeat(depth)),
+            ),
+            (
+                "deep.js",
+                format!("const a = {}1{};\n", "[".repeat(depth), "]".repeat(depth)),
+            ),
+            (
+                "deep.json",
+                format!("{}1{}\n", "[".repeat(depth), "]".repeat(depth)),
+            ),
+        ];
+        for (path, src) in cases {
+            // 小栈线程：遍历若无界递归必然溢出。
+            let handle = std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn(move || {
+                    let chunks = chunker(200).chunk(&src, path);
+                    let lines = split_lines(&src);
+                    for c in &chunks {
+                        assert_eq!(c.content, slice_lines(&lines, c.start_line, c.end_line));
+                    }
+                })
+                .expect("spawn");
+            handle.join().expect("不应崩溃");
+        }
+    }
+
+    #[test]
     fn python_函数各自成块() {
         let src = "import os\n\ndef a():\n    x = 1\n    return x\n\ndef b():\n    y = 2\n    return y\n\nclass C:\n    def m(self):\n        return 3\n";
         let chunks = chunker(40).chunk(src, "m.py");

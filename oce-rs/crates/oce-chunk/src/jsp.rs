@@ -142,15 +142,30 @@ fn content_boundaries(root: Node, src: &[u8]) -> Vec<Boundary> {
     as_boundaries(&top_level, src)
 }
 
+/// 先序（文档顺序）找第一个指定标签的元素。
+/// 嵌套深度由上传内容决定，不能递归，否则数万层嵌套会栈溢出；用 TreeCursor 迭代遍历。
 fn find_element<'a>(node: Node<'a>, name: &str, src: &[u8]) -> Option<Node<'a>> {
-    if is_content(node) && tag_name(node, src).as_deref() == Some(name) {
-        return Some(node);
-    }
     let mut cursor = node.walk();
-    let children: Vec<Node> = node.children(&mut cursor).collect();
-    children
-        .into_iter()
-        .find_map(|c| find_element(c, name, src))
+    loop {
+        let current = cursor.node();
+        if is_content(current) && tag_name(current, src).as_deref() == Some(name) {
+            return Some(current);
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.node().id() == node.id() {
+                return None;
+            }
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return None;
+            }
+        }
+    }
 }
 
 fn direct_content_children(node: Node, src: &[u8]) -> Vec<Boundary> {
@@ -240,6 +255,29 @@ mod tests {
         let src = "<jsp:root>\n<body>\n<div>a</div>\n<jsp:scriptlet>\nif (a < b) { }\n</jsp:scriptlet>\n<span>b</span>\n</body>\n</jsp:root>\n";
         let chunks = chunker().chunk(src, "a.jspx");
         assert!(chunks.len() >= 2);
+    }
+
+    #[test]
+    fn 数万层嵌套不栈溢出且满足不变量() {
+        let depth = 6_000; // tree-sitter-html 的闭合标签匹配随深度二次增长，再大测试太慢
+        let mut src = String::from("<html>\n<body>\n");
+        src.push_str(&"<div>\n".repeat(depth));
+        src.push_str("x\n");
+        src.push_str(&"</div>\n".repeat(depth));
+        src.push_str("</body>\n</html>\n");
+        // 放进小栈线程里跑：若遍历仍是递归，必然溢出。
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let chunks = chunker().chunk(&src, "deep.jsp");
+                let lines = split_lines(&src);
+                for c in &chunks {
+                    assert_eq!(c.content, slice_lines(&lines, c.start_line, c.end_line));
+                }
+                chunks.len()
+            })
+            .expect("spawn");
+        let _ = handle.join().expect("不应崩溃");
     }
 
     #[test]

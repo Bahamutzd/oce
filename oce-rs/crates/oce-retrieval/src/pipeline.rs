@@ -199,7 +199,7 @@ impl RetrievalPipeline {
             if use_path_index && self.deps.path_store.is_some() && self.settings.path_index_enabled
             {
                 audit.path_boosted = true;
-                self.search_with_path_boost(query, &scope, &strategy, &cache, &mut audit)
+                self.search_with_path_boost(query, &scope, &strategy, detected, &cache, &mut audit)
                     .await?
             } else {
                 self.search_content(query, &scope, &strategy, detected, &cache, &mut audit)
@@ -301,12 +301,14 @@ impl RetrievalPipeline {
             strategy,
             source_priority_factor,
             detected,
+            detected,
             audit,
         )
         .await
     }
 
     /// rerank -> source priority -> LLM rerank -> promote -> confidence floor -> select。
+    #[allow(clippy::too_many_arguments)] // 路径分支不做 symbol 提升，promote_intent 与 applied_intent 需分开传
     async fn finish(
         &self,
         query: &str,
@@ -314,30 +316,23 @@ impl RetrievalPipeline {
         strategy: &RetrievalStrategy,
         factor: fn(&str) -> f64,
         promote_intent: Option<QueryIntent>,
+        applied_intent: Option<QueryIntent>,
         audit: &mut RetrievalAudit,
     ) -> OceResult<Vec<SearchHit>> {
         let use_llm = self.use_llm_rerank(strategy);
 
-        // API rerank 通常按 top_n 截断；要交给 LLM 重排时，被截掉的候选作为尾部保留，
-        // 否则 LLM 只能在 top_n 个候选里挑，召回被无谓压缩。
+        // API rerank 会同时「按 top_n 截断」和「按 min_score 淘汰」，而 `Reranker` 端口只返回幸存者，
+        // 两种丢弃无法区分。要交给 LLM 重排时，在管线侧对「没出现在结果里的候选」继续追加 rerank：
+        // 某一轮返回空即说明剩余候选全被 min_score 淘汰，不再恢复；仍有返回说明是 top_n 截断，
+        // 继续评分。这样被明确淘汰的候选不会带着旧分数回流给 LLM。
         let t = Instant::now();
-        let before = if use_llm { Some(hits.clone()) } else { None };
-        let reranked = match self.deps.reranker.rerank(query, hits.clone()).await {
-            Ok(reranked) => reranked,
+        let (reranked, tail) = match self.deps.reranker.rerank(query, hits.clone()).await {
+            Ok(first) if use_llm => self.rerank_until_exhausted(query, hits, first).await,
+            Ok(first) => (first, Vec::new()),
             Err(error) => {
                 warn!("Rerank failed: {error}, keeping fused order");
-                hits
+                (hits, Vec::new())
             }
-        };
-        let tail: Vec<SearchHit> = match before {
-            Some(before) => {
-                let kept: HashSet<HitKey> = reranked.iter().map(search_hit_key).collect();
-                before
-                    .into_iter()
-                    .filter(|h| !kept.contains(&search_hit_key(h)))
-                    .collect()
-            }
-            None => Vec::new(),
         };
         audit.add_stage("rerank", elapsed_ms(t));
 
@@ -359,18 +354,65 @@ impl RetrievalPipeline {
         let floor = self.settings.confidence_floor;
         hits.retain(|h| h.score * factor(&h.path) >= floor);
         let selected = self
-            .selector_for(strategy)?
+            .selector_for(strategy, applied_intent)?
             .select(&hits, self.settings.final_select_k);
         audit.add_stage("select", elapsed_ms(t));
         Ok(selected)
     }
 
+    /// 对 API rerank 没覆盖到的候选继续 rerank，直到返回空（剩余的都被 min_score 淘汰）。
+    /// 返回 `(评分幸存者, 因轮数上限仍未评分的候选)`；后者按「未评分」保留给 LLM。
+    async fn rerank_until_exhausted(
+        &self,
+        query: &str,
+        all: Vec<SearchHit>,
+        first: Vec<SearchHit>,
+    ) -> (Vec<SearchHit>, Vec<SearchHit>) {
+        // 每轮一次 API 调用；上限避免异常 reranker（总返回非空）造成长时间循环。
+        const MAX_ROUNDS: usize = 8;
+        let mut kept: HashSet<HitKey> = first.iter().map(search_hit_key).collect();
+        let mut survivors = first;
+        let mut residual: Vec<SearchHit> = all
+            .into_iter()
+            .filter(|h| !kept.contains(&search_hit_key(h)))
+            .collect();
+        for _ in 1..MAX_ROUNDS {
+            // 首轮就为空：没有「被截断」的信号，剩余候选都算被淘汰。
+            if residual.is_empty() || survivors.is_empty() {
+                return (survivors, Vec::new());
+            }
+            let round = match self.deps.reranker.rerank(query, residual.clone()).await {
+                Ok(round) => round,
+                Err(error) => {
+                    warn!("Rerank continuation failed: {error}");
+                    return (survivors, residual);
+                }
+            };
+            let fresh: Vec<SearchHit> = round
+                .into_iter()
+                .filter(|h| kept.insert(search_hit_key(h)))
+                .collect();
+            if fresh.is_empty() {
+                return (survivors, Vec::new());
+            }
+            residual.retain(|h| !kept.contains(&search_hit_key(h)));
+            survivors.extend(fresh);
+        }
+        (survivors, residual)
+    }
+
     /// 按意图返回选择器。`prefer_breadth`（U）要跨文件铺开，单文件上限压到 1。
-    fn selector_for(&self, strategy: &RetrievalStrategy) -> OceResult<CoverageSelector> {
-        let max_per_path = if strategy.prefer_breadth {
-            1
-        } else {
-            strategy.max_chunks_per_path
+    /// 单文件上限：只有实际判定了意图才用策略的覆盖值；关闭意图分类或未判定时用
+    /// `settings.max_chunks_per_path`（可热改）。
+    fn selector_for(
+        &self,
+        strategy: &RetrievalStrategy,
+        applied_intent: Option<QueryIntent>,
+    ) -> OceResult<CoverageSelector> {
+        let max_per_path = match applied_intent {
+            Some(_) if strategy.prefer_breadth => 1,
+            Some(_) => strategy.max_chunks_per_path,
+            None => self.settings.max_chunks_per_path,
         };
         CoverageSelector::new(
             max_per_path,
@@ -562,6 +604,7 @@ impl RetrievalPipeline {
         query: &str,
         scope: &[String],
         strategy: &RetrievalStrategy,
+        detected: Option<QueryIntent>,
         cache: &EmbedCache<'_>,
         audit: &mut RetrievalAudit,
     ) -> OceResult<Vec<SearchHit>> {
@@ -607,6 +650,7 @@ impl RetrievalPipeline {
             strategy,
             path_query_priority_factor,
             None,
+            detected,
             audit,
         )
         .await

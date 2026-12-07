@@ -982,3 +982,80 @@ async fn intent_resolver_drives_audit_and_disabled_classification_skips_it() {
     assert!(out.audit.intent.is_some());
     assert!(out.audit.stage_ms("intent").is_some());
 }
+
+/// 模拟带 top_n + min_score 的 API reranker：`rejected` 里的路径被 min_score 淘汰，
+/// 其余按输入顺序最多留 `top_n` 个，并把分数改写成 0.9。
+struct MinScoreReranker {
+    top_n: usize,
+    rejected: Vec<&'static str>,
+}
+
+#[async_trait]
+impl Reranker for MinScoreReranker {
+    async fn rerank(&self, _query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        Ok(hits
+            .into_iter()
+            .filter(|h| !self.rejected.contains(&h.path.as_str()))
+            .take(self.top_n)
+            .map(|h| SearchHit { score: 0.9, ..h })
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn llm_rerank_does_not_resurrect_min_score_rejected_candidates() {
+    let mut h = deps_with(
+        FakeStore {
+            default: five_hits(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    // f2、f4 被 min_score 淘汰；top_n=2 让 f5 一开始被截断而未评分。
+    h.deps.reranker = Arc::new(MinScoreReranker {
+        top_n: 2,
+        rejected: vec!["f2.rs", "f4.rs"],
+    });
+    let llm = FakeLlm::ok("1\n2\n3");
+    h.deps.llm_reranker = Some(llm_reranker(llm.clone()));
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let blobs = all_blobs(&["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"]);
+    let out = pipeline
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    let prompt = llm.messages.lock().unwrap()[0][1].content.clone();
+    // 只有未被淘汰的 f1、f3、f5 交给 LLM；被淘汰的 f2、f4 不得回流。
+    assert!(prompt.contains("count=\"3\""), "{prompt}");
+    assert!(
+        !prompt.contains("f2.rs") && !prompt.contains("f4.rs"),
+        "{prompt}"
+    );
+    assert_eq!(paths(&out.hits), vec!["f1.rs", "f3.rs", "f5.rs"]);
+}
+
+#[tokio::test]
+async fn selector_uses_settings_max_chunks_per_path_without_intent() {
+    let same_file = vec![
+        hit("a.rs", 1, 5, 0.9),
+        hit("a.rs", 20, 25, 0.8),
+        hit("a.rs", 40, 45, 0.7),
+    ];
+    for (cap, expected) in [(1usize, 1usize), (3, 3)] {
+        let h = deps_with(
+            FakeStore {
+                default: same_file.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let mut s = settings();
+        s.intent_classification_enabled = false;
+        s.max_chunks_per_path = cap;
+        let pipeline = RetrievalPipeline::new(h.deps, s, true);
+        let out = pipeline.search("q", &all_blobs(&["a.rs"])).await.unwrap();
+        assert_eq!(out.hits.len(), expected, "max_chunks_per_path={cap}");
+    }
+}
