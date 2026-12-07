@@ -100,13 +100,35 @@ macro_rules! with_pool_conn {
 }
 pub(crate) use with_pool_conn;
 
+/// 写事务连接的 SQLite 调优（均为连接级设置，不改变持久性：`synchronous=NORMAL` 与 WAL 保持不变）。
+/// 池在 `oce-db` 里建，这里每次开事务时补设一次（几条 PRAGMA，微秒级）：
+/// - `wal_autocheckpoint`：默认 1000 页（4MB）就在提交线程里做一次带 fsync 的 checkpoint，
+///   索引写入（symbol_occurrences 有 3 个索引）几乎每两批就触发一次，实测 `COMMIT` 占 chunk_write 的 70%；
+///   放大到 10000 页让同一页的多次改写在 checkpoint 时只落盘一次，fsync 次数降一个数量级。
+/// - `cache_size`（64MB）减少大索引的页换入换出；`temp_store=MEMORY` 避免排序/索引临时文件。
+const SQLITE_WRITE_PRAGMAS: [&str; 3] = [
+    "PRAGMA wal_autocheckpoint = 10000",
+    "PRAGMA cache_size = -65536",
+    "PRAGMA temp_store = MEMORY",
+];
+
 /// 开始事务。SQLite 用 `BEGIN IMMEDIATE`：先拿写锁，避免「先读后写」升级时
 /// 因快照过期立即报 SQLITE_BUSY_SNAPSHOT；多个写事务靠 busy_timeout 排队。
 pub(crate) async fn begin(pool: &DbPool) -> Result<Tx, OceError> {
     match pool {
-        DbPool::Sqlite(pool) => Ok(Tx::Sqlite(
-            pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?,
-        )),
+        DbPool::Sqlite(pool) => {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+            {
+                let mut conn = Conn::Sqlite(&mut tx);
+                on!(&mut conn, |c, Db| {
+                    for pragma in SQLITE_WRITE_PRAGMAS {
+                        sqlx::query(pragma).execute(&mut *c).await?;
+                    }
+                    Ok::<_, sqlx::Error>(())
+                })?;
+            }
+            Ok(Tx::Sqlite(tx))
+        }
         DbPool::Postgres(pool) => Ok(Tx::Pg(pool.begin().await.map_err(db_err)?)),
     }
 }

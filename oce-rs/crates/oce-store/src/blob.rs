@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use oce_core::blob::{Blob, BlobStatus};
 use oce_core::chunk::ChunkRef;
-use oce_core::ports::BlobRepository;
+use oce_core::ports::{BlobRepository, ChunkedBlobWrite};
 use oce_core::symbols::SymbolOccurrence;
 use oce_core::{OceError, OceResult};
 use sqlx::{QueryBuilder, Row};
@@ -528,6 +528,148 @@ impl BlobRepository for SqlBlobRepository {
                 qb.push_values(group.iter(), |mut b, (hash, sym)| {
                     b.push_bind(sym.identifier.as_str())
                         .push_bind(blob_name)
+                        .push_bind(hash.as_str())
+                        .push_bind(sym.kind.as_str())
+                        .push_bind(i64::from(sym.start_line))
+                        .push_bind(i64::from(sym.end_line))
+                        .push_bind(now);
+                });
+                qb.push(" ON CONFLICT (identifier, blob_name, content_hash, kind) DO NOTHING");
+                qb.build().execute(&mut *c).await?;
+                Ok::<_, sqlx::Error>(())
+            })?;
+        }
+        Ok(())
+    }
+    async fn get_staging_many(&self, blob_names: &[String]) -> OceResult<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        if blob_names.is_empty() {
+            return Ok(out);
+        }
+        acquire!(self.shared, conn);
+        let names = dedup_names(blob_names);
+        for group in batches(&names, IN_BATCH) {
+            let rows: Vec<(String, String)> = on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "SELECT blob_name, content FROM blob_staging WHERE blob_name IN ",
+                );
+                push_in_list(&mut qb, group);
+                let rows = qb.build().fetch_all(&mut *c).await?;
+                let mut parsed = Vec::with_capacity(rows.len());
+                for r in rows {
+                    parsed.push((r.try_get::<String, _>(0)?, r.try_get::<String, _>(1)?));
+                }
+                Ok::<_, sqlx::Error>(parsed)
+            })?;
+            out.extend(rows);
+        }
+        Ok(out)
+    }
+
+    async fn save_staging_many(&self, items: &[(String, String)]) -> OceResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        acquire!(self.shared, conn);
+        let now = Utc::now();
+        for group in batches(items, rows_per_batch(3)) {
+            on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "INSERT INTO blob_staging (blob_name, content, created_at) ",
+                );
+                qb.push_values(group.iter(), |mut b, (name, content)| {
+                    b.push_bind(name.as_str())
+                        .push_bind(content.as_str())
+                        .push_bind(now);
+                });
+                qb.push(" ON CONFLICT (blob_name) DO NOTHING");
+                qb.build().execute(&mut *c).await?;
+                Ok::<_, sqlx::Error>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn delete_staging_many(&self, blob_names: &[String]) -> OceResult<()> {
+        if blob_names.is_empty() {
+            return Ok(());
+        }
+        acquire!(self.shared, conn);
+        let names = dedup_names(blob_names);
+        for group in batches(&names, IN_BATCH) {
+            on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new("DELETE FROM blob_staging WHERE blob_name IN ");
+                push_in_list(&mut qb, group);
+                qb.build().execute(&mut *c).await?;
+                Ok::<_, sqlx::Error>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn save_chunk_links(&self, writes: &[ChunkedBlobWrite]) -> OceResult<()> {
+        if writes.is_empty() {
+            return Ok(());
+        }
+        acquire!(self.shared, conn);
+        // 同名多次出现以最后一个为准。
+        let mut latest: BTreeMap<&str, &ChunkedBlobWrite> = BTreeMap::new();
+        for write in writes {
+            latest.insert(write.blob_name.as_str(), write);
+        }
+        let unique: Vec<&ChunkedBlobWrite> = latest.into_values().collect();
+        let names: Vec<String> = unique.iter().map(|w| w.blob_name.clone()).collect();
+        for table in ["blob_chunks", "symbol_occurrences"] {
+            for group in batches(&names, IN_BATCH) {
+                on!(&mut conn, |c, Db| {
+                    let mut qb =
+                        QueryBuilder::<Db>::new(format!("DELETE FROM {table} WHERE blob_name IN "));
+                    push_in_list(&mut qb, group);
+                    qb.build().execute(&mut *c).await?;
+                    Ok::<_, sqlx::Error>(())
+                })?;
+            }
+        }
+        let links: Vec<(&str, usize, &ChunkRef)> = unique
+            .iter()
+            .flat_map(|w| {
+                w.chunks
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, r)| (w.blob_name.as_str(), i, r))
+            })
+            .collect();
+        for group in batches(&links, rows_per_batch(5)) {
+            on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index) ",
+                );
+                qb.push_values(group.iter(), |mut b, (name, index, r)| {
+                    b.push_bind(*name)
+                        .push_bind(r.content_hash.as_str())
+                        .push_bind(i64::from(r.start_line))
+                        .push_bind(i64::from(r.end_line))
+                        .push_bind(i64::try_from(*index).unwrap_or(i64::MAX));
+                });
+                qb.push(" ON CONFLICT (blob_name, content_hash, start_line, end_line) DO NOTHING");
+                qb.build().execute(&mut *c).await?;
+                Ok::<_, sqlx::Error>(())
+            })?;
+        }
+        let now = Utc::now();
+        let symbols: Vec<(&str, &(String, SymbolOccurrence))> = unique
+            .iter()
+            .flat_map(|w| w.symbols.iter().map(move |s| (w.blob_name.as_str(), s)))
+            .collect();
+        for group in batches(&symbols, rows_per_batch(7)) {
+            on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "INSERT INTO symbol_occurrences (identifier, blob_name, content_hash, kind, \
+                     start_line, end_line, created_at) ",
+                );
+                qb.push_values(group.iter(), |mut b, (name, (hash, sym))| {
+                    b.push_bind(sym.identifier.as_str())
+                        .push_bind(*name)
                         .push_bind(hash.as_str())
                         .push_bind(sym.kind.as_str())
                         .push_bind(i64::from(sym.start_line))

@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::blob::{Blob, BlobStatus};
 use crate::chain::Chain;
-use crate::chunk::{Chunk, LocatedChunk};
+use crate::chunk::{Chunk, ChunkRef, LocatedChunk};
 use crate::errors::OceResult;
 use crate::reports::VectorStoreStat;
 use crate::search::{PathSearchResult, SearchHit};
@@ -24,6 +24,16 @@ use crate::symbols::SymbolOccurrence;
 // ---------------------------------------------------------------------------
 // 关系库仓储（oce-store 实现）
 // ---------------------------------------------------------------------------
+
+/// 一个 blob 切块后需要落库的关联：blob_chunks 行与符号出现位置（批量写入用）。
+#[derive(Debug, Clone)]
+pub struct ChunkedBlobWrite {
+    pub blob_name: String,
+    /// 按 `chunk_index` 顺序；引用的 chunks 必须已由 `ChunkRepository::save_many` 写入。
+    pub chunks: Vec<ChunkRef>,
+    /// `(content_hash, occurrence)`。
+    pub symbols: Vec<(String, SymbolOccurrence)>,
+}
 
 #[async_trait]
 pub trait BlobRepository: Send + Sync {
@@ -71,6 +81,42 @@ pub trait BlobRepository: Send + Sync {
 
     /// 仅当 blob 仍为 pending 时 `retry_count += 1`；返回是否发生了更新。
     async fn increment_retry_if_pending(&self, blob_name: &str) -> OceResult<bool>;
+
+    // ---- 以下为索引批量路径新增（Python 无对应方法）：把逐 blob 的多次往返合并成多行语句 ----
+
+    /// 批量读 staging 原文；不存在的名字不出现在结果里。
+    async fn get_staging_many(&self, blob_names: &[String]) -> OceResult<BTreeMap<String, String>> {
+        let mut out = BTreeMap::new();
+        for name in blob_names {
+            if let Some(content) = self.get_staging(name).await? {
+                out.insert(name.clone(), content);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 批量写 staging：`(blob_name, content)`，已存在的跳过。
+    async fn save_staging_many(&self, items: &[(String, String)]) -> OceResult<()> {
+        for (name, content) in items {
+            self.save_staging(name, content).await?;
+        }
+        Ok(())
+    }
+
+    async fn delete_staging_many(&self, blob_names: &[String]) -> OceResult<()> {
+        for name in blob_names {
+            self.delete_staging(name).await?;
+        }
+        Ok(())
+    }
+
+    /// 批量覆盖写入 blob_chunks 与符号（先删后插，均为多行语句）。**不触碰 blobs 行**，
+    /// 因此不会用旧快照覆盖并发任务已提交的 status；状态只能经 `mark_status_if` 改变。
+    async fn save_chunk_links(&self, _writes: &[ChunkedBlobWrite]) -> OceResult<()> {
+        Err(crate::errors::OceError::infra(
+            "save_chunk_links is not supported by this repository",
+        ))
+    }
 }
 
 #[async_trait]

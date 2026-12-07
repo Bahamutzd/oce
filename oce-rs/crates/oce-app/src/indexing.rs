@@ -11,21 +11,29 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
 
 use oce_chunk::{
-    build_path_document, detect_language, extract_symbols, is_binary_source,
+    ChunkedContent, build_path_document, chunk_batch_parallel, detect_language, is_binary_source,
     is_ignored_source_path, is_indexable_path,
 };
 use oce_core::blob::{Blob, BlobStatus};
-use oce_core::chunk::{Chunk, LocatedChunk};
+use oce_core::chunk::LocatedChunk;
 use oce_core::ports::{
-    Chunker, Embedder, PathDoc, PathSearchStore, UnitOfWorkFactory, VectorIndex, VectorItem,
+    ChunkedBlobWrite, Chunker, Embedder, PathDoc, PathSearchStore, UnitOfWorkFactory, VectorIndex,
+    VectorItem,
 };
-use oce_core::symbols::SymbolOccurrence;
 use oce_core::{OceError, OceResult};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tracing::{Instrument, info, info_span, warn};
 
 /// 一批送去嵌入的 chunk 数（与 Python `embed_batch_size` 一致）。
 const EMBED_BATCH_SIZE: usize = 64;
+
+/// 嵌入批次并发数的默认值（真实网络 embedder 下嵌入第 N+1 批与写入第 N 批重叠）。
+/// 装配层应按 `embedding.max_concurrency` 用 [`IndexingService::with_embed_concurrency`] 覆盖。
+const DEFAULT_EMBED_CONCURRENCY: usize = 4;
+
+/// 写向量库时合并相邻批次的行数上限：流水线里已就绪的多批合成一次 upsert（一个事务），
+/// 摊薄向量库每次写入的固定开销。
+const UPSERT_COALESCE_ROWS: usize = 512;
 
 /// 上传内容：`(blob_name, path, content)`。
 #[derive(Debug, Clone)]
@@ -44,6 +52,8 @@ pub struct IndexingService {
     path_store: Option<Arc<dyn PathSearchStore>>,
     /// `EMBED_ENABLED`：关闭时只切块，blob 保持 pending。
     embed_enabled: bool,
+    /// 同时在途的嵌入批次数。
+    embed_concurrency: usize,
     /// 正在 `embed_pending` 中的 blob 占用表：同一进程内同一 blob 不并发嵌入，避免重复工作。
     /// 跨进程（多实例）的正确性由条件状态更新（`mark_status_if`）兜底。
     in_flight: Arc<InFlight>,
@@ -127,8 +137,16 @@ impl IndexingService {
             vector_index,
             path_store,
             embed_enabled,
+            embed_concurrency: DEFAULT_EMBED_CONCURRENCY,
             in_flight: Arc::new(InFlight::default()),
         }
+    }
+
+    /// 设置嵌入批次并发上限（取 `embedding.max_concurrency`），至少 1。
+    #[must_use]
+    pub fn with_embed_concurrency(mut self, concurrency: usize) -> Self {
+        self.embed_concurrency = concurrency.max(1);
+        self
     }
 
     pub fn uow_factory(&self) -> &Arc<dyn UnitOfWorkFactory> {
@@ -146,33 +164,46 @@ impl IndexingService {
             .await
     }
 
+    /// 一次读、一次写：`get_many` 读全部已存在 blob，新 blob / 特殊 blob 用多行 upsert，
+    /// staging 多行插入，已存在的 blob 只做一条批量 `UPDATE last_seen`
+    /// （不再用读到的旧快照整体覆盖，避免冲掉并发任务已提交的状态）。
     async fn ingest_inner(&self, items: &[IngestItem]) -> OceResult<Vec<String>> {
         let mut pending: Vec<String> = Vec::new();
         let mut stale_vectors: Vec<String> = Vec::new();
+        let mut to_save: Vec<Blob> = Vec::new();
+        let mut staging: Vec<(String, String)> = Vec::new();
+        let mut touch: Vec<String> = Vec::new();
+        // 同一批里重复出现的 blob（同名即同内容）只处理第一次。
+        let mut seen: HashSet<&str> = HashSet::new();
+        let unique: Vec<&IngestItem> = items
+            .iter()
+            .filter(|i| seen.insert(i.blob_name.as_str()))
+            .collect();
+        let names: Vec<String> = unique.iter().map(|i| i.blob_name.clone()).collect();
+
         let uow = self.uow_factory.begin().await?;
-        for item in items {
-            let existing = uow.blobs().get(&item.blob_name).await?;
+        let existing = uow.blobs().get_many(&names).await?;
+        for item in unique {
+            let existing = existing.get(&item.blob_name);
             let is_binary = is_binary_source(&item.content);
             if is_binary || is_ignored_source_path(&item.path) {
                 // 过滤规则升级后，旧版本留下的 chunk 与向量要一并清掉。
-                if existing.as_ref().is_some_and(|b| !b.chunks.is_empty()) {
+                if existing.is_some_and(|b| !b.chunks.is_empty()) {
                     stale_vectors.push(item.blob_name.clone());
-                    uow.blobs().delete(&item.blob_name).await?;
                 }
                 let mut blob = Blob::new(&item.blob_name, &item.path)?;
                 blob.status = BlobStatus::Ready;
                 blob.content_size = byte_len(&item.content);
                 blob.language = detect_language(&item.path).map(str::to_owned);
                 blob.file_type = if is_binary { "binary" } else { "ignored" }.to_owned();
-                uow.blobs().save(&blob).await?;
+                to_save.push(blob);
                 continue;
             }
-            if let Some(mut existing) = existing
+            if let Some(existing) = existing
                 && matches!(existing.status, BlobStatus::Pending | BlobStatus::Ready)
             {
-                existing.touch();
-                uow.blobs().save(&existing).await?;
-                if existing.is_pending() && !pending.contains(&item.blob_name) {
+                touch.push(item.blob_name.clone());
+                if existing.is_pending() {
                     pending.push(item.blob_name.clone());
                 }
                 continue;
@@ -181,14 +212,16 @@ impl IndexingService {
             blob.content_size = byte_len(&item.content);
             blob.language = detect_language(&item.path).map(str::to_owned);
             blob.file_type = "text".to_owned();
-            uow.blobs().save(&blob).await?;
-            uow.blobs()
-                .save_staging(&item.blob_name, &item.content)
-                .await?;
-            if !pending.contains(&item.blob_name) {
-                pending.push(item.blob_name.clone());
-            }
+            to_save.push(blob);
+            staging.push((item.blob_name.clone(), item.content.clone()));
+            pending.push(item.blob_name.clone());
         }
+        if !stale_vectors.is_empty() {
+            uow.blobs().delete_many(&stale_vectors).await?;
+        }
+        uow.blobs().save_many(&to_save).await?;
+        uow.blobs().save_staging_many(&staging).await?;
+        uow.blobs().touch_last_seen(&touch).await?;
         uow.commit().await?;
         if !stale_vectors.is_empty() {
             self.vector_index.delete(&stale_vectors).await?;
@@ -237,7 +270,7 @@ impl IndexingService {
             return Ok(0);
         }
         // 阶段 1：切块。结果里 `ready` 是无需嵌入直接就绪的 blob，`pending` 是带 chunk 待嵌入的。
-        let (mut pending, mut ready) = self.chunk_pending(blob_names).await?;
+        let (mut pending, ready) = self.chunk_pending(blob_names).await?;
         if pending.is_empty() && ready.is_empty() {
             return Ok(0);
         }
@@ -248,8 +281,15 @@ impl IndexingService {
         }
         let pending_names: Vec<String> = pending.iter().map(|b| b.blob_name.clone()).collect();
 
-        // 阶段 2：嵌入（事务外）。
-        let embedded = match self.embed_chunks(&pending_names).await {
+        // 阶段 2：嵌入（事务外）。路径向量的嵌入与主嵌入并行（都是网络等待），
+        // 但路径只在 blob 置 ready 之后才写入，保持「路径索引里的都是 ready blob」。
+        let path_blobs: Vec<&Blob> = pending.iter().chain(ready.iter()).collect();
+        let (embedded, path_docs) = tokio::join!(
+            self.embed_chunks(&pending_names),
+            self.embed_paths(&path_blobs)
+                .instrument(info_span!("idx.paths_embed")),
+        );
+        let embedded = match embedded {
             Ok(embedded) => embedded,
             Err(error) => {
                 if mark_failures && !matches!(error, OceError::ServiceNotReady(_)) {
@@ -276,17 +316,16 @@ impl IndexingService {
             .await?;
         for blob in &mut pending {
             blob.mark_ready();
-            uow.blobs().delete_staging(&blob.blob_name).await?;
         }
+        uow.blobs().delete_staging_many(&pending_names).await?;
         uow.commit().await?;
         OceResult::Ok(())
         }
         .instrument(info_span!("idx.mark_ready"))
         .await?;
-        ready.extend(pending);
 
         // 路径索引写入失败不影响主索引，仅记日志。
-        self.index_paths(&ready)
+        self.write_paths(path_docs)
             .instrument(info_span!("idx.paths"))
             .await;
         Ok(embedded.len())
@@ -294,18 +333,16 @@ impl IndexingService {
 
     /// 阶段 1：读 pending blob，必要时从 staging 取原文切块并落库。
     async fn chunk_pending(&self, blob_names: &[String]) -> OceResult<(Vec<Blob>, Vec<Blob>)> {
-        // 读：blob + 需要切块的 staging 原文。
-        let (blobs, contents) = async {
+        // 读：blob + 需要切块的 staging 原文（一次批量读取）。
+        let (blobs, mut contents) = async {
             let uow = self.uow_factory.begin().await?;
             let blobs = uow.blobs().find_pending(Some(blob_names)).await?;
-            let mut contents: Vec<Option<String>> = Vec::with_capacity(blobs.len());
-            for blob in &blobs {
-                if blob.chunks.is_empty() {
-                    contents.push(uow.blobs().get_staging(&blob.blob_name).await?);
-                } else {
-                    contents.push(None);
-                }
-            }
+            let need: Vec<String> = blobs
+                .iter()
+                .filter(|b| b.chunks.is_empty())
+                .map(|b| b.blob_name.clone())
+                .collect();
+            let contents = uow.blobs().get_staging_many(&need).await?;
             OceResult::Ok((blobs, contents))
         }
         .instrument(info_span!("idx.chunk_read"))
@@ -314,25 +351,33 @@ impl IndexingService {
             return Ok((Vec::new(), Vec::new()));
         }
 
-        // 切块是同步 CPU 计算（tree-sitter 等），放到阻塞线程池。
-        let mut chunked: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(blobs.len());
-        for (blob, content) in blobs.iter().zip(&contents) {
-            let Some(content) = content else {
-                chunked.push(None);
-                continue;
-            };
-            let chunker = self.chunker.clone();
-            let (content, path) = (content.clone(), blob.path.clone());
-            let chunks = tokio::task::spawn_blocking(move || {
-                let _guard = info_span!("idx.chunk_cpu").entered();
-                chunker.chunk(&content, &path)
+        // 切块 + 符号提取是同步 CPU 计算（tree-sitter / regex）：整批放进一个阻塞任务，
+        // 内部用专用 rayon 池按文件并行，不占 async 线程。
+        let jobs: Vec<Option<(String, String)>> = blobs
+            .iter()
+            .map(|b| {
+                contents
+                    .remove(&b.blob_name)
+                    .map(|content| (content, b.path.clone()))
             })
-            .await
-                .map_err(|e| OceError::infra(format!("chunking task failed: {e}")))?;
-            chunked.push(Some(chunks));
-        }
+            .collect();
+        let chunker = self.chunker.clone();
+        let chunked: Vec<Option<ChunkedContent>> = tokio::task::spawn_blocking(move || {
+            let _guard = info_span!("idx.chunk_cpu").entered();
+            let present: Vec<(&str, &str)> = jobs
+                .iter()
+                .flatten()
+                .map(|(content, path)| (content.as_str(), path.as_str()))
+                .collect();
+            let mut results = chunk_batch_parallel(chunker.as_ref(), &present).into_iter();
+            jobs.iter()
+                .map(|job| job.as_ref().and_then(|_| results.next()))
+                .collect()
+        })
+        .await
+        .map_err(|e| OceError::infra(format!("chunking task failed: {e}")))?;
 
-        // 写：chunk、blob_chunks、符号、状态。
+        // 写：chunk、blob_chunks、符号、状态（整批多行语句）。
         self.write_chunked(blobs, chunked)
             .instrument(info_span!("idx.chunk_write"))
             .await
@@ -341,77 +386,94 @@ impl IndexingService {
     async fn write_chunked(
         &self,
         blobs: Vec<Blob>,
-        chunked: Vec<Option<Vec<Chunk>>>,
+        chunked: Vec<Option<ChunkedContent>>,
     ) -> OceResult<(Vec<Blob>, Vec<Blob>)> {
-        let uow = self.uow_factory.begin().await?;
         let mut pending = Vec::new();
         let mut ready = Vec::new();
-        for (mut blob, chunks) in blobs.into_iter().zip(chunked) {
+        let mut all_chunks = Vec::new();
+        let mut writes: Vec<ChunkedBlobWrite> = Vec::new();
+        let mut mark_ready_names: Vec<String> = Vec::new();
+        let mut drop_staging_names: Vec<String> = Vec::new();
+        let mut mark_error_names: Vec<String> = Vec::new();
+        for (mut blob, content) in blobs.into_iter().zip(chunked) {
             if !blob.chunks.is_empty() {
                 pending.push(blob);
                 continue;
             }
-            let Some(chunks) = chunks else {
+            let Some(content) = content else {
                 if blob.content_size == 0 {
                     // 空文件没有 staging 内容，无需切块，直接 ready。
-                    uow.blobs()
-                        .mark_status_if(
-                            std::slice::from_ref(&blob.blob_name),
-                            BlobStatus::Pending,
-                            BlobStatus::Ready,
-                            None,
-                        )
-                        .await?;
+                    mark_ready_names.push(blob.blob_name.clone());
                     blob.mark_ready();
                     ready.push(blob);
                 } else {
-                    // 条件更新：staging 可能刚被另一实例处理完并清掉，此时 blob 已是 ready，不能覆盖。
-                    uow.blobs()
-                        .mark_status_if(
-                            std::slice::from_ref(&blob.blob_name),
-                            BlobStatus::Pending,
-                            BlobStatus::Error,
-                            Some("staging content not found"),
-                        )
-                        .await?;
+                    // staging 可能刚被另一实例处理完并清掉，此时 blob 已是 ready，靠条件更新不覆盖。
+                    mark_error_names.push(blob.blob_name.clone());
                 }
                 continue;
             };
-            if chunks.is_empty() {
+            if content.chunks.is_empty() {
                 // 无有效内容，直接 ready。
-                uow.blobs()
-                    .mark_status_if(
-                        std::slice::from_ref(&blob.blob_name),
-                        BlobStatus::Pending,
-                        BlobStatus::Ready,
-                        None,
-                    )
-                    .await?;
+                mark_ready_names.push(blob.blob_name.clone());
+                drop_staging_names.push(blob.blob_name.clone());
                 blob.mark_ready();
-                uow.blobs().delete_staging(&blob.blob_name).await?;
                 ready.push(blob);
                 continue;
             }
-            uow.chunks().save_many(&chunks).await?;
-            let mut symbols: Vec<(String, SymbolOccurrence)> = Vec::new();
-            for chunk in &chunks {
+            for chunk in &content.chunks {
                 blob.add_chunk(chunk.to_ref());
-                symbols.extend(
-                    extract_symbols(&chunk.content, chunk.start_line, chunk.end_line)
-                        .into_iter()
-                        .map(|s| (chunk.content_hash.clone(), s)),
-                );
             }
-            uow.blobs().save(&blob).await?;
-            // `save_symbols` 按 blob 整体覆盖，因此一个 blob 只能调用一次。
-            uow.blobs().save_symbols(&blob.blob_name, &symbols).await?;
+            writes.push(ChunkedBlobWrite {
+                blob_name: blob.blob_name.clone(),
+                chunks: blob.chunks.clone(),
+                symbols: content.symbols,
+            });
+            all_chunks.extend(content.chunks);
             pending.push(blob);
         }
-        uow.commit().await?;
+
+        let uow = self
+            .uow_factory
+            .begin()
+            .instrument(info_span!("idx.cw_begin"))
+            .await?;
+        uow.chunks()
+            .save_many(&all_chunks)
+            .instrument(info_span!("idx.cw_chunks"))
+            .await?;
+        // 只写关联与符号，不整体覆盖 blob 行：status 只经下面的条件更新改变。
+        uow.blobs()
+            .save_chunk_links(&writes)
+            .instrument(info_span!("idx.cw_links"))
+            .await?;
+        uow.blobs()
+            .mark_status_if(
+                &mark_ready_names,
+                BlobStatus::Pending,
+                BlobStatus::Ready,
+                None,
+            )
+            .await?;
+        uow.blobs()
+            .mark_status_if(
+                &mark_error_names,
+                BlobStatus::Pending,
+                BlobStatus::Error,
+                Some("staging content not found"),
+            )
+            .await?;
+        uow.blobs().delete_staging_many(&drop_staging_names).await?;
+        uow.commit()
+            .instrument(info_span!("idx.cw_commit"))
+            .await?;
         Ok((pending, ready))
     }
 
     /// 阶段 2：嵌入 pending blob 的全部 chunk 并写入向量库，返回已嵌入的 chunk。
+    ///
+    /// 两级流水线：嵌入批次在后台任务里并发（上限 `embed_concurrency`，结果保持顺序），
+    /// 通过有界 channel 交给本任务写向量库，因此嵌入第 N+1 批的网络等待与写入第 N 批重叠；
+    /// 已就绪的相邻批次合并成一次 upsert。
     async fn embed_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>> {
         let located = async {
             let uow = self.uow_factory.begin().await?;
@@ -421,24 +483,75 @@ impl IndexingService {
         }
         .instrument(info_span!("idx.embed_read"))
         .await?;
-        for batch in located.chunks(EMBED_BATCH_SIZE) {
-            let texts: Vec<String> = batch.iter().map(LocatedChunk::embedding_text).collect();
-            let vectors = self
-                .embedder
-                .embed_documents(&texts)
-                .instrument(info_span!("idx.embed"))
-                .await?;
-            if vectors.len() != batch.len() {
-                return Err(OceError::infra(format!(
-                    "Embedding count mismatch: expected {}, got {}",
-                    batch.len(),
-                    vectors.len()
-                )));
+        if located.is_empty() {
+            return Ok(located);
+        }
+
+        let texts: Vec<Vec<String>> = located
+            .chunks(EMBED_BATCH_SIZE)
+            .map(|batch| batch.iter().map(LocatedChunk::embedding_text).collect())
+            .collect();
+        let concurrency = self.embed_concurrency;
+        let embedder = self.embedder.clone();
+        let (tx, mut rx) = mpsc::channel::<OceResult<Vec<Vec<f32>>>>(concurrency);
+        // 句柄 drop（含本函数提前返回/被取消）时中止后台嵌入，避免泄漏任务。
+        let producer = AbortOnDrop(tokio::spawn(async move {
+            use futures::StreamExt;
+            let mut stream = futures::stream::iter(texts)
+                .map(|batch| {
+                    let embedder = embedder.clone();
+                    async move {
+                        embedder
+                            .embed_documents(&batch)
+                            .instrument(info_span!("idx.embed"))
+                            .await
+                    }
+                })
+                .buffered(concurrency);
+            while let Some(result) = stream.next().await {
+                let failed = result.is_err();
+                if tx.send(result).await.is_err() || failed {
+                    break;
+                }
             }
-            let items: Vec<VectorItem> = batch
-                .iter()
-                .zip(vectors)
-                .map(|(chunk, vector)| VectorItem {
+        }));
+
+        let mut offset = 0usize;
+        let mut batches = located.chunks(EMBED_BATCH_SIZE);
+        let mut items: Vec<VectorItem> = Vec::new();
+        let mut finished = false;
+        while !finished {
+            // 至少取一批（等待嵌入）；随后把已经就绪的批次一并合并。
+            let mut received = 0usize;
+            while items.len() < UPSERT_COALESCE_ROWS {
+                let next = if received == 0 {
+                    rx.recv().await
+                } else {
+                    match rx.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => None,
+                    }
+                };
+                let Some(result) = next else {
+                    finished = true;
+                    break;
+                };
+                let vectors = result?;
+                let Some(batch) = batches.next() else {
+                    finished = true;
+                    break;
+                };
+                if vectors.len() != batch.len() {
+                    return Err(OceError::infra(format!(
+                        "Embedding count mismatch: expected {}, got {}",
+                        batch.len(),
+                        vectors.len()
+                    )));
+                }
+                offset += batch.len();
+                received += 1;
+                items.extend(batch.iter().zip(vectors).map(|(chunk, vector)| VectorItem {
                     chunk_id: chunk.chunk_id(),
                     content_hash: chunk.content_hash.clone(),
                     content: chunk.content.clone(),
@@ -447,12 +560,22 @@ impl IndexingService {
                     start_line: chunk.start_line,
                     end_line: chunk.end_line,
                     dense_vector: vector,
-                })
-                .collect();
-            self.vector_index
-                .upsert(&items)
-                .instrument(info_span!("idx.upsert"))
-                .await?;
+                }));
+            }
+            if !items.is_empty() {
+                self.vector_index
+                    .upsert(&items)
+                    .instrument(info_span!("idx.upsert"))
+                    .await?;
+                items.clear();
+            }
+        }
+        drop(producer);
+        if offset != located.len() {
+            return Err(OceError::infra(format!(
+                "Embedding pipeline ended early: {offset}/{} chunks",
+                located.len()
+            )));
         }
         Ok(located)
     }
@@ -481,28 +604,34 @@ impl IndexingService {
         }
     }
 
-    /// 把 ready blob 的路径写入路径索引（文件名查询专用通道）。
-    async fn index_paths(&self, blobs: &[Blob]) {
-        let Some(path_store) = &self.path_store else {
-            return;
-        };
+    /// 为可索引路径算嵌入（文件名查询专用通道）。失败只记日志，返回 `None`。
+    async fn embed_paths(&self, blobs: &[&Blob]) -> Option<Vec<PathDoc>> {
+        self.path_store.as_ref()?;
         let indexable: Vec<&Blob> = blobs
             .iter()
+            .copied()
             .filter(|b| is_indexable_path(&b.path))
             .collect();
         if indexable.is_empty() {
-            return;
+            return None;
         }
         let documents: Vec<String> = indexable
             .iter()
             .map(|b| build_path_document(&b.path))
             .collect();
-        let result: OceResult<usize> = async {
-            let vectors = self.embedder.embed_documents(&documents).await?;
-            if vectors.len() != indexable.len() {
-                return Err(OceError::infra("path embedding count mismatch"));
+        let vectors = match self.embedder.embed_documents(&documents).await {
+            Ok(v) if v.len() == indexable.len() => v,
+            Ok(_) => {
+                warn!("path embedding count mismatch for {} blobs", indexable.len());
+                return None;
             }
-            let docs: Vec<PathDoc> = indexable
+            Err(e) => {
+                warn!("path embedding failed for {} blobs: {e}", indexable.len());
+                return None;
+            }
+        };
+        Some(
+            indexable
                 .iter()
                 .zip(documents)
                 .zip(vectors)
@@ -513,16 +642,18 @@ impl IndexingService {
                     path_document: document,
                     path_vector: vector,
                 })
-                .collect();
-            path_store.insert(&docs).await
-        }
-        .await;
-        match result {
-            Ok(inserted) => info!(
-                "path index write: {} blobs ({inserted} inserted)",
-                indexable.len()
-            ),
-            Err(e) => warn!("path index write failed for {} blobs: {e}", indexable.len()),
+                .collect(),
+        )
+    }
+
+    /// 写路径索引（在 blob 置 ready 之后）。失败不影响主索引，仅记日志。
+    async fn write_paths(&self, docs: Option<Vec<PathDoc>>) {
+        let (Some(path_store), Some(docs)) = (&self.path_store, docs) else {
+            return;
+        };
+        match path_store.insert(&docs).await {
+            Ok(inserted) => info!("path index write: {} blobs ({inserted} inserted)", docs.len()),
+            Err(e) => warn!("path index write failed for {} blobs: {e}", docs.len()),
         }
     }
 
@@ -545,6 +676,15 @@ impl IndexingService {
             );
         }
         Ok(())
+    }
+}
+
+/// 句柄 drop 时中止后台任务。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

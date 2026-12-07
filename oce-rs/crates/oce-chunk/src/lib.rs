@@ -8,6 +8,7 @@ use std::sync::Arc;
 use oce_config::ChunkingSettings;
 use oce_core::ports::Chunker;
 
+pub mod batch;
 pub mod cast;
 pub mod jsp;
 pub mod lang;
@@ -21,6 +22,7 @@ pub mod spans;
 pub mod symbols;
 pub mod vue;
 
+pub use batch::{ChunkedContent, chunk_batch_parallel, chunk_with_symbols};
 pub use cast::CastChunker;
 pub use jsp::JspChunker;
 pub use lang::detect_language;

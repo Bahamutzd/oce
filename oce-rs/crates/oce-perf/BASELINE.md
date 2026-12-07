@@ -224,3 +224,80 @@ CPU 内的占比（inclusive，`index-children.txt`）：
   建议把默认阈值调高或取消后再单独测量。
 - flask 小库 p95≈75ms：已排除预热（iterations=12 不变）、排除特定题目（每 10 题一组 p95 均约 75ms）；约 5–7% 的请求稳定多出 ~70ms，
   审计里落在 `dense` 阶段（flask 向量扫描本身应 <1ms），疑似向量库 `blocking`/线程池调度或路径通道，属 oce-vector，建议 perf-vector 跟进。
+
+## 索引优化（perf-indexing）
+
+测量口径同上（cc-switch，batch=20，进程内零延迟 embedder，SQLite 文件库）。**注意测试机当时同时有其他 agent 在编译/压测**
+（`load average` 2–10，磁盘还曾短暂写满），绝对值比文首基线慢且抖动大，所以下表一律是**同一时段背靠背 A/B**：
+base = 优化前（`rust/rewrite` 60e38ab），new = 本轮。每组 3 次（并发 4/8 各 2 次、×20 各 1 次，受时间限制）。
+
+### 改动
+
+| # | 改动 | 位置 |
+|---|---|---|
+| 1 | chunk_write 批量化：整批 chunk 一条多行 INSERT；blob_chunks / symbol_occurrences 跨 blob 合并成多行 INSERT（按 `MAX_BIND_PARAMS` 分批）；新增 `BlobRepository::save_chunk_links`，**不再整体 `save` blob 行**，status 只经 `mark_status_if` 条件更新改变（消除「用旧快照覆盖并发已提交状态」的窄窗口） | `oce-core/ports.rs`、`oce-store/blob.rs`、`indexing.rs::write_chunked` |
+| 2 | 切块并行：`oce-chunk::batch`（专用 rayon 池，线程数=核数，8MB 栈）；一批 blob 在一个 `spawn_blocking` 内并行「切块 + `extract_symbols`」，符号提取不再占 async 线程；tree-sitter `Parser` 是 `thread_local`，rayon 线程各持一份，「并行结果 == 串行结果」有测试覆盖 | `oce-chunk/batch.rs` |
+| 3 | ingest 批量化：`get_many` 一次读；新 blob / 忽略 / 二进制 blob 一条多行 upsert；staging 多行 INSERT（`save_staging_many`）；已存在 blob 只做一条批量 `UPDATE last_seen`（不再 save 旧快照）；`mark_ready` 用 `delete_staging_many`；`chunk_pending` 用 `get_staging_many` | `indexing.rs`、`blob.rs` |
+| 4 | 嵌入流水线：后台任务 `buffered(embed_concurrency)` 并发嵌入（保序），经有界 channel 交给写向量库的循环，网络等待与 upsert 重叠；已就绪的相邻批次合并成一次 upsert（≤512 行）。`IndexingService::with_embed_concurrency(n)`（默认 4，**装配层应传 `embedding.max_concurrency`**） | `indexing.rs::embed_chunks` |
+| 5 | 路径索引：路径向量嵌入与主嵌入 `tokio::join!` 并行，写入仍在 blob 置 ready 之后（保持「路径索引里都是 ready blob」），不再主流程结束后串行再嵌一轮 | `indexing.rs::embed_paths/write_paths` |
+| 6 | SQLite 写事务调优：每次 `begin` 补设 `wal_autocheckpoint=10000`、`cache_size=-65536`、`temp_store=MEMORY`（`synchronous=NORMAL` + WAL 不变，持久性不变）。动机：新增的 `idx.cw_commit` 子阶段显示 `COMMIT` 占 chunk_write 的 70%——默认 1000 页就在提交线程里做带 fsync 的 checkpoint；对照实验把数据目录放 `/dev/shm`，总耗时约 24s→13s，证明瓶颈是磁盘 fsync | `oce-store/conn.rs` |
+
+### 结果
+
+cc-switch 1030 文件，并发 1，3 组配对（base→new）：
+
+| 组 | base s | new s | 倍数 | load1 |
+|---|---|---|---|---|
+| 1 | 36.7 | 19.9 | 1.85× | 3.8 |
+| 2 | 49.0 | 35.0 | 1.40× | 3.2→5.1（new 那次被其他 agent 的压测挤占） |
+| 3 | 43.4 | 23.1 | 1.88× | 9.9 |
+| **中位数** | **43.4 s（23.7 files/s）** | **23.1 s（44.6 files/s）** | **1.9×** | |
+
+只做 1–5（未含 6 的 PRAGMA）、机器较安静时另测 3 组：base 26.5 / 25.7 / 41.1 → new 17.4 / 18.6 / 24.2 s（1.4–1.7×，约 39→57 files/s）。
+即：批量化 + 并行 ≈ 1.5×，PRAGMA 再带来 ≈ 1.2–1.4×（commit / mark_ready / ingest 三项显著下降）。
+
+阶段耗时分解（并发 1，`idx.*` 墙钟累计 s；取 load≈3 的一组配对）：
+
+| 阶段 | base | new（1–5） | new（1–6，+PRAGMA） |
+|---|---|---|---|
+| chunk_cpu（切块+符号，含排队） | 5.6 | 2.1–3.4 | 4.2 |
+| chunk_write | 13.0 | 7.2–7.7 | 4.5（commit 2.5 / links 1.6 / chunks 0.3） |
+| ingest | 1.1 | 0.6 | 0.3 |
+| mark_ready | 1.8 | 1.1–1.2 | 0.3 |
+| upsert（oce-vector，非本轮范围） | 11.0 | 3.9–4.6 | 6.5 |
+| paths | 1.6 | 1.0–1.5 | 1.7 |
+
+chunk_cpu 现在是「整批并行」的墙钟（一批 20 文件一次返回，含等 rayon 池），不再是 20 次串行之和。
+upsert 与 paths 两行是 `oce-vector` 自己的 SQLite（未调优），受机器负载影响大，是现在最大的一块。
+
+×20（20600 blob，并发 1，各 1 次，同一时段背靠背，load 5.0 / 2.4）：
+
+| | 耗时 s | files/s | chunk_write | upsert | cw_commit | cw_links |
+|---|---|---|---|---|---|---|
+| base | 1395.7 | 14.8 | 618.5 | 308.5 | - | - |
+| new（1–6） | 845.4 | 24.4 | 337.8 | 218.8 | 170.0 | 153.8 |
+
+文首的 727.6s 是机器空闲时的基线；当天测试机繁忙，同一个 base 二进制跑出 1395s，所以只看同时段倍数：**1.65×**。
+
+并发扩展性（cc-switch，`--concurrency N`，各 2 次）：
+
+| 并发 | base s（files/s） | new s（files/s） |
+|---|---|---|
+| 1 | 36.7–49.0（21–28） | 19.9–35.0（29–52） |
+| 4 | 21.4 / 25.4（48 / 40） | 15.4 / 14.8（67 / 70） |
+| 8 | 25.3 / 20.0（41 / 52） | 15.3 / 14.9（67 / 69） |
+
+### 剩余串行点（并发 4/8 停在约 15s 的平台）
+
+1. **向量库写门**（`oce-vector` 的 `write_gate` + 它自己的 SQLite 连接与 checkpoint）：并发 8 时 `idx.upsert` 累计 45s、`idx.paths`（路径向量 insert）累计 32s，都在排队。
+   它的 SQLite 没有本轮的 PRAGMA 调优（`wal_autocheckpoint` 默认 1000）。建议 `oce-vector` 同样放大 `wal_autocheckpoint`，并确认路径库是否与主库共用同一写门。
+2. **SQLite 单写者**：并发 8 时 `cw_begin`（等 `BEGIN IMMEDIATE`）累计 5–7s，单写连接 + 更大事务已无余量，只能减少写入的页数。
+   `symbol_occurrences` 有 3 个索引，其中 `ix_symbol_occurrences_identifier` 与唯一索引 `(identifier, blob_name, content_hash, kind)` 的前缀重复，
+   可在 `oce-db` 迁移里删掉（写放大少约 1/3；×20 时 `cw_links` 154s、`cw_commit` 170s 主要就是它）。**这是 oce-db 的改动，本轮未做。**
+3. 真实网络 embedder 下嵌入与写入的重叠由第 4 项流水线覆盖（测试用 100ms 延迟的 embedder：10 批、并发 5 时 <0.9s，串行需 1s+）。
+   同步模式下 `embed_sync`（`retrieval_service.rs`，非本轮范围）仍按 `SYNC_EMBED_BLOB_BATCH` 逐组调用 `embed_pending`，组与组之间不重叠，
+   建议改为组间并发（≤ `embedding.max_concurrency`）。
+
+### 已知限制
+- PG 下并发 ingest 同一**新** blob 时，后到的 upsert 仍可能把已 ready 的 blob 写回 pending（SQLite 因 `BEGIN IMMEDIATE` 串行化不受影响；Python 原版同样存在）。
+  彻底解决需要「冲突时仅当原状态为 error 才重置 status」的专用 upsert，本轮未加。

@@ -736,3 +736,138 @@ async fn mark_status_if_only_updates_matching_status() {
     );
     uow.commit().await.unwrap();
 }
+
+/// 批量写入：staging 多行读写删、chunk 关联 + 符号一次落库；不触碰 blob 行的 status。
+async fn batch_write_paths(pool: DbPool) {
+    let factory = SqlUnitOfWorkFactory::new(pool);
+    let (c1, c2, c3) = (chunk("fn a() {}"), chunk("fn b() {}"), chunk("fn c() {}"));
+    let (b1, b2) = (blob(1, "a.rs", &[]), blob(2, "b.rs", &[]));
+    commit(&factory, async |uow| {
+        uow.chunks()
+            .save_many(&[c1.clone(), c2.clone(), c3.clone()])
+            .await
+            .unwrap();
+        uow.blobs()
+            .save_many(&[b1.clone(), b2.clone()])
+            .await
+            .unwrap();
+        uow.blobs()
+            .save_staging_many(&[
+                (b1.blob_name.clone(), "one".to_owned()),
+                (b2.blob_name.clone(), String::new()),
+            ])
+            .await
+            .unwrap();
+        // 已存在的 staging 不被覆盖
+        uow.blobs()
+            .save_staging_many(&[(b1.blob_name.clone(), "other".to_owned())])
+            .await
+            .unwrap();
+    })
+    .await;
+
+    // 另一个任务先把 b1 置 ready；随后较晚的切块写入不能把状态改回 pending
+    commit(&factory, async |uow| {
+        let n = uow
+            .blobs()
+            .mark_status_if(
+                std::slice::from_ref(&b1.blob_name),
+                BlobStatus::Pending,
+                BlobStatus::Ready,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+    })
+    .await;
+
+    let sym = |id: &str| {
+        (
+            c1.content_hash.clone(),
+            SymbolOccurrence {
+                identifier: id.to_owned(),
+                kind: SymbolKind::Definition,
+                start_line: 1,
+                end_line: 1,
+            },
+        )
+    };
+    let writes = vec![
+        oce_core::ports::ChunkedBlobWrite {
+            blob_name: b1.blob_name.clone(),
+            chunks: vec![c1.to_ref(), c2.to_ref()],
+            symbols: vec![sym("a"), sym("b")],
+        },
+        oce_core::ports::ChunkedBlobWrite {
+            blob_name: b2.blob_name.clone(),
+            chunks: vec![c3.to_ref(), c1.to_ref()],
+            symbols: vec![sym("a")],
+        },
+    ];
+    commit(&factory, async |uow| {
+        uow.blobs().save_chunk_links(&writes).await.unwrap();
+        // 覆盖写：重复调用结果不变（先删后插）
+        uow.blobs().save_chunk_links(&writes).await.unwrap();
+    })
+    .await;
+
+    let uow = factory.begin().await.unwrap();
+    let got = uow
+        .blobs()
+        .get_many(&[b1.blob_name.clone(), b2.blob_name.clone()])
+        .await
+        .unwrap();
+    assert_eq!(
+        got[&b1.blob_name].status,
+        BlobStatus::Ready,
+        "status 不能被回退"
+    );
+    assert_eq!(got[&b1.blob_name].chunks, vec![c1.to_ref(), c2.to_ref()]);
+    assert_eq!(got[&b2.blob_name].status, BlobStatus::Pending);
+    assert_eq!(got[&b2.blob_name].chunks, vec![c3.to_ref(), c1.to_ref()]);
+
+    let staging = uow
+        .blobs()
+        .get_staging_many(&[b1.blob_name.clone(), b2.blob_name.clone(), bname(99)])
+        .await
+        .unwrap();
+    assert_eq!(staging.len(), 2);
+    assert_eq!(staging[&b1.blob_name], "one");
+    assert_eq!(staging[&b2.blob_name], "");
+    uow.blobs()
+        .delete_staging_many(&[b1.blob_name.clone(), b2.blob_name.clone()])
+        .await
+        .unwrap();
+    assert!(
+        uow.blobs()
+            .get_staging_many(std::slice::from_ref(&b1.blob_name))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    uow.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_batch_write_paths() {
+    batch_write_paths(sqlite_pool().await).await;
+}
+
+#[tokio::test]
+async fn postgres_batch_write_paths_when_configured() {
+    let Ok(url) = std::env::var("OCE_TEST_PG_URL") else {
+        return;
+    };
+    let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+    // PG 库跨测试共享，先清掉本测试用到的 blob。
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    commit(&factory, async |uow| {
+        uow.blobs()
+            .delete_many(&[bname(1), bname(2)])
+            .await
+            .unwrap();
+    })
+    .await;
+    batch_write_paths(pool).await;
+}

@@ -14,6 +14,7 @@ regex.workspace = true
 once_cell.workspace = true
 tree-sitter.workspace = true
 tracing.workspace = true
+rayon = "1"
 
 # grammar：编译期静态链接，离线可用
 tree-sitter-python = "0.25"
