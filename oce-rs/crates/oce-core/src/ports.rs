@@ -99,7 +99,8 @@ pub trait ChunkLookup: Send + Sync {
     async fn chain_members(&self, chain_id: &str) -> OceResult<Option<BTreeSet<String>>>;
     /// 已登记 blob 的状态；不存在的名字不出现在结果里。
     /// 检索/查询路径用它代替工作单元：SQLite 的工作单元以 `BEGIN IMMEDIATE` 开启，会和后台索引抢写锁。
-    async fn blob_statuses(&self, blob_names: &[String]) -> OceResult<BTreeMap<String, BlobStatus>>;
+    async fn blob_statuses(&self, blob_names: &[String])
+    -> OceResult<BTreeMap<String, BlobStatus>>;
 }
 
 /// 工作单元：一个事务内的三个仓储。`commit` 之前的写入对其它连接不可见；
