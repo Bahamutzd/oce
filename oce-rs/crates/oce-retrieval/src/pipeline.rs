@@ -474,7 +474,10 @@ impl RetrievalPipeline {
         }
         let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (index, (_, count)) in jobs.iter().enumerate() {
-            groups.entry(self.top_k_for(*count)).or_default().push(index);
+            groups
+                .entry(self.top_k_for(*count))
+                .or_default()
+                .push(index);
         }
         let mut results: Vec<Vec<SearchHit>> = vec![Vec::new(); jobs.len()];
         let calls = groups.into_iter().map(|(top_k, indexes)| {

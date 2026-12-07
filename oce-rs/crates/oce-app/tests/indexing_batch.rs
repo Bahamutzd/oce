@@ -139,7 +139,11 @@ async fn batch_ingest_and_embed_writes_everything_once() {
     items.push(item("bin.dat", "ab\0cd"));
     items.push(items[0].clone()); // 同批重复条目
     let pending = svc.ingest(&items).await.unwrap();
-    assert_eq!(pending.len(), 31, "30 个文件 + 空文件为 pending，二进制直接 ready，重复去重");
+    assert_eq!(
+        pending.len(),
+        31,
+        "30 个文件 + 空文件为 pending，二进制直接 ready，重复去重"
+    );
 
     svc.embed_pending(&pending, true).await.unwrap();
     let all: Vec<String> = items.iter().map(|i| i.blob_name.clone()).collect();
@@ -154,18 +158,15 @@ async fn batch_ingest_and_embed_writes_everything_once() {
     let stored = index.items.lock().unwrap().clone();
     assert_eq!(stored.len(), 90);
     for it in &stored {
-        assert_eq!(it.dense_vector[0] as usize, 8 + it.path.len() + it.content.len());
+        assert_eq!(
+            it.dense_vector[0] as usize,
+            8 + it.path.len() + it.content.len()
+        );
     }
 
     // staging 已清空；符号/关联随 blob 存在。
     let uow = f.begin().await.unwrap();
-    assert!(
-        uow.blobs()
-            .get_staging_many(&all)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(uow.blobs().get_staging_many(&all).await.unwrap().is_empty());
     let b0 = uow.blobs().get(&items[0].blob_name).await.unwrap().unwrap();
     assert_eq!(b0.chunks.len(), 3);
     drop(uow);

@@ -598,7 +598,8 @@ impl BlobRepository for SqlBlobRepository {
         let names = dedup_names(blob_names);
         for group in batches(&names, IN_BATCH) {
             on!(&mut conn, |c, Db| {
-                let mut qb = QueryBuilder::<Db>::new("DELETE FROM blob_staging WHERE blob_name IN ");
+                let mut qb =
+                    QueryBuilder::<Db>::new("DELETE FROM blob_staging WHERE blob_name IN ");
                 push_in_list(&mut qb, group);
                 qb.build().execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())

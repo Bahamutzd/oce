@@ -54,15 +54,10 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
 
 /// 并行处理一批 `(content, path)`，结果顺序与输入一致。
 /// 同步阻塞调用，只有一个文件或线程池不可用时退化为串行。
-pub fn chunk_batch_parallel(
-    chunker: &dyn Chunker,
-    inputs: &[(&str, &str)],
-) -> Vec<ChunkedContent> {
+pub fn chunk_batch_parallel(chunker: &dyn Chunker, inputs: &[(&str, &str)]) -> Vec<ChunkedContent> {
     let run = |&(content, path): &(&str, &str)| chunk_with_symbols(chunker, content, path);
     match pool() {
-        Some(pool) if inputs.len() > 1 => {
-            pool.install(|| inputs.par_iter().map(run).collect())
-        }
+        Some(pool) if inputs.len() > 1 => pool.install(|| inputs.par_iter().map(run).collect()),
         _ => inputs.iter().map(run).collect(),
     }
 }

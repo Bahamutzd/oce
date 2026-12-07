@@ -118,8 +118,12 @@ impl SymbolSearchStore {
         // 而每个 (kind, blob) 至少贡献一行，所以前 row_limit 行必然落在被保留的 blob 里。
         let narrowed: Option<Vec<String>> = match allowed {
             Some(names) if names.len() > LARGE_SCOPE => Some(
-                self.narrow_scope(&candidates, names, usize::try_from(row_limit).unwrap_or(usize::MAX))
-                    .await?,
+                self.narrow_scope(
+                    &candidates,
+                    names,
+                    usize::try_from(row_limit).unwrap_or(usize::MAX),
+                )
+                .await?,
             ),
             _ => None,
         };
@@ -310,7 +314,10 @@ mod tests {
         let uow = factory.begin().await.unwrap();
         for i in 0..total {
             let chunk = Chunk::new("", format!("fn target_{i}() {{}}"), 1, 1, None).unwrap();
-            uow.chunks().save_many(std::slice::from_ref(&chunk)).await.unwrap();
+            uow.chunks()
+                .save_many(std::slice::from_ref(&chunk))
+                .await
+                .unwrap();
             let mut blob = Blob::new(bname(i), format!("src/f{i}.rs")).unwrap();
             blob.add_chunk(ChunkRef::new(chunk.content_hash.clone(), 1, 1).unwrap());
             uow.blobs().save_many(&[blob]).await.unwrap();
@@ -365,6 +372,12 @@ mod tests {
         let ghosts: Vec<String> = (0..LARGE_SCOPE + 1)
             .map(|i| sha256_hex(format!("none-{i}").as_bytes()))
             .collect();
-        assert!(store.query(&ids, Some(&ghosts), 5).await.unwrap().is_empty());
+        assert!(
+            store
+                .query(&ids, Some(&ghosts), 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

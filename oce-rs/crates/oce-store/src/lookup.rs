@@ -284,7 +284,12 @@ mod tests {
             .await
             .unwrap();
         uow.blobs()
-            .mark_status_if(&[bname(2)], BlobStatus::Pending, BlobStatus::Error, Some("x"))
+            .mark_status_if(
+                &[bname(2)],
+                BlobStatus::Pending,
+                BlobStatus::Error,
+                Some("x"),
+            )
             .await
             .unwrap();
         uow.commit().await.unwrap();

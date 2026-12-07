@@ -327,7 +327,10 @@ impl Embedder for OpenAIEmbedder {
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
         // 规范化只去首尾空白：中间空白可能影响嵌入结果，不做合并。
         let text = text.trim();
-        let key = format!("{}\0{}\0{}", self.config.model, self.config.dimensions, text);
+        let key = format!(
+            "{}\0{}\0{}",
+            self.config.model, self.config.dimensions, text
+        );
         if let Some(hit) = self
             .query_cache
             .lock()

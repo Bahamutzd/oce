@@ -301,25 +301,25 @@ impl IndexingService {
 
         // 阶段 3：标记 embedded / ready 并清理 staging。
         async {
-        let uow = self.uow_factory.begin().await?;
-        let hashes: Vec<String> = embedded
-            .iter()
-            .map(|c| c.content_hash.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        uow.chunks().mark_embedded(&hashes).await?;
-        // 条件更新：只把仍为 pending 的置 ready，不用阶段 1 的旧快照整体覆盖
-        // （否则会冲掉另一任务/实例已提交的状态）。
-        uow.blobs()
-            .mark_status_if(&pending_names, BlobStatus::Pending, BlobStatus::Ready, None)
-            .await?;
-        for blob in &mut pending {
-            blob.mark_ready();
-        }
-        uow.blobs().delete_staging_many(&pending_names).await?;
-        uow.commit().await?;
-        OceResult::Ok(())
+            let uow = self.uow_factory.begin().await?;
+            let hashes: Vec<String> = embedded
+                .iter()
+                .map(|c| c.content_hash.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            uow.chunks().mark_embedded(&hashes).await?;
+            // 条件更新：只把仍为 pending 的置 ready，不用阶段 1 的旧快照整体覆盖
+            // （否则会冲掉另一任务/实例已提交的状态）。
+            uow.blobs()
+                .mark_status_if(&pending_names, BlobStatus::Pending, BlobStatus::Ready, None)
+                .await?;
+            for blob in &mut pending {
+                blob.mark_ready();
+            }
+            uow.blobs().delete_staging_many(&pending_names).await?;
+            uow.commit().await?;
+            OceResult::Ok(())
         }
         .instrument(info_span!("idx.mark_ready"))
         .await?;
@@ -463,9 +463,7 @@ impl IndexingService {
             )
             .await?;
         uow.blobs().delete_staging_many(&drop_staging_names).await?;
-        uow.commit()
-            .instrument(info_span!("idx.cw_commit"))
-            .await?;
+        uow.commit().instrument(info_span!("idx.cw_commit")).await?;
         Ok((pending, ready))
     }
 
@@ -477,9 +475,7 @@ impl IndexingService {
     async fn embed_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>> {
         let located = async {
             let uow = self.uow_factory.begin().await?;
-            uow.chunks()
-                .find_pending_for_blobs(blob_names, None)
-                .await
+            uow.chunks().find_pending_for_blobs(blob_names, None).await
         }
         .instrument(info_span!("idx.embed_read"))
         .await?;
@@ -622,7 +618,10 @@ impl IndexingService {
         let vectors = match self.embedder.embed_documents(&documents).await {
             Ok(v) if v.len() == indexable.len() => v,
             Ok(_) => {
-                warn!("path embedding count mismatch for {} blobs", indexable.len());
+                warn!(
+                    "path embedding count mismatch for {} blobs",
+                    indexable.len()
+                );
                 return None;
             }
             Err(e) => {
@@ -652,7 +651,10 @@ impl IndexingService {
             return;
         };
         match path_store.insert(&docs).await {
-            Ok(inserted) => info!("path index write: {} blobs ({inserted} inserted)", docs.len()),
+            Ok(inserted) => info!(
+                "path index write: {} blobs ({inserted} inserted)",
+                docs.len()
+            ),
             Err(e) => warn!("path index write failed for {} blobs: {e}", docs.len()),
         }
     }

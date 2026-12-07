@@ -602,7 +602,8 @@ async fn multi_query_recall_uses_one_batch_and_matches_sequential_result() {
         .unwrap();
 
     assert_eq!(paths(&batched.hits), paths(&sequential.hits));
-    let scores = |o: &oce_retrieval::SearchOutcome| o.hits.iter().map(|h| h.score).collect::<Vec<_>>();
+    let scores =
+        |o: &oce_retrieval::SearchOutcome| o.hits.iter().map(|h| h.score).collect::<Vec<_>>();
     assert_eq!(scores(&batched), scores(&sequential));
     // 原查询 + 3 个子查询共用同一个 top_k 组，只调用一次。
     assert_eq!(batch_store.batches.lock().unwrap().len(), 1);

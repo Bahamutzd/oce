@@ -24,7 +24,6 @@ use crate::runtime::RetrievalRuntime;
 
 /// 同步嵌入时每组 blob 数（对应 Python `EmbedPendingCommandHandler(blob_batch_size=32)`）。
 const SYNC_EMBED_BLOB_BATCH: usize = 32;
-const SYNC_EMBED_GROUP_CONCURRENCY: usize = 2;
 
 /// 与 ACE 客户端一致的内容地址：`sha256(path + content)` 小写 hex。
 pub fn compute_blob_name(path: &str, content: &str) -> String {
@@ -85,16 +84,24 @@ impl RetrievalService {
         }
     }
 
-    /// 同步模式下把 pending blob 嵌入完。分组避免一次装载过多原文；相邻两组并发，
+    /// 同步模式下把 pending blob 嵌入完。分组避免一次装载过多原文；每两组并发，
     /// 让一组的切块与写库和另一组的嵌入网络等待重叠（组内嵌入并发已受 max_concurrency 约束，
     /// 只开两组，避免对上游模型服务的总并发翻倍以上）。
     async fn embed_sync(&self, names: &[String]) -> OceResult<()> {
-        use futures::StreamExt;
-        let mut runs = futures::stream::iter(names.chunks(SYNC_EMBED_BLOB_BATCH))
-            .map(|group| self.indexing.embed_pending(group, true))
-            .buffer_unordered(SYNC_EMBED_GROUP_CONCURRENCY);
-        while let Some(result) = runs.next().await {
-            result?;
+        // 两两成对并发；不用 stream 组合子的闭包，避免 async_trait 下的高阶生命周期推断失败。
+        let mut groups = names.chunks(SYNC_EMBED_BLOB_BATCH);
+        while let Some(first) = groups.next() {
+            match groups.next() {
+                Some(second) => {
+                    futures::try_join!(
+                        self.indexing.embed_pending(first, true),
+                        self.indexing.embed_pending(second, true)
+                    )?;
+                }
+                None => {
+                    self.indexing.embed_pending(first, true).await?;
+                }
+            }
         }
         Ok(())
     }
@@ -218,7 +225,10 @@ impl RetrievalService {
         let scope = self.resolve_scope(checkpoint_id, added, deleted).await?;
         // 取一次栈快照：热改换栈不影响本次请求。
         let stack = self.runtime.stack();
-        let outcome = stack.pipeline.search_presorted(information_request, &scope).await?;
+        let outcome = stack
+            .pipeline
+            .search_presorted(information_request, &scope)
+            .await?;
         if self.audit_enabled {
             let query = self.store_query_text.then_some(information_request);
             self.sink.record_retrieval(outcome.audit.to_metric(
@@ -360,11 +370,7 @@ impl RetrievalApi for RetrievalService {
         if let Some(token) = checkpoint_id.filter(|c| !c.is_empty()) {
             checkpoint_not_found = match Chain::parse_checkpoint_token(&token) {
                 None => true,
-                Some((chain_id, _)) => self
-                    .lookup
-                    .chain_members_shared(&chain_id)
-                    .await?
-                    .is_none(),
+                Some((chain_id, _)) => self.lookup.chain_members_shared(&chain_id).await?.is_none(),
             };
         }
         Ok(BlobStatusResult {

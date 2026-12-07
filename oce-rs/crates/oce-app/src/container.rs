@@ -144,18 +144,20 @@ impl Container {
             },
         )?);
 
-        let indexing = Arc::new(IndexingService::new(
-            uow_factory.clone(),
-            build_chunker(&settings.chunking),
-            options
-                .embedder
-                .clone()
-                .unwrap_or(embedder as Arc<dyn Embedder>),
-            backend.index.clone(),
-            path_index_available.then(|| backend.paths.clone()),
-            settings.embedding.enabled,
-        )
-        .with_embed_concurrency(settings.embedding.max_concurrency));
+        let indexing = Arc::new(
+            IndexingService::new(
+                uow_factory.clone(),
+                build_chunker(&settings.chunking),
+                options
+                    .embedder
+                    .clone()
+                    .unwrap_or(embedder as Arc<dyn Embedder>),
+                backend.index.clone(),
+                path_index_available.then(|| backend.paths.clone()),
+                settings.embedding.enabled,
+            )
+            .with_embed_concurrency(settings.embedding.max_concurrency),
+        );
 
         // 队列与 worker：个人模式（worker.enabled=false）不建队列，上传走同步嵌入。
         let queue: Option<Arc<dyn Queue>> = match options.queue {
