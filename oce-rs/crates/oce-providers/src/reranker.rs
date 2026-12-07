@@ -45,6 +45,14 @@ impl RerankerConfig {
     }
 }
 
+/// 指令感知重排模型（Qwen3-Reranker）的默认任务指令。模型自带的默认指令面向网页搜索；
+/// 换成「代码仓库问答 -> 代码片段」后真实评测里重排得分显著提升。其它模型不发送 `instruction`。
+pub fn default_rerank_instruction(model: &str) -> Option<&'static str> {
+    model.to_lowercase().contains("qwen3-reranker").then_some(
+        "Given a question about a software repository, find the source file or code snippet that defines or implements what is being asked about",
+    )
+}
+
 pub struct OpenAIReranker {
     client: Client,
     config: RerankerConfig,
@@ -53,6 +61,10 @@ pub struct OpenAIReranker {
 
 impl OpenAIReranker {
     pub fn new(config: RerankerConfig, metrics: Option<Arc<dyn MetricsSink>>) -> OceResult<Self> {
+        let mut config = config;
+        if config.instruct.is_none() {
+            config.instruct = default_rerank_instruction(&config.model).map(str::to_owned);
+        }
         let client = client_for_proxy(None)?;
         let usage = UsageReporter::new(metrics, config.credential_id);
         Ok(Self {
@@ -296,6 +308,12 @@ mod tests {
         assert_eq!(req["return_documents"], false);
         assert_eq!(req["top_n"], 3);
         assert_eq!(req["documents"][0], "File: a.rs\nLines: 1-3\n\nA");
+    }
+
+    #[test]
+    fn default_instruction_only_for_instruction_aware_rerankers() {
+        assert!(default_rerank_instruction("Qwen/Qwen3-Reranker-0.6B").is_some());
+        assert!(default_rerank_instruction("jina-reranker-v3.5").is_none());
     }
 
     #[tokio::test]

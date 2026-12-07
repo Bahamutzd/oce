@@ -112,6 +112,8 @@ pub struct RerankSettings {
     pub top_n: usize,
     pub min_score: f64,
     pub timeout_seconds: f64,
+    /// Qwen3-Reranker 等指令感知模型的任务指令（请求体 `instruction` 字段）；空 = 使用模型默认指令。
+    pub instruct: Option<String>,
 }
 
 impl Default for RerankSettings {
@@ -124,6 +126,7 @@ impl Default for RerankSettings {
             top_n: 10,
             min_score: 0.05,
             timeout_seconds: 60.0,
+            instruct: None,
         }
     }
 }

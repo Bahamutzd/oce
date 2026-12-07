@@ -262,6 +262,7 @@ impl CredentialConfiguredReranker {
             config.min_score = c.min_score.unwrap_or(fb.min_score);
             config.timeout_seconds = positive_f64(c.timeout_seconds, fb.timeout_seconds);
             config.credential_id = c.id;
+            config.instruct = fb.instruct.clone().filter(|i| !i.is_empty());
             config
         } else {
             let key = non_empty(&fb.api_key).or_else(|| non_empty(&self.fallback_embedding_key));
@@ -273,6 +274,7 @@ impl CredentialConfiguredReranker {
             config.top_n = fb.top_n;
             config.min_score = fb.min_score;
             config.timeout_seconds = fb.timeout_seconds;
+            config.instruct = fb.instruct.clone().filter(|i| !i.is_empty());
             config
         };
         let reranker: Arc<dyn Reranker> =

@@ -197,6 +197,7 @@ group!(RerankSettings, "RERANK_", {
     top_n: int(1, Some(100)),
     min_score: float(Bound::Ge(0.0), Some(1.0)),
     timeout_seconds: float(Bound::Gt(0.0), None),
+    instruct: opt_string,
 });
 
 group!(LLMSettings, "LLM_", {
