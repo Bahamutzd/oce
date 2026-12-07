@@ -30,7 +30,7 @@ jobs:
     name: fmt + clippy + test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -55,7 +55,7 @@ jobs:
     needs: check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -84,3 +84,22 @@ jobs:
           path: oce-rs/oce-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 14
+
+  # 只验证 Dockerfile 能构建，不推送；上下文是 oce-rs/。
+  docker:
+    name: docker build check
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: docker build (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: oce-rs
+          push: false
+          tags: oce-rs:ci
+          cache-from: type=gha,scope=oce-rs
+          cache-to: type=gha,scope=oce-rs,mode=max
