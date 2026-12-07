@@ -7,8 +7,8 @@
 //! 任何网络调用期间都不持有连接。代价是阶段之间没有原子性，但每一步都是幂等的
 //! （chunk 内容寻址、向量 upsert、`mark_ready` 重复执行无副作用）。
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Mutex};
 
 use oce_chunk::{
     build_path_document, detect_language, extract_symbols, is_binary_source,
@@ -21,6 +21,7 @@ use oce_core::ports::{
 };
 use oce_core::symbols::SymbolOccurrence;
 use oce_core::{OceError, OceResult};
+use tokio::sync::Notify;
 use tracing::{info, warn};
 
 /// 一批送去嵌入的 chunk 数（与 Python `embed_batch_size` 一致）。
@@ -43,6 +44,71 @@ pub struct IndexingService {
     path_store: Option<Arc<dyn PathSearchStore>>,
     /// `EMBED_ENABLED`：关闭时只切块，blob 保持 pending。
     embed_enabled: bool,
+    /// 正在 `embed_pending` 中的 blob 占用表：同一进程内同一 blob 不并发嵌入，避免重复工作。
+    /// 跨进程（多实例）的正确性由条件状态更新（`mark_status_if`）兜底。
+    in_flight: Arc<InFlight>,
+}
+
+/// 进程内 blob 占用表。
+#[derive(Default)]
+struct InFlight {
+    names: Mutex<HashSet<String>>,
+    released: Notify,
+}
+
+/// 占用凭证：drop 时释放占用并唤醒等待者（含错误返回、future 被取消的路径）。
+struct ClaimGuard {
+    table: Arc<InFlight>,
+    names: Vec<String>,
+}
+
+impl Drop for ClaimGuard {
+    fn drop(&mut self) {
+        // 没占到任何 blob 的凭证不能通知，否则等待者会被自己的空凭证唤醒而空转。
+        if self.names.is_empty() {
+            return;
+        }
+        if let Ok(mut set) = self.table.names.lock() {
+            for name in &self.names {
+                set.remove(name);
+            }
+        }
+        self.table.released.notify_waiters();
+    }
+}
+
+impl InFlight {
+    /// 占用其中尚未被占用的 blob，返回 (凭证, 被别人占着的名字)。
+    fn claim(self: &Arc<Self>, names: &[String]) -> (ClaimGuard, Vec<String>) {
+        let mut mine = Vec::new();
+        let mut others = Vec::new();
+        if let Ok(mut set) = self.names.lock() {
+            for name in names {
+                if mine.contains(name) || others.contains(name) {
+                    continue;
+                }
+                if set.insert(name.clone()) {
+                    mine.push(name.clone());
+                } else {
+                    others.push(name.clone());
+                }
+            }
+        }
+        (
+            ClaimGuard {
+                table: Arc::clone(self),
+                names: mine,
+            },
+            others,
+        )
+    }
+
+    fn any_in_flight(&self, names: &[String]) -> bool {
+        self.names
+            .lock()
+            .map(|set| names.iter().any(|n| set.contains(n)))
+            .unwrap_or(false)
+    }
 }
 
 impl IndexingService {
@@ -61,6 +127,7 @@ impl IndexingService {
             vector_index,
             path_store,
             embed_enabled,
+            in_flight: Arc::new(InFlight::default()),
         }
     }
 
@@ -128,11 +195,38 @@ impl IndexingService {
     /// `mark_failures=true`（同步模式）：嵌入失败时把本批 blob 置 error 后返回错误，
     /// 但 `ServiceNotReady`（凭据未就绪，可恢复）不置 error，blob 保持 pending 等客户端重试。
     /// `mark_failures=false`（worker）：只返回错误，由 worker 按 `max_retries` 计数。
+    ///
+    /// 同一进程内同一 blob 只允许一个任务在处理：被占用的 blob 等对方结束后再复查
+    /// （对方成功则已不是 pending，什么都不做；对方失败则由本任务接手）。
     pub async fn embed_pending(
         &self,
         blob_names: &[String],
         mark_failures: bool,
     ) -> OceResult<usize> {
+        let mut remaining: Vec<String> = blob_names.to_vec();
+        let mut total = 0usize;
+        while !remaining.is_empty() {
+            // 先登记 notified 再检查占用，避免错过释放通知。
+            let notified = self.in_flight.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (guard, others) = self.in_flight.claim(&remaining);
+            if !guard.names.is_empty() {
+                total += self.embed_claimed(&guard.names, mark_failures).await?;
+            }
+            drop(guard);
+            if others.is_empty() {
+                break;
+            }
+            if self.in_flight.any_in_flight(&others) {
+                notified.await;
+            }
+            remaining = others;
+        }
+        Ok(total)
+    }
+
+    async fn embed_claimed(&self, blob_names: &[String], mark_failures: bool) -> OceResult<usize> {
         if blob_names.is_empty() {
             return Ok(0);
         }
@@ -168,10 +262,13 @@ impl IndexingService {
             .into_iter()
             .collect();
         uow.chunks().mark_embedded(&hashes).await?;
+        // 条件更新：只把仍为 pending 的置 ready，不用阶段 1 的旧快照整体覆盖
+        // （否则会冲掉另一任务/实例已提交的状态）。
+        uow.blobs()
+            .mark_status_if(&pending_names, BlobStatus::Pending, BlobStatus::Ready, None)
+            .await?;
         for blob in &mut pending {
-            // 阶段 1 之后若被并发处理方置过 error/ready，保存的是各自最新状态；这里只收尾仍在手上的。
             blob.mark_ready();
-            uow.blobs().save(blob).await?;
             uow.blobs().delete_staging(&blob.blob_name).await?;
         }
         uow.commit().await?;
@@ -229,19 +326,40 @@ impl IndexingService {
             let Some(chunks) = chunks else {
                 if blob.content_size == 0 {
                     // 空文件没有 staging 内容，无需切块，直接 ready。
+                    uow.blobs()
+                        .mark_status_if(
+                            std::slice::from_ref(&blob.blob_name),
+                            BlobStatus::Pending,
+                            BlobStatus::Ready,
+                            None,
+                        )
+                        .await?;
                     blob.mark_ready();
-                    uow.blobs().save(&blob).await?;
                     ready.push(blob);
                 } else {
-                    blob.mark_error("staging content not found");
-                    uow.blobs().save(&blob).await?;
+                    // 条件更新：staging 可能刚被另一实例处理完并清掉，此时 blob 已是 ready，不能覆盖。
+                    uow.blobs()
+                        .mark_status_if(
+                            std::slice::from_ref(&blob.blob_name),
+                            BlobStatus::Pending,
+                            BlobStatus::Error,
+                            Some("staging content not found"),
+                        )
+                        .await?;
                 }
                 continue;
             };
             if chunks.is_empty() {
                 // 无有效内容，直接 ready。
+                uow.blobs()
+                    .mark_status_if(
+                        std::slice::from_ref(&blob.blob_name),
+                        BlobStatus::Pending,
+                        BlobStatus::Ready,
+                        None,
+                    )
+                    .await?;
                 blob.mark_ready();
-                uow.blobs().save(&blob).await?;
                 uow.blobs().delete_staging(&blob.blob_name).await?;
                 ready.push(blob);
                 continue;
@@ -305,9 +423,18 @@ impl IndexingService {
     async fn mark_failed(&self, blobs: &mut [Blob], error: &OceError) {
         let result: OceResult<()> = async {
             let uow = self.uow_factory.begin().await?;
+            let names: Vec<String> = blobs.iter().map(|b| b.blob_name.clone()).collect();
+            // 条件更新：已被另一任务置 ready 的 blob 不能被较晚的失败改回 error。
+            uow.blobs()
+                .mark_status_if(
+                    &names,
+                    BlobStatus::Pending,
+                    BlobStatus::Error,
+                    Some(&error.to_string()),
+                )
+                .await?;
             for blob in blobs.iter_mut() {
                 blob.mark_error(error.to_string());
-                uow.blobs().save(blob).await?;
             }
             uow.commit().await
         }

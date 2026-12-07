@@ -667,3 +667,72 @@ async fn large_lists_are_batched() {
     );
     uow.commit().await.unwrap();
 }
+
+#[tokio::test]
+async fn mark_status_if_only_updates_matching_status() {
+    let factory = SqlUnitOfWorkFactory::new(sqlite_pool().await);
+    let uow = factory.begin().await.unwrap();
+    let mut ready = Blob::new(bname(2), "r.py").unwrap();
+    ready.mark_ready();
+    uow.blobs()
+        .save_many(&[Blob::new(bname(1), "p.py").unwrap(), ready])
+        .await
+        .unwrap();
+    let names = [bname(1), bname(2)];
+
+    // 只有仍为 pending 的 blob 被置 error；ready 的保持不变。
+    let n = uow
+        .blobs()
+        .mark_status_if(&names, BlobStatus::Pending, BlobStatus::Error, Some("boom"))
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let got = uow.blobs().get_many(&names).await.unwrap();
+    assert_eq!(got[&bname(1)].status, BlobStatus::Error);
+    assert_eq!(got[&bname(1)].error_message.as_deref(), Some("boom"));
+    assert_eq!(got[&bname(2)].status, BlobStatus::Ready);
+
+    // 来源状态不符时不更新；置 ready 会清空 error_message。
+    let n = uow
+        .blobs()
+        .mark_status_if(&names, BlobStatus::Pending, BlobStatus::Ready, None)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    let n = uow
+        .blobs()
+        .mark_status_if(&names, BlobStatus::Error, BlobStatus::Ready, None)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let got = uow.blobs().get(&bname(1)).await.unwrap().unwrap();
+    assert_eq!((got.status, got.error_message), (BlobStatus::Ready, None));
+
+    // 重试计数只对 pending 生效。
+    assert!(
+        !uow.blobs()
+            .increment_retry_if_pending(&bname(1))
+            .await
+            .unwrap()
+    );
+    uow.blobs()
+        .save(&Blob::new(bname(3), "q.py").unwrap())
+        .await
+        .unwrap();
+    assert!(
+        uow.blobs()
+            .increment_retry_if_pending(&bname(3))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        uow.blobs()
+            .get(&bname(3))
+            .await
+            .unwrap()
+            .unwrap()
+            .retry_count,
+        1
+    );
+    uow.commit().await.unwrap();
+}

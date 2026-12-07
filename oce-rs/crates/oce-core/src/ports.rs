@@ -56,6 +56,20 @@ pub trait BlobRepository: Send + Sync {
         blob_name: &str,
         symbols: &[(String, SymbolOccurrence)],
     ) -> OceResult<()>;
+
+    /// 条件状态更新：仅当 blob 当前状态仍为 `from` 时才改为 `to`（单条 UPDATE，原子）。
+    /// `error_message` 同时写入（`None` 清空）。返回实际更新的行数。
+    /// 用于并发收尾：避免较晚结束的任务用旧快照覆盖另一任务已提交的状态。
+    async fn mark_status_if(
+        &self,
+        blob_names: &[String],
+        from: BlobStatus,
+        to: BlobStatus,
+        error_message: Option<&str>,
+    ) -> OceResult<u64>;
+
+    /// 仅当 blob 仍为 pending 时 `retry_count += 1`；返回是否发生了更新。
+    async fn increment_retry_if_pending(&self, blob_name: &str) -> OceResult<bool>;
 }
 
 #[async_trait]

@@ -409,6 +409,47 @@ impl BlobRepository for SqlBlobRepository {
         Ok(())
     }
 
+    async fn mark_status_if(
+        &self,
+        blob_names: &[String],
+        from: BlobStatus,
+        to: BlobStatus,
+        error_message: Option<&str>,
+    ) -> OceResult<u64> {
+        if blob_names.is_empty() {
+            return Ok(0);
+        }
+        acquire!(self.shared, conn);
+        let names = dedup_names(blob_names);
+        let mut affected = 0u64;
+        for group in batches(&names, IN_BATCH) {
+            affected += on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new("UPDATE blobs SET status = ");
+                qb.push_bind(to.as_str())
+                    .push(", error_message = ")
+                    .push_bind(error_message)
+                    .push(" WHERE status = ")
+                    .push_bind(from.as_str())
+                    .push(" AND blob_name IN ");
+                push_in_list(&mut qb, group);
+                let done = qb.build().execute(&mut *c).await?;
+                Ok::<_, sqlx::Error>(done.rows_affected())
+            })?;
+        }
+        Ok(affected)
+    }
+
+    async fn increment_retry_if_pending(&self, blob_name: &str) -> OceResult<bool> {
+        acquire!(self.shared, conn);
+        on!(&mut conn, |c, Db| {
+            let done = qb!(Db; "UPDATE blobs SET retry_count = retry_count + 1 WHERE blob_name = {} AND status = {}"; blob_name, "pending")
+                .build()
+                .execute(&mut *c)
+                .await?;
+            Ok::<_, sqlx::Error>(done.rows_affected() > 0)
+        })
+    }
+
     async fn get_staging(&self, blob_name: &str) -> OceResult<Option<String>> {
         acquire!(self.shared, conn);
         on!(&mut conn, |c, Db| {

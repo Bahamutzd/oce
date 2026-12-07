@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use oce_core::blob::BlobStatus;
 use oce_core::ports::{Queue, UnitOfWorkFactory};
 use oce_core::{OceError, OceResult};
 use tokio::sync::{Mutex, watch};
@@ -62,7 +63,8 @@ impl EmbedWorker {
         if self.running.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let _ = self.stop_tx.send(false);
+        // send 在无接收者（上次 stop 后任务已退出）时不会更新值，必须用 send_replace 才能真正复位停止信号。
+        self.stop_tx.send_replace(false);
         match self.queue.recover_processing().await {
             Ok(0) => {}
             Ok(recovered) => info!("EmbedWorker: recovered {recovered} in-flight tasks"),
@@ -83,7 +85,7 @@ impl EmbedWorker {
     /// 停止：置标志，等待消费任务退出（在途消息处理完，超时则中止）。
     pub async fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
-        let _ = self.stop_tx.send(true);
+        self.stop_tx.send_replace(true);
         let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.tasks.lock().await);
         for mut task in tasks {
             if tokio::time::timeout(STOP_GRACE, &mut task).await.is_err() {
@@ -151,13 +153,20 @@ impl EmbedWorker {
         self.queue.fail(blob_name).await?;
         let mut should_retry = false;
         let uow = self.uow_factory.begin().await?;
-        if let Some(mut blob) = uow.blobs().get(blob_name).await? {
-            let exceeded = blob.increment_retry(self.max_retries);
-            if exceeded {
-                blob.mark_error(cause.to_string());
-            }
-            uow.blobs().save(&blob).await?;
-            if exceeded {
+        // 全部用条件更新：blob 若已被并发任务置 ready/error，就不再动它（不用旧快照整体覆盖）。
+        if uow.blobs().increment_retry_if_pending(blob_name).await?
+            && let Some(blob) = uow.blobs().get(blob_name).await?
+        {
+            if blob.retry_count >= self.max_retries {
+                let message = cause.to_string();
+                uow.blobs()
+                    .mark_status_if(
+                        &[blob_name.to_owned()],
+                        BlobStatus::Pending,
+                        BlobStatus::Error,
+                        Some(&message),
+                    )
+                    .await?;
                 uow.blobs().delete_staging(blob_name).await?;
                 error!(
                     "worker#{worker_id} blob {} exceeded retries -> error, staging removed",

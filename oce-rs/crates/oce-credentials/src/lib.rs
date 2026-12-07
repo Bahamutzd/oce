@@ -200,6 +200,43 @@ impl Row {
         }
     }
 
+    /// 补丁实际要改的列名（与 `apply_patch` 的生效条件一致；`api_key` 连带 `api_key_hash`）。
+    /// PATCH 只更新这些列，避免并发修改不同字段时用读到的旧快照互相覆盖。
+    fn patched_columns(p: &CredentialPatch) -> Vec<&'static str> {
+        let mut cols = Vec::new();
+        macro_rules! touched {
+            ($($f:ident),*) => { $( if p.$f.is_some() { cols.push(stringify!($f)); } )* };
+        }
+        touched!(
+            kind,
+            name,
+            status,
+            priority,
+            timeout_seconds,
+            provider,
+            endpoint,
+            model,
+            rate_limit,
+            note,
+            dimensions,
+            max_batch_size,
+            max_batch_chars,
+            max_input_chars,
+            input_overlap_chars,
+            top_n,
+            min_score,
+            tpm_limit,
+            max_candidates,
+            output_top_k,
+            snippet_chars,
+            num_rewrites
+        );
+        if p.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
+            cols.extend(["api_key", "api_key_hash"]);
+        }
+        cols
+    }
+
     /// 可写列（不含 id / last_used_at）及其值，INSERT 与 UPDATE 共用。
     fn columns(&self) -> Vec<(&'static str, Arg)> {
         let t = |v: &String| Arg::Text(Some(v.clone()));
@@ -366,14 +403,16 @@ impl CredentialAdminStore for SqlCredentialStore {
         let Some(mut row) = self.get_row(credential_id).await? else {
             return Ok(None);
         };
+        let mut touched = Row::patched_columns(&changes);
+        touched.push("updated_at");
         row.apply_patch(changes);
         row.updated_at = Utc::now();
 
-        // created_at 不参与更新；占位符序号按过滤后的列顺序编排。
+        // 只写补丁实际提供的列（外加 updated_at）；占位符序号按过滤后的列顺序编排。
         let cols: Vec<(&'static str, Arg)> = row
             .columns()
             .into_iter()
-            .filter(|c| c.0 != "created_at")
+            .filter(|c| touched.contains(&c.0))
             .collect();
         let sets: Vec<String> = cols
             .iter()
@@ -739,5 +778,66 @@ mod tests {
         assert!(s.resolve_active("rerank", true).await.is_ok());
         assert!(s.delete(dup.id).await.unwrap());
         assert!(s.delete(rec.id).await.unwrap());
+    }
+    /// 并发 PATCH 不同字段：各自只写自己提供的列，互不覆盖。
+    #[tokio::test]
+    async fn concurrent_patches_of_different_fields_do_not_overwrite() {
+        let path = std::env::temp_dir().join(format!("oce-cred-patch-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pool =
+            oce_db::connect_and_migrate(&format!("sqlite+aiosqlite:///{}", path.display()), 4, 0)
+                .await
+                .unwrap();
+        let s = std::sync::Arc::new(SqlCredentialStore::new(pool));
+        for round in 0..10 {
+            let rec = s
+                .create(create("rerank", "r", &format!("key-{round:04}"), Some("m")))
+                .await
+                .unwrap();
+            let patches = vec![
+                CredentialPatch {
+                    name: Some("n2".into()),
+                    ..Default::default()
+                },
+                CredentialPatch {
+                    note: Some("hello".into()),
+                    ..Default::default()
+                },
+                CredentialPatch {
+                    priority: Some(7),
+                    ..Default::default()
+                },
+                CredentialPatch {
+                    top_n: Some(9),
+                    ..Default::default()
+                },
+                CredentialPatch {
+                    endpoint: Some("http://e".into()),
+                    ..Default::default()
+                },
+                CredentialPatch {
+                    api_key: Some(format!("newkey-{round:04}")),
+                    ..Default::default()
+                },
+            ];
+            let mut tasks = Vec::new();
+            for patch in patches {
+                let s = s.clone();
+                tasks.push(tokio::spawn(async move { s.update(rec.id, patch).await }));
+            }
+            for t in tasks {
+                t.await.unwrap().unwrap().unwrap();
+            }
+            let row = s.get_row(rec.id).await.unwrap().unwrap();
+            assert_eq!(row.name, "n2");
+            assert_eq!(row.note.as_deref(), Some("hello"));
+            assert_eq!(row.priority, 7);
+            assert_eq!(row.top_n, Some(9));
+            assert_eq!(row.endpoint.as_deref(), Some("http://e"));
+            assert_eq!(row.api_key, format!("newkey-{round:04}"));
+            assert_eq!(row.api_key_hash, hash_key(&row.api_key));
+            assert_eq!(row.model.as_deref(), Some("m"));
+        }
+        let _ = std::fs::remove_file(path);
     }
 }
