@@ -221,17 +221,78 @@ Python 的 3 个报错是 SQLite 单连接下并发提交失败（`cannot commit
   `chunk ... content not found` 与 SQLAlchemy identity map 警告，部分 blob 永远停在未就绪（开启监控时压测预热 30 分钟未完成）。
 - 并发检索与同步索引同处一个事件循环：索引期间检索 p50 超过 11 秒，并伴随大量 500。
 
-待办（后续迭代）：真实嵌入模型下的质量对比、Windows/macOS 构建、Milvus REST 对真实 Milvus 的验证、codex 审阅。
+已完成的后续事项与终测结果见 §9。
 已完成：CI 产物验证、bench 解耦（`oce bench serve --server-bin`）、Docker/发布流程、PostgreSQL 16 + Redis 7 真机验证
 （门控测试全过；服务模式契约测试除「个人模式队列关闭」预期差异外全过；参数对齐后 flask 得分与个人模式一致）。
 
-## 9. 编译、测试与审阅流程
+## 9. 优化终测（2026-12-08）
+
+功能完成后引入 codex 审阅（三路并行，23 条意见全部修复）；随后按 perf 剖析的热点做速度优化（向量检索、索引链路、
+检索请求路径三组并行），并在真实模型下做检索质量优化。最终版 `rust/rewrite` workspace 352 个测试全绿，
+CI 在 Linux / Windows / macOS 上通过，HTTP 契约测试 117 + 热改 8 全绿。
+
+### 9.1 三方同条件对比（真实模型）
+
+同一台 8 核测试机、同一套题（flask、cc-switch 各 100 题）、同一评分代码、同一模型：硅基流动
+`Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`。BCE（better-context-engine）关闭 LLM 路径，
+它的检索总是带重排，与 OCE「开 rerank」一列对应。
+
+| 指标 | 基准 | **Rust OCE（最终版）** | Python OCE | BCE |
+|---|---|---:|---:|---:|
+| 准确率（开 rerank） | flask | **86.4** | 79.2 | 68.4 |
+| | cc-switch | **76.8** | 68.4 | 63.5（两次 64.3 / 62.7） |
+| 准确率（关 rerank） | flask | **79.0** | 71.4 | — |
+| | cc-switch | **70.1** | 61.1 | — |
+| 索引耗时 | flask（225 文件） | **5.1 s** | 未单独测（含 100 题总耗时 225 s） | 16.2 s |
+| | cc-switch（951 文件） | **52 s** | 未单独测（含 100 题总耗时 2573 s） | 626 s |
+| 检索 p50（开 rerank，含在线模型往返） | flask | **618 ms** | 1544 ms | 约 800 ms |
+| | cc-switch | **624 ms** | 19791 ms | 2600–3100 ms |
+| 检索 p50（关 rerank） | flask / cc-switch | **77 / 76 ms** | 1390 / 20483 ms | — |
+| 服务进程峰值内存 | flask / cc-switch | **40 / 49 MB** | 324 / 830 MB | 209 / 209–261 MB（另有 PostgreSQL） |
+| 检索报错 | 合计 400 次 | **0** | 3 次 500 | 0 |
+
+准确率为 score_pct（Top-1 与 nDCG@10 各占一半）。质量优化主要来自：Qwen3-Embedding 查询侧任务指令（关 rerank
+约 +5.5）、Qwen3-Reranker 任务指令（开 rerank 约 +6～+9，在 4 种措辞中选两份基准均值最高者，含轻度调参成分）、
+rerank 字符预算按候选均分（不再丢弃尾部候选）、全部被 min_score 过滤时回退融合顺序。BM25 词面通道已实现但未达
+采纳标准（两份基准一升一降），默认关闭（`RETRIEVAL_LEXICAL_ENABLED`）。速度优化之后用最终版重测，四组得分与质量
+优化分支相差都在 ±0.8 以内，量化等速度改动没有损失质量。消融明细见 `oce-rs/tools/realmodel/quality-experiments.md`。
+
+### 9.2 速度优化 A/B（Rust 优化前 `2ee51ee` vs 最终版）
+
+`oce-perf`（进程内零延迟确定性 embedder，只测 Rust 自身开销）同一时段背靠背交替运行，3 次取中位数：
+
+| 场景 | 优化前 | 最终版 | 提升 |
+|---|---:|---:|---:|
+| 索引 flask | 1.4 s | 0.7 s | 2.0× |
+| 索引 cc-switch（1030 文件） | 24.2 s | 8.8 s | 2.75× |
+| 索引 cc-switch ×20（2 万文件、16.5 万向量） | 645 s | 332 s | 1.9×（最终版运行时机器负载更高） |
+| 检索 cc-switch 8 并发 qps（checkpoint / added） | 73 / 44 | 229 / 185 | 3.1× / 4.2× |
+| 检索 ×20 单请求 p50（checkpoint / added） | 578 / 1119 ms | 31 / 69 ms | 18.8× / 16× |
+| 检索 ×20 8 并发 qps（checkpoint / added） | 4.1 / 1.8 | 34.8 / 24.6 | 8.5× / 13.7× |
+| 索引进行中的并发检索（8 路检索 + 上传 1030 文件） | 上传 77 s，124 qps | 上传 21.8 s，147 qps | 上传 3.5× |
+
+主要手段：嵌入式向量库连续存储 + 位图 scope + 运行时分派 SIMD（`pulp`，无 unsafe）+ int8 粗排 f32 精排（top-30
+召回 1.0）+ 多查询一次扫描 + 共享扫描线程池；索引写库批量化、切块与符号提取多核并行、嵌入与写入流水线；检索请求
+路径缓存 checkpoint 成员、只查 pending、大工作集符号检索改写、查询向量 LRU。各项前后数字见
+`oce-rs/crates/oce-perf/BASELINE.md`。
+
+测试机上约 1–5% 的请求有 40–70 ms 的尾延迟，经定位为云主机 vCPU steal（基准期间 vmstat `st` 3–9%）：慢的部分随机
+落在任一阶段（包括纯内存计算的融合阶段），同一二进制在另一台无 steal 的机器上单并发 p99 5.3 ms、最大 7.1 ms、零慢请求。
+
+### 9.3 后续可做
+
+- Milvus REST 只经 mock 验证，尚未对真实 Milvus 3.0 跑过。
+- 嵌入文本加入类/函数签名等结构上下文（需改 chunk 结构与重建索引），以及跨语言类题目（中文问题对英文代码）的进一步改进。
+- BM25 通道在中文查询上收益有限，可考虑查询翻译/改写后再走词面召回。
+- 硅基流动的 API key 曾在对话中明文出现，评测结束后建议在控制台轮换。
+
+## 10. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；
   release 二进制以 tar 归档上传 artifact，测试机经 nightly.link 下载。测试机也装有 Rust 工具链（rsproxy 镜像）
   用于快速迭代编译，但**以 Actions 产物为准**。
 - **测试机**：天翼云 8 核 16GB（Ubuntu 24.04），经本机反向隧道 `/root/.claude/bench-ssh.sh` 访问；联通 ECS 为备用跳板。
   工作目录 `/data/oce-bench/`：`oce-py/`（Python 基线）、`work/oce-rs/`（Rust 源码同步）、`corpora/`（评测语料）。
-- **审阅**：框架与大致功能完成后再引入 `codex review`（gpt-6.1-sol，xhigh），在审查副本里只审不改。
+- **审阅**：框架与大致功能完成后引入 `codex review`（gpt-6.1-sol，xhigh），在审查副本里只审不改；第一轮 23 条已全部修复。
 - **嵌入服务**：契约测试与性能测试用确定性假服务；检索质量对比（P6.2）需真实嵌入/rerank 服务，凭据只经
   `bench/profiles/secrets.env` 或环境变量注入，不入库、不进日志。

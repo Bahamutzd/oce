@@ -100,17 +100,20 @@ cargo fmt --all --check
   两版在同配置、同模型替身下对跑并采样 RSS/CPU，见 [`tools/baseline/run-baseline.sh`](tools/baseline/run-baseline.sh)。
 - 依赖 PostgreSQL / Redis / Milvus 的测试在对应环境变量（如 `OCE_TEST_PG_URL`）未设置时跳过。
 
-## 首轮实测对比（2026-12-07）
+## 实测对比（2026-12-08，真实模型）
 
-8 核测试机，同配置（`bench/profiles/local.toml`、意图外呼关闭、确定性模型替身 `oce-fake-model`），
-workspace 280 个测试全绿，126 例 HTTP 契约测试对 Rust 服务全绿。
+同一台 8 核测试机、同一套评测题（flask、cc-switch 各 100 题）、同一评分代码、同一模型（硅基流动
+`Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`）。BCE 为 better-context-engine（关闭 LLM 路径，检索总是带重排）。
 
-| 基准 | 实现 | 空载 RSS | 峰值 RSS | 服务端 CPU | 总耗时（索引+100 题） | 检索 p50 / p95 | 得分 | 报错 |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| flask（225 文件） | Python | 230 MB | 347 MB | 273 s | 215 s | 1309 / 3997 ms | 45.2% | 3 |
-| flask | **Rust** | **16 MB** | **54 MB** | **1.9 s** | **8.8 s** | **4 / 51 ms** | **48.1%** | 0 |
-| cc-switch（951 文件） | Python | 231 MB | 890 MB | 2366 s | 2351 s | 19509 / 24820 ms | 25.6% | 0 |
-| cc-switch | **Rust** | **16 MB** | **159 MB** | **18.5 s** | **40 s** | **15 / 73 ms** | **28.2%** | 0 |
+| 指标 | 基准 | **Rust OCE** | Python OCE | BCE |
+|---|---|---:|---:|---:|
+| 准确率（开 rerank） | flask / cc-switch | **86.4 / 76.8** | 79.2 / 68.4 | 68.4 / 63.5 |
+| 准确率（关 rerank） | flask / cc-switch | **79.0 / 70.1** | 71.4 / 61.1 | — |
+| 索引耗时 | flask / cc-switch | **5.1 s / 52 s** | 未单独测（含 100 题总耗时 225 s / 2573 s） | 16 s / 626 s |
+| 检索 p50（开 rerank，含模型往返） | flask / cc-switch | **618 / 624 ms** | 1544 / 19791 ms | 约 800 / 2600–3100 ms |
+| 服务进程峰值内存 | flask / cc-switch | **40 / 49 MB** | 324 / 830 MB | 209 / 209–261 MB（另有 PostgreSQL） |
 
-说明：模型替身是本机特征哈希，分数只用于两版横向对比，不代表真实嵌入模型的检索质量；
-Python 的 3 个报错是 SQLite 单连接下并发提交失败。Redis 队列与 PostgreSQL 路径尚待真机验证。
+速度优化前后（`oce-perf`，进程内零延迟 embedder，只测 Rust 自身开销）：索引 cc-switch 24.2 s → 8.8 s；
+2 万文件 / 16.5 万向量规模下单请求检索 p50 578 ms → 31 ms、8 并发吞吐 4.1 → 34.8 qps。
+完整数据与方法见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9、
+[`crates/oce-perf/BASELINE.md`](crates/oce-perf/BASELINE.md) 与 [`tools/realmodel/quality-experiments.md`](tools/realmodel/quality-experiments.md)。
