@@ -1,6 +1,6 @@
 name: Rust Release
 
-# 推送 rust-vX.Y.Z 标签触发：校验版本 -> 构建二进制并建 GitHub Release -> 推送 GHCR 镜像。
+# 推送 rust-vX.Y.Z 标签触发：校验版本 -> 三平台（Linux x86_64 / macOS arm64 / Windows x86_64）构建 -> 建 GitHub Release -> 推送 GHCR 镜像。
 on:
   push:
     tags: ["rust-v*.*.*"]
@@ -43,53 +43,98 @@ jobs:
           fi
           echo "version=${tag_version}" >> "$GITHUB_OUTPUT"
 
-  release:
-    name: 构建二进制并创建 Release
+  # 三个平台分别构建；产物交给 publish 统一建 Release（写权限只给 publish）。
+  build:
+    name: 构建 ${{ matrix.target }}
     needs: verify
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: oce-rs
+        shell: bash
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: oce-rs
-          key: release
+          key: release-${{ matrix.target }}
 
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
 
       - name: cargo build --release
-        run: cargo build --release --locked --bin oce
+        run: cargo build --release --locked --bin oce --target ${{ matrix.target }}
 
       - name: 打包与校验和
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          name="oce-rs-${VERSION}-linux-x86_64-gnu"
+          name="oce-rs-${VERSION}-${{ matrix.target }}"
+          exe="oce"; [[ "${{ matrix.target }}" == *windows* ]] && exe="oce.exe"
           mkdir -p "dist/${name}"
-          cp target/release/oce "dist/${name}/"
+          cp "target/${{ matrix.target }}/release/${exe}" "dist/${name}/"
           cp README.md ../LICENSE "dist/${name}/" 2>/dev/null || true
           # 冒烟：确认二进制自报版本与 tag 一致。
-          [[ "$("dist/${name}/oce" --version)" == *"${VERSION}"* ]]
-          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
-          (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
+          [[ "$("dist/${name}/${exe}" --version)" == *"${VERSION}"* ]]
+          cd dist
+          if [[ "${{ matrix.archive }}" == zip ]]; then
+            7z a -tzip "${name}.zip" "${name}" > /dev/null
+            sha256sum "${name}.zip" > "${name}.zip.sha256"
+          else
+            tar -czf "${name}.tar.gz" "${name}"
+            shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"
+          fi
 
-      - name: 创建 GitHub Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            oce-rs/dist/*.tar.gz
+            oce-rs/dist/*.zip
+            oce-rs/dist/*.sha256
+          if-no-files-found: error
+
+  publish:
+    name: 创建 GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: 创建 Release 并上传全部平台产物
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ls -la dist
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "OCE Rust ${GITHUB_REF_NAME#rust-}" \
             --generate-notes \
-            dist/*.tar.gz dist/*.sha256
+            dist/*
 
   docker:
     name: 构建并推送 GHCR 镜像

@@ -50,6 +50,31 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
 
+  # 个人模式用户多在 Windows/macOS 上运行：编译并跑全量测试，保证跨平台可用。
+  cross-platform:
+    name: test (${{ matrix.os }})
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: oce-rs
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: oce-rs
+
+      - name: cargo test
+        run: cargo test --workspace --locked
+
   build:
     name: release binary (linux x86_64)
     needs: check
