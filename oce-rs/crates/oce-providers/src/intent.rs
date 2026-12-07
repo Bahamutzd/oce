@@ -512,7 +512,8 @@ mod tests {
             "timeout"
         );
 
-        let err = provider("http://127.0.0.1:1".into(), 1.0, 0)
+        // 超时放宽：Windows 对关闭端口会重试 SYN 约 2 秒才拒绝，短超时会先报 timeout。
+        let err = provider("http://127.0.0.1:1".into(), 30.0, 0)
             .predict("q")
             .await
             .unwrap_err();
