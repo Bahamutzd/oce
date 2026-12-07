@@ -49,6 +49,8 @@ export API_KEY=sk-oce-baseline OCE_BENCH_API_KEY=sk-oce-baseline
 export EMBED_API_KEY=sk-fake RERANK_API_KEY=sk-fake LLM_API_KEY=sk-fake
 export LLM_BASE_URL="http://127.0.0.1:$FAKE_PORT/v1"
 # 两种实现都关闭意图外呼：TypeSafe 是外部商业服务，基线只比较本地链路。
+# 脚本路径取绝对路径：下面会 cd 到 Python 仓库。
+cd "$(dirname "$0")" && SCRIPT_DIR=$(pwd) && cd - > /dev/null
 export RETRIEVAL_INTENT_PROVIDER_ENABLED=false
 cd "$ROOT/oce-py"
 case $IMPL in
@@ -57,18 +59,19 @@ case $IMPL in
             > "$OUT/server.log" 2>&1 &
         ;;
     rust)
-        OCE_BENCH_SERVER_BIN="$ROOT/bin/oce" .venv/bin/oce bench serve --profile local --tag baseline \
-            --port "$PORT" --data-dir "$DATA" > "$OUT/server.log" 2>&1 &
+        # 与 `oce bench serve --profile local` 注入同一组环境变量，再直接拉起 Rust 二进制。
+        mapfile -t BENCH_ENV < <(.venv/bin/python "$SCRIPT_DIR/bench-env.py" \
+            bench/profiles/local.toml baseline "$DATA")
+        env "${BENCH_ENV[@]}" "$ROOT/bin/oce" serve --data-dir "$DATA" --host 127.0.0.1 \
+            --port "$PORT" > "$OUT/server.log" 2>&1 &
         ;;
     *) echo "unknown impl: $IMPL" >&2; exit 2 ;;
 esac
 SERVER_PID=$!
 wait_http "http://127.0.0.1:$PORT/health"
 
-# Python 版 bench serve 在同一进程内跑 uvicorn；Rust 版 serve 拉起子进程，采样其子进程。
+# 两种实现都是单进程：Python 的 bench serve 在进程内跑 uvicorn，Rust 由 env exec 成 oce 本身。
 TARGET_PID=$SERVER_PID
-CHILD=$(pgrep -P "$SERVER_PID" -n || true)
-[[ $IMPL == rust && -n $CHILD ]] && TARGET_PID=$CHILD
 
 # 每 0.5 秒记录: 时间戳 RSS(KB) 累计 CPU 时钟滴答(utime+stime)
 (

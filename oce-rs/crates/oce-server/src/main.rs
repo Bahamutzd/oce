@@ -1,27 +1,13 @@
-//! `oce` 命令行入口。参数、输出文案与退出码对齐 Python 版 `oce.cli`。
+//! `oce` 二进制入口：只做参数解析，逻辑在 `oce_server::cli`。
 
-use clap::{ArgAction, Parser, Subcommand};
+use std::process::ExitCode;
 
-#[derive(Parser)]
-#[command(name = "oce", version, about = "OpenContextEngine")]
-struct Cli {
-    /// 提高日志级别：-v 为 INFO，-vv 为 DEBUG（默认 WARNING）。只能放在子命令之前。
-    #[arg(short, long, action = ArgAction::Count)]
-    verbose: u8,
+use clap::Parser;
+use oce_server::cli::{Cli, run};
 
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// 打印版本号（等价 oce --version）
-    Version,
-}
-
-fn main() {
+#[tokio::main]
+async fn main() -> ExitCode {
+    // 用法错误由 clap 以退出码 2 结束进程（与 argparse 一致）。
     let cli = Cli::parse();
-    match cli.command {
-        Command::Version => println!("oce {}", env!("CARGO_PKG_VERSION")),
-    }
+    ExitCode::from(run(cli).await)
 }

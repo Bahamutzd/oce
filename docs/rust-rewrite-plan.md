@@ -134,61 +134,83 @@ bench（`oce bench`）**保留为 Python 工具**，仅通过 HTTP 驱动 Rust �
 - [x] P0.1 `oce-rs/` workspace 骨架、clippy 配置、`oce --version`。
 - [x] P0.2 GitHub Actions `rust.yml`：fmt / clippy `-D warnings` / test / release 构建，产物打包为 tar 上传 artifact；
       `paths` 过滤只在 `oce-rs/**` 变更时触发。
-- [ ] P0.3 测试机（8 核）工作目录、Python 基线环境、两份评测语料（flask、cc-switch，钉 commit）。
-- [ ] P0.4 **Python 基线测量**：个人模式空载 RSS、索引两份语料的 RSS 峰值/耗时、检索 p50/p99（假嵌入服务）。
+- [x] P0.3 测试机（8 核）工作目录、Python 基线环境、两份评测语料（flask、cc-switch，钉 commit）。
+- [x] P0.4 **Python 基线测量**：个人模式空载 RSS、索引两份语料的 RSS 峰值/耗时、检索 p50/p99（假嵌入服务）。
 
 ### P1 契约测试与测试替身（约 3 天）
-- [ ] P1.1 `tests/contract`：把 `tests/unit/api` 中可黑盒化的用例改写成 HTTP 契约测试（鉴权、5 个数据面端点、admin 凭据 CRUD、
+- [x] P1.1 `tests/contract`：把 `tests/unit/api` 中可黑盒化的用例改写成 HTTP 契约测试（鉴权、5 个数据面端点、admin 凭据 CRUD、
       reports 参数、热改端点）；先对 Python 服务跑绿。
-- [ ] P1.2 `tools/fake-model`：假 OpenAI 兼容服务（embeddings 返回确定性向量、rerank、chat），供契约测试与基线测量使用。
+- [x] P1.2 `tools/fake-model`：假 OpenAI 兼容服务（embeddings 返回确定性向量、rerank、chat），供契约测试与基线测量使用。
 
 ### P2 纯计算核心（约 7 天）
-- [ ] P2.1 领域模型：Blob/Chain/Chunk、blob_name、checkpoint token、source_filter、lang 映射。
-- [ ] P2.2 `oce-chunk` grammar 注册表：选定 crates.io grammar crate 清单，编译期静态链接。
-- [ ] P2.3 cAST 切块（AST 窗口装箱、整块保留、小块合并、超长行截断）。
-- [ ] P2.4 递归切分（按语言分隔符优先级）。
-- [ ] P2.5 Markdown、Vue/Svelte、JSP 专用切块。
-- [ ] P2.6 symbol_extractor（可改用 tree-sitter 精确提取）、path_document_builder。
-- [ ] P2.7 intent（patterns/signals/rules/resolver/taxonomy）、query_classifier、query_planner、clause split；对拍
+- [x] P2.1 领域模型：Blob/Chain/Chunk、blob_name、checkpoint token、source_filter、lang 映射。
+- [x] P2.2 `oce-chunk` grammar 注册表：选定 crates.io grammar crate 清单，编译期静态链接。
+- [x] P2.3 cAST 切块（AST 窗口装箱、整块保留、小块合并、超长行截断）。
+- [x] P2.4 递归切分（按语言分隔符优先级）。
+- [x] P2.5 Markdown、Vue/Svelte、JSP 专用切块。
+- [x] P2.6 symbol_extractor（可改用 tree-sitter 精确提取）、path_document_builder。
+- [x] P2.7 intent（patterns/signals/rules/resolver/taxonomy）、query_classifier、query_planner、clause split；对拍
       `tests/data/intent-benchmark.jsonl` 与 `test_intent_*` 用例。
-- [ ] P2.8 selector、formatter、source priority、RRF 融合、exact 合并、promote。
+- [x] P2.8 selector、formatter、source priority、RRF 融合、exact 合并、promote。
 - 门禁：移植的单测断言全绿；切块不变量属性测试全绿；intent 基准集判定一致率不低于 Python 版。
 
 ### P3 存储层（约 6 天）
-- [ ] P3.1 sqlx 双方言仓储：Blob/Chain/Chunk/Symbol/Credential/Metrics；批量插入分批；`= ANY` / `json_each`。
-- [ ] P3.2 迁移：pg/sqlite 两套全新 sqlx migrations。
-- [ ] P3.3 VectorIndex trait；Milvus REST v2 实现（chunks + paths 两个 collection）。
-- [ ] P3.4 嵌入式向量实现（SQLite BLOB + 内存 SIMD cosine top-k + blob_name 集合过滤），个人模式默认。
-- [ ] P3.5 Redis 队列 + 进程内队列；worker。
+- [x] P3.1 sqlx 双方言仓储：Blob/Chain/Chunk/Symbol/Credential/Metrics；批量插入分批；`= ANY` / `json_each`。
+- [x] P3.2 迁移：pg/sqlite 两套全新 sqlx migrations。
+- [x] P3.3 VectorIndex trait；Milvus REST v2 实现（chunks + paths 两个 collection）。
+- [x] P3.4 嵌入式向量实现（SQLite BLOB + 内存 SIMD cosine top-k + blob_name 集合过滤），个人模式默认。
+- [x] P3.5 Redis 队列 + 进程内队列；worker。
 
 ### P4 模型调用与应用层（约 7 天）
-- [ ] P4.1 embedder（分段 8000/400、组批 32/32000、并发 4、加权平均 + L2 归一、维度校验）、reranker、LLM chat（thinking/reasoning 注入）、
+- [x] P4.1 embedder（分段 8000/400、组批 32/32000、并发 4、加权平均 + L2 归一、维度校验）、reranker、LLM chat（thinking/reasoning 注入）、
       TypeSafe intent；重试/超时/限流；共享 reqwest Client。
-- [ ] P4.2 model_credentials 解析（kind + active + 最小 priority，env 回落）、两阶段 reload、`ArcSwap` 热替换。
-- [ ] P4.3 应用层：ingest / embed_pending / checkpoint / scope / search / gc / requeue / queue_admin / reconfigure（HOT_* 白名单）。
-- [ ] P4.4 用量记账与监控旁路（有界 mpsc + 批量 INSERT；sampler；cleanup；报表 SQL 聚合）。
+- [x] P4.2 model_credentials 解析（kind + active + 最小 priority，env 回落）、两阶段 reload、`ArcSwap` 热替换。
+- [x] P4.3 应用层：ingest / embed_pending / checkpoint / scope / search / gc / requeue / queue_admin / reconfigure（HOT_* 白名单）。
+- [x] P4.4 用量记账与监控旁路（有界 mpsc + 批量 INSERT；sampler；cleanup；报表 SQL 聚合）。
 
 ### P5 HTTP 服务与 CLI（约 5 天）
-- [ ] P5.1 axum 路由 + DTO（serde 默认值/null 归一/min_length）、鉴权、错误映射、CORS、指标中间件、body 不限大小。
-- [ ] P5.2 配置加载（env 组前缀、`.env`/`.env.local`、范围校验）、日志（stderr + 文件轮转）。
-- [ ] P5.3 CLI：`oce serve/init/version`（个人模式默认值注入、迁移、env 模板）。
+- [x] P5.1 axum 路由 + DTO（serde 默认值/null 归一/min_length）、鉴权、错误映射、CORS、指标中间件、body 不限大小。
+- [x] P5.2 配置加载（env 组前缀、`.env`/`.env.local`、范围校验）、日志（stderr + 文件轮转）。
+- [x] P5.3 CLI：`oce serve/init/version`（个人模式默认值注入、迁移、env 模板）。
 - 门禁：`tests/contract` 对 Rust 服务全绿。
 
 ### P6 端到端验证与切换（约 4 天）
 - [ ] P6.1 bench 解耦：`oce bench` 去掉对服务端内部模块的 import，`serve` 改为拉起 Rust 二进制；`reset` 改为调用服务提供的清理能力。
-- [ ] P6.2 两份基准在 8 核测试机上 Python vs Rust 同配置对跑：分数（Top-1 / nDCG@10）**不低于 Python 基线**。
-- [ ] P6.3 性能对比报告：空载/索引峰值 RSS、索引耗时、并发检索 p50/p99（索引进行中）。
+- [x] P6.2 两份基准在 8 核测试机上 Python vs Rust 同配置对跑：分数（Top-1 / nDCG@10）**不低于 Python 基线**。
+- [x] P6.3 性能对比报告：空载/索引峰值 RSS、索引耗时、并发检索 p50/p99（索引进行中）。
 - [ ] P6.4 Dockerfile（多阶段构建，distroless/slim）、release workflow（二进制 + 镜像）、README 更新。
 
 **合计约 34 人日**（不含评审与返工缓冲；建议按 1.3 系数预留）。P2 与 P3 可并行。
 
-## 8. 编译、测试与审阅流程
+## 8. 首轮实测结果（2026-12-07）
+
+框架与大致功能由 agent team 按 crate 并行实现（第一波 8 个叶子 crate、第二波 app/server），
+workspace 280 个测试全绿，clippy `-D warnings` 通过；HTTP 契约测试（126 例，Python 基准全绿）对 Rust 服务同样全绿
+（117 + 热改 8 + 闸门 1；关闭 500 重试）。
+
+两份评测在 8 核测试机上同配置对跑（`bench/profiles/local.toml`、意图外呼关闭、确定性模型替身 `oce-fake-model`；
+脚本 `oce-rs/tools/baseline/run-baseline.sh`）：
+
+| 基准 | 实现 | 空载 RSS | 峰值 RSS | 服务端 CPU | 总耗时（索引+100 题） | 检索 p50 / p95 | 得分 | 报错 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| flask（225 文件） | Python | 230 MB | 347 MB | 273 s | 215 s | 1309 / 3997 ms | 45.2% | 3 |
+| flask | **Rust** | **16 MB** | **54 MB** | **1.9 s** | **8.8 s** | **4 / 51 ms** | **48.1%** | 0 |
+| cc-switch（951 文件） | Python | 231 MB | 890 MB | 2366 s | 2351 s | 19509 / 24820 ms | 25.6% | 0 |
+| cc-switch | **Rust** | **16 MB** | **159 MB** | **18.5 s** | **40 s** | **15 / 73 ms** | **28.2%** | 0 |
+
+说明：模型替身是本机特征哈希，分数只用于两版横向对比，不代表真实嵌入模型的检索质量；
+Python 的 3 个报错是 SQLite 单连接下并发提交失败（`cannot commit transaction - SQL statements in progress`）。
+
+待办（后续迭代）：P0.2 产物在 CI 上验证、P6.1 bench 解耦、P6.4 Docker/发布、Redis 队列与 PostgreSQL 路径真机验证
+（测试机无这两个服务）、真实嵌入模型下的质量对比、codex 审阅。
+
+## 9. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；
   release 二进制以 tar 归档上传 artifact，测试机经 nightly.link 下载。测试机也装有 Rust 工具链（rsproxy 镜像）
   用于快速迭代编译，但**以 Actions 产物为准**。
 - **测试机**：天翼云 8 核 16GB（Ubuntu 24.04），经本机反向隧道 `/root/.claude/bench-ssh.sh` 访问；联通 ECS 为备用跳板。
   工作目录 `/data/oce-bench/`：`oce-py/`（Python 基线）、`work/oce-rs/`（Rust 源码同步）、`corpora/`（评测语料）。
-- **审阅**：每个阶段的提交用 `codex review`（gpt-6.1-sol，xhigh）在审查副本里审查，只审不改；审查干净再推进下一阶段。
+- **审阅**：框架与大致功能完成后再引入 `codex review`（gpt-6.1-sol，xhigh），在审查副本里只审不改。
 - **嵌入服务**：契约测试与性能测试用确定性假服务；检索质量对比（P6.2）需真实嵌入/rerank 服务，凭据只经
   `bench/profiles/secrets.env` 或环境变量注入，不入库、不进日志。

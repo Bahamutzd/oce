@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[lib]
+name = "oce_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "oce"
 path = "src/main.rs"
@@ -25,9 +29,14 @@ subtle.workspace = true
 chrono.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-appender = "0.2"
 
 [dev-dependencies]
 tokio.workspace = true
+async-trait.workspace = true
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"
 
 [lints]
 workspace = true

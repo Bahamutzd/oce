@@ -1,0 +1,450 @@
+//! ACE 兼容 HTTP DTO（对应 Python `api/schemas.py`）。
+//!
+//! 请求：serde 默认值 + null 归一；多余字段忽略（serde 默认行为）。
+//! 响应：报表类直接序列化 `oce-core::reports` 读模型（字段名一致），时间为 UTC `Z`，None 输出 null。
+
+use oce_core::credentials::{CredentialCreate, CredentialPatch, CredentialRecord};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
+
+use crate::errors::{FieldError, Validate, too_short};
+
+/// pydantic `field_validator(mode="before")`：null 视为缺省值。
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// 空串 checkpoint 等同未提供（Python `checkpoint_id or None`）。
+pub fn non_empty(value: String) -> Option<String> {
+    if value.is_empty() { None } else { Some(value) }
+}
+
+// ---------------------------------------------------------------- 数据面
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FindMissingRequest {
+    #[serde(default)]
+    pub mem_object_names: Vec<String>,
+}
+impl Validate for FindMissingRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+#[derive(Debug, Serialize)]
+pub struct FindMissingResponse {
+    pub unknown_memory_names: Vec<String>,
+    pub nonindexed_blob_names: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlobInput {
+    pub content: String,
+    pub path: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BatchUploadRequest {
+    #[serde(default)]
+    pub blobs: Vec<BlobInput>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub checkpoint_id: String,
+}
+impl Validate for BatchUploadRequest {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        for (index, blob) in self.blobs.iter().enumerate() {
+            if blob.path.is_empty() {
+                errors.push(too_short(
+                    vec!["body".into(), "blobs".into(), index.into(), "path".into()],
+                    &blob.path,
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct BatchUploadResponse {
+    pub blob_names: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BlobsPayload {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub checkpoint_id: String,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub added_blobs: Vec<String>,
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub deleted_blobs: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CodebaseRetrievalRequest {
+    pub information_request: String,
+    #[serde(default)]
+    pub blobs: BlobsPayload,
+}
+impl Validate for CodebaseRetrievalRequest {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        if self.information_request.is_empty() {
+            errors.push(too_short(
+                vec!["body".into(), "information_request".into()],
+                &self.information_request,
+            ));
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CodebaseRetrievalResponse {
+    pub formatted_retrieval: String,
+    pub codebase_retrieval_elapsed_ms: i64,
+    pub codebase_retrieval_total_tokens: i64,
+}
+
+/// `/checkpoint-blobs` 与 `/agents/blob-status` 共用的请求形状：`{"blobs": {...}}`。
+#[derive(Debug, Default, Deserialize)]
+pub struct BlobsRequest {
+    #[serde(default)]
+    pub blobs: BlobsPayload,
+}
+impl Validate for BlobsRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckpointBlobsResponse {
+    pub new_checkpoint_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct BlobStatusResponse {
+    pub unknown_blob_names: Vec<String>,
+    pub nonindexed_blob_names: Vec<String>,
+    pub checkpoint_not_found: bool,
+}
+
+// ---------------------------------------------------------------- 运维面：凭据
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialKind {
+    Embed,
+    Rerank,
+    LlmRerank,
+    QueryRewrite,
+    Intent,
+}
+
+impl CredentialKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embed => "embed",
+            Self::Rerank => "rerank",
+            Self::LlmRerank => "llm_rerank",
+            Self::QueryRewrite => "query_rewrite",
+            Self::Intent => "intent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialStatus {
+    Active,
+    Disabled,
+}
+
+impl CredentialStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+fn default_status() -> CredentialStatus {
+    CredentialStatus::Active
+}
+fn default_priority() -> i64 {
+    100
+}
+fn default_timeout() -> i64 {
+    30
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CredentialCreateRequest {
+    pub kind: CredentialKind,
+    pub name: String,
+    pub api_key: String,
+    pub provider: Option<String>,
+    #[serde(default = "default_status")]
+    pub status: CredentialStatus,
+    #[serde(default = "default_priority")]
+    pub priority: i64,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_seconds: i64,
+    pub rate_limit: Option<i64>,
+    pub note: Option<String>,
+    pub dimensions: Option<i64>,
+    pub max_batch_size: Option<i64>,
+    pub max_batch_chars: Option<i64>,
+    pub max_input_chars: Option<i64>,
+    pub input_overlap_chars: Option<i64>,
+    pub top_n: Option<i64>,
+    pub min_score: Option<f64>,
+    pub tpm_limit: Option<i64>,
+    pub max_candidates: Option<i64>,
+    pub output_top_k: Option<i64>,
+    pub snippet_chars: Option<i64>,
+    pub num_rewrites: Option<i64>,
+}
+
+impl Validate for CredentialCreateRequest {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        for (field, value) in [("name", &self.name), ("api_key", &self.api_key)] {
+            if value.is_empty() {
+                errors.push(too_short(vec!["body".into(), field.into()], value));
+            }
+        }
+    }
+}
+
+impl From<CredentialCreateRequest> for CredentialCreate {
+    fn from(r: CredentialCreateRequest) -> Self {
+        Self {
+            kind: r.kind.as_str().into(),
+            name: r.name,
+            api_key: r.api_key,
+            provider: r.provider,
+            status: Some(r.status.as_str().into()),
+            priority: Some(r.priority),
+            endpoint: r.endpoint,
+            model: r.model,
+            timeout_seconds: Some(r.timeout_seconds),
+            rate_limit: r.rate_limit,
+            note: r.note,
+            dimensions: r.dimensions,
+            max_batch_size: r.max_batch_size,
+            max_batch_chars: r.max_batch_chars,
+            max_input_chars: r.max_input_chars,
+            input_overlap_chars: r.input_overlap_chars,
+            top_n: r.top_n,
+            min_score: r.min_score,
+            tpm_limit: r.tpm_limit,
+            max_candidates: r.max_candidates,
+            output_top_k: r.output_top_k,
+            snippet_chars: r.snippet_chars,
+            num_rewrites: r.num_rewrites,
+        }
+    }
+}
+
+/// 更新与复制共用：省略/null 的字段不改（复制时继承源行）。
+/// 复制要求 `name`/`api_key` 非空（`min_length=1`），更新不做该限制，由 `strict_non_empty` 区分。
+#[derive(Debug, Default, Deserialize)]
+pub struct CredentialPatchRequest {
+    pub kind: Option<CredentialKind>,
+    pub name: Option<String>,
+    pub api_key: Option<String>,
+    pub provider: Option<String>,
+    pub status: Option<CredentialStatus>,
+    pub priority: Option<i64>,
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub timeout_seconds: Option<i64>,
+    pub rate_limit: Option<i64>,
+    pub note: Option<String>,
+    pub dimensions: Option<i64>,
+    pub max_batch_size: Option<i64>,
+    pub max_batch_chars: Option<i64>,
+    pub max_input_chars: Option<i64>,
+    pub input_overlap_chars: Option<i64>,
+    pub top_n: Option<i64>,
+    pub min_score: Option<f64>,
+    pub tpm_limit: Option<i64>,
+    pub max_candidates: Option<i64>,
+    pub output_top_k: Option<i64>,
+    pub snippet_chars: Option<i64>,
+    pub num_rewrites: Option<i64>,
+}
+
+impl Validate for CredentialPatchRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+/// `POST /admin/credentials/{id}/duplicate` 的请求体：与更新同形，但 name/api_key 提供时不得为空。
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct CredentialDuplicateRequest(pub CredentialPatchRequest);
+
+impl Validate for CredentialDuplicateRequest {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        for (field, value) in [("name", &self.0.name), ("api_key", &self.0.api_key)] {
+            if let Some(text) = value {
+                if text.is_empty() {
+                    errors.push(too_short(vec!["body".into(), field.into()], text));
+                }
+            }
+        }
+    }
+}
+
+impl From<CredentialPatchRequest> for CredentialPatch {
+    fn from(r: CredentialPatchRequest) -> Self {
+        Self {
+            kind: r.kind.map(|k| k.as_str().into()),
+            name: r.name,
+            api_key: r.api_key,
+            provider: r.provider,
+            status: r.status.map(|s| s.as_str().into()),
+            priority: r.priority,
+            endpoint: r.endpoint,
+            model: r.model,
+            timeout_seconds: r.timeout_seconds,
+            rate_limit: r.rate_limit,
+            note: r.note,
+            dimensions: r.dimensions,
+            max_batch_size: r.max_batch_size,
+            max_batch_chars: r.max_batch_chars,
+            max_input_chars: r.max_input_chars,
+            input_overlap_chars: r.input_overlap_chars,
+            top_n: r.top_n,
+            min_score: r.min_score,
+            tpm_limit: r.tpm_limit,
+            max_candidates: r.max_candidates,
+            output_top_k: r.output_top_k,
+            snippet_chars: r.snippet_chars,
+            num_rewrites: r.num_rewrites,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CredentialListResponse {
+    pub credentials: Vec<CredentialRecord>,
+}
+
+// ---------------------------------------------------------------- 运维面：队列 / GC / 热改
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueResetMode {
+    Sync,
+    Purge,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QueueResetRequest {
+    #[serde(default = "default_reset_mode")]
+    pub mode: QueueResetMode,
+    #[serde(default = "default_true")]
+    pub requeue: bool,
+}
+fn default_reset_mode() -> QueueResetMode {
+    QueueResetMode::Sync
+}
+fn default_true() -> bool {
+    true
+}
+impl Validate for QueueResetRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RequeueStaleRequest {
+    #[serde(default = "default_stale_hours")]
+    pub stale_hours: i64,
+    #[serde(default = "default_requeue_limit")]
+    pub limit: i64,
+}
+fn default_stale_hours() -> i64 {
+    24
+}
+fn default_requeue_limit() -> i64 {
+    100
+}
+impl Validate for RequeueStaleRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GcRequest {
+    #[serde(default = "default_ttl_days")]
+    pub ttl_days: i64,
+    #[serde(default = "default_true")]
+    pub dry_run: bool,
+    #[serde(default = "default_gc_limit")]
+    pub limit: i64,
+}
+fn default_ttl_days() -> i64 {
+    30
+}
+fn default_gc_limit() -> i64 {
+    1000
+}
+impl Validate for GcRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+/// 热改请求：值类型不在此层约束（CLI 会传 `"30"`/`"false"` 字符串），白名单与范围由应用层校验。
+#[derive(Debug, Default, Deserialize)]
+pub struct RetrievalConfigPatchRequest {
+    #[serde(default)]
+    pub retrieval: Map<String, Value>,
+    #[serde(default)]
+    pub flags: Map<String, Value>,
+    #[serde(default)]
+    pub milvus: Map<String, Value>,
+    #[serde(default)]
+    pub rerank: Map<String, Value>,
+}
+impl Validate for RetrievalConfigPatchRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+impl RetrievalConfigPatchRequest {
+    /// 还原成应用层约定的 `{"retrieval":{..},"flags":{..},"milvus":{..},"rerank":{..}}`。
+    pub fn into_patch(self) -> Map<String, Value> {
+        let mut patch = Map::new();
+        patch.insert("retrieval".into(), Value::Object(self.retrieval));
+        patch.insert("flags".into(), Value::Object(self.flags));
+        patch.insert("milvus".into(), Value::Object(self.milvus));
+        patch.insert("rerank".into(), Value::Object(self.rerank));
+        patch
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetrievalConfigResponse {
+    pub generation: i64,
+    pub effective: Value,
+    pub reranker_reloaded: Option<bool>,
+}
+
+/// 与 Python `RetrievalConfigEffective(**effective)` 一致：固定四组、缺失补 `{}`、多余 key 丢弃。
+pub fn normalize_effective(effective: &Value) -> Value {
+    let mut out = Map::new();
+    for group in ["retrieval", "flags", "milvus", "rerank"] {
+        let value = effective
+            .get(group)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        out.insert(group.into(), value);
+    }
+    Value::Object(out)
+}
+
+#[derive(Debug, Serialize)]
+pub struct RetrievalQueryListResponse {
+    pub window_hours: i64,
+    pub items: Vec<oce_core::reports::RetrievalQueryDetail>,
+}

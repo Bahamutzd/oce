@@ -1,13 +1,23 @@
 //! 应用层：命令/查询编排、worker、热改、装配（composition root）。
 //!
 //! HTTP 层只依赖 [`api`] 中的 `RetrievalApi` / `AdminApi` 与结果类型。
+//! 与 Python 版不同，这里不设 command/query bus，直接用服务结构体。
 
+pub mod admin;
 pub mod api;
 pub mod container;
+pub mod indexing;
+pub mod retrieval_service;
+mod runtime;
+pub mod worker;
 
+pub use admin::{AdminService, HOT_CONFIG_ENV, HotConfigGate};
 pub use api::{
     AdminApi, BatchUploadResult, BlobStatusResult, BlobUpload, CheckpointResult, FindMissingResult,
     GcResult, QueueStatus, ReloadResult, RequeueStaleResult, ResetMode, ResetQueueResult,
     RetrievalApi, RetrievalConfigResult, RetrieveResult,
 };
-pub use container::Container;
+pub use container::{BuildOptions, Container};
+pub use indexing::{IndexingService, IngestItem};
+pub use retrieval_service::{RetrievalService, compute_blob_name};
+pub use worker::EmbedWorker;
