@@ -1544,6 +1544,7 @@ dependencies = [
  "oce-core",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "subtle",
  "tempfile",
  "tokio",
