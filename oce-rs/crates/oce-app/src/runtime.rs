@@ -1,12 +1,14 @@
 //! 检索栈装配与热改（对应 Python `application/factories/retrieval.py` 与
 //! `application/commands/reconfigure.py::RetrievalReconfigurator`）。
 //!
-//! 并发模型：Python 靠 asyncio 单线程下的「dict 赋值即原子」换 handler；这里用 `ArcSwap`
-//! 持有 `Arc<RetrievalStack>`，请求入口 `load_full()` 一次后全程使用同一份管线，
-//! 热改换栈不影响在途请求；多个热改请求由 `apply_lock` 串行化，避免基于同一旧快照交错提交。
+//! 并发模型：Python 靠 asyncio 单线程下的「dict 赋值即原子」换 handler；这里把检索栈、生效
+//! Settings 与 generation 封成不可变的 `RuntimeSnapshot`，经一次 `ArcSwap` 发布与读取：
+//! 请求入口 `load_full()` 一次后全程使用同一份快照，热改换栈不影响在途请求，
+//! 读配置的接口也不会读到不属于同一代的 settings 与 generation；
+//! 多个热改/凭据重载由 `apply_lock` 串行化，避免基于同一旧快照交错提交。
 
+use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -26,7 +28,7 @@ use oce_store::SymbolSearchStore;
 use oce_vector::{MilvusRestStore, VectorBackend};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::api::{ReloadResult, RetrievalConfigResult};
 
@@ -174,14 +176,37 @@ pub(crate) fn build_stack(
     })
 }
 
+/// 一代不可变的运行时状态：检索栈 + 生效配置 + 代际号，三者永远同代发布。
+pub(crate) struct RuntimeSnapshot {
+    stack: RetrievalStack,
+    /// 当前生效的配置；旧管线继续持有旧快照里的值。
+    settings: Settings,
+    /// 从 0 开始，每次成功热改 +1（评测 harness 据此做 read-after-write 校验）。
+    generation: i64,
+}
+
+impl Deref for RuntimeSnapshot {
+    type Target = RetrievalStack;
+
+    fn deref(&self) -> &RetrievalStack {
+        &self.stack
+    }
+}
+
+impl RuntimeSnapshot {
+    fn config_result(&self, reranker_reloaded: Option<bool>) -> RetrievalConfigResult {
+        RetrievalConfigResult {
+            generation: self.generation,
+            effective: effective_snapshot(&self.settings),
+            reranker_reloaded,
+        }
+    }
+}
+
 /// 检索栈的持有者：数据面每次请求取一份快照，运维面热改/重载凭据时替换。
 pub(crate) struct RetrievalRuntime {
     deps: StackDeps,
-    stack: ArcSwap<RetrievalStack>,
-    /// 当前生效的配置快照；整体替换，旧管线继续持有旧快照里的值。
-    live: ArcSwap<Settings>,
-    /// 从 0 开始，每次成功热改 +1（评测 harness 据此做 read-after-write 校验）。
-    generation: AtomicI64,
+    state: ArcSwap<RuntimeSnapshot>,
     apply_lock: Mutex<()>,
 }
 
@@ -191,32 +216,33 @@ impl RetrievalRuntime {
         let stack = build_stack(&settings, &deps, reranker, deps.backend.search.clone())?;
         Ok(Self {
             deps,
-            stack: ArcSwap::from_pointee(stack),
-            live: ArcSwap::from_pointee(settings),
-            generation: AtomicI64::new(0),
+            state: ArcSwap::from_pointee(RuntimeSnapshot {
+                stack,
+                settings,
+                generation: 0,
+            }),
             apply_lock: Mutex::new(()),
         })
     }
 
-    pub(crate) fn stack(&self) -> Arc<RetrievalStack> {
-        self.stack.load_full()
+    /// 当前快照；可直接当 `RetrievalStack` 用（`Deref`）。
+    pub(crate) fn stack(&self) -> Arc<RuntimeSnapshot> {
+        self.state.load_full()
     }
 
     pub(crate) fn snapshot(&self) -> RetrievalConfigResult {
-        let live = self.live.load_full();
-        RetrievalConfigResult {
-            generation: self.generation.load(Ordering::SeqCst),
-            effective: effective_snapshot(&live),
-            reranker_reloaded: None,
-        }
+        self.state.load().config_result(None)
     }
 
     /// 重新解析全部 kind 的生效凭据并原子替换（对应 Python `_CredentialRuntime.reload`）。
+    ///
+    /// 两阶段：先为 embedder、reranker、LLM 客户端、意图判定源全部构造替换委托（只解析凭据、
+    /// 不改运行状态），全部成功后再一起激活；任一准备失败则现有运行状态保持不变。
     pub(crate) async fn reload_credentials(&self) -> OceResult<ReloadResult> {
         // 与热改串行：否则可能对刚被换下的旧栈调 reload、漏掉新栈。
         let _guard = self.apply_lock.lock().await;
-        match self.deps.embedder.reload().await {
-            Ok(()) => {}
+        let embedder = match self.deps.embedder.prepare_reload().await {
+            Ok(prepared) => prepared,
             Err(OceError::ServiceNotReady(reason)) => {
                 return Ok(ReloadResult {
                     reloaded: false,
@@ -225,19 +251,26 @@ impl RetrievalRuntime {
                 });
             }
             Err(error) => return Err(error),
+        };
+        let snapshot = self.state.load_full();
+        let reranker = snapshot.reranker.prepare_reload().await?;
+        let mut llm_clients = Vec::with_capacity(snapshot.llm_clients.len());
+        for client in &snapshot.llm_clients {
+            llm_clients.push(client.prepare_reload().await?);
         }
-        let stack = self.stack.load_full();
-        stack.reranker.reload().await?;
-        // LLM 客户端与意图判定源是旁路：单个刷新失败不回滚已生效的 embedder/reranker，只记日志。
-        for client in &stack.llm_clients {
-            if let Err(e) = client.reload().await {
-                warn!("LLM client reload failed: {e}");
-            }
+        let intent = match &snapshot.intent_provider {
+            Some(provider) => Some(provider.prepare_reload().await?),
+            None => None,
+        };
+
+        // 激活阶段无 I/O、不会失败。
+        self.deps.embedder.activate(embedder);
+        snapshot.reranker.activate(reranker);
+        for (client, prepared) in snapshot.llm_clients.iter().zip(llm_clients) {
+            client.activate(prepared);
         }
-        if let Some(provider) = &stack.intent_provider
-            && let Err(e) = provider.reload().await
-        {
-            warn!("intent provider reload failed: {e}");
+        if let (Some(provider), Some(prepared)) = (&snapshot.intent_provider, intent) {
+            provider.activate(prepared);
         }
         Ok(ReloadResult {
             reloaded: true,
@@ -252,10 +285,11 @@ impl RetrievalRuntime {
         patch: Map<String, Value>,
     ) -> OceResult<RetrievalConfigResult> {
         let _guard = self.apply_lock.lock().await;
-        let live = self.live.load_full();
+        let current = self.state.load_full();
+        let live = &current.settings;
 
         // 校验相位（纯函数，零副作用）。
-        let next = apply_hot_patch(&live, &patch).map_err(|e| OceError::Validation {
+        let next = apply_hot_patch(live, &patch).map_err(|e| OceError::Validation {
             message: e.message,
             code: e.code,
             details: e.details,
@@ -270,8 +304,6 @@ impl RetrievalRuntime {
                 details: [("field".to_owned(), json!("path_index_enabled"))].into(),
             });
         }
-
-        let current = self.stack.load_full();
 
         // rerank 的 top_n/min_score/enabled 被烤进 reranker 的委托里，必须重建并预热；
         // 唯一会失败的是解析凭据（查库），排在所有替换之前，失败则保持旧配置。
@@ -303,15 +335,242 @@ impl RetrievalRuntime {
 
         let stack = build_stack(&next, &self.deps, reranker, search)?;
 
-        let effective = effective_snapshot(&next);
-        self.stack.store(Arc::new(stack));
-        self.live.store(Arc::new(next));
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        info!("retrieval reconfigured: generation={generation}");
-        Ok(RetrievalConfigResult {
-            generation,
-            effective,
-            reranker_reloaded: Some(touches_rerank),
-        })
+        // 栈、配置、代际号一次发布；apply_lock 保证 generation 单调递增且不会丢更新。
+        let snapshot = Arc::new(RuntimeSnapshot {
+            stack,
+            settings: next,
+            generation: current.generation + 1,
+        });
+        let result = snapshot.config_result(Some(touches_rerank));
+        info!("retrieval reconfigured: generation={}", result.generation);
+        self.state.store(snapshot);
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use async_trait::async_trait;
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use oce_core::credentials::ActiveCredential;
+    use oce_core::metrics::NoopMetricsSink;
+    use oce_db::connect_and_migrate;
+    use oce_store::SqlChunkLookup;
+    use oce_vector::open_vector_backend;
+
+    use super::*;
+
+    const DIM: usize = 4;
+
+    /// 可控的凭据来源：embed 凭据可动态设置，rerank 解析可注入失败。
+    #[derive(Default)]
+    struct TestResolver {
+        embed: StdMutex<Option<ActiveCredential>>,
+        fail_rerank: AtomicBool,
+    }
+
+    #[async_trait]
+    impl CredentialResolver for TestResolver {
+        async fn resolve_active(
+            &self,
+            kind: &str,
+            _required: bool,
+        ) -> OceResult<Option<ActiveCredential>> {
+            match kind {
+                "embed" => Ok(self.embed.lock().unwrap().clone()),
+                "rerank" if self.fail_rerank.load(Ordering::SeqCst) => {
+                    Err(OceError::infra("rerank credential lookup failed"))
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+
+    fn embed_cred(id: i64, base: &str) -> ActiveCredential {
+        ActiveCredential {
+            id,
+            kind: "embed".into(),
+            provider: None,
+            api_key: format!("key-{id}"),
+            endpoint: Some(format!("{base}/v1/embeddings")),
+            model: None,
+            timeout_seconds: 5,
+            dimensions: Some(DIM as i64),
+            max_batch_size: None,
+            max_batch_chars: None,
+            max_input_chars: None,
+            input_overlap_chars: None,
+            top_n: None,
+            min_score: None,
+            tpm_limit: None,
+            max_candidates: None,
+            output_top_k: None,
+            snippet_chars: None,
+            num_rewrites: None,
+        }
+    }
+
+    /// 记录每次嵌入请求的 Authorization 头。
+    async fn spawn_embed_server() -> (Arc<StdMutex<Vec<String>>>, String) {
+        let auths = Arc::new(StdMutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/v1/embeddings",
+                post(
+                    |State(auths): State<Arc<StdMutex<Vec<String>>>>,
+                     headers: axum::http::HeaderMap,
+                     Json(body): Json<Value>| async move {
+                        auths
+                            .lock()
+                            .unwrap()
+                            .push(headers["authorization"].to_str().unwrap().to_owned());
+                        let n = body["input"].as_array().unwrap().len();
+                        let data: Vec<Value> = (0..n)
+                            .map(|i| json!({"index": i, "embedding": vec![0.5; DIM]}))
+                            .collect();
+                        Json(json!({"data": data, "usage": {"total_tokens": 1}}))
+                    },
+                ),
+            )
+            .with_state(auths.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (auths, format!("http://{addr}"))
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        resolver: Arc<TestResolver>,
+        runtime: Arc<RetrievalRuntime>,
+        auths: Arc<StdMutex<Vec<String>>>,
+        base: String,
+    }
+
+    async fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let (auths, base) = spawn_embed_server().await;
+        let mut settings = Settings::defaults();
+        settings.database.url = format!(
+            "sqlite+aiosqlite:///{}",
+            dir.path().join("oce.db").display()
+        );
+        settings.milvus.endpoint = dir
+            .path()
+            .join("oce_vectors.db")
+            .to_string_lossy()
+            .into_owned();
+        settings.milvus.dense_dim = DIM;
+        settings.embedding.dimensions = DIM;
+        settings.embedding.endpoint = format!("{base}/v1/embeddings");
+        settings.embedding.api_key = Some("env-key".into());
+        settings.retrieval.intent_provider_enabled = false;
+        // 初始值取 1，使 effective 里的该字段与 generation 存在可校验的对应关系。
+        settings.retrieval.query_max_queries = 1;
+        settings.validate().unwrap();
+
+        let pool = connect_and_migrate(&settings.database.url, 2, 0)
+            .await
+            .unwrap();
+        let backend = open_vector_backend(&settings.milvus).await.unwrap();
+        let resolver = Arc::new(TestResolver::default());
+        let sink: Arc<dyn MetricsSink> = Arc::new(NoopMetricsSink);
+        let resolver_dyn: Arc<dyn CredentialResolver> = resolver.clone();
+        let embedder = Arc::new(CredentialConfiguredEmbedder::new(
+            resolver_dyn.clone(),
+            settings.embedding.clone(),
+            DIM,
+            Some(sink.clone()),
+        ));
+        let runtime = Arc::new(
+            RetrievalRuntime::new(
+                settings.clone(),
+                StackDeps {
+                    pool: pool.clone(),
+                    resolver: resolver_dyn,
+                    embedder,
+                    chunk_lookup: Arc::new(SqlChunkLookup::new(pool)),
+                    backend,
+                    sink,
+                    path_index_available: true,
+                    embedding_key: settings.embedding.api_key.clone(),
+                },
+            )
+            .unwrap(),
+        );
+        Fixture {
+            _dir: dir,
+            resolver,
+            runtime,
+            auths,
+            base,
+        }
+    }
+
+    fn last_auth(f: &Fixture) -> String {
+        f.auths.lock().unwrap().last().cloned().unwrap()
+    }
+
+    #[tokio::test]
+    async fn failed_prepare_leaves_running_state_untouched() {
+        let f = fixture().await;
+        let embedder = f.runtime.deps.embedder.clone();
+        embedder.embed_query("warm").await.unwrap();
+        assert_eq!(last_auth(&f), "Bearer env-key");
+
+        // embedder 准备会成功，但 reranker 准备失败：embedder 不得被提前换成新凭据。
+        *f.resolver.embed.lock().unwrap() = Some(embed_cred(5, &f.base));
+        f.resolver.fail_rerank.store(true, Ordering::SeqCst);
+        assert!(f.runtime.reload_credentials().await.is_err());
+        embedder.embed_query("after-failed").await.unwrap();
+        assert_eq!(last_auth(&f), "Bearer env-key");
+
+        // 故障恢复后整体一起生效。
+        f.resolver.fail_rerank.store(false, Ordering::SeqCst);
+        let reloaded = f.runtime.reload_credentials().await.unwrap();
+        assert!(reloaded.reloaded, "{reloaded:?}");
+        embedder.embed_query("after-ok").await.unwrap();
+        assert_eq!(last_auth(&f), "Bearer key-5");
+    }
+
+    #[tokio::test]
+    async fn config_reads_never_tear_between_settings_and_generation() {
+        let f = fixture().await;
+        let reader = {
+            let runtime = f.runtime.clone();
+            tokio::spawn(async move {
+                loop {
+                    let got = runtime.snapshot();
+                    // 第 g 代的 query_max_queries 恒为 (g % 8) + 1。
+                    let value = got.effective["retrieval"]["query_max_queries"]
+                        .as_i64()
+                        .unwrap();
+                    assert_eq!(value, got.generation % 8 + 1, "配置与 generation 撕裂");
+                    // stack() 与 snapshot() 取自同一份发布，同样自洽。
+                    let _ = runtime.stack();
+                    if got.generation >= 60 {
+                        return got.generation;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        for generation in 1..=60i64 {
+            let patch = json!({"retrieval": {"query_max_queries": generation % 8 + 1}});
+            let result = f
+                .runtime
+                .reconfigure(patch.as_object().cloned().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(result.generation, generation);
+        }
+        assert_eq!(reader.await.unwrap(), 60);
     }
 }

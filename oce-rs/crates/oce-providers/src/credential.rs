@@ -6,7 +6,7 @@
 //! 在途调用持有旧 `Arc`，自然继续用旧对象并在结束时释放（reqwest client 无需显式关闭）。
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
@@ -27,11 +27,22 @@ use crate::reranker::{OpenAIReranker, RerankerConfig};
 
 type Metrics = Option<Arc<dyn MetricsSink>>;
 
+/// `prepare_reload()` 的产物：已构造好但尚未生效的委托。`activate` 才会发布；丢弃它不改变任何状态。
+pub struct PreparedReload<T>(Arc<T>);
+
+pub type PreparedEmbedderReload = PreparedReload<OpenAIEmbedder>;
+pub type PreparedRerankerReload = PreparedReload<Arc<dyn Reranker>>;
+pub type PreparedLLMClientReload = PreparedReload<LlmDelegate>;
+pub type PreparedIntentProviderReload = PreparedReload<Arc<dyn IntentProvider>>;
+
 /// 惰性初始化 + 原子替换的委托槽。
 struct Lazy<T> {
     slot: ArcSwapOption<T>,
     /// 只串行化首次构建，避免并发首调用重复解析；热路径只读 `slot`，不加锁。
     init: Mutex<()>,
+    /// 发布互斥：首次初始化的「槽为空才写入」与 reload 的无条件写入共用这把锁，
+    /// 因而较早开始解析凭据的初始化不可能在 reload 发布之后再把旧委托写回去。
+    publish: StdMutex<()>,
 }
 
 impl<T> Lazy<T> {
@@ -39,6 +50,7 @@ impl<T> Lazy<T> {
         Self {
             slot: ArcSwapOption::empty(),
             init: Mutex::new(()),
+            publish: StdMutex::new(()),
         }
     }
 
@@ -54,11 +66,17 @@ impl<T> Lazy<T> {
             return Ok(current);
         }
         let built = build().await?;
+        // 构建期间 reload 可能已发布更新的委托：槽非空则放弃自己的结果。
+        let _publish = self.publish.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = self.slot.load_full() {
+            return Ok(current);
+        }
         self.slot.store(Some(built.clone()));
         Ok(built)
     }
 
     fn replace(&self, value: Arc<T>) {
+        let _publish = self.publish.lock().unwrap_or_else(|e| e.into_inner());
         self.slot.store(Some(value));
     }
 }
@@ -167,10 +185,20 @@ impl CredentialConfiguredEmbedder {
         Ok(Arc::new(embedder))
     }
 
-    /// 重新解析凭据并原子替换委托；解析失败时保留旧委托。
+    /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
+    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<OpenAIEmbedder>> {
+        self.build().await.map(PreparedReload)
+    }
+
+    /// 激活阶段：发布 `prepare_reload` 的产物（无 I/O、不会失败）。
+    pub fn activate(&self, prepared: PreparedReload<OpenAIEmbedder>) {
+        self.delegate.replace(prepared.0);
+    }
+
+    /// `prepare_reload` + `activate`；解析失败时保留旧委托。
     pub async fn reload(&self) -> OceResult<()> {
-        let replacement = self.build().await?;
-        self.delegate.replace(replacement);
+        let prepared = self.prepare_reload().await?;
+        self.activate(prepared);
         Ok(())
     }
 
@@ -252,9 +280,20 @@ impl CredentialConfiguredReranker {
         Ok(Arc::new(reranker))
     }
 
+    /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
+    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<Arc<dyn Reranker>>> {
+        self.build().await.map(PreparedReload)
+    }
+
+    /// 激活阶段：发布 `prepare_reload` 的产物（无 I/O、不会失败）。
+    pub fn activate(&self, prepared: PreparedReload<Arc<dyn Reranker>>) {
+        self.delegate.replace(prepared.0);
+    }
+
+    /// `prepare_reload` + `activate`；解析失败时保留旧委托。
     pub async fn reload(&self) -> OceResult<()> {
-        let replacement = self.build().await?;
-        self.delegate.replace(replacement);
+        let prepared = self.prepare_reload().await?;
+        self.activate(prepared);
         Ok(())
     }
 }
@@ -274,7 +313,7 @@ impl Reranker for CredentialConfiguredReranker {
 /// 默认超时：env 回落分支没有凭据 timeout_seconds 时沿用。
 const DEFAULT_LLM_TIMEOUT: f64 = 120.0;
 
-struct LlmDelegate {
+pub struct LlmDelegate {
     client: OpenAICompatibleLLMClient,
     /// 凭据里的 model；优先于调用方传入的 model。
     model: Option<String>,
@@ -341,9 +380,20 @@ impl CredentialConfiguredLLMClient {
         Ok(Arc::new(LlmDelegate { client, model }))
     }
 
+    /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
+    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<LlmDelegate>> {
+        self.build().await.map(PreparedReload)
+    }
+
+    /// 激活阶段：发布 `prepare_reload` 的产物（无 I/O、不会失败）。
+    pub fn activate(&self, prepared: PreparedReload<LlmDelegate>) {
+        self.delegate.replace(prepared.0);
+    }
+
+    /// `prepare_reload` + `activate`；解析失败时保留旧委托。
     pub async fn reload(&self) -> OceResult<()> {
-        let replacement = self.build().await?;
-        self.delegate.replace(replacement);
+        let prepared = self.prepare_reload().await?;
+        self.activate(prepared);
         Ok(())
     }
 }
@@ -534,9 +584,20 @@ impl CredentialConfiguredIntentProvider {
         )))
     }
 
+    /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
+    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<Arc<dyn IntentProvider>>> {
+        self.build().await.map(PreparedReload)
+    }
+
+    /// 激活阶段：发布 `prepare_reload` 的产物（无 I/O、不会失败）。
+    pub fn activate(&self, prepared: PreparedReload<Arc<dyn IntentProvider>>) {
+        self.delegate.replace(prepared.0);
+    }
+
+    /// `prepare_reload` + `activate`；解析失败时保留旧委托。
     pub async fn reload(&self) -> OceResult<()> {
-        let replacement = self.build().await?;
-        self.delegate.replace(replacement);
+        let prepared = self.prepare_reload().await?;
+        self.activate(prepared);
         Ok(())
     }
 }
@@ -960,5 +1021,135 @@ mod tests {
         let mut c = cred("intent", 2);
         c.model = Some("jev-x".into());
         assert!(p.build_from_credential(&c).is_ok());
+    }
+
+    /// 首次解析被卡住的 resolver：第 1 次调用先抓取当时的凭据快照，通知 `started` 后等 `release`，
+    /// 之后才返回快照（模拟「较早开始、较晚完成」的初始化）。其余调用立即返回当前凭据。
+    struct GatedResolver {
+        inner: MemResolver,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl CredentialResolver for GatedResolver {
+        async fn resolve_active(
+            &self,
+            kind: &str,
+            req: bool,
+        ) -> OceResult<Option<ActiveCredential>> {
+            let first = self.inner.calls.load(Ordering::SeqCst) == 0;
+            let snapshot = self.inner.resolve_active(kind, req).await?;
+            if first {
+                self.started.notify_one();
+                self.release.notified().await;
+            }
+            Ok(snapshot)
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_init_never_overwrites_published_reload() {
+        let lazy: Arc<Lazy<&'static str>> = Arc::new(Lazy::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let init = {
+            let (lazy, started, release) = (lazy.clone(), started.clone(), release.clone());
+            tokio::spawn(async move {
+                lazy.get_or_init(|| async {
+                    started.notify_one();
+                    release.notified().await;
+                    Ok(Arc::new("old"))
+                })
+                .await
+            })
+        };
+        started.notified().await;
+        // 初始化已开始解析（旧凭据），此时 reload 先发布了新委托。
+        lazy.replace(Arc::new("new"));
+        release.notify_one();
+        assert_eq!(*init.await.unwrap().unwrap(), "new");
+        assert_eq!(*lazy.slot.load_full().unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn embedder_first_init_does_not_clobber_concurrent_reload() {
+        let (hits, base) = start().await;
+        let resolver = Arc::new(GatedResolver {
+            inner: MemResolver::default(),
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let mut old = cred("embed", 1);
+        old.endpoint = Some(format!("{base}/v1/embeddings"));
+        old.dimensions = Some(4);
+        resolver.inner.set(old);
+        let e = Arc::new(CredentialConfiguredEmbedder::new(
+            resolver.clone(),
+            embed_settings(&base, None),
+            4,
+            None,
+        ));
+        let init = {
+            let e = e.clone();
+            tokio::spawn(async move { e.embed_query("first").await })
+        };
+        resolver.started.notified().await; // 初始化已拿到旧凭据快照并停住
+
+        let mut new = cred("embed", 2);
+        new.endpoint = Some(format!("{base}/v1/embeddings"));
+        new.dimensions = Some(4);
+        resolver.inner.set(new);
+        e.reload().await.unwrap(); // reload 抢先发布新凭据
+
+        resolver.release.notify_one();
+        init.await.unwrap().unwrap();
+        e.embed_query("second").await.unwrap();
+        let auths: Vec<String> = hits
+            .embed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|h| h.0.clone())
+            .collect();
+        assert_eq!(
+            auths,
+            ["Bearer key-2", "Bearer key-2"],
+            "旧凭据不得覆盖新凭据"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_reload_does_not_change_state_until_activate() {
+        let (hits, base) = start().await;
+        let resolver = Arc::new(MemResolver::default());
+        let e = CredentialConfiguredEmbedder::new(
+            resolver.clone(),
+            embed_settings(&base, Some("env-key")),
+            4,
+            None,
+        );
+        e.embed_query("a").await.unwrap();
+        let mut c = cred("embed", 9);
+        c.endpoint = Some(format!("{base}/v1/embeddings"));
+        resolver.set(c);
+        let prepared = e.prepare_reload().await.unwrap();
+        e.embed_query("b").await.unwrap();
+        assert_eq!(
+            hits.embed.lock().unwrap().last().unwrap().0,
+            "Bearer env-key"
+        );
+        e.activate(prepared);
+        e.embed_query("c").await.unwrap();
+        assert_eq!(hits.embed.lock().unwrap().last().unwrap().0, "Bearer key-9");
+
+        // 准备失败（维度不符）不改变现有委托。
+        let mut bad = cred("embed", 10);
+        bad.endpoint = Some(format!("{base}/v1/embeddings"));
+        bad.dimensions = Some(8);
+        resolver.set(bad);
+        assert!(e.prepare_reload().await.is_err());
+        e.embed_query("d").await.unwrap();
+        assert_eq!(hits.embed.lock().unwrap().last().unwrap().0, "Bearer key-9");
     }
 }

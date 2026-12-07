@@ -17,8 +17,9 @@ mod test_util;
 
 pub use credential::{
     CredentialConfiguredEmbedder, CredentialConfiguredIntentProvider,
-    CredentialConfiguredLLMClient, CredentialConfiguredReranker, is_typesafe_endpoint,
-    typesafe_base_url,
+    CredentialConfiguredLLMClient, CredentialConfiguredReranker, LlmDelegate,
+    PreparedEmbedderReload, PreparedIntentProviderReload, PreparedLLMClientReload, PreparedReload,
+    PreparedRerankerReload, is_typesafe_endpoint, typesafe_base_url,
 };
 pub use embedder::{EmbedderConfig, OpenAIEmbedder};
 pub use http::{RetryPolicy, client_for_proxy, shared_client};

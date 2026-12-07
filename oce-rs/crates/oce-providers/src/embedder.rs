@@ -174,7 +174,7 @@ impl OpenAIEmbedder {
             "encoding_format": "float",
         });
         let timeout = Duration::from_secs_f64(self.config.timeout_seconds.max(0.001));
-        let response = send_with_retry("embedding request", self.retry, || {
+        let raw = send_with_retry("embedding request", self.retry, || {
             self.client
                 .post(&self.config.endpoint)
                 .bearer_auth(&self.config.api_key)
@@ -182,9 +182,7 @@ impl OpenAIEmbedder {
                 .json(&body)
         })
         .await?;
-        let payload: Value = response
-            .json()
-            .await
+        let payload: Value = serde_json::from_slice(&raw)
             .map_err(|e| OceError::infra(format!("Embedding response is not valid JSON: {e}")))?;
 
         let mut items: Vec<(i64, Vec<f32>)> = payload
