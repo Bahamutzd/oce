@@ -200,9 +200,11 @@ mod tests {
                 "sqlite+aiosqlite:////data/oce/oce.db".into()
             )
         );
+        // 向量库文件是普通文件路径，保持平台原生分隔符。
+        let vectors = Path::new("/data/oce").join("oce_vectors.db");
         assert_eq!(
             d[1],
-            ("MILVUS_ENDPOINT".into(), "/data/oce/oce_vectors.db".into())
+            ("MILVUS_ENDPOINT".into(), vectors.display().to_string())
         );
         assert_eq!(d[2], ("WORKER_ENABLED".into(), "false".into()));
     }
