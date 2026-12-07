@@ -274,6 +274,29 @@ env 变量都会立刻报错），所以 serve 起得来就说明 profile 结构
 > **git 历史无法擦除**——这两个密码视为已泄漏，**任何生产或共享环境都必须轮换**。本地全新
 > 评测环境用 `secrets.env` 注入新值即可。
 
+## 评测 Rust 版服务
+
+`oce bench serve` 默认在本进程里跑 Python 的 uvicorn。给出 `--server-bin`（或环境变量
+`OCE_BENCH_SERVER_BIN`）后，改为以子进程启动 Rust 版二进制，环境变量与 Python 路径完全一致
+（profile 的 `build_env` 结果 + `OCE_BENCH_HOT_CONFIG=allow` + `OCE_DISABLE_DOTENV=1`），不再 import 任何 Python 服务端模块：
+
+```bash
+oce bench serve --profile local --tag rs --port 8987 \
+  --data-dir ~/.oce/bench-data --server-bin /path/to/oce
+# 等价于：<bin> serve --data-dir <data-dir> --host <host> --port <port>
+```
+
+- 日志直接透传；Ctrl-C / SIGTERM 会转发给子进程，退出码原样返回（被信号杀死按 128+signo）。
+- 客户端命令（`run`/`sweep`/`reconfigure`/`compare`/`report`/`list`/`init`）不依赖服务端代码，
+  对 Python 版与 Rust 版服务用法相同：`oce bench run --base-url http://127.0.0.1:8987 --repo flask`。
+  服务启用了鉴权时用 `API_KEY` 环境变量或 `--api-key` 与服务端对齐。
+- `oce bench reset` 兼容 Rust 版存储：sqlite 后端除 `db_path` 外还会删 `-wal`/`-shm`，并同样处理
+  `milvus_path`（Rust 版把它当作嵌入式向量库 SQLite 文件）；postgres 后端只清存在的内容表，
+  不碰 Rust 版的 `_sqlx_migrations`，缺失的表直接跳过。
+- bench 内维护了热改白名单与源文件过滤规则的副本（`sweep.py` / `blobs.py`），单测
+  `test_bench_external_server.py` 断言它们与服务端一致，改服务端清单时需同步。
+- 模型服务可用 `oce-fake-model --listen 127.0.0.1:8994` 作替身（确定性，只验流程，分数不代表真实质量）。
+
 ## reset 硬闸
 
 `oce bench reset` 带两道硬闸，防止误删生产数据：

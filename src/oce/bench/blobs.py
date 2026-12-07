@@ -1,14 +1,14 @@
 """本地仓库遍历 + 上传批次切分。
 
-两处刻意复用 oce 主体、而非从 harness 搬运复制品：
+客户端命令（run/sweep/...）不得 import 服务端模块（评测对象可能是 Rust 版服务，客户端机器上
+甚至没有服务端依赖），因此下面两处算法/规则是**内联副本**，必须与服务端保持一致：
 
-1. **内容寻址**用 ``application.service.compute_blob_name``（``sha256(path + content)``）。
-   harness 里有一份一模一样的复制品；两份算法一旦漂移，``--reuse-index`` 的
+1. **内容寻址**同 ``application.service.compute_blob_name``（``sha256(path + content)``）。
+   算法一旦与服务端漂移，``--reuse-index`` 的
    ``/find-missing`` 会把已存在的 blob 误报为缺失（或反之），静默毁掉索引复用。
-2. **准入规则**用 ``domain.services.source_filter.is_ignored_source_path``。harness 自带
-   一份 ``IGNORED_DIRECTORIES`` / ``IGNORED_SUFFIXES``，比服务端清单旧（缺 ``.venv`` /
-   ``__pycache__`` / ``.jsonl`` / ``.csv`` 等）。若本地遍历用 A 清单、服务端索引用 B 清单，
-   上传集与索引集就会不一致。复用同一函数从根上杜绝这类漂移。
+2. **准入规则**同 ``domain.services.source_filter``（复制其常量与函数）。若本地遍历用 A 清单、
+   服务端索引用 B 清单，上传集与索引集就会不一致。单测 ``test_bench_isolation`` 断言副本与
+   服务端逐项相等，防漂移。
 
 harness 独有、主体没有的两条本地规则在此保留：跳过 ``.env*``（评测客户端绝不上传密钥）、
 跳过超过 ``MAX_FILE_BYTES`` 的巨文件与二进制（NUL 字节）。
@@ -16,16 +16,137 @@ harness 独有、主体没有的两条本地规则在此保留：跳过 ``.env*`
 
 from __future__ import annotations
 
+import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from oce.application.service import compute_blob_name
-from oce.domain.services.source_filter import (
-    is_binary_source,
-    is_ignored_source_path,
+
+# ---- 以下为服务端 source_filter / compute_blob_name 的内联副本（见模块 docstring）----
+
+IGNORED_DIRECTORY_NAMES = frozenset(
+    {
+        ".cache",
+        ".eggs",
+        ".git",
+        ".gradle",
+        ".hg",
+        ".idea",
+        ".mypy_cache",
+        ".next",
+        ".nuxt",
+        ".output",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".svelte-kit",
+        ".svn",
+        ".tox",
+        ".turbo",
+        ".venv",
+        ".vscode",
+        "bower_components",
+        "build",
+        "coverage",
+        "dist",
+        "generated",
+        "node_modules",
+        "site-packages",
+        "target",
+        "vendor",
+        "venv",
+        "__pycache__",
+    }
 )
+
+IGNORED_FILE_SUFFIXES = (
+    ".min.js",
+    ".min.css",
+    ".map",
+    ".lock",
+    ".log",
+    ".tmp",
+    ".bak",
+    ".swp",
+    ".jsonl",
+    ".csv",
+    ".tsv",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".bmp",
+    ".ico",
+    ".icns",
+    ".webp",
+    ".tiff",
+    ".svg",
+    ".mp3",
+    ".mp4",
+    ".wav",
+    ".avi",
+    ".mov",
+    ".flac",
+    ".ogg",
+    ".webm",
+    ".mkv",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".otf",
+    ".eot",
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".ppt",
+    ".pptx",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".tgz",
+    ".rar",
+    ".7z",
+    ".bz2",
+    ".xz",
+    ".pyc",
+    ".pyo",
+    ".class",
+    ".o",
+    ".obj",
+    ".a",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".exe",
+    ".bin",
+    ".wasm",
+    ".sqlite",
+    ".db",
+)
+
+
+def is_ignored_source_path(path: str) -> bool:
+    """（source_filter 副本）Return whether a path is dependency, generated, or non-source content."""
+    normalized = path.replace("\\", "/").casefold()
+    parts = tuple(part for part in normalized.split("/") if part)
+    if any(
+        part in IGNORED_DIRECTORY_NAMES or part.endswith(".egg-info")
+        for part in parts[:-1]
+    ):
+        return True
+    return normalized.endswith(IGNORED_FILE_SUFFIXES)
+
+
+def is_binary_source(content: str) -> bool:
+    """Use the same NUL-byte signal as Git's inexpensive binary check."""
+    return "\x00" in content
+
+
+def compute_blob_name(path: str, content: str) -> str:
+    """内容地址：``sha256(path + content)``（application.service.compute_blob_name 的副本）。"""
+    return hashlib.sha256(f"{path}{content}".encode("utf-8")).hexdigest()
 
 # 单文件读取上限（超过则跳过，避免巨文件撑爆上传/嵌入）
 MAX_FILE_BYTES = 1_000_000
