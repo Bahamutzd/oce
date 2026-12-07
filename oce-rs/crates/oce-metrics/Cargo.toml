@@ -1,0 +1,26 @@
+[package]
+name = "oce-metrics"
+description = "监控旁路：sink、资源采样、清理"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+oce-db.workspace = true
+oce-config.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+chrono.workspace = true
+sysinfo.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

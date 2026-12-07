@@ -1,0 +1,27 @@
+[package]
+name = "oce-retrieval"
+description = "检索管线：dense+exact+path -> RRF 融合 -> source priority -> LLM rerank -> coverage select -> formatter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+oce-config.workspace = true
+oce-intent.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

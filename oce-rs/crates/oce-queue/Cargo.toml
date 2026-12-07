@@ -1,0 +1,21 @@
+[package]
+name = "oce-queue"
+description = "任务队列：Redis 与进程内两种实现"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+async-trait.workspace = true
+redis.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

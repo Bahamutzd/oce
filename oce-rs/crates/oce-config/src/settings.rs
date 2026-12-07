@@ -1,0 +1,379 @@
+//! 配置结构（对应 Python `shared/config/settings.py`）。
+//!
+//! 字段名 = Python 字段名；环境变量名 = 组前缀 + 字段名大写（`RETRIEVAL_DEFAULT_TOP_K`）。
+//! 本文件只定义结构与默认值；从环境变量 / `.env` 加载与范围校验见 `loader.rs`。
+
+use serde::Serialize;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DatabaseSettings {
+    /// 接受 SQLAlchemy 风格（`postgresql+asyncpg://`、`sqlite+aiosqlite:///path`），连接前剥掉 `+driver`。
+    pub url: String,
+    pub pool_size: u32,
+    pub max_overflow: u32,
+    pub echo: bool,
+}
+
+impl Default for DatabaseSettings {
+    fn default() -> Self {
+        Self {
+            url: "postgresql+asyncpg://oce:oce@localhost:5432/oce".into(),
+            pool_size: 5,
+            max_overflow: 5,
+            echo: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MilvusSettings {
+    /// `http(s)://` 开头走 Milvus REST；否则视为本地文件路径，走嵌入式向量存储。
+    pub endpoint: String,
+    pub token: Option<String>,
+    pub collection_name: String,
+    pub path_collection_name: String,
+    pub dense_dim: usize,
+    pub dense_index_type: String,
+    pub dense_metric_type: String,
+    pub hnsw_m: u32,
+    pub hnsw_ef_construction: u32,
+    pub hnsw_ef_search: u32,
+}
+
+impl Default for MilvusSettings {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://localhost:19530".into(),
+            token: None,
+            collection_name: "oce_chunks".into(),
+            path_collection_name: "oce_paths".into(),
+            dense_dim: 1024,
+            dense_index_type: "HNSW".into(),
+            dense_metric_type: "COSINE".into(),
+            hnsw_m: 32,
+            hnsw_ef_construction: 512,
+            hnsw_ef_search: 512,
+        }
+    }
+}
+
+impl MilvusSettings {
+    pub fn is_remote(&self) -> bool {
+        self.endpoint.starts_with("http://") || self.endpoint.starts_with("https://")
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EmbeddingSettings {
+    pub enabled: bool,
+    pub endpoint: String,
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    pub model: String,
+    pub dimensions: usize,
+    pub max_batch_size: usize,
+    pub max_batch_chars: usize,
+    pub max_input_chars: usize,
+    pub input_overlap_chars: usize,
+    pub max_concurrency: usize,
+    pub timeout_seconds: f64,
+    pub proxy: Option<String>,
+    pub query_instruction: String,
+}
+
+impl Default for EmbeddingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            endpoint: "http://127.0.0.1:8994/v1/embeddings".into(),
+            api_key: Some("sk-oce-llama-server".into()),
+            model: "f2llm-v2-0.6b".into(),
+            dimensions: 1024,
+            max_batch_size: 32,
+            max_batch_chars: 32_000,
+            max_input_chars: 8_000,
+            input_overlap_chars: 400,
+            max_concurrency: 4,
+            timeout_seconds: 60.0,
+            proxy: None,
+            query_instruction: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RerankSettings {
+    pub enabled: bool,
+    pub endpoint: String,
+    /// 空值时复用 embedding key。
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    pub model: String,
+    pub top_n: usize,
+    pub min_score: f64,
+    pub timeout_seconds: f64,
+}
+
+impl Default for RerankSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            endpoint: "http://127.0.0.1:8994/v1/rerank".into(),
+            api_key: None,
+            model: "jina-reranker-v3.5".into(),
+            top_n: 10,
+            min_score: 0.05,
+            timeout_seconds: 60.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LLMSettings {
+    pub rerank_enabled: bool,
+    pub model: String,
+    #[serde(skip_serializing)]
+    pub api_key: String,
+    pub base_url: String,
+    pub proxy: Option<String>,
+    pub max_candidates: usize,
+    pub output_top_k: usize,
+    pub snippet_chars: usize,
+    /// >0 时客户端按 token/分钟排队，0 不限流。
+    pub tpm_limit: u64,
+}
+
+impl Default for LLMSettings {
+    fn default() -> Self {
+        Self {
+            rerank_enabled: false,
+            model: "Qwen/Qwen2.5-7B-Instruct".into(),
+            api_key: String::new(),
+            base_url: "https://api.siliconflow.cn/v1".into(),
+            proxy: None,
+            max_candidates: 50,
+            output_top_k: 10,
+            snippet_chars: 1600,
+            tpm_limit: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChunkingSettings {
+    /// 递归切分目标块大小（字符）。
+    pub recursive_size: usize,
+    /// 递归切分重叠（只影响切点，不产生块间重复）。
+    pub recursive_overlap: usize,
+    /// AST 语义块目标窗口（非空白字符数）。
+    pub ast_max_size: usize,
+    pub ast_overlap: usize,
+}
+
+impl Default for ChunkingSettings {
+    fn default() -> Self {
+        Self {
+            recursive_size: 6_000,
+            recursive_overlap: 200,
+            ast_max_size: 1_500,
+            ast_overlap: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RetrievalSettings {
+    pub default_top_k: usize,
+    pub vector_threshold: f64,
+    pub final_select_k: usize,
+    pub rrf_k: u32,
+    pub confidence_floor: f64,
+    pub exact_max_scope_blobs: usize,
+    pub exact_timeout_seconds: f64,
+    pub query_decomposition_enabled: bool,
+    pub query_max_queries: usize,
+    pub query_min_facet_chars: usize,
+    pub query_facet_weight: f64,
+    pub per_query_top_k: usize,
+    pub max_chunks_per_path: usize,
+    pub max_context_chars: usize,
+    pub overlap_threshold: f64,
+    pub query_rewrite_enabled: bool,
+    pub query_rewrite_model: String,
+    pub query_rewrite_num: usize,
+    pub path_index_enabled: bool,
+    pub path_boost_weight: f64,
+    pub intent_classification_enabled: bool,
+    pub intent_provider_enabled: bool,
+    pub intent_provider_base_url: String,
+    #[serde(skip_serializing)]
+    pub intent_provider_api_key: String,
+    pub intent_provider_model: String,
+    pub intent_provider_timeout_seconds: f64,
+    pub intent_provider_min_confidence: f64,
+    pub intent_provider_cache_size: usize,
+}
+
+impl Default for RetrievalSettings {
+    fn default() -> Self {
+        Self {
+            default_top_k: 30,
+            vector_threshold: 0.0,
+            final_select_k: 10,
+            rrf_k: 60,
+            confidence_floor: 0.0,
+            exact_max_scope_blobs: 2_000,
+            exact_timeout_seconds: 2.0,
+            query_decomposition_enabled: true,
+            query_max_queries: 4,
+            query_min_facet_chars: 8,
+            query_facet_weight: 0.75,
+            per_query_top_k: 20,
+            max_chunks_per_path: 2,
+            max_context_chars: 32_000,
+            overlap_threshold: 0.6,
+            query_rewrite_enabled: false,
+            query_rewrite_model: "Qwen/Qwen2.5-7B-Instruct".into(),
+            query_rewrite_num: 3,
+            path_index_enabled: true,
+            path_boost_weight: 0.5,
+            intent_classification_enabled: true,
+            intent_provider_enabled: true,
+            intent_provider_base_url: "https://api.typesafe.ai".into(),
+            intent_provider_api_key: String::new(),
+            intent_provider_model: "jev-latest".into(),
+            intent_provider_timeout_seconds: 3.0,
+            intent_provider_min_confidence: 0.60,
+            intent_provider_cache_size: 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RedisSettings {
+    pub url: String,
+    pub queue_name: String,
+}
+
+impl Default for RedisSettings {
+    fn default() -> Self {
+        Self {
+            url: "redis://localhost:6379/0".into(),
+            queue_name: "oce:embed_queue".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkerSettings {
+    pub enabled: bool,
+    pub concurrency: usize,
+    pub max_retries: i32,
+}
+
+impl Default for WorkerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            concurrency: 2,
+            max_retries: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LogSettings {
+    pub file_enabled: bool,
+    pub file_path: Option<String>,
+    /// "100 MB" 按大小 / "1 day" 按天。
+    pub rotation: String,
+    /// "30 days" / "10 files"。
+    pub retention: String,
+    pub format_json: bool,
+    pub level: String,
+}
+
+impl Default for LogSettings {
+    fn default() -> Self {
+        Self {
+            file_enabled: true,
+            file_path: None,
+            rotation: "100 MB".into(),
+            retention: "30 days".into(),
+            format_json: false,
+            level: "INFO".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MonitoringSettings {
+    pub enabled: bool,
+    pub flush_interval_seconds: f64,
+    /// 单类指标缓冲上限，超出立即 flush。
+    pub flush_max_buffer: usize,
+    pub resource_sample_interval_seconds: f64,
+    pub retention_days: i64,
+    pub cleanup_interval_seconds: f64,
+    pub retrieval_audit_enabled: bool,
+    pub store_query_text: bool,
+}
+
+impl Default for MonitoringSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            flush_interval_seconds: 5.0,
+            flush_max_buffer: 500,
+            resource_sample_interval_seconds: 60.0,
+            retention_days: 30,
+            cleanup_interval_seconds: 3600.0,
+            retrieval_audit_enabled: true,
+            store_query_text: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Settings {
+    /// 数据面 Bearer key（无前缀 `API_KEY`）。
+    #[serde(skip_serializing)]
+    pub api_key: String,
+    /// 运维面 key（`ADMIN_API_KEY`），空则回落 `api_key`。
+    #[serde(skip_serializing)]
+    pub admin_api_key: String,
+    /// 逗号分隔的 CORS 白名单；空串关闭 CORS。
+    pub cors_origins: String,
+    pub database: DatabaseSettings,
+    pub milvus: MilvusSettings,
+    pub embedding: EmbeddingSettings,
+    pub rerank: RerankSettings,
+    pub llm: LLMSettings,
+    pub chunking: ChunkingSettings,
+    pub retrieval: RetrievalSettings,
+    pub redis: RedisSettings,
+    pub worker: WorkerSettings,
+    pub log: LogSettings,
+    pub monitoring: MonitoringSettings,
+}
+
+impl Settings {
+    /// 默认值 = Python 版默认值（`api_key=sk-opencontextengine`、CORS 放行官方 admin 面板）。
+    pub fn defaults() -> Self {
+        Self {
+            api_key: "sk-opencontextengine".into(),
+            admin_api_key: String::new(),
+            cors_origins: "https://oce-ai.github.io".into(),
+            ..Default::default()
+        }
+    }
+
+    /// 运维面实际生效的 key。
+    pub fn effective_admin_key(&self) -> &str {
+        if self.admin_api_key.is_empty() {
+            &self.api_key
+        } else {
+            &self.admin_api_key
+        }
+    }
+}

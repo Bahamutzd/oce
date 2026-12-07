@@ -1,0 +1,37 @@
+[package]
+name = "oce-app"
+description = "应用层：命令/查询、worker、热改、装配"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+oce-db.workspace = true
+oce-config.workspace = true
+oce-chunk.workspace = true
+oce-intent.workspace = true
+oce-retrieval.workspace = true
+oce-store.workspace = true
+oce-vector.workspace = true
+oce-providers.workspace = true
+oce-queue.workspace = true
+oce-metrics.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+arc-swap.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true
