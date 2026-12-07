@@ -18,6 +18,8 @@ tokio.workspace = true
 sqlx.workspace = true
 tracing.workspace = true
 rayon = "1"
+pulp = "0.21"
+futures.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

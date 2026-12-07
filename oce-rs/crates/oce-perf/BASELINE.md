@@ -301,3 +301,83 @@ upsert 与 paths 两行是 `oce-vector` 自己的 SQLite（未调优），受机
 ### 已知限制
 - PG 下并发 ingest 同一**新** blob 时，后到的 upsert 仍可能把已 ready 的 blob 写回 pending（SQLite 因 `BEGIN IMMEDIATE` 串行化不受影响；Python 原版同样存在）。
   彻底解决需要「冲突时仅当原状态为 error 才重置 status」的专用 upsert，本轮未加。
+
+## 向量检索优化（perf-vector）
+
+测量口径：测试机 8 核，期间有其他 agent 同时编译/跑测，`load average` 1–12、hypervisor steal 0–67%，绝对值抖动大。
+所有对比都是**同一时段背靠背交替跑 3 次取中位数**（A=优化前 `rust/rewrite` 的向量库，B=本分支），load/steal 记录在测试机
+`/data/oce-bench/agents/perf-vector/{pa,pf}/run.log`、`/dev/shm/pv-out/*.log`。微基准为 `oce-vector/examples/vector_bench.rs`
+（165270 行 × 1024 维、每 blob 8 行、20659 个 blob、top-30，数据放 tmpfs，故写入对比偏保守：tmpfs 无 fsync，WAL 的收益未体现）；
+召回测试为 `examples/vector_recall.rs`。端到端为 `oce-perf`。
+
+### 做了什么
+| 项 | 实现 |
+|---|---|
+| 存储布局 | `table.rs`：行主序 `f32`（已归一化）分段连续存储（每段 8192 行，增长不整体搬迁）；blob_name→`u32` blob id；blob→行号倒排；删除 swap-remove 并修正索引，无墓碑 |
+| scope 过滤 | 入口一次性把名字解析为 blob id（自定义快速哈希，含 murmur 终结混合——第一版哈希低位冲突，20k 名字解析曾花 ~70ms），再按倒排置位成行位图（天然去重、有序）；全覆盖退化为全表顺序扫描；扫描中不再有字符串哈希/比较 |
+| SIMD | `pulp 0.21` 安全 API 运行时分派（AVX2/FMA 等，通用 x86-64 目标可用，无 `unsafe`）。注意：点积必须以 trait 泛型而不是闭包传入分派区域，否则闭包不被内联、退化成软件 fma（实测比标量还慢 2 倍） |
+| 多查询批量 | `search_batch` 一次扫描对每行算 Q 个点积，每查询独立小顶堆；`search` 即 Q=1；Milvus 的 `search_batch` 并发发请求 |
+| 并行度 | 进程内唯一共享扫描线程池（核数，`OCE_VECTOR_SCAN_THREADS` 覆盖），按工作量（行×维×Q，每分片≥4M 乘加）分片，小库不并行；各分片局部堆再归并，同分按主键升序保证确定 |
+| 小库同步 | 工作量 ≤2M 乘加（约 1ms）的检索直接在调用任务线程内完成，不走 `spawn_blocking` |
+| int8 粗排+f32 精排 | 每行对称量化（+25% 内存），粗排取 `max(10k,100)` 候选再用 f32 精排，**返回精确分**；扫描行数 <20000 时不启用；`OCE_VECTOR_QUANT=off` 关闭（默认开） |
+| 写入 | 归一化/编码/`Arc<str>` 在锁外；一个事务内按 64 行一条多行 `INSERT OR REPLACE`（语句文本固定，复用 prepared）；SQLite 改 WAL+NORMAL；内存表在写锁内仅 memcpy；`paths` 同路径；启动按 rowid 分页顺序加载、边读边归一化 |
+
+### 微基准（165k×1024，8 线程，中位数 ms；A=优化前）
+| 指标 | A 优化前 | B1 新·f32 精确 | B2 新·int8 粗排(默认) |
+|---|---|---|---|
+| 全库扫描 p50 | 108 | 85 | **7.5** |
+| 全 scope（2 万 blob 名）p50 | 490 | 88 | **17.7** |
+| 5% scope p50 | 10.9 | 4.2 | 4.5 |
+| 4 查询：`search_batch` / 逐条 | 1984 / 1821（默认逐条） | 83 / 256 | 63 / 158 |
+| 8 并发 qps | 6.0 | 18.0 | **43.5** |
+| 8 并发 p50 | 1377 | 419 | 193 |
+| upsert 16.5 万行（64 行/批，tmpfs） | 37.7 s | 19.0 s | 19.3 s |
+
+（A 列来自首轮 3 次背靠背，B 列来自修复哈希后的第二轮 3 次，A 的全 scope 490ms 即「按 String 哈希 + 候选物化」的代价；
+B1 首轮（哈希未修）全 scope 为 99ms、qps 12.2，修复后 88ms、18.0。）
+单线程消融（首轮，同负载）：`OCE_VECTOR_SCAN_THREADS=1` 下全库扫描 f32 约 400ms（内存带宽受限，约 1.7GB/s，8 线程约 6GB/s）——
+这台 VM 上扫描受 DRAM 带宽限制，SIMD 与标量的差别很小（小数据 2000 行内 0.57ms vs 0.65ms），所以真正的收益来自读更少的字节（int8）和多查询共享一次扫描。
+
+### int8 召回（`vector_recall`，16.5 万行×1024，30 个查询，top-30）
+随机向量（区分度最差）与 200 簇向量：recall@30 = **1.0**，最差单查询召回 1.0；延迟 exact ≈ 90ms → quant ≈ 11–20ms（3 轮）。
+单测 `quantized_recall_at_30_on_random_vectors` 要求 ≥0.99。结论：达到采用条件，默认开启并保留开关。
+
+### oce-perf 端到端（背靠背 3 次中位数；p50/p95/p99 ms；`dense` = 审计 dense 阶段均值）
+cc-switch ×1（8252 向量行）：
+| 场景 | 方式 | A p50/p95 | B p50/p95 | A qps | B qps | A dense | B dense |
+|---|---|---|---|---|---|---|---|
+| c1 | added | 91/116 | 24/91 | 12.1 | 21.1 | 46.9 | 19.6 |
+| c1 | checkpoint | 63/98 | 13/88 | 19.5 | 26.3 | 36.9 | 20.4 |
+| c8 | added | 213/369 | 201/307 | 33.8 | 38.5 | 88.5 | 33.6 |
+| c8 | checkpoint | 181/285 | 108/199 | 48.3 | 63.7 | 99.6 | 33.3 |
+
+cc-switch ×20（16.5 万向量行；注：此轮 B 为 f32 精确扫描前的首版，未含 int8 与哈希修复，数字偏保守）：
+| 场景 | 方式 | A p50/p95/p99 | B p50/p95/p99 | A qps | B qps | A dense | B dense |
+|---|---|---|---|---|---|---|---|
+| c1 | added | 1292/1679/1704 | 778/1178/1207 | 0.8 | 1.3 | 521 | 71 |
+| c1 | checkpoint | 598/708/806 | 203/308/347 | 1.7 | 4.7 | 494 | 72 |
+| c8 | added | 4279/5704/7178 | 3718/5121/5618 | 1.8 | 2.1 | 757 | 102 |
+| c8 | checkpoint | 1991/2561/2794 | 1205/1688/1880 | 3.9 | 6.5 | 1078 | 132 |
+
+端到端剩余耗时已不在向量库：`added` 路径是 2 万 blob 名的 `blob_statuses` + 排序去重，`checkpoint` 路径是 `chain_members`（见上文「热点」第 6 项，属检索管线）。
+dense 阶段 ×20 下 521→71ms（c1）、757→102ms（c8），再叠加 int8 与哈希修复后的微基准还会更低。
+
+索引（cc-switch ×1，c1，`idx.upsert` 累计 ms，3 次：A 15618/21445/13417，B 7203/7832/3294；中位数 15.6s → 7.2s，约 2.2×；总耗时中位数 57.4s → 51.7s，受 SQLite 其余写入与负载影响）。
+
+### flask 小库（≈560 向量行）尾延迟：p95/p99 的 ~70ms 慢路径
+flask，iterations=5，3 次中位数（A→B，ms）：
+| 场景 | 方式 | p50 | p95 | p99 | qps | dense 均值 |
+|---|---|---|---|---|---|---|
+| c1 | added | 3.9→3.8 | 58.5→45.2 | 67.4→59.4 | 114→146 | 2.3→0.6 |
+| c1 | checkpoint | 3.3→3.1 | 61.4→47.6 | 71.0→65.2 | 119→155 | 2.9→0.6 |
+| c8 | added | 16.0→14.4 | 87.2→84.8 | 91.1→90.8 | 200→227 | 9.0→0.7 |
+| c8 | checkpoint | 9.2→7.6 | 82.2→80.0 | 85.7→83.9 | 292→353 | 8.2→0.5 |
+
+**结论：该慢路径没有被消除，且不在向量库内。** 小库检索现在在调用线程同步完成（dense 阶段均值 0.5–0.7ms），仍有 ~5% 请求稳定多出 ~45–80ms，
+说明病因在向量检索之外（与 cc-switch 同样呈现 p50≈13–24ms 而 p95≈90ms 的形态，且 base/new 都有）。已排除：`spawn_blocking` 调度、rayon 唤醒、锁等待（小库路径已无这些）。
+建议 perf-retrieval 继续从管线其它阶段（审计之外的 scope/`blob_statuses`、SQLite 单连接排队、sqlx 池）定位。
+
+### 新增依赖与开关
+`pulp 0.21`（间接：bytemuck、num-complex、reborrow）、`futures`（workspace 已有）；需要更新 workspace `Cargo.lock`。
+环境变量：`OCE_VECTOR_SIMD=off`、`OCE_VECTOR_SCAN_THREADS=N`、`OCE_VECTOR_QUANT=off`（均仅用于排查/对比）。
+已知限制：启动加载 16.5 万行仍需十几秒（sqlx 逐行跨线程取数），后续可考虑把向量与元数据分表或直接存归一化向量。

@@ -359,6 +359,22 @@ impl SearchStore for MilvusRestStore {
         }
         Ok(hits)
     }
+
+    /// Milvus REST 的 search 一次只接受一条查询向量：并发发出，结果顺序与 `queries` 一致，任一失败即整体失败。
+    async fn search_batch(
+        &self,
+        queries: &[(String, Vec<f32>)],
+        allowed_blob_names: Option<&[String]>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        futures::future::try_join_all(
+            queries
+                .iter()
+                .map(|(q, v)| self.search(q, v, allowed_blob_names, top_k, vector_threshold)),
+        )
+        .await
+    }
 }
 
 #[async_trait]

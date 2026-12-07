@@ -4,7 +4,9 @@
 //! `SearchStore` / `VectorIndex` / `PathSearchStore`，由 [`open_vector_backend`] 按配置选择。
 
 mod embedded;
+mod kernel;
 mod milvus;
+mod table;
 
 use std::path::PathBuf;
 use std::sync::Arc;
