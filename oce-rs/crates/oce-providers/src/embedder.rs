@@ -2,7 +2,8 @@
 //!
 //! 与 Python 版的差异：不经 openai SDK，直接 POST 完整 endpoint URL；字符预算按 Unicode 字符计数。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,11 +35,62 @@ pub struct EmbedderConfig {
     pub credential_id: i64,
 }
 
+/// 查询向量缓存默认容量（1024 维约 4MB）。
+const QUERY_CACHE_CAPACITY: usize = 1024;
+
+/// 极简 LRU：用单调递增的「使用序号」代替链表，淘汰时线性找最旧项。
+/// 容量只有上千，淘汰只发生在缓存已满的 miss 路径（此时已经付出了一次网络调用），线性扫描可忽略。
+struct QueryCache {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<String, (u64, Arc<Vec<f32>>)>,
+}
+
+impl QueryCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<Vec<f32>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.entries.get_mut(key).map(|(used, vector)| {
+            *used = tick;
+            vector.clone()
+        })
+    }
+
+    fn put(&mut self, key: String, vector: Arc<Vec<f32>>) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.tick += 1;
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (self.tick, vector));
+    }
+}
+
 pub struct OpenAIEmbedder {
     client: Client,
     config: EmbedderConfig,
     usage: UsageReporter,
     retry: RetryPolicy,
+    /// 查询向量缓存。缓存随嵌入器实例存活：凭据 reload 会构造新的嵌入器，旧缓存随之丢弃，
+    /// 因此不会把旧模型/旧维度的向量带到新配置下；key 里仍带模型与维度作为双保险。
+    query_cache: Mutex<QueryCache>,
 }
 
 impl OpenAIEmbedder {
@@ -63,7 +115,14 @@ impl OpenAIEmbedder {
             config,
             usage,
             retry: RetryPolicy::default(),
+            query_cache: Mutex::new(QueryCache::new(QUERY_CACHE_CAPACITY)),
         })
+    }
+
+    /// 调整查询向量缓存容量（0 = 关闭缓存）。
+    pub fn with_query_cache_capacity(mut self, capacity: usize) -> Self {
+        self.query_cache = Mutex::new(QueryCache::new(capacity));
+        self
     }
 
     pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
@@ -252,11 +311,28 @@ impl Embedder for OpenAIEmbedder {
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
-        let text = format!("{}{}", self.config.query_instruction, text);
-        let mut vectors = self.embed_documents(&[text]).await?;
-        vectors
+        // 规范化只去首尾空白：中间空白可能影响嵌入结果，不做合并。
+        let text = text.trim();
+        let key = format!("{}\0{}\0{}", self.config.model, self.config.dimensions, text);
+        if let Some(hit) = self
+            .query_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(hit.as_ref().clone());
+        }
+        let prompt = format!("{}{}", self.config.query_instruction, text);
+        let mut vectors = self.embed_documents(&[prompt]).await?;
+        let vector = vectors
             .pop()
-            .ok_or_else(|| OceError::infra("Embedding returned no vector"))
+            .ok_or_else(|| OceError::infra("Embedding returned no vector"))?;
+        // 失败不入缓存（上面已用 ? 返回）。
+        self.query_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .put(key, Arc::new(vector.clone()));
+        Ok(vector)
     }
 }
 
@@ -437,6 +513,34 @@ mod tests {
         let segments = embedder.split_input(&text);
         assert_eq!(segments[0], format!("{} ", "a".repeat(15)));
         assert!(segments.len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn repeated_query_hits_cache_and_reload_drops_it() {
+        let (mock, url) = start(Mock::default()).await;
+        let embedder = OpenAIEmbedder::new(config(url.clone()), None).unwrap();
+        let first = embedder.embed_query("hello").await.unwrap();
+        // 首尾空白规范化后命中同一缓存项。
+        let second = embedder.embed_query("  hello ").await.unwrap();
+        assert_eq!(first, second);
+        assert_eq!(mock.requests.lock().unwrap().len(), 1);
+        embedder.embed_query("other").await.unwrap();
+        assert_eq!(mock.requests.lock().unwrap().len(), 2);
+        // 新实例（凭据 reload 的效果）不共享缓存。
+        let fresh = OpenAIEmbedder::new(config(url), None).unwrap();
+        fresh.embed_query("hello").await.unwrap();
+        assert_eq!(mock.requests.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn query_cache_evicts_least_recently_used() {
+        let mut cache = QueryCache::new(2);
+        cache.put("a".into(), Arc::new(vec![1.0]));
+        cache.put("b".into(), Arc::new(vec![2.0]));
+        assert!(cache.get("a").is_some());
+        cache.put("c".into(), Arc::new(vec![3.0]));
+        assert!(cache.get("b").is_none());
+        assert!(cache.get("a").is_some() && cache.get("c").is_some());
     }
 
     #[tokio::test]

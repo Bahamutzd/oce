@@ -781,6 +781,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_vector_cache_survives_repeat_but_not_credential_reload() {
+        let (hits, base) = start().await;
+        let resolver = Arc::new(MemResolver::default());
+        let e = CredentialConfiguredEmbedder::new(
+            resolver.clone(),
+            embed_settings(&base, Some("env-key")),
+            4,
+            None,
+        );
+        e.embed_query("same").await.unwrap();
+        e.embed_query("same").await.unwrap();
+        assert_eq!(hits.embed.lock().unwrap().len(), 1, "重复查询命中缓存");
+
+        let mut c = cred("embed", 9);
+        c.endpoint = Some(format!("{base}/v1/embeddings"));
+        resolver.set(c);
+        e.reload().await.unwrap();
+        e.embed_query("same").await.unwrap();
+        let calls = hits.embed.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "凭据 reload 后缓存失效");
+        assert_eq!(calls[1].0, "Bearer key-9");
+    }
+
+    #[tokio::test]
     async fn embedder_not_ready_without_key_or_on_dimension_mismatch() {
         let (_h, base) = start().await;
         let resolver = Arc::new(MemResolver::default());

@@ -1,7 +1,7 @@
 //! 数据面服务：实现 [`RetrievalApi`]（对应 Python `application/service.py::RetrievalApplication`
 //! 与 `commands/checkpoint.py`、`queries/status.py`、`queries/search.py`）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -133,40 +133,44 @@ impl RetrievalService {
         Ok(format!("{chain_id}:{version}"))
     }
 
-    /// `(checkpoint 成员 ∪ added) − deleted`。全库检索已禁用：必须声明 checkpoint 或 added，
-    /// deleted 只是减法，不构成声明。checkpoint 无效直接报错，避免范围静默变窄。
+    /// `(checkpoint 成员 ∪ added) − deleted`，返回已排序去重的工作集。全库检索已禁用：必须声明
+    /// checkpoint 或 added，deleted 只是减法，不构成声明。checkpoint 无效直接报错，避免范围静默变窄。
+    /// 只有 checkpoint 时直接返回缓存里的成员（零拷贝）；否则按有序合并构造一次，不再经 `BTreeSet`。
     async fn resolve_scope(
         &self,
         checkpoint_id: Option<&str>,
         added: &[String],
         deleted: &[String],
-    ) -> OceResult<Vec<String>> {
-        let mut scope: BTreeSet<String> = BTreeSet::new();
-        match checkpoint_id.filter(|c| !c.is_empty()) {
+    ) -> OceResult<Arc<[String]>> {
+        let members: Option<Arc<[String]>> = match checkpoint_id.filter(|c| !c.is_empty()) {
             Some(token) => {
                 let (chain_id, _) = Chain::parse_checkpoint_token(token)
                     .ok_or_else(|| OceError::InvalidCheckpointToken(token.to_owned()))?;
-                let members = self.chain_members_or_reset(&chain_id).await?;
-                scope.extend(members);
+                Some(self.chain_members_or_reset(&chain_id).await?)
             }
             None if added.is_empty() => {
                 return Err(OceError::ScopeRequired(
                     "retrieval requires checkpoint_id or added_blobs".into(),
                 ));
             }
-            None => {}
+            None => None,
+        };
+        if added.is_empty() && deleted.is_empty() {
+            if let Some(members) = members {
+                return Ok(members);
+            }
         }
-        scope.extend(added.iter().cloned());
-        for name in deleted {
-            scope.remove(name);
-        }
-        Ok(scope.into_iter().collect())
+        let base: &[String] = members.as_deref().unwrap_or(&[]);
+        Ok(merge_scope(base, added, deleted).into())
     }
 
-    async fn chain_members_or_reset(&self, chain_id: &str) -> OceResult<BTreeSet<String>> {
-        self.lookup.chain_members(chain_id).await?.ok_or_else(|| {
-            OceError::NeedsReset("checkpoint chain not found (server state lost)".into())
-        })
+    async fn chain_members_or_reset(&self, chain_id: &str) -> OceResult<Arc<[String]>> {
+        self.lookup
+            .chain_members_shared(chain_id)
+            .await?
+            .ok_or_else(|| {
+                OceError::NeedsReset("checkpoint chain not found (server state lost)".into())
+            })
     }
 
     async fn classify(&self, blob_names: &[String]) -> OceResult<FindMissingResult> {
@@ -199,12 +203,7 @@ impl RetrievalService {
         // 同步模式：先把 added 里仍 pending 的 blob 嵌入完。先用只读查询筛出 pending，
         // 绝大多数检索的工作集早已就绪，不必进入会开写事务的嵌入流程。
         if !added.is_empty() && self.queue.is_none() {
-            let statuses = self.lookup.blob_statuses(added).await?;
-            let pending: Vec<String> = added
-                .iter()
-                .filter(|name| statuses.get(*name) == Some(&BlobStatus::Pending))
-                .cloned()
-                .collect();
+            let pending = self.lookup.pending_among(added).await?;
             if !pending.is_empty() {
                 self.embed_sync(&pending).await?;
             }
@@ -212,7 +211,7 @@ impl RetrievalService {
         let scope = self.resolve_scope(checkpoint_id, added, deleted).await?;
         // 取一次栈快照：热改换栈不影响本次请求。
         let stack = self.runtime.stack();
-        let outcome = stack.pipeline.search(information_request, &scope).await?;
+        let outcome = stack.pipeline.search_presorted(information_request, &scope).await?;
         if self.audit_enabled {
             let query = self.store_query_text.then_some(information_request);
             self.sink.record_retrieval(outcome.audit.to_metric(
@@ -225,6 +224,48 @@ impl RetrievalService {
             formatted: format_retrieval(&outcome.hits),
         })
     }
+}
+
+/// `(base ∪ added) − deleted`；`base` 必须已排序去重，结果同样有序去重。
+fn merge_scope(base: &[String], added: &[String], deleted: &[String]) -> Vec<String> {
+    let mut extra: Vec<&str> = added.iter().map(String::as_str).collect();
+    extra.sort_unstable();
+    extra.dedup();
+    let removed: HashSet<&str> = deleted.iter().map(String::as_str).collect();
+    let mut out: Vec<String> = Vec::with_capacity(base.len() + extra.len());
+    let (mut i, mut j) = (0, 0);
+    while i < base.len() || j < extra.len() {
+        let next: &str = match (base.get(i), extra.get(j)) {
+            (Some(m), Some(e)) => match m.as_str().cmp(e) {
+                std::cmp::Ordering::Less => {
+                    i += 1;
+                    m.as_str()
+                }
+                std::cmp::Ordering::Greater => {
+                    j += 1;
+                    e
+                }
+                std::cmp::Ordering::Equal => {
+                    i += 1;
+                    j += 1;
+                    e
+                }
+            },
+            (Some(m), None) => {
+                i += 1;
+                m.as_str()
+            }
+            (None, Some(e)) => {
+                j += 1;
+                e
+            }
+            (None, None) => break,
+        };
+        if !removed.contains(next) {
+            out.push(next.to_owned());
+        }
+    }
+    out
 }
 
 struct RetrieveResultInner {
@@ -312,7 +353,11 @@ impl RetrievalApi for RetrievalService {
         if let Some(token) = checkpoint_id.filter(|c| !c.is_empty()) {
             checkpoint_not_found = match Chain::parse_checkpoint_token(&token) {
                 None => true,
-                Some((chain_id, _)) => self.lookup.chain_members(&chain_id).await?.is_none(),
+                Some((chain_id, _)) => self
+                    .lookup
+                    .chain_members_shared(&chain_id)
+                    .await?
+                    .is_none(),
             };
         }
         Ok(BlobStatusResult {
@@ -320,5 +365,32 @@ impl RetrievalApi for RetrievalService {
             nonindexed: missing.nonindexed,
             checkpoint_not_found,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn merge_scope_matches_set_semantics() {
+        let base = v(&["a", "c", "e"]);
+        let added = v(&["d", "b", "c", "b", "z"]);
+        let deleted = v(&["e", "z", "nope"]);
+        let expected: BTreeSet<String> = base
+            .iter()
+            .chain(&added)
+            .filter(|n| !deleted.contains(n))
+            .cloned()
+            .collect();
+        let merged = merge_scope(&base, &added, &deleted);
+        assert_eq!(merged, expected.into_iter().collect::<Vec<_>>());
+        assert_eq!(merged, v(&["a", "b", "c", "d"]));
+        assert!(merge_scope(&[], &[], &[]).is_empty());
+        assert_eq!(merge_scope(&[], &v(&["y", "x"]), &[]), v(&["x", "y"]));
     }
 }

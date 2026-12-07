@@ -8,6 +8,7 @@
 //! - `allowed_blob_names`：`None` = 不过滤；`Some(&[])` = 没有可搜索内容（实现必须返回空，不得退化为全库）。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -111,6 +112,24 @@ pub trait ChunkLookup: Send + Sync {
     async fn first_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>>;
     /// 检索工作集：checkpoint 链成员（链不存在返回 `None`）。
     async fn chain_members(&self, chain_id: &str) -> OceResult<Option<BTreeSet<String>>>;
+    /// 同 `chain_members`，但返回已排序去重、可零拷贝共享的成员列表。
+    /// 实现可按 `(chain_id, version)` 缓存；默认实现退化为每次从 `chain_members` 转换。
+    async fn chain_members_shared(&self, chain_id: &str) -> OceResult<Option<Arc<[String]>>> {
+        Ok(self
+            .chain_members(chain_id)
+            .await?
+            .map(|members| members.into_iter().collect()))
+    }
+    /// `blob_names` 中仍处于 pending 的名字（只读）。
+    /// 默认实现走 `blob_statuses`；SQL 实现只查 `status='pending'` 的行，避免对大工作集做分批 IN 查询。
+    async fn pending_among(&self, blob_names: &[String]) -> OceResult<Vec<String>> {
+        let statuses = self.blob_statuses(blob_names).await?;
+        Ok(blob_names
+            .iter()
+            .filter(|name| statuses.get(*name) == Some(&BlobStatus::Pending))
+            .cloned()
+            .collect())
+    }
     /// 已登记 blob 的状态；不存在的名字不出现在结果里。
     /// 检索/查询路径用它代替工作单元：SQLite 的工作单元以 `BEGIN IMMEDIATE` 开启，会和后台索引抢写锁。
     async fn blob_statuses(&self, blob_names: &[String])

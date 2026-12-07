@@ -135,7 +135,18 @@ impl RetrievalPipeline {
         query: &str,
         allowed_blob_names: &[String],
     ) -> OceResult<SearchOutcome> {
-        self.search_impl(query, allowed_blob_names, None).await
+        self.search_impl(query, allowed_blob_names, None, false)
+            .await
+    }
+
+    /// 与 `search` 相同，但调用方保证 `scope` 已排序去重（例如来自缓存的 checkpoint 成员），
+    /// 省掉每次请求的复制与排序（2 万个 blob 时约数毫秒到十几毫秒）。
+    pub async fn search_presorted(
+        &self,
+        query: &str,
+        scope: &[String],
+    ) -> OceResult<SearchOutcome> {
+        self.search_impl(query, scope, None, true).await
     }
 
     /// 跳过意图判定、直接指定意图（评测与测试使用）；此时也不再用 `should_use_path_index` 启发式。
@@ -145,7 +156,7 @@ impl RetrievalPipeline {
         allowed_blob_names: &[String],
         intent: QueryIntent,
     ) -> OceResult<SearchOutcome> {
-        self.search_impl(query, allowed_blob_names, Some(intent))
+        self.search_impl(query, allowed_blob_names, Some(intent), false)
             .await
     }
 
@@ -154,6 +165,7 @@ impl RetrievalPipeline {
         query: &str,
         allowed_blob_names: &[String],
         forced_intent: Option<QueryIntent>,
+        presorted: bool,
     ) -> OceResult<SearchOutcome> {
         let started = Instant::now();
         let mut audit = RetrievalAudit {
@@ -166,10 +178,17 @@ impl RetrievalPipeline {
                 audit,
             });
         }
-        // 排序后传给存储实现，保证请求可复现。
-        let mut scope: Vec<String> = allowed_blob_names.to_vec();
-        scope.sort();
-        scope.dedup();
+        // 排序后传给存储实现，保证请求可复现；整个请求只构造一次，各召回通道按引用共享。
+        let owned: Vec<String>;
+        let scope: &[String] = if presorted {
+            allowed_blob_names
+        } else {
+            let mut v: Vec<String> = allowed_blob_names.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            owned = v;
+            &owned
+        };
 
         // 1. 意图
         let mut detected: Option<QueryIntent> = forced_intent;
@@ -199,10 +218,10 @@ impl RetrievalPipeline {
             if use_path_index && self.deps.path_store.is_some() && self.settings.path_index_enabled
             {
                 audit.path_boosted = true;
-                self.search_with_path_boost(query, &scope, &strategy, detected, &cache, &mut audit)
+                self.search_with_path_boost(query, scope, &strategy, detected, &cache, &mut audit)
                     .await?
             } else {
-                self.search_content(query, &scope, &strategy, detected, &cache, &mut audit)
+                self.search_content(query, scope, &strategy, detected, &cache, &mut audit)
                     .await?
             };
 
@@ -434,34 +453,46 @@ impl RetrievalPipeline {
             let count = planned.len();
             jobs.extend(planned.into_iter().map(|q| (q, count)));
         }
-        let results = join_all(jobs.iter().map(|(q, n)| self.recall(q, scope, *n, cache))).await;
-        results.into_iter().collect()
+        // 先并发 embed（同文本只算一次），再按 top_k 分组，每组用 `search_batch` 一次扫描完成。
+        let vectors = join_all(jobs.iter().map(|(q, _)| cache.embed_query(q))).await;
+        let mut vectors_ok = Vec::with_capacity(vectors.len());
+        for v in vectors {
+            vectors_ok.push(v?);
+        }
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (index, (_, count)) in jobs.iter().enumerate() {
+            groups.entry(self.top_k_for(*count)).or_default().push(index);
+        }
+        let mut results: Vec<Vec<SearchHit>> = vec![Vec::new(); jobs.len()];
+        let calls = groups.into_iter().map(|(top_k, indexes)| {
+            let batch: Vec<(String, Vec<f32>)> = indexes
+                .iter()
+                .map(|&i| (jobs[i].0.clone(), vectors_ok[i].as_ref().clone()))
+                .collect();
+            async move {
+                let found = self
+                    .deps
+                    .store
+                    .search_batch(&batch, Some(scope), top_k, self.settings.vector_threshold)
+                    .await;
+                (indexes, found)
+            }
+        });
+        for (indexes, found) in join_all(calls).await {
+            for (index, hits) in indexes.into_iter().zip(found?) {
+                results[index] = hits;
+            }
+        }
+        Ok(results)
     }
 
-    async fn recall(
-        &self,
-        query: &str,
-        scope: &[String],
-        num_queries: usize,
-        cache: &EmbedCache<'_>,
-    ) -> OceResult<Vec<SearchHit>> {
-        // 单查询用 default_top_k，多查询每路用 per_query_top_k。
-        let top_k = if num_queries == 1 {
+    /// 单查询用 default_top_k，多查询每路用 per_query_top_k。
+    fn top_k_for(&self, num_queries: usize) -> usize {
+        if num_queries == 1 {
             self.settings.default_top_k
         } else {
             self.settings.per_query_top_k
-        };
-        let vector = cache.embed_query(query).await?;
-        self.deps
-            .store
-            .search(
-                query,
-                &vector,
-                Some(scope),
-                top_k,
-                self.settings.vector_threshold,
-            )
-            .await
+        }
     }
 
     /// 精确标识符召回：超出 scope 上限跳过，超时或失败都降级为空（不影响语义召回）。

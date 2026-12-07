@@ -519,6 +519,95 @@ async fn weighted_rrf_fusion_ranks_shared_hits_first() {
     assert_eq!(metric.stages.len(), out.audit.stages.len());
 }
 
+/// 记录 `search_batch` 调用次数；`search` 被直接调用视为回归（多查询必须走批量接口）。
+struct BatchOnlyStore {
+    inner: FakeStore,
+    batches: Mutex<Vec<usize>>,
+}
+
+#[async_trait]
+impl SearchStore for BatchOnlyStore {
+    async fn search(
+        &self,
+        _query: &str,
+        _query_vector: &[f32],
+        _allowed_blob_names: Option<&[String]>,
+        _top_k: usize,
+        _vector_threshold: f64,
+    ) -> OceResult<Vec<SearchHit>> {
+        Err(OceError::infra("search 不应被管线直接调用"))
+    }
+    async fn search_batch(
+        &self,
+        queries: &[(String, Vec<f32>)],
+        allowed_blob_names: Option<&[String]>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        self.batches.lock().unwrap().push(queries.len());
+        let mut out = Vec::new();
+        for (q, v) in queries {
+            out.push(
+                self.inner
+                    .search(q, v, allowed_blob_names, top_k, vector_threshold)
+                    .await?,
+            );
+        }
+        Ok(out)
+    }
+}
+
+#[tokio::test]
+async fn multi_query_recall_uses_one_batch_and_matches_sequential_result() {
+    let q = "How is auth handled? Where are sessions stored? Who renders templates?";
+    let build = || {
+        let mut by_query = HashMap::new();
+        by_query.insert(
+            q.to_owned(),
+            vec![hit("a.rs", 1, 2, 0.9), hit("b.rs", 1, 2, 0.8)],
+        );
+        by_query.insert(
+            "How is auth handled".to_owned(),
+            vec![hit("c.rs", 1, 2, 0.9), hit("b.rs", 1, 2, 0.8)],
+        );
+        by_query.insert(
+            "Where are sessions stored".to_owned(),
+            vec![hit("b.rs", 1, 2, 0.9)],
+        );
+        FakeStore {
+            by_query,
+            ..Default::default()
+        }
+    };
+    let blobs = all_blobs(&["a.rs", "b.rs", "c.rs"]);
+
+    let sequential = {
+        let h = deps_with(build(), None, None);
+        RetrievalPipeline::new(h.deps, settings(), true)
+            .search_with_intent(q, &blobs, QueryIntent::Feature)
+            .await
+            .unwrap()
+    };
+
+    let batch_store = Arc::new(BatchOnlyStore {
+        inner: build(),
+        batches: Mutex::default(),
+    });
+    let mut h = deps_with(FakeStore::default(), None, None);
+    h.deps.store = batch_store.clone();
+    let batched = RetrievalPipeline::new(h.deps, settings(), true)
+        .search_with_intent(q, &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+
+    assert_eq!(paths(&batched.hits), paths(&sequential.hits));
+    let scores = |o: &oce_retrieval::SearchOutcome| o.hits.iter().map(|h| h.score).collect::<Vec<_>>();
+    assert_eq!(scores(&batched), scores(&sequential));
+    // 原查询 + 3 个子查询共用同一个 top_k 组，只调用一次。
+    assert_eq!(batch_store.batches.lock().unwrap().len(), 1);
+    assert!(batch_store.batches.lock().unwrap()[0] >= 3);
+}
+
 #[tokio::test]
 async fn exact_hits_are_merged_and_replace_lower_scored_duplicates() {
     let store = FakeStore {

@@ -180,3 +180,47 @@ CPU 内的占比（inclusive，`index-children.txt`）：
 - `BuildOptions` 新增 `embedder: Option<Arc<dyn Embedder>>`（注入后索引与检索管线都用它，凭据重载不影响它）、
   `metrics_sink: Option<Arc<dyn MetricsSink>>`（注入后视为开启检索审计，基准据此收集 `RetrievalAudit`）。
 - `StackDeps` 增加私有字段 `embedder_override`；`IndexingService` 内加 `info_span!("idx.*")`（`Instrument`），不改变行为。
+
+## 检索路径优化（perf-retrieval）
+
+范围：向量扫描之外的整条检索请求路径。A/B：同一台机器上 base（`rust/rewrite`）与 new 的 release 二进制交替背靠背，
+每组 3 次取中位数（flask/cc-switch：每次 `--iterations 3`；×20：每次 `--iterations 1`，数据为 `results/perf/data20` 的副本）。
+测试机同时有其它 agent 在编译/跑基准（记录的 loadavg 约 2–9），绝对值有噪声，**看同批次的相对值**；
+向量扫描本身不在本轮改动内（perf-vector 并行优化中）。延迟单位 ms。
+
+### 改动
+1. **工作集解析**：`ChunkLookup` 新增 `pending_among`（SQL 只查 `status NOT IN ('ready','error')` 再在内存与 added 求交，
+   不再对 2 万个名字做分批 IN）与 `chain_members_shared`（按 `(chain_id, version)` 缓存 `Arc<[String]>`，版本取自库，多实例安全）。
+   `resolve_scope` 改为有序归并；仅 checkpoint 时零拷贝直接共享缓存成员；管线新增 `search_presorted`，不再复制/排序。
+   `blob_status` 校验 checkpoint 存在性不再把全部成员读出来。
+2. **多查询合并**：`recall_dense` 先并发 embed，再按 top_k 分组用 `SearchStore::search_batch` 一次调用。
+3. **精确符号检索大 scope**：scope > 512 时先按标识符查 `(kind, blob)` 在内存中按 scope 过滤并取前 `row_limit` 个 blob，
+   再用这些 blob 跑原查询（与原结果等价，已有对照测试）；正文只对最终 top_k 取（原先每个命中行都带出整段 chunk）。
+4. **查询向量缓存**：`OpenAIEmbedder::embed_query` 内置 LRU（1024 条，key=模型+维度+trim 后文本）；缓存随实例存活，
+   凭据 reload 重建实例即失效。
+5. 本机零延迟 embedder 下无收益，真实网络 embedder 下重复查询直接省掉一次调用。
+
+### 数据（base → new，p50 / p95 / p99，qps）
+| 语料 / 并发 | 方式 | base | new | 
+|---|---|---|---|
+| flask c1 | added | 7.0 / 80.6 / 85.0, 45 qps | 3.6 / 70.9 / 75.6, 85 qps |
+| flask c1 | checkpoint | 4.4 / 72.5 / 77.8, 73 | 3.5 / 71.4 / 76.7, 89 |
+| flask c8 | added | 77.9 / 100 / 111, 143 | 9.7 / 85 / 90, 277 |
+| flask c8 | checkpoint | 14.0 / 88 / 92, 203 | 8.6 / 82 / 91, 299 |
+| cc-switch c1 | added | 20.0 / 84.8 / 95.5, 25 | 14.0 / 82.0 / 87.9, 31 |
+| cc-switch c8 | added | 218 / 384 / 407, 31 | 99 / 202 / 298, 73 |
+| cc-switch c8 | checkpoint | 191 / 311 / 409, 42 | 99 / 203 / 302, 74 |
+| ×20 c1 | added | 1499 / 2193 / 2392, 0.6 | 695 / 1017 / 1328, 1.3 |
+| ×20 c1 | checkpoint | 813 / 1100 / 1289, 1.2 | 689 / 812 / 998, 1.5 |
+| ×20 c8 | added | 5199 / 7583 / 8614, 1.5 | 1980 / 2616 / 3118, 3.7 |
+| ×20 c8 | checkpoint | 2377 / 3207 / 3713, 3.3 | 2088 / 2688 / 3492, 3.6 |
+
+审计阶段耗时（`audit_mean_total_ms`）基本不变（×20 c1 约 670–740，向量扫描占绝大部分）；收益来自审计之外的 scope 解析：
+×20 `added` 的 p50 少约 800ms（与基线「多约 700ms」吻合），checkpoint 少约 120ms。c8 下 qps 提升主要来自去掉每请求的大量
+`Vec<String>` 克隆与 SQLite 大 IN 查询对线程池/连接的占用。
+
+### 精确符号检索与 flask 慢路径（未解决项）
+- exact 在大 scope 下的阈值（`exact_max_scope_blobs`，位于 oce-config，非本轮范围）未改；`SymbolSearchStore` 已不再依赖 2 万个绑定参数，
+  建议把默认阈值调高或取消后再单独测量。
+- flask 小库 p95≈75ms：已排除预热（iterations=12 不变）、排除特定题目（每 10 题一组 p95 均约 75ms）；约 5–7% 的请求稳定多出 ~70ms，
+  审计里落在 `dense` 阶段（flask 向量扫描本身应 <1ms），疑似向量库 `blocking`/线程池调度或路径通道，属 oce-vector，建议 perf-vector 跟进。
