@@ -72,8 +72,19 @@ jobs:
         with:
           workspaces: oce-rs
 
+      # 完整输出落文件：失败时作为 artifact 上传，便于没有仓库管理员权限时也能取到日志。
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test-output.log
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log-${{ matrix.os }}
+          path: oce-rs/test-output.log
+          retention-days: 7
 
   build:
     name: release binary (linux x86_64)
