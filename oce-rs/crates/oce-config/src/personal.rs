@@ -12,9 +12,11 @@ pub fn personal_defaults(data_dir: &Path) -> Vec<(String, String)> {
     vec![
         (
             "DB_URL".into(),
+            // 与 Python `(data_dir / "oce.db").as_posix()` 一致：URL 内统一正斜杠
+            // （Windows 的 `C:\x\oce.db` → `C:/x/oce.db`）。
             format!(
                 "sqlite+aiosqlite:///{}",
-                data_dir.join("oce.db").to_string_lossy()
+                data_dir.join("oce.db").to_string_lossy().replace('\\', "/")
             ),
         ),
         (
@@ -203,6 +205,15 @@ mod tests {
             ("MILVUS_ENDPOINT".into(), "/data/oce/oce_vectors.db".into())
         );
         assert_eq!(d[2], ("WORKER_ENABLED".into(), "false".into()));
+    }
+
+    #[test]
+    fn db_url_uses_forward_slashes_for_unix_and_windows_paths() {
+        let unix = personal_defaults(Path::new("/data/oce"));
+        assert_eq!(unix[0].1, "sqlite+aiosqlite:////data/oce/oce.db");
+        // Windows 形式用字符串路径构造，不依赖当前平台。
+        let win = personal_defaults(Path::new(r"C:\Users\x\.oce\data"));
+        assert_eq!(win[0].1, "sqlite+aiosqlite:///C:/Users/x/.oce/data/oce.db");
     }
 
     #[test]
