@@ -1486,6 +1486,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oce-perf"
+version = "0.3.1"
+dependencies = [
+ "async-trait",
+ "clap",
+ "oce-app",
+ "oce-config",
+ "oce-core",
+ "oce-fake-model",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "oce-providers"
 version = "0.3.1"
 dependencies = [
