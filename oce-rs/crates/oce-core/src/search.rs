@@ -19,7 +19,13 @@ impl SearchHit {
         } else {
             &self.content_hash
         };
-        (&self.blob_name, &self.path, self.start_line, self.end_line, discriminator)
+        (
+            &self.blob_name,
+            &self.path,
+            self.start_line,
+            self.end_line,
+            discriminator,
+        )
     }
 }
 

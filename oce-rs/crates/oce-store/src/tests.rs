@@ -1,0 +1,669 @@
+//! 仓储测试：SQLite 临时文件库（内存库只有单连接，事务与 lookup 会互相占用）；
+//! PostgreSQL 仅在设置 `OCE_TEST_PG_URL` 时运行。
+
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use chrono::{Duration as ChronoDuration, Utc};
+use oce_core::blob::{Blob, BlobStatus};
+use oce_core::chunk::{Chunk, sha256_hex};
+use oce_core::ports::{ChunkLookup, ExactSearchStore, UnitOfWorkFactory};
+use oce_core::symbols::{SymbolKind, SymbolOccurrence};
+use oce_db::DbPool;
+
+use super::*;
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+async fn sqlite_pool() -> DbPool {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!("oce-store-test-{}-{n}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let url = format!("sqlite+aiosqlite:///{}", path.display());
+    oce_db::connect_and_migrate(&url, 4, 0).await.unwrap()
+}
+
+fn bname(i: usize) -> String {
+    sha256_hex(format!("blob-{i}").as_bytes())
+}
+
+fn chunk(content: &str) -> Chunk {
+    let lines = u32::try_from(content.lines().count().max(1)).unwrap();
+    Chunk::new("", content, 1, lines, None).unwrap()
+}
+
+fn blob(i: usize, path: &str, chunks: &[(&Chunk, u32, u32)]) -> Blob {
+    let mut b = Blob::new(bname(i), path).unwrap();
+    for (c, s, e) in chunks {
+        b.add_chunk(oce_core::chunk::ChunkRef::new(c.content_hash.clone(), *s, *e).unwrap());
+    }
+    b
+}
+
+async fn commit(
+    factory: &SqlUnitOfWorkFactory,
+    f: impl AsyncFnOnce(&dyn oce_core::ports::UnitOfWork),
+) {
+    let uow = factory.begin().await.unwrap();
+    f(&*uow).await;
+    uow.commit().await.unwrap();
+}
+
+/// 双方言共用的基本往返：保存 -> 读取 -> 回滚不可见 -> 删除级联。
+async fn roundtrip(pool: DbPool) {
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let (c1, c2) = (chunk("fn a() {}\nfn b() {}"), chunk("struct X;"));
+    let b = blob(1, "src/a.rs", &[(&c1, 1, 2), (&c2, 3, 3)]);
+
+    // 丢弃未提交的 UoW 等同回滚
+    {
+        let uow = factory.begin().await.unwrap();
+        uow.chunks()
+            .save_many(&[c1.clone(), c2.clone()])
+            .await
+            .unwrap();
+        uow.blobs().save(&b).await.unwrap();
+    }
+    let uow = factory.begin().await.unwrap();
+    assert!(!uow.blobs().exists(&b.blob_name).await.unwrap());
+    assert!(uow.chunks().get(&c1.content_hash).await.unwrap().is_none());
+    uow.rollback().await.unwrap();
+
+    commit(&factory, async |uow| {
+        uow.chunks()
+            .save_many(&[c1.clone(), c2.clone()])
+            .await
+            .unwrap();
+        uow.blobs().save(&b).await.unwrap();
+    })
+    .await;
+
+    let uow = factory.begin().await.unwrap();
+    let got = uow.blobs().get(&b.blob_name).await.unwrap().unwrap();
+    assert_eq!(got.path, "src/a.rs");
+    assert_eq!(got.status, BlobStatus::Pending);
+    assert_eq!(got.chunks, b.chunks);
+    let chunk = uow.chunks().get(&c1.content_hash).await.unwrap().unwrap();
+    assert_eq!(chunk.content, c1.content);
+    assert_eq!((chunk.start_line, chunk.end_line), (1, 2));
+    uow.blobs().delete(&b.blob_name).await.unwrap();
+    assert!(uow.chunks().get(&c1.content_hash).await.unwrap().is_none());
+    uow.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_roundtrip() {
+    roundtrip(sqlite_pool().await).await;
+}
+
+#[tokio::test]
+async fn postgres_roundtrip_when_configured() {
+    let Ok(url) = std::env::var("OCE_TEST_PG_URL") else {
+        return;
+    };
+    let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+    roundtrip(pool).await;
+}
+
+#[tokio::test]
+async fn blob_upsert_overwrites_fields_and_chunks() {
+    let factory = SqlUnitOfWorkFactory::new(sqlite_pool().await);
+    let (c1, c2, c3) = (chunk("one"), chunk("two"), chunk("three"));
+    let uow = factory.begin().await.unwrap();
+    uow.chunks()
+        .save_many(&[c1.clone(), c2.clone(), c3.clone()])
+        .await
+        .unwrap();
+    let mut b = blob(1, "a.py", &[(&c1, 1, 1), (&c2, 2, 2)]);
+    uow.blobs().save(&b).await.unwrap();
+
+    // 覆盖写：chunk 列表被替换，顺序按新的 chunk_index；状态与字段被更新
+    b.chunks.clear();
+    b.add_chunk(c3.to_ref());
+    b.add_chunk(c1.to_ref());
+    b.mark_ready();
+    b.language = Some("python".into());
+    uow.blobs().save(&b).await.unwrap();
+    let got = uow.blobs().get(&b.blob_name).await.unwrap().unwrap();
+    assert_eq!(got.status, BlobStatus::Ready);
+    assert_eq!(got.language.as_deref(), Some("python"));
+    assert_eq!(got.chunks, vec![c3.to_ref(), c1.to_ref()]);
+
+    // 空 chunks 的再次保存不清空已有关联
+    let mut bare = Blob::new(bname(1), "a.py").unwrap();
+    bare.mark_ready();
+    uow.blobs().save(&bare).await.unwrap();
+    assert_eq!(
+        uow.blobs()
+            .get(&bname(1))
+            .await
+            .unwrap()
+            .unwrap()
+            .chunks
+            .len(),
+        2
+    );
+
+    let many = uow.blobs().get_many(&[bname(1), bname(99)]).await.unwrap();
+    assert_eq!(many.len(), 1);
+    let ex = uow
+        .blobs()
+        .exists_many(&[bname(1), bname(99)])
+        .await
+        .unwrap();
+    assert_eq!((ex[&bname(1)], ex[&bname(99)]), (true, false));
+}
+
+#[tokio::test]
+async fn pending_and_staging_flow() {
+    let factory = SqlUnitOfWorkFactory::new(sqlite_pool().await);
+    let uow = factory.begin().await.unwrap();
+    let mut ready = Blob::new(bname(2), "r.py").unwrap();
+    ready.mark_ready();
+    uow.blobs()
+        .save_many(&[Blob::new(bname(1), "p.py").unwrap(), ready])
+        .await
+        .unwrap();
+
+    assert_eq!(
+        uow.blobs().list_pending_names().await.unwrap(),
+        vec![bname(1)]
+    );
+    assert_eq!(uow.blobs().find_pending(None).await.unwrap().len(), 1);
+    assert_eq!(
+        uow.blobs()
+            .find_pending(Some(&[bname(2)]))
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(
+        uow.blobs()
+            .find_pending(Some(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 空串 staging 与「不存在」可区分；重复保存幂等
+    assert_eq!(uow.blobs().get_staging(&bname(1)).await.unwrap(), None);
+    uow.blobs().save_staging(&bname(1), "").await.unwrap();
+    uow.blobs()
+        .save_staging(&bname(1), "ignored")
+        .await
+        .unwrap();
+    assert_eq!(
+        uow.blobs().get_staging(&bname(1)).await.unwrap().as_deref(),
+        Some("")
+    );
+    assert!(
+        uow.blobs()
+            .find_stale_with_staging(24, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        uow.blobs().find_stale_with_staging(-1, 10).await.unwrap(),
+        vec![bname(1)]
+    );
+    uow.blobs().delete_staging(&bname(1)).await.unwrap();
+    assert_eq!(uow.blobs().get_staging(&bname(1)).await.unwrap(), None);
+    uow.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn expiry_and_touch() {
+    let factory = SqlUnitOfWorkFactory::new(sqlite_pool().await);
+    let uow = factory.begin().await.unwrap();
+    let mut old = Blob::new(bname(1), "old.py").unwrap();
+    old.last_seen = Utc::now() - ChronoDuration::days(40);
+    let mut old2 = Blob::new(bname(2), "old2.py").unwrap();
+    old2.last_seen = Utc::now() - ChronoDuration::days(50);
+    let fresh = Blob::new(bname(3), "new.py").unwrap();
+    uow.blobs().save_many(&[old, old2, fresh]).await.unwrap();
+
+    assert_eq!(
+        uow.blobs().find_expired(30, 100).await.unwrap(),
+        vec![bname(2), bname(1)]
+    );
+    assert_eq!(uow.blobs().find_expired(30, 1).await.unwrap().len(), 1);
+    uow.blobs()
+        .touch_last_seen(&[bname(1), bname(2)])
+        .await
+        .unwrap();
+    assert!(uow.blobs().find_expired(30, 100).await.unwrap().is_empty());
+    uow.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_cascades_and_cleans_only_orphan_chunks() {
+    let factory = SqlUnitOfWorkFactory::new(sqlite_pool().await);
+    let (shared, only_a) = (chunk("shared"), chunk("only a"));
+    let uow = factory.begin().await.unwrap();
+    uow.chunks()
+        .save_many(&[shared.clone(), only_a.clone()])
+        .await
+        .unwrap();
+    uow.blobs()
+        .save_many(&[
+            blob(1, "a.py", &[(&shared, 1, 1), (&only_a, 2, 2)]),
+            blob(2, "b.py", &[(&shared, 1, 1)]),
+        ])
+        .await
+        .unwrap();
+    uow.blobs().save_staging(&bname(1), "x").await.unwrap();
+    let sym = SymbolOccurrence {
+        identifier: "foo".into(),
+        kind: SymbolKind::Definition,
+        start_line: 2,
+        end_line: 2,
+    };
+    uow.blobs()
+        .save_symbols(&bname(1), &[(only_a.content_hash.clone(), sym)])
+        .await
+        .unwrap();
+
+    uow.blobs().delete_many(&[bname(1)]).await.unwrap();
+    assert!(!uow.blobs().exists(&bname(1)).await.unwrap());
+    assert_eq!(uow.blobs().get_staging(&bname(1)).await.unwrap(), None);
+    assert!(
+        uow.chunks()
+            .get(&only_a.content_hash)
+            .await
+            .unwrap()
+            .is_none(),
+        "孤儿 chunk 应被清理"
+    );
+    assert!(
+        uow.chunks()
+            .get(&shared.content_hash)
+            .await
+            .unwrap()
+            .is_some(),
+        "仍被 b 引用"
+    );
+    assert_eq!(
+        uow.blobs()
+            .get(&bname(2))
+            .await
+            .unwrap()
+            .unwrap()
+            .chunks
+            .len(),
+        1
+    );
+    uow.blobs()
+        .delete_many(&[bname(2), bname(2)])
+        .await
+        .unwrap();
+    assert!(
+        uow.chunks()
+            .get(&shared.content_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    uow.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn chain_lifecycle() {
+    let factory = SqlUnitOfWorkFactory::new(sqlite_pool().await);
+    let uow = factory.begin().await.unwrap();
+    let chain = uow
+        .chains()
+        .create(&[bname(1), bname(2), bname(2)])
+        .await
+        .unwrap();
+    assert_eq!(chain.version, 1);
+    assert_eq!(chain.chain_id.len(), 32);
+    assert_eq!(chain.members.len(), 2);
+
+    let v = uow
+        .chains()
+        .apply_checkpoint(&chain.chain_id, &[bname(3)], &[bname(1)])
+        .await
+        .unwrap();
+    assert_eq!(v, Some(2));
+    let got = uow.chains().get(&chain.chain_id).await.unwrap().unwrap();
+    assert_eq!(got.version, 2);
+    assert_eq!(got.members, BTreeSet::from([bname(2), bname(3)]));
+    assert_eq!(
+        uow.chains().get_members(&chain.chain_id).await.unwrap(),
+        got.members
+    );
+    assert_eq!(
+        uow.chains()
+            .apply_checkpoint("missing", &[], &[])
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(uow.chains().get("missing").await.unwrap().is_none());
+    assert!(uow.chains().exists(&chain.chain_id).await.unwrap());
+
+    // touch_members 只更新已存在 blob 的 last_seen
+    let mut old = Blob::new(bname(2), "b.py").unwrap();
+    old.last_seen = Utc::now() - ChronoDuration::days(90);
+    uow.blobs().save(&old).await.unwrap();
+    assert_eq!(
+        uow.blobs().find_expired(30, 10).await.unwrap(),
+        vec![bname(2)]
+    );
+    uow.chains().touch_members(&chain.chain_id).await.unwrap();
+    assert!(uow.blobs().find_expired(30, 10).await.unwrap().is_empty());
+
+    assert!(uow.chains().find_expired(30).await.unwrap().is_empty());
+    assert_eq!(
+        uow.chains().find_expired(-1).await.unwrap(),
+        vec![chain.chain_id.clone()]
+    );
+    uow.chains().delete(&chain.chain_id).await.unwrap();
+    assert!(!uow.chains().exists(&chain.chain_id).await.unwrap());
+    uow.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_checkpoints_do_not_lose_updates() {
+    let pool = sqlite_pool().await;
+    let factory = std::sync::Arc::new(SqlUnitOfWorkFactory::new(pool));
+    let uow = factory.begin().await.unwrap();
+    let chain = uow.chains().create(&[]).await.unwrap();
+    uow.commit().await.unwrap();
+
+    let mut tasks = Vec::new();
+    for i in 0..8usize {
+        let (factory, id) = (factory.clone(), chain.chain_id.clone());
+        tasks.push(tokio::spawn(async move {
+            let uow = factory.begin().await.unwrap();
+            let v = uow
+                .chains()
+                .apply_checkpoint(&id, &[bname(100 + i)], &[])
+                .await
+                .unwrap()
+                .unwrap();
+            uow.commit().await.unwrap();
+            v
+        }));
+    }
+    let mut versions = Vec::new();
+    for t in tasks {
+        versions.push(t.await.unwrap());
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, (2..=9).collect::<Vec<_>>());
+    let uow = factory.begin().await.unwrap();
+    let got = uow.chains().get(&chain.chain_id).await.unwrap().unwrap();
+    assert_eq!((got.version, got.members.len()), (9, 8));
+}
+
+#[tokio::test]
+async fn find_pending_for_blobs_orders_and_limits() {
+    let factory = SqlUnitOfWorkFactory::new(sqlite_pool().await);
+    let (c1, c2, c3) = (chunk("c1"), chunk("c2"), chunk("c3"));
+    let uow = factory.begin().await.unwrap();
+    uow.chunks()
+        .save_many(&[c1.clone(), c2.clone(), c3.clone()])
+        .await
+        .unwrap();
+    let mut ready = blob(3, "ready.py", &[(&c1, 1, 1)]);
+    ready.mark_ready();
+    uow.blobs()
+        .save_many(&[
+            blob(1, "a.py", &[(&c3, 1, 1), (&c1, 2, 2)]),
+            blob(2, "b.py", &[(&c2, 1, 1)]),
+            ready,
+        ])
+        .await
+        .unwrap();
+    uow.chunks()
+        .mark_embedded(std::slice::from_ref(&c1.content_hash))
+        .await
+        .unwrap();
+
+    let names = [bname(1), bname(2), bname(3)];
+    let all = uow
+        .chunks()
+        .find_pending_for_blobs(&names, None)
+        .await
+        .unwrap();
+    // ready 的 blob 被排除；blob 内按 chunk_index；blob 间按名字
+    let mut expect_names = vec![bname(1), bname(2)];
+    expect_names.sort();
+    let got_names: Vec<_> = all
+        .iter()
+        .map(|l| l.blob_name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(got_names, expect_names);
+    assert_eq!(all.len(), 3);
+    let a: Vec<_> = all
+        .iter()
+        .filter(|l| l.blob_name == bname(1))
+        .map(|l| l.content.as_str())
+        .collect();
+    assert_eq!(a, ["c3", "c1"]);
+    assert_eq!(
+        all[0].path,
+        if all[0].blob_name == bname(1) {
+            "a.py"
+        } else {
+            "b.py"
+        }
+    );
+    assert_eq!(
+        uow.chunks()
+            .find_pending_for_blobs(&names, Some(2))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        uow.chunks()
+            .find_pending_for_blobs(&[], None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    uow.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn chunk_lookup_first_chunks_and_chain_members() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let (c1, c2) = (chunk("later"), chunk("first"));
+    let uow = factory.begin().await.unwrap();
+    uow.chunks()
+        .save_many(&[c1.clone(), c2.clone()])
+        .await
+        .unwrap();
+    uow.blobs()
+        .save_many(&[
+            blob(1, "a.py", &[(&c1, 10, 12), (&c2, 1, 3)]),
+            Blob::new(bname(2), "empty.py").unwrap(),
+        ])
+        .await
+        .unwrap();
+    let chain = uow.chains().create(&[bname(1)]).await.unwrap();
+    uow.commit().await.unwrap();
+
+    let lookup = SqlChunkLookup::new(pool);
+    let firsts = lookup
+        .first_chunks(&[bname(1), bname(2), bname(3)])
+        .await
+        .unwrap();
+    assert_eq!(firsts.len(), 1);
+    assert_eq!(
+        (
+            firsts[0].content.as_str(),
+            firsts[0].start_line,
+            firsts[0].path.as_str()
+        ),
+        ("first", 1, "a.py")
+    );
+    assert!(lookup.first_chunks(&[]).await.unwrap().is_empty());
+    assert_eq!(
+        lookup.chain_members(&chain.chain_id).await.unwrap(),
+        Some(BTreeSet::from([bname(1)]))
+    );
+    assert_eq!(lookup.chain_members("nope").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn symbol_search_scoring_scope_and_limits() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let (ca, cb) = (chunk("def handler(): pass"), chunk("class Handler: pass"));
+    let uow = factory.begin().await.unwrap();
+    uow.chunks()
+        .save_many(&[ca.clone(), cb.clone()])
+        .await
+        .unwrap();
+    uow.blobs()
+        .save_many(&[
+            blob(1, "a.py", &[(&ca, 1, 1)]),
+            blob(2, "b.py", &[(&cb, 1, 1)]),
+        ])
+        .await
+        .unwrap();
+    let sym = |id: &str, kind| SymbolOccurrence {
+        identifier: id.into(),
+        kind,
+        start_line: 1,
+        end_line: 1,
+    };
+    uow.blobs()
+        .save_symbols(
+            &bname(1),
+            &[
+                (
+                    ca.content_hash.clone(),
+                    sym("handler", SymbolKind::Definition),
+                ),
+                (ca.content_hash.clone(), sym("/api/x", SymbolKind::Endpoint)),
+                (ca.content_hash.clone(), sym("/api/x", SymbolKind::Endpoint)),
+            ],
+        )
+        .await
+        .unwrap();
+    uow.blobs()
+        .save_symbols(
+            &bname(2),
+            &[(
+                cb.content_hash.clone(),
+                sym("Handler", SymbolKind::Definition),
+            )],
+        )
+        .await
+        .unwrap();
+    uow.commit().await.unwrap();
+
+    let store = SymbolSearchStore::new(pool.clone(), 2, Duration::from_secs(2));
+    let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+    // endpoint 与 definition 命中同一 chunk：取最高分，且只出现一次（小写 handler 不会命中 Handler）
+    let hits = store
+        .search_exact(&ids(&["handler", "/api/x"]), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        (hits[0].blob_name.as_str(), hits[0].score),
+        (bname(1).as_str(), 1.0)
+    );
+    assert_eq!(hits[0].path, "a.py");
+
+    // 写法精确的排在大小写变体命中的前面
+    let hits = store
+        .search_exact(&ids(&["Handler"]), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].blob_name, bname(2));
+    assert!(hits[0].score > hits[1].score);
+
+    // scope 过滤 / 空 scope / 超大 scope / top_k / 空标识符
+    let scoped = store
+        .search_exact(&ids(&["Handler"]), Some(&[bname(1)]), 10)
+        .await
+        .unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].blob_name, bname(1));
+    assert!(
+        store
+            .search_exact(&ids(&["Handler"]), Some(&[]), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let big = vec![bname(1), bname(2), bname(3)];
+    assert!(
+        store
+            .search_exact(&ids(&["Handler"]), Some(&big), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .search_exact(&ids(&["Handler"]), None, 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .search_exact(&ids(&["", "nope"]), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.search_exact(&[], None, 10).await.unwrap().is_empty());
+    assert_eq!(SymbolSearchStore::score_by_kind("endpoint"), 1.0);
+}
+
+#[tokio::test]
+async fn large_lists_are_batched() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool);
+    let uow = factory.begin().await.unwrap();
+    // 超过单语句绑定上限的 IN 列表 / 多行插入
+    let n = oce_db::MAX_BIND_PARAMS + 2_000;
+    let names: Vec<String> = (0..n).map(bname).collect();
+    let blobs: Vec<Blob> = names
+        .iter()
+        .take(n)
+        .map(|nm| Blob::new(nm.clone(), "p").unwrap())
+        .collect();
+    uow.blobs().save_many(&blobs).await.unwrap();
+    let ex = uow.blobs().exists_many(&names).await.unwrap();
+    assert_eq!(ex.len(), n);
+    assert!(ex.values().all(|v| *v));
+    assert_eq!(uow.blobs().get_many(&names).await.unwrap().len(), n);
+    assert_eq!(
+        uow.blobs().find_pending(Some(&names)).await.unwrap().len(),
+        n
+    );
+    let chunks: Vec<Chunk> = (0..n).map(|i| chunk(&format!("c{i}"))).collect();
+    uow.chunks().save_many(&chunks).await.unwrap();
+    let hashes: Vec<String> = chunks.iter().map(|c| c.content_hash.clone()).collect();
+    assert_eq!(uow.chunks().get_many(&hashes).await.unwrap().len(), n);
+    uow.chunks().mark_embedded(&hashes).await.unwrap();
+    uow.blobs().delete_many(&names).await.unwrap();
+    assert!(
+        uow.blobs()
+            .exists_many(&names)
+            .await
+            .unwrap()
+            .values()
+            .all(|v| !*v)
+    );
+    uow.commit().await.unwrap();
+}

@@ -13,7 +13,6 @@ oce-config.workspace = true
 regex.workspace = true
 once_cell.workspace = true
 tree-sitter.workspace = true
-tree-sitter-language.workspace = true
 tracing.workspace = true
 
 # grammar：编译期静态链接，离线可用
@@ -34,9 +33,6 @@ tree-sitter-scala = "0.26"
 tree-sitter-bash = "0.25"
 tree-sitter-lua = "0.5"
 tree-sitter-html = "0.23"
-
-[dev-dependencies]
-tokio.workspace = true
 
 [lints]
 workspace = true

@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use oce_core::{OceError, OceResult};
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 
 /// 单条语句绑定参数的保守上限（SQLite 32766、PG 65535 取较小值并留余量）。
 pub const MAX_BIND_PARAMS: usize = 30_000;
@@ -68,7 +70,9 @@ pub fn parse_db_url(url: &str) -> OceResult<DbTarget> {
             }
         }
         "postgresql" | "postgres" => Ok(DbTarget::Postgres(format!("postgres://{rest}"))),
-        other => Err(OceError::infra(format!("unsupported database scheme: {other}"))),
+        other => Err(OceError::infra(format!(
+            "unsupported database scheme: {other}"
+        ))),
     }
 }
 
@@ -81,9 +85,13 @@ pub async fn connect(url: &str, pool_size: u32, max_overflow: u32) -> OceResult<
                     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                         std::fs::create_dir_all(parent).map_err(OceError::infra)?;
                     }
-                    SqliteConnectOptions::new().filename(path).create_if_missing(true)
+                    SqliteConnectOptions::new()
+                        .filename(path)
+                        .create_if_missing(true)
                 }
-                None => SqliteConnectOptions::from_str("sqlite::memory:").map_err(OceError::infra)?,
+                None => {
+                    SqliteConnectOptions::from_str("sqlite::memory:").map_err(OceError::infra)?
+                }
             }
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
@@ -123,7 +131,11 @@ pub async fn migrate(pool: &DbPool) -> OceResult<()> {
 }
 
 /// 连接并迁移，服务启动时用。
-pub async fn connect_and_migrate(url: &str, pool_size: u32, max_overflow: u32) -> OceResult<DbPool> {
+pub async fn connect_and_migrate(
+    url: &str,
+    pool_size: u32,
+    max_overflow: u32,
+) -> OceResult<DbPool> {
     let pool = connect(url, pool_size, max_overflow).await?;
     migrate(&pool).await?;
     Ok(pool)
@@ -143,7 +155,10 @@ mod tests {
             parse_db_url("sqlite+aiosqlite:///data/oce.db").unwrap(),
             DbTarget::Sqlite(Some(PathBuf::from("data/oce.db")))
         );
-        assert_eq!(parse_db_url("sqlite+aiosqlite:///:memory:").unwrap(), DbTarget::Sqlite(None));
+        assert_eq!(
+            parse_db_url("sqlite+aiosqlite:///:memory:").unwrap(),
+            DbTarget::Sqlite(None)
+        );
         assert_eq!(
             parse_db_url("postgresql+asyncpg://oce:pw@db:5432/oce").unwrap(),
             DbTarget::Postgres("postgres://oce:pw@db:5432/oce".into())
@@ -153,8 +168,12 @@ mod tests {
 
     #[tokio::test]
     async fn memory_sqlite_migrates() {
-        let pool = connect_and_migrate("sqlite+aiosqlite:///:memory:", 5, 5).await.unwrap();
-        let DbPool::Sqlite(sqlite) = &pool else { panic!() };
+        let pool = connect_and_migrate("sqlite+aiosqlite:///:memory:", 5, 5)
+            .await
+            .unwrap();
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!()
+        };
         let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM model_credentials")
             .fetch_one(sqlite)
             .await

@@ -18,9 +18,15 @@ pub struct UsageLedger {
 
 impl UsageLedger {
     pub fn add(&self, kind: &str, prompt_tokens: u64, completion_tokens: u64) {
-        let weight = if matches!(kind, "embed" | "rerank") { 1 } else { OUTPUT_WEIGHT };
-        self.total_tokens
-            .fetch_add(prompt_tokens + weight * completion_tokens, Ordering::Relaxed);
+        let weight = if matches!(kind, "embed" | "rerank") {
+            1
+        } else {
+            OUTPUT_WEIGHT
+        };
+        self.total_tokens.fetch_add(
+            prompt_tokens + weight * completion_tokens,
+            Ordering::Relaxed,
+        );
     }
 
     pub fn total_tokens(&self) -> u64 {

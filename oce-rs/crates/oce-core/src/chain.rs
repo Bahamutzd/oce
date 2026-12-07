@@ -49,7 +49,8 @@ impl Chain {
     /// 解析令牌为 `(chain_id, version)`；格式非法返回 `None`。
     pub fn parse_checkpoint_token(token: &str) -> Option<(String, i32)> {
         let (chain_id, version) = token.rsplit_once(':')?;
-        if chain_id.is_empty() || version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+        if chain_id.is_empty() || version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         Uuid::parse_str(chain_id).ok()?;
@@ -65,14 +66,27 @@ mod tests {
     fn token_round_trip() {
         let chain = Chain::create(["a".to_owned()]);
         let token = chain.checkpoint_token();
-        assert_eq!(Chain::parse_checkpoint_token(&token), Some((chain.chain_id.clone(), 1)));
+        assert_eq!(
+            Chain::parse_checkpoint_token(&token),
+            Some((chain.chain_id.clone(), 1))
+        );
     }
 
     #[test]
     fn token_accepts_hyphenated_uuid_and_rejects_garbage() {
         let id = Uuid::new_v4().to_string();
-        assert_eq!(Chain::parse_checkpoint_token(&format!("{id}:7")), Some((id, 7)));
-        for bad in ["", "x", ":1", "abc:1", "abc:", &format!("{}:x", Uuid::new_v4())] {
+        assert_eq!(
+            Chain::parse_checkpoint_token(&format!("{id}:7")),
+            Some((id, 7))
+        );
+        for bad in [
+            "",
+            "x",
+            ":1",
+            "abc:1",
+            "abc:",
+            &format!("{}:x", Uuid::new_v4()),
+        ] {
             assert_eq!(Chain::parse_checkpoint_token(bad), None, "{bad}");
         }
     }
@@ -81,7 +95,10 @@ mod tests {
     fn checkpoint_applies_added_then_deleted_and_bumps_version() {
         let mut chain = Chain::create(["a".to_owned(), "b".to_owned()]);
         chain.apply_checkpoint(&["c".to_owned()], &["a".to_owned()]);
-        assert_eq!(chain.members.iter().cloned().collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(
+            chain.members.iter().cloned().collect::<Vec<_>>(),
+            ["b", "c"]
+        );
         assert_eq!(chain.version, 2);
     }
 }

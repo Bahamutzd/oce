@@ -307,8 +307,16 @@ pub trait ReportsReader: Send + Sync {
     async fn stats(&self, window_hours: i64) -> OceResult<MonitoringStats>;
     async fn api_calls(&self, window_hours: i64, bucket: &str) -> OceResult<ApiCallsReport>;
     async fn retrieval(&self, window_hours: i64, bucket: &str) -> OceResult<RetrievalReport>;
-    async fn slow_queries(&self, window_hours: i64, limit: i64) -> OceResult<Vec<RetrievalQueryDetail>>;
-    async fn empty_queries(&self, window_hours: i64, limit: i64) -> OceResult<Vec<RetrievalQueryDetail>>;
+    async fn slow_queries(
+        &self,
+        window_hours: i64,
+        limit: i64,
+    ) -> OceResult<Vec<RetrievalQueryDetail>>;
+    async fn empty_queries(
+        &self,
+        window_hours: i64,
+        limit: i64,
+    ) -> OceResult<Vec<RetrievalQueryDetail>>;
     async fn tokens(&self, window_hours: i64, bucket: &str) -> OceResult<TokensReport>;
     async fn index_inventory(&self) -> OceResult<IndexInventoryReport>;
     async fn resources(&self, window_hours: i64, bucket: &str) -> OceResult<ResourcesReport>;
@@ -320,9 +328,18 @@ pub trait ReportsReader: Send + Sync {
 #[async_trait]
 pub trait MetricsWriter: Send + Sync {
     async fn write_api_calls(&self, records: &[crate::metrics::ApiCallRecord]) -> OceResult<()>;
-    async fn write_token_usage(&self, records: &[crate::metrics::TokenUsageRecord]) -> OceResult<()>;
-    async fn write_resource_samples(&self, records: &[crate::metrics::ResourceSampleRecord]) -> OceResult<()>;
-    async fn write_retrieval(&self, records: &[crate::metrics::RetrievalMetricRecord]) -> OceResult<()>;
+    async fn write_token_usage(
+        &self,
+        records: &[crate::metrics::TokenUsageRecord],
+    ) -> OceResult<()>;
+    async fn write_resource_samples(
+        &self,
+        records: &[crate::metrics::ResourceSampleRecord],
+    ) -> OceResult<()>;
+    async fn write_retrieval(
+        &self,
+        records: &[crate::metrics::RetrievalMetricRecord],
+    ) -> OceResult<()>;
     /// 删除 `cutoff` 之前的监控数据，返回删除行数。
     async fn delete_before(&self, cutoff: DateTime<Utc>) -> OceResult<u64>;
 }

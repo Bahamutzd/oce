@@ -46,7 +46,8 @@ pub trait BlobRepository: Send + Sync {
     async fn save_staging(&self, blob_name: &str, content: &str) -> OceResult<()>;
     async fn delete_staging(&self, blob_name: &str) -> OceResult<()>;
     /// 有 staging 但长时间未处理的 pending blob（用于重新入队或清理）。
-    async fn find_stale_with_staging(&self, stale_hours: i64, limit: i64) -> OceResult<Vec<String>>;
+    async fn find_stale_with_staging(&self, stale_hours: i64, limit: i64)
+    -> OceResult<Vec<String>>;
 
     /// 覆盖写入某 blob 的符号出现位置（先删后插）；`(content_hash, occurrence)`。
     /// Python 版在 save 内部隐式提取；这里由应用层在切块后显式调用一次。
@@ -161,7 +162,10 @@ pub trait VectorIndex: Send + Sync {
     async fn delete(&self, blob_names: &[String]) -> OceResult<()>;
     /// 存储报表用的统计；拿不到时返回 mode="unavailable"。
     async fn stats(&self) -> OceResult<VectorStoreStat> {
-        Ok(VectorStoreStat { mode: "unavailable".to_owned(), ..Default::default() })
+        Ok(VectorStoreStat {
+            mode: "unavailable".to_owned(),
+            ..Default::default()
+        })
     }
 }
 
@@ -232,11 +236,17 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn user(content: impl Into<String>) -> Self {
-        Self { role: "user".to_owned(), content: content.into() }
+        Self {
+            role: "user".to_owned(),
+            content: content.into(),
+        }
     }
 
     pub fn system(content: impl Into<String>) -> Self {
-        Self { role: "system".to_owned(), content: content.into() }
+        Self {
+            role: "system".to_owned(),
+            content: content.into(),
+        }
     }
 }
 

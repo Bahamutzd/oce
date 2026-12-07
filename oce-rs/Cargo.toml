@@ -16,6 +16,7 @@ repository = "https://github.com/oce-ai/oce"
 # 内部 crate
 oce-core = { path = "crates/oce-core" }
 oce-db = { path = "crates/oce-db" }
+oce-credentials = { path = "crates/oce-credentials" }
 oce-chunk = { path = "crates/oce-chunk" }
 oce-intent = { path = "crates/oce-intent" }
 oce-retrieval = { path = "crates/oce-retrieval" }

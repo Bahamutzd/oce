@@ -12,7 +12,6 @@ oce-core.workspace = true
 async-trait.workspace = true
 redis.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

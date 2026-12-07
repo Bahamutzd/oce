@@ -45,7 +45,11 @@ impl IntentDecision {
         Self {
             intent: rule.intent,
             reason: rule.reason.to_owned(),
-            source: if rule.hard { SOURCE_RULE_HARD } else { SOURCE_RULE_ONLY },
+            source: if rule.hard {
+                SOURCE_RULE_HARD
+            } else {
+                SOURCE_RULE_ONLY
+            },
             signals: query_signals,
             rule_intent: rule.intent,
             provider_intent: None,
@@ -72,11 +76,17 @@ pub struct IntentResolver {
 
 impl IntentResolver {
     pub fn new(provider: Option<Arc<dyn IntentProvider>>, min_confidence: f64) -> Self {
-        Self { provider, min_confidence }
+        Self {
+            provider,
+            min_confidence,
+        }
     }
 
     pub fn rules_only() -> Self {
-        Self { provider: None, min_confidence: 0.6 }
+        Self {
+            provider: None,
+            min_confidence: 0.6,
+        }
     }
 
     pub async fn resolve(&self, query: &str) -> IntentDecision {

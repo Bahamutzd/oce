@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::OceResult;
 
-pub const CREDENTIAL_KINDS: [&str; 5] = ["embed", "rerank", "llm_rerank", "query_rewrite", "intent"];
+pub const CREDENTIAL_KINDS: [&str; 5] =
+    ["embed", "rerank", "llm_rerank", "query_rewrite", "intent"];
 
 /// 管理面视图：不含明文 key，只暴露末 4 位。
 #[derive(Debug, Clone, Serialize)]
@@ -135,11 +136,19 @@ pub trait CredentialAdminStore: Send + Sync {
     async fn list(&self) -> OceResult<Vec<CredentialRecord>>;
     async fn create(&self, data: CredentialCreate) -> OceResult<CredentialRecord>;
     /// 不存在返回 `None`。
-    async fn update(&self, credential_id: i64, changes: CredentialPatch) -> OceResult<Option<CredentialRecord>>;
+    async fn update(
+        &self,
+        credential_id: i64,
+        changes: CredentialPatch,
+    ) -> OceResult<Option<CredentialRecord>>;
     /// 返回是否删除了一行。
     async fn delete(&self, credential_id: i64) -> OceResult<bool>;
     /// 复制源行并覆盖 `changes` 中的非空字段；源不存在返回 `None`。
-    async fn duplicate(&self, credential_id: i64, changes: CredentialPatch) -> OceResult<Option<CredentialRecord>>;
+    async fn duplicate(
+        &self,
+        credential_id: i64,
+        changes: CredentialPatch,
+    ) -> OceResult<Option<CredentialRecord>>;
 }
 
 /// 运行时解析：取 `kind` 下 status='active' 且 priority 最小（同 priority 取 id 最小）的一条。

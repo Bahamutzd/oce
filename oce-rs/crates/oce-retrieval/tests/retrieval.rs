@@ -1,0 +1,978 @@
+//! 检索管线测试：全部使用内存假实现；意图通过 `search_with_intent` 指定，不依赖规则判定结果。
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use oce_config::RetrievalSettings;
+use oce_core::chunk::LocatedChunk;
+use oce_core::errors::{OceError, OceResult};
+use oce_core::intent::QueryIntent;
+use oce_core::ports::{
+    ChatMessage, ChunkLookup, Embedder, ExactSearchStore, LLMClient, NoopReranker, PathSearchStore,
+    Reranker, SearchStore,
+};
+use oce_core::search::{PathSearchResult, SearchHit};
+use oce_retrieval::selector::CoverageSelector;
+use oce_retrieval::{
+    LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline, format_retrieval,
+    source_priority_factor,
+};
+use serde_json::Value;
+
+// ---------------------------------------------------------------------------
+// 假实现
+// ---------------------------------------------------------------------------
+
+fn hit(path: &str, start: u32, end: u32, score: f64) -> SearchHit {
+    SearchHit {
+        blob_name: format!("blob:{path}"),
+        path: path.to_owned(),
+        content: format!("content of {path} {start}-{end}"),
+        score,
+        content_hash: format!("h-{path}-{start}"),
+        start_line: start,
+        end_line: end,
+    }
+}
+
+#[derive(Default)]
+struct HashEmbedder {
+    calls: Mutex<Vec<String>>,
+}
+
+impl HashEmbedder {
+    fn count(&self, text: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| *t == text)
+            .count()
+    }
+}
+
+#[async_trait]
+impl Embedder for HashEmbedder {
+    async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| hash_vec(t)).collect())
+    }
+    async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
+        self.calls.lock().unwrap().push(text.to_owned());
+        // 让出调度，使并发请求同一文本时能暴露缓存缺陷。
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        Ok(hash_vec(text))
+    }
+}
+
+fn hash_vec(text: &str) -> Vec<f32> {
+    let mut v = vec![0f32; 4];
+    for (i, b) in text.bytes().enumerate() {
+        v[i % 4] += f32::from(b) / 255.0;
+    }
+    v
+}
+
+#[derive(Default)]
+struct FakeStore {
+    by_query: HashMap<String, Vec<SearchHit>>,
+    default: Vec<SearchHit>,
+    delay: Duration,
+    calls: Mutex<Vec<(String, usize)>>,
+}
+
+#[async_trait]
+impl SearchStore for FakeStore {
+    async fn search(
+        &self,
+        query: &str,
+        _query_vector: &[f32],
+        allowed_blob_names: Option<&[String]>,
+        top_k: usize,
+        _vector_threshold: f64,
+    ) -> OceResult<Vec<SearchHit>> {
+        self.calls.lock().unwrap().push((query.to_owned(), top_k));
+        tokio::time::sleep(self.delay).await;
+        let hits = self.by_query.get(query).unwrap_or(&self.default).clone();
+        // 假实现也遵守契约：只返回范围内的 blob。
+        Ok(hits
+            .into_iter()
+            .filter(|h| allowed_blob_names.is_none_or(|a| a.contains(&h.blob_name)))
+            .collect())
+    }
+}
+
+#[derive(Default)]
+struct FakeExact {
+    hits: Vec<SearchHit>,
+    delay: Duration,
+    calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl ExactSearchStore for FakeExact {
+    async fn search_exact(
+        &self,
+        _identifiers: &[String],
+        _allowed_blob_names: Option<&[String]>,
+        _top_k: usize,
+    ) -> OceResult<Vec<SearchHit>> {
+        *self.calls.lock().unwrap() += 1;
+        tokio::time::sleep(self.delay).await;
+        Ok(self.hits.clone())
+    }
+}
+
+struct FakePath {
+    results: Vec<PathSearchResult>,
+}
+
+#[async_trait]
+impl PathSearchStore for FakePath {
+    async fn search_paths(
+        &self,
+        _query_vector: &[f32],
+        _allowed_blob_names: Option<&[String]>,
+        _top_k: usize,
+    ) -> OceResult<Vec<PathSearchResult>> {
+        Ok(self.results.clone())
+    }
+    async fn insert(&self, _path_docs: &[oce_core::ports::PathDoc]) -> OceResult<usize> {
+        Ok(0)
+    }
+    async fn delete_by_blob_names(&self, _blob_names: &[String]) -> OceResult<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeLookup {
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl ChunkLookup for FakeLookup {
+    async fn first_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>> {
+        self.calls.lock().unwrap().push(blob_names.to_vec());
+        Ok(blob_names
+            .iter()
+            .map(|b| LocatedChunk {
+                blob_name: b.clone(),
+                content_hash: format!("first-{b}"),
+                path: b.trim_start_matches("blob:").to_owned(),
+                content: "first chunk".to_owned(),
+                start_line: 1,
+                end_line: 3,
+            })
+            .collect())
+    }
+    async fn chain_members(&self, _chain_id: &str) -> OceResult<Option<BTreeSet<String>>> {
+        Ok(None)
+    }
+}
+
+/// 模拟 API reranker：只保留前 n 个（真实实现按 top_n 截断）。
+struct TruncatingReranker(usize);
+
+#[async_trait]
+impl Reranker for TruncatingReranker {
+    async fn rerank(&self, _query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        Ok(hits.into_iter().take(self.0).collect())
+    }
+}
+
+struct FakeLlm {
+    response: Result<String, String>,
+    messages: Mutex<Vec<Vec<ChatMessage>>>,
+}
+
+impl FakeLlm {
+    fn ok(response: &str) -> Arc<Self> {
+        Arc::new(Self {
+            response: Ok(response.to_owned()),
+            messages: Mutex::default(),
+        })
+    }
+    fn failing() -> Arc<Self> {
+        Arc::new(Self {
+            response: Err("boom".to_owned()),
+            messages: Mutex::default(),
+        })
+    }
+    fn calls(&self) -> usize {
+        self.messages.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl LLMClient for FakeLlm {
+    async fn chat(&self, messages: &[ChatMessage], _options: &Value) -> OceResult<String> {
+        self.messages.lock().unwrap().push(messages.to_vec());
+        self.response.clone().map_err(OceError::Infrastructure)
+    }
+}
+
+struct Harness {
+    embedder: Arc<HashEmbedder>,
+    store: Arc<FakeStore>,
+    exact: Option<Arc<FakeExact>>,
+    lookup: Arc<FakeLookup>,
+    deps: RetrievalDeps,
+}
+
+fn deps_with(store: FakeStore, exact: Option<FakeExact>, path: Option<FakePath>) -> Harness {
+    let embedder = Arc::new(HashEmbedder::default());
+    let store = Arc::new(store);
+    let exact = exact.map(Arc::new);
+    let lookup = Arc::new(FakeLookup::default());
+    let deps = RetrievalDeps {
+        embedder: embedder.clone(),
+        store: store.clone(),
+        exact_store: exact.clone().map(|e| e as Arc<dyn ExactSearchStore>),
+        path_store: path.map(|p| Arc::new(p) as Arc<dyn PathSearchStore>),
+        chunk_lookup: Some(lookup.clone()),
+        reranker: Arc::new(NoopReranker),
+        llm_reranker: None,
+        rewriter: None,
+        intent_resolver: None,
+    };
+    Harness {
+        embedder,
+        store,
+        exact,
+        lookup,
+        deps,
+    }
+}
+
+fn paths(hits: &[SearchHit]) -> Vec<&str> {
+    hits.iter().map(|h| h.path.as_str()).collect()
+}
+
+fn foo_symbols(_: &str) -> Vec<String> {
+    vec!["Foo".to_owned()]
+}
+
+fn all_blobs(store_paths: &[&str]) -> Vec<String> {
+    store_paths.iter().map(|p| format!("blob:{p}")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// formatter / selector / ranking
+// ---------------------------------------------------------------------------
+
+#[test]
+fn formatter_exact_output() {
+    let hits = vec![
+        SearchHit {
+            content: "fn a() {}\n    b();".into(),
+            ..hit("src/a.rs", 9, 10, 1.0)
+        },
+        SearchHit {
+            content: "x".into(),
+            ..hit("b.py", 100, 100, 0.5)
+        },
+    ];
+    let expected = "The following code sections were retrieved:\n\
+                    Path: src/a.rs\nLines: 9-10\n     9\tfn a() {}\n    10\t    b();\n\n\
+                    Path: b.py\nLines: 100-100\n   100\tx";
+    assert_eq!(format_retrieval(&hits), expected);
+    assert_eq!(
+        format_retrieval(&[]),
+        "The following code sections were retrieved:"
+    );
+}
+
+#[test]
+fn selector_per_path_cap_and_two_rounds() {
+    let hits = vec![
+        hit("a.rs", 1, 5, 0.9),
+        hit("a.rs", 10, 15, 0.8),
+        hit("a.rs", 20, 25, 0.7),
+        hit("b.rs", 1, 5, 0.6),
+    ];
+    let selector = CoverageSelector::new(2, 10_000, 0.6).unwrap();
+    let out = selector.select(&hits, 10);
+    // 第一轮 a、b 各一段，第二轮补 a 的第二段；第三段被 max_per_path 挡住。
+    let picked: Vec<(&str, u32)> = out
+        .iter()
+        .map(|h| (h.path.as_str(), h.start_line))
+        .collect();
+    assert_eq!(picked, vec![("a.rs", 1), ("b.rs", 1), ("a.rs", 10)]);
+    // top_k 上限
+    assert_eq!(selector.select(&hits, 2).len(), 2);
+    assert!(selector.select(&hits, 0).is_empty());
+}
+
+#[test]
+fn selector_drops_overlapping_spans_and_respects_budget() {
+    let hits = vec![
+        hit("a.rs", 1, 10, 0.9),
+        hit("a.rs", 3, 12, 0.8), // 与第一段重叠 8/10 >= 0.6
+        hit("a.rs", 8, 20, 0.7), // 重叠 3/10 < 0.6，保留
+    ];
+    let selector = CoverageSelector::new(5, 10_000, 0.6).unwrap();
+    let starts: Vec<u32> = selector
+        .select(&hits, 10)
+        .iter()
+        .map(|h| h.start_line)
+        .collect();
+    assert_eq!(starts, vec![1, 8]);
+
+    // 字符预算：首段总会放入，放不下的大片段被跳过，后面的小片段仍可入选。
+    let mut big = hit("big.rs", 1, 2, 0.9);
+    big.content = "x".repeat(100);
+    let mut small = hit("small.rs", 1, 2, 0.5);
+    small.content = "y".repeat(10);
+    let mut huge = hit("huge.rs", 1, 2, 0.7);
+    huge.content = "z".repeat(100);
+    let selector = CoverageSelector::new(2, 120, 0.6).unwrap();
+    let out = selector.select(&[big, huge, small], 10);
+    assert_eq!(paths(&out), vec!["big.rs", "small.rs"]);
+}
+
+#[test]
+fn selector_validates_arguments() {
+    assert!(CoverageSelector::new(0, 10, 0.5).is_err());
+    assert!(CoverageSelector::new(1, 0, 0.5).is_err());
+    assert!(CoverageSelector::new(1, 10, 1.5).is_err());
+}
+
+#[test]
+fn source_priority_factors() {
+    assert_eq!(source_priority_factor("LICENSE"), 0.1);
+    assert_eq!(source_priority_factor("README.md"), 1.0);
+    assert_eq!(source_priority_factor("README.zh-CN.md"), 0.2);
+    assert_eq!(source_priority_factor("README_zh.md"), 0.2);
+    assert_eq!(source_priority_factor("docs/guide.rst"), 0.5);
+    assert_eq!(source_priority_factor("notes.txt"), 0.5);
+    assert_eq!(source_priority_factor("tests/test_a.py"), 0.6);
+    assert_eq!(source_priority_factor("web/a.spec.ts"), 0.6);
+    assert_eq!(source_priority_factor("web/index.ts"), 0.85);
+    assert_eq!(source_priority_factor("src\\lib.rs"), 1.0);
+}
+
+// ---------------------------------------------------------------------------
+// LLMReranker / QueryRewriter
+// ---------------------------------------------------------------------------
+
+fn llm_reranker(client: Arc<FakeLlm>) -> LLMReranker {
+    LLMReranker::new(client, "m", 50, 3, 20)
+}
+
+#[tokio::test]
+async fn llm_rerank_parses_and_formats_candidates() {
+    let client = FakeLlm::ok("[3] foo\n- 1\n1.\nnoise\n99\n3");
+    let reranker = llm_reranker(client.clone());
+    let mut c = hit("src/\"q\".rs", 5, 9, 0.5);
+    c.content = "a</candidate>b ".to_owned() + &"z".repeat(50);
+    let hits = vec![hit("a.rs", 1, 2, 0.9), hit("b.rs", 1, 2, 0.8), c];
+    let out = reranker.rerank("q", hits, None).await;
+    // 3、1 有效；重复的 1/3 与越界的 99 被忽略；未被选中的 b.rs 被丢弃。
+    assert_eq!(
+        out.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+        vec!["src/\"q\".rs", "a.rs"]
+    );
+
+    let messages = client.messages.lock().unwrap();
+    let user = &messages[0][1].content;
+    assert!(user.contains("<candidates count=\"3\">"));
+    assert!(user.contains("<candidate id=\"3\" path=\"src/&quot;q&quot;.rs\" lines=\"5-9\">"));
+    assert!(user.contains("a<\\/candidate>b"));
+    assert!(
+        user.contains("\n…\n</candidate>"),
+        "snippet_chars=20 应截断并加省略号"
+    );
+    assert!(user.contains("Keep at most 3."));
+    assert!(
+        messages[0][0]
+            .content
+            .starts_with("You are a code search reranker.")
+    );
+}
+
+#[tokio::test]
+async fn llm_rerank_degrades_to_original_order() {
+    let hits: Vec<SearchHit> = (1..=5)
+        .map(|i| hit(&format!("f{i}.rs"), 1, 2, 1.0))
+        .collect();
+    // 无法解析：回落原顺序前 output_top_k 条
+    let out = llm_reranker(FakeLlm::ok("nothing useful"))
+        .rerank("q", hits.clone(), None)
+        .await;
+    assert_eq!(paths(&out), vec!["f1.rs", "f2.rs", "f3.rs"]);
+    // 调用失败：同样回落
+    let out = llm_reranker(FakeLlm::failing())
+        .rerank("q", hits.clone(), Some(2))
+        .await;
+    assert_eq!(paths(&out), vec!["f1.rs", "f2.rs"]);
+    // 空候选不调用模型
+    let client = FakeLlm::ok("1");
+    assert!(
+        llm_reranker(client.clone())
+            .rerank("q", vec![], None)
+            .await
+            .is_empty()
+    );
+    assert_eq!(client.calls(), 0);
+}
+
+#[tokio::test]
+async fn rewriter_filters_echo_and_long_lines() {
+    let long = "x".repeat(81);
+    let response = format!(
+        "1. 搜索关键词 foo\n{long}\n\n  \nab\n1. valid one\n- another valid\n* third one\n4. fourth one"
+    );
+    let rewriter = QueryRewriter::new(FakeLlm::ok(&response), "m", 3);
+    let out = rewriter.rewrite("orig query").await;
+    assert_eq!(
+        out,
+        vec!["orig query", "valid one", "another valid", "third one"]
+    );
+
+    // 失败时只返回原查询
+    let rewriter = QueryRewriter::new(FakeLlm::failing(), "m", 3);
+    assert_eq!(rewriter.rewrite("orig query").await, vec!["orig query"]);
+}
+
+// ---------------------------------------------------------------------------
+// 管线
+// ---------------------------------------------------------------------------
+
+fn settings() -> RetrievalSettings {
+    RetrievalSettings {
+        query_rewrite_enabled: true,
+        ..RetrievalSettings::default()
+    }
+}
+
+#[tokio::test]
+async fn empty_scope_returns_empty_without_calls() {
+    let h = deps_with(
+        FakeStore {
+            default: vec![hit("a.rs", 1, 2, 0.9)],
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let store = h.store.clone();
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let out = pipeline.search("q", &[]).await.unwrap();
+    assert!(out.hits.is_empty());
+    assert_eq!(out.audit.hit_count, 0);
+    assert!(store.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn weighted_rrf_fusion_ranks_shared_hits_first() {
+    let q = "How is auth handled? Where are sessions stored? Who renders templates?";
+    let mut by_query = HashMap::new();
+    by_query.insert(
+        q.to_owned(),
+        vec![hit("a.rs", 1, 2, 0.9), hit("b.rs", 1, 2, 0.8)],
+    );
+    by_query.insert(
+        "How is auth handled".to_owned(),
+        vec![hit("c.rs", 1, 2, 0.9), hit("b.rs", 1, 2, 0.8)],
+    );
+    by_query.insert(
+        "Where are sessions stored".to_owned(),
+        vec![hit("b.rs", 1, 2, 0.9)],
+    );
+    by_query.insert("Who renders templates".to_owned(), vec![]);
+    let h = deps_with(
+        FakeStore {
+            by_query,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let store = h.store.clone();
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let blobs = all_blobs(&["a.rs", "b.rs", "c.rs"]);
+    let out = pipeline
+        .search_with_intent(q, &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    // b 在三路中都出现；a、c 各一路，a 来自权重 1 的原查询所以排在 c 前。
+    assert_eq!(paths(&out.hits), vec!["b.rs", "a.rs", "c.rs"]);
+    assert!(out.hits[0].score <= 1.0 && out.hits[0].score > out.hits[1].score);
+    // 多查询时每路使用 per_query_top_k
+    assert!(store.calls.lock().unwrap().iter().all(|(_, k)| *k == 20));
+    for stage in ["dense", "exact", "fuse", "rerank", "select"] {
+        assert!(out.audit.stage_ms(stage).is_some(), "缺少阶段 {stage}");
+    }
+    assert_eq!(out.audit.intent.as_deref(), Some("F"));
+    assert_eq!(out.audit.hit_count, 3);
+    let metric = out.audit.to_metric("api", Some(3), None);
+    assert_eq!(metric.hit_count, 3);
+    assert_eq!(metric.scope_size, Some(3));
+    assert_eq!(metric.stages.len(), out.audit.stages.len());
+}
+
+#[tokio::test]
+async fn exact_hits_are_merged_and_replace_lower_scored_duplicates() {
+    let store = FakeStore {
+        default: vec![hit("a.rs", 1, 2, 0.5), hit("b.rs", 1, 2, 0.4)],
+        ..Default::default()
+    };
+    let exact = FakeExact {
+        hits: vec![hit("a.rs", 1, 2, 1.0), hit("c.rs", 1, 2, 0.45)],
+        ..Default::default()
+    };
+    let h = deps_with(store, Some(exact), None);
+    let pipeline =
+        RetrievalPipeline::new(h.deps, settings(), true).with_symbol_extractor(foo_symbols);
+    let blobs = all_blobs(&["a.rs", "b.rs", "c.rs"]);
+    let out = pipeline
+        .search_with_intent("where is Foo", &blobs, QueryIntent::Symbol)
+        .await
+        .unwrap();
+    assert_eq!(paths(&out.hits), vec!["a.rs", "c.rs", "b.rs"]);
+    assert_eq!(out.hits[0].score, 1.0);
+}
+
+#[tokio::test]
+async fn call_chain_reserves_a_third_for_exact_only_hits() {
+    let semantic: Vec<SearchHit> = (0..6)
+        .map(|i| hit(&format!("s{i}.rs"), 1, 2, 0.9 - 0.1 * i as f64))
+        .collect();
+    let exact = FakeExact {
+        hits: (0..3)
+            .map(|i| hit(&format!("e{i}.rs"), 1, 2, 1.0))
+            .collect(),
+        ..Default::default()
+    };
+    let h = deps_with(
+        FakeStore {
+            default: semantic,
+            ..Default::default()
+        },
+        Some(exact),
+        None,
+    );
+    let pipeline =
+        RetrievalPipeline::new(h.deps, settings(), true).with_symbol_extractor(foo_symbols);
+    let mut names: Vec<String> = (0..6).map(|i| format!("blob:s{i}.rs")).collect();
+    names.extend((0..3).map(|i| format!("blob:e{i}.rs")));
+    let out = pipeline
+        .search_with_intent("call chain of Foo", &names, QueryIntent::CallChain)
+        .await
+        .unwrap();
+    // 精确命中分数封顶到锚点（最后一个语义命中），所以排在所有语义命中之后但仍被保留。
+    assert_eq!(out.hits.len(), 9);
+    assert!(paths(&out.hits)[..6].iter().all(|p| p.starts_with('s')));
+    assert!(
+        out.hits[6..]
+            .iter()
+            .all(|h| h.path.starts_with('e') && h.score <= out.hits[5].score + 1e-9)
+    );
+}
+
+#[tokio::test]
+async fn exact_skipped_for_large_scope_and_timeout_degrades() {
+    let store = FakeStore {
+        default: vec![hit("a.rs", 1, 2, 0.5)],
+        ..Default::default()
+    };
+    let exact = FakeExact {
+        hits: vec![hit("x.rs", 1, 2, 1.0)],
+        ..Default::default()
+    };
+    let h = deps_with(store, Some(exact), None);
+    let exact = h.exact.clone().unwrap();
+    let pipeline = RetrievalPipeline::new(
+        h.deps,
+        RetrievalSettings {
+            exact_max_scope_blobs: 1,
+            ..settings()
+        },
+        true,
+    )
+    .with_symbol_extractor(foo_symbols);
+    let blobs = all_blobs(&["a.rs", "x.rs"]);
+    let out = pipeline
+        .search_with_intent("Foo", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    assert_eq!(paths(&out.hits), vec!["a.rs"]);
+    assert_eq!(*exact.calls.lock().unwrap(), 0);
+
+    // 超时：exact 很慢，管线按 exact_timeout_seconds 放弃，仍返回语义结果。
+    let store = FakeStore {
+        default: vec![hit("a.rs", 1, 2, 0.5)],
+        ..Default::default()
+    };
+    let exact = FakeExact {
+        hits: vec![hit("x.rs", 1, 2, 1.0)],
+        delay: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let h = deps_with(store, Some(exact), None);
+    let pipeline = RetrievalPipeline::new(
+        h.deps,
+        RetrievalSettings {
+            exact_timeout_seconds: 0.05,
+            ..settings()
+        },
+        true,
+    )
+    .with_symbol_extractor(foo_symbols);
+    let started = Instant::now();
+    let out = pipeline
+        .search_with_intent("Foo", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(paths(&out.hits), vec!["a.rs"]);
+}
+
+#[tokio::test]
+async fn dense_and_exact_run_concurrently() {
+    let store = FakeStore {
+        default: vec![hit("a.rs", 1, 2, 0.5)],
+        delay: Duration::from_millis(250),
+        ..Default::default()
+    };
+    let exact = FakeExact {
+        hits: vec![hit("x.rs", 1, 2, 0.6)],
+        delay: Duration::from_millis(250),
+        ..Default::default()
+    };
+    let h = deps_with(store, Some(exact), None);
+    let pipeline =
+        RetrievalPipeline::new(h.deps, settings(), true).with_symbol_extractor(foo_symbols);
+    let blobs = all_blobs(&["a.rs", "x.rs"]);
+    let started = Instant::now();
+    let out = pipeline
+        .search_with_intent("Foo", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(out.hits.len(), 2);
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "串行执行会 >=500ms，实际 {elapsed:?}"
+    );
+    assert!(out.audit.stage_ms("dense").unwrap() >= 200);
+    assert!(out.audit.stage_ms("exact").unwrap() >= 200);
+}
+
+#[tokio::test]
+async fn rewrite_variants_are_searched_and_embedded_once() {
+    let store = FakeStore {
+        default: vec![hit("a.rs", 1, 2, 0.5)],
+        ..Default::default()
+    };
+    let mut h = deps_with(store, None, None);
+    let llm = FakeLlm::ok("variant two\nvariant three");
+    h.deps.rewriter = Some(QueryRewriter::new(llm.clone(), "m", 3));
+    let embedder = h.embedder.clone();
+    let store = h.store.clone();
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let out = pipeline
+        .search_with_intent(
+            "original query",
+            &all_blobs(&["a.rs"]),
+            QueryIntent::Feature,
+        )
+        .await
+        .unwrap();
+    assert_eq!(llm.calls(), 1);
+    let queried: Vec<String> = store
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(q, _)| q.clone())
+        .collect();
+    assert_eq!(
+        queried,
+        vec!["original query", "variant two", "variant three"]
+    );
+    assert_eq!(embedder.count("original query"), 1);
+    assert!(out.audit.stage_ms("rewrite").is_some());
+
+    // 策略不允许改写（CALL_CHAIN）时不调用 LLM
+    let before = llm.calls();
+    let _ = pipeline
+        .search_with_intent(
+            "original query",
+            &all_blobs(&["a.rs"]),
+            QueryIntent::CallChain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(llm.calls(), before);
+}
+
+#[tokio::test]
+async fn path_branch_boosts_backfills_in_batch_and_embeds_once() {
+    let store = FakeStore {
+        default: vec![hit("src/a.rs", 10, 20, 0.5), hit("other.rs", 1, 2, 0.45)],
+        ..Default::default()
+    };
+    let path = FakePath {
+        results: vec![
+            PathSearchResult {
+                path: "src/a.rs".into(),
+                blob_name: "blob:src/a.rs".into(),
+                score: 0.8,
+            },
+            PathSearchResult {
+                path: "z.rs".into(),
+                blob_name: "blob:z.rs".into(),
+                score: 0.6,
+            },
+            PathSearchResult {
+                path: "y.rs".into(),
+                blob_name: "blob:y.rs".into(),
+                score: 0.55,
+            },
+        ],
+    };
+    let h = deps_with(store, None, Some(path));
+    let embedder = h.embedder.clone();
+    let lookup = h.lookup.clone();
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let blobs = all_blobs(&["src/a.rs", "other.rs", "z.rs", "y.rs"]);
+    let out = pipeline
+        .search_with_intent("where is the a file", &blobs, QueryIntent::Path)
+        .await
+        .unwrap();
+
+    assert!(out.audit.path_boosted);
+    // a.rs: 0.5 + 0.5 * 0.8 = 0.9；z/y 由路径分回填；other 无路径分保持 0.45
+    assert_eq!(
+        paths(&out.hits),
+        vec!["src/a.rs", "z.rs", "y.rs", "other.rs"]
+    );
+    assert!((out.hits[0].score - 0.9).abs() < 1e-9);
+    assert_eq!(out.hits[1].start_line, 1);
+    // 批量补回：只有一次 first_chunks 调用，且只含未覆盖的文件
+    let calls = lookup.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0],
+        vec!["blob:y.rs".to_owned(), "blob:z.rs".to_owned()]
+    );
+    // 路径检索与内容检索共用同一次 embedding
+    assert_eq!(embedder.count("where is the a file"), 1);
+}
+
+#[tokio::test]
+async fn path_branch_requires_path_store_and_setting() {
+    let store = FakeStore {
+        default: vec![hit("a.rs", 1, 2, 0.5)],
+        ..Default::default()
+    };
+    let h = deps_with(store, None, None);
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let out = pipeline
+        .search_with_intent("q", &all_blobs(&["a.rs"]), QueryIntent::Path)
+        .await
+        .unwrap();
+    assert!(!out.audit.path_boosted);
+    assert_eq!(paths(&out.hits), vec!["a.rs"]);
+}
+
+#[tokio::test]
+async fn path_queries_are_not_downweighted_for_docs() {
+    let store = FakeStore {
+        default: vec![
+            hit("docs/guide.md", 1, 2, 0.5),
+            hit("src/lib.rs", 1, 2, 0.4),
+        ],
+        ..Default::default()
+    };
+    let path = FakePath { results: vec![] };
+    let h = deps_with(store, None, Some(path));
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let blobs = all_blobs(&["docs/guide.md", "src/lib.rs"]);
+    // 路径分支：文档中立
+    let out = pipeline
+        .search_with_intent("guide file", &blobs, QueryIntent::Path)
+        .await
+        .unwrap();
+    assert_eq!(paths(&out.hits), vec!["docs/guide.md", "src/lib.rs"]);
+    // 普通分支：docs 乘 0.5，源码优先
+    let out = pipeline
+        .search_with_intent("guide file", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    assert_eq!(paths(&out.hits), vec!["src/lib.rs", "docs/guide.md"]);
+}
+
+fn five_hits() -> Vec<SearchHit> {
+    (1..=5)
+        .map(|i| hit(&format!("f{i}.rs"), 1, 2, 1.0 - 0.1 * f64::from(i)))
+        .collect()
+}
+
+#[tokio::test]
+async fn llm_rerank_sees_candidates_beyond_api_rerank_top_n() {
+    let mut h = deps_with(
+        FakeStore {
+            default: five_hits(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = Arc::new(TruncatingReranker(2));
+    let llm = FakeLlm::ok("5\n1");
+    h.deps.llm_reranker = Some(llm_reranker(llm.clone()));
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let blobs = all_blobs(&["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"]);
+    let out = pipeline
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    // API rerank 只留 2 个，但交给 LLM 的仍是 5 个候选；LLM 选了第 5 与第 1 个。
+    assert!(
+        llm.messages.lock().unwrap()[0][1]
+            .content
+            .contains("count=\"5\"")
+    );
+    assert_eq!(paths(&out.hits), vec!["f5.rs", "f1.rs"]);
+    assert!(out.audit.stage_ms("llm_rerank").is_some());
+}
+
+#[tokio::test]
+async fn llm_rerank_switches_and_strategy_gate() {
+    // 全局开关关闭：不调用 LLM，API rerank 的截断生效
+    let mut h = deps_with(
+        FakeStore {
+            default: five_hits(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = Arc::new(TruncatingReranker(2));
+    let llm = FakeLlm::ok("5");
+    h.deps.llm_reranker = Some(llm_reranker(llm.clone()));
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), false);
+    let blobs = all_blobs(&["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"]);
+    let out = pipeline
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    assert_eq!(llm.calls(), 0);
+    assert_eq!(paths(&out.hits), vec!["f1.rs", "f2.rs"]);
+
+    // 策略关闭（USAGE 的 enable_llm_rerank=false）：同样不调用
+    let mut h = deps_with(
+        FakeStore {
+            default: five_hits(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let llm = FakeLlm::ok("5");
+    h.deps.llm_reranker = Some(llm_reranker(llm.clone()));
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let _ = pipeline
+        .search_with_intent("q", &blobs, QueryIntent::Usage)
+        .await
+        .unwrap();
+    assert_eq!(llm.calls(), 0);
+}
+
+#[tokio::test]
+async fn confidence_floor_and_final_select_k() {
+    let store = FakeStore {
+        default: five_hits(),
+        ..Default::default()
+    };
+    let h = deps_with(store, None, None);
+    let pipeline = RetrievalPipeline::new(
+        h.deps,
+        RetrievalSettings {
+            confidence_floor: 0.65,
+            final_select_k: 2,
+            ..settings()
+        },
+        true,
+    );
+    let blobs = all_blobs(&["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"]);
+    let out = pipeline
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    // 分数 0.9/0.8/0.7/0.6/0.5，门槛 0.65 剔除后两个，final_select_k=2 再截断
+    assert_eq!(paths(&out.hits), vec!["f1.rs", "f2.rs"]);
+}
+
+#[tokio::test]
+async fn usage_intent_spreads_across_files() {
+    let store = FakeStore {
+        default: vec![
+            hit("a.rs", 1, 2, 0.9),
+            hit("a.rs", 10, 12, 0.8),
+            hit("b.rs", 1, 2, 0.7),
+        ],
+        ..Default::default()
+    };
+    let h = deps_with(store, None, None);
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let out = pipeline
+        .search_with_intent("q", &all_blobs(&["a.rs", "b.rs"]), QueryIntent::Usage)
+        .await
+        .unwrap();
+    // prefer_breadth：单文件上限 1
+    assert_eq!(paths(&out.hits), vec!["a.rs", "b.rs"]);
+}
+
+#[tokio::test]
+async fn intent_resolver_drives_audit_and_disabled_classification_skips_it() {
+    use oce_core::intent::{IntentPrediction, IntentProvider, IntentProviderError};
+    use oce_intent::IntentResolver;
+
+    struct Provider;
+    #[async_trait]
+    impl IntentProvider for Provider {
+        async fn predict(&self, _q: &str) -> Result<IntentPrediction, IntentProviderError> {
+            Ok(IntentPrediction {
+                intent: QueryIntent::Overview,
+                confidence: 0.99,
+                probabilities: Default::default(),
+                model: None,
+                latency_ms: None,
+            })
+        }
+    }
+    let make = |enabled: bool| {
+        let mut h = deps_with(
+            FakeStore {
+                default: vec![hit("a.rs", 1, 2, 0.5)],
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        h.deps.intent_resolver = Some(IntentResolver::new(Some(Arc::new(Provider)), 0.6));
+        RetrievalPipeline::new(
+            h.deps,
+            RetrievalSettings {
+                intent_classification_enabled: enabled,
+                ..settings()
+            },
+            true,
+        )
+    };
+    let blobs = all_blobs(&["a.rs"]);
+    // 关闭意图分类：不判定，audit.intent 为空，按 FEATURE 默认策略
+    let out = make(false).search("some query", &blobs).await.unwrap();
+    assert_eq!(out.audit.intent, None);
+    assert!(out.audit.stage_ms("intent").is_none());
+    assert_eq!(out.hits.len(), 1);
+    // 开启时 intent 阶段被计时，并记录意图代码或降级结果（硬规则可能直接决定）
+    let out = make(true).search("some query", &blobs).await.unwrap();
+    assert!(out.audit.intent.is_some());
+    assert!(out.audit.stage_ms("intent").is_some());
+}

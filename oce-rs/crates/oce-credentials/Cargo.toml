@@ -1,0 +1,23 @@
+[package]
+name = "oce-credentials"
+description = "model_credentials 表：管理面 CRUD 与运行时生效凭据解析"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+oce-db.workspace = true
+async-trait.workspace = true
+sqlx.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

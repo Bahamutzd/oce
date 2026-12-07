@@ -107,7 +107,9 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 fn validate(content_hash: &str, start_line: u32, end_line: u32) -> OceResult<()> {
     if !is_valid_sha256(content_hash) {
-        return Err(OceError::domain(format!("Invalid content_hash: {content_hash}")));
+        return Err(OceError::domain(format!(
+            "Invalid content_hash: {content_hash}"
+        )));
     }
     if start_line < 1 || end_line < start_line {
         return Err(OceError::domain(format!(

@@ -40,7 +40,10 @@ pub fn get_strategy(intent: QueryIntent) -> RetrievalStrategy {
             ..BASE
         },
         // C：调用链。不改写，保留方向与边界信息。
-        QueryIntent::CallChain => RetrievalStrategy { enable_llm_rerank: true, ..BASE },
+        QueryIntent::CallChain => RetrievalStrategy {
+            enable_llm_rerank: true,
+            ..BASE
+        },
         // R：API 契约。签名与调用示例，位置权威且少量。
         QueryIntent::Reference => RetrievalStrategy {
             enable_query_rewrite: true,
@@ -70,7 +73,11 @@ pub fn get_strategy(intent: QueryIntent) -> RetrievalStrategy {
             ..BASE
         },
         // O：架构概览。提升文档权重，不改写。
-        QueryIntent::Overview => RetrievalStrategy { enable_llm_rerank: true, boost_docs: true, ..BASE },
+        QueryIntent::Overview => RetrievalStrategy {
+            enable_llm_rerank: true,
+            boost_docs: true,
+            ..BASE
+        },
         // M：复合查询。按独立子句拆成多路召回。
         QueryIntent::Compound => RetrievalStrategy {
             enable_query_rewrite: true,

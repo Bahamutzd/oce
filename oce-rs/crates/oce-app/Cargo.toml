@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 oce-core.workspace = true
 oce-db.workspace = true
+oce-credentials.workspace = true
 oce-config.workspace = true
 oce-chunk.workspace = true
 oce-intent.workspace = true

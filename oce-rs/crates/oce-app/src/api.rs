@@ -1,0 +1,214 @@
+//! 应用层门面：HTTP 层（oce-server）只依赖这里的 trait 与结果类型（对应 Python `application/service.py`
+//! 的 `RetrievalApplication` 与 admin 用例）。
+//!
+//! 错误约定（server 据此映射 HTTP 状态码）：
+//! - `OceError::ServiceNotReady` → 503 + `Retry-After: 0`
+//! - `OceError::InvalidCheckpointToken` / `ScopeRequired` → 400
+//! - `OceError::NeedsReset` / `NotFound` → 404
+//! - `OceError::CredentialConflict` / `Conflict` → 409
+//! - `OceError::Validation { code, details, .. }` → 422
+//! - 其它 → 500
+
+use async_trait::async_trait;
+use oce_core::OceResult;
+use oce_core::credentials::{CredentialCreate, CredentialPatch, CredentialRecord};
+use oce_core::reports::{
+    ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, RetrievalQueryDetail,
+    RetrievalReport, StorageReport, TokensReport,
+};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+// ---------------------------------------------------------------- 数据面
+
+#[derive(Debug, Clone)]
+pub struct BlobUpload {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FindMissingResult {
+    /// 服务端没有记录的 blob。
+    pub unknown: Vec<String>,
+    /// 已登记但尚未完成索引的 blob。
+    pub nonindexed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BatchUploadResult {
+    /// 与请求顺序一致：`sha256(path + content)` 小写 hex。
+    pub blob_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RetrieveResult {
+    pub formatted_retrieval: String,
+    pub elapsed_ms: i64,
+    pub total_tokens: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CheckpointResult {
+    pub new_checkpoint_id: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BlobStatusResult {
+    pub unknown: Vec<String>,
+    pub nonindexed: Vec<String>,
+    pub checkpoint_not_found: bool,
+}
+
+/// ACE 兼容数据面。`checkpoint_id` 为 `None` 表示未提供（空串已在 HTTP 层归一为 `None`）。
+#[async_trait]
+pub trait RetrievalApi: Send + Sync {
+    async fn find_missing(&self, mem_object_names: Vec<String>) -> OceResult<FindMissingResult>;
+
+    /// 个人模式（无后台 worker）同步完成嵌入后返回；带 checkpoint 时同时推进链。
+    async fn batch_upload(
+        &self,
+        blobs: Vec<BlobUpload>,
+        checkpoint_id: Option<String>,
+    ) -> OceResult<BatchUploadResult>;
+
+    /// 工作集 = (checkpoint 成员 ∪ added) − deleted；两者都没有 → `ScopeRequired`。
+    async fn retrieve(
+        &self,
+        information_request: &str,
+        checkpoint_id: Option<String>,
+        added_blobs: Vec<String>,
+        deleted_blobs: Vec<String>,
+    ) -> OceResult<RetrieveResult>;
+
+    /// 无 checkpoint 时用 `added − deleted` 新建链。
+    async fn checkpoint(
+        &self,
+        checkpoint_id: Option<String>,
+        added_blobs: Vec<String>,
+        deleted_blobs: Vec<String>,
+    ) -> OceResult<CheckpointResult>;
+
+    /// 非法/不存在的 checkpoint 不报错，置 `checkpoint_not_found=true`。
+    async fn blob_status(
+        &self,
+        blob_names: Vec<String>,
+        checkpoint_id: Option<String>,
+    ) -> OceResult<BlobStatusResult>;
+}
+
+// ---------------------------------------------------------------- 运维面
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReloadResult {
+    pub reloaded: bool,
+    pub pool_size: i64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct QueueStatus {
+    pub enabled: bool,
+    pub main_size: i64,
+    pub inflight: i64,
+    pub db_pending: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetMode {
+    /// 让队列与 DB pending 状态对齐。
+    Sync,
+    /// 清空队列。
+    Purge,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ResetQueueResult {
+    pub removed: i64,
+    pub requeued: i64,
+    pub queue_size: i64,
+    pub db_pending: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RequeueStaleResult {
+    pub requeued_count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GcResult {
+    pub dry_run: bool,
+    pub ttl_days: i64,
+    pub expired_chains: i64,
+    pub expired_blobs: i64,
+    pub deletable_blobs: i64,
+    pub skipped_inflight: i64,
+    pub deleted_chains: i64,
+    pub deleted_blobs: i64,
+}
+
+/// `/admin/bench/retrieval-config` 的响应体。
+#[derive(Debug, Clone, Serialize)]
+pub struct RetrievalConfigResult {
+    pub generation: i64,
+    /// `{"retrieval":{..},"flags":{..},"milvus":{..},"rerank":{..}}`
+    pub effective: Value,
+    /// 仅 POST 有意义；GET 恒为 `None`（序列化为 null）。
+    pub reranker_reloaded: Option<bool>,
+}
+
+/// 运维面用例。热改两个方法在未开启 `OCE_BENCH_HOT_CONFIG=allow` 时返回
+/// `OceError::Conflict("hot retrieval config disabled; start with OCE_BENCH_HOT_CONFIG=allow")`；
+/// `reset_queue` 在 worker 运行时返回 `OceError::Conflict("worker is running; stop it before resetting the queue")`。
+#[async_trait]
+pub trait AdminApi: Send + Sync {
+    async fn list_credentials(&self) -> OceResult<Vec<CredentialRecord>>;
+    async fn create_credential(&self, data: CredentialCreate) -> OceResult<CredentialRecord>;
+    /// 不存在 → `OceError::NotFound("credential not found")`。
+    async fn update_credential(
+        &self,
+        credential_id: i64,
+        changes: CredentialPatch,
+    ) -> OceResult<CredentialRecord>;
+    async fn delete_credential(&self, credential_id: i64) -> OceResult<()>;
+    async fn duplicate_credential(
+        &self,
+        credential_id: i64,
+        changes: CredentialPatch,
+    ) -> OceResult<CredentialRecord>;
+    /// 重新解析全部 kind 的生效凭据并原子替换。
+    async fn reload_credentials(&self) -> OceResult<ReloadResult>;
+
+    async fn queue_status(&self) -> OceResult<QueueStatus>;
+    async fn reset_queue(&self, mode: ResetMode, requeue: bool) -> OceResult<ResetQueueResult>;
+    async fn requeue_stale(&self, stale_hours: i64, limit: i64) -> OceResult<RequeueStaleResult>;
+    async fn run_gc(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult>;
+
+    async fn monitoring_stats(&self, window_hours: i64) -> OceResult<MonitoringStats>;
+    async fn api_calls_report(&self, window_hours: i64, bucket: &str) -> OceResult<ApiCallsReport>;
+    async fn retrieval_report(&self, window_hours: i64, bucket: &str)
+    -> OceResult<RetrievalReport>;
+    async fn slow_queries(
+        &self,
+        window_hours: i64,
+        limit: i64,
+    ) -> OceResult<Vec<RetrievalQueryDetail>>;
+    async fn empty_queries(
+        &self,
+        window_hours: i64,
+        limit: i64,
+    ) -> OceResult<Vec<RetrievalQueryDetail>>;
+    async fn tokens_report(&self, window_hours: i64, bucket: &str) -> OceResult<TokensReport>;
+    async fn index_inventory(&self) -> OceResult<IndexInventoryReport>;
+    async fn resources_report(&self, window_hours: i64, bucket: &str)
+    -> OceResult<ResourcesReport>;
+    /// 表空间 + 数据目录文件 + 向量库统计。
+    async fn storage_report(&self) -> OceResult<StorageReport>;
+
+    async fn retrieval_config(&self) -> OceResult<RetrievalConfigResult>;
+    /// `patch` 结构 `{"retrieval":{..},"flags":{..},"milvus":{..},"rerank":{..}}`，值可为字符串（服务端强转）。
+    async fn reconfigure_retrieval(
+        &self,
+        patch: Map<String, Value>,
+    ) -> OceResult<RetrievalConfigResult>;
+}

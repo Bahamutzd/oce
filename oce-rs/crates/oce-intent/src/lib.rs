@@ -9,13 +9,16 @@
 //! - `classifier`：同步便捷入口。
 
 pub mod classifier;
+pub mod patterns;
 pub mod planner;
 pub mod resolver;
 pub mod rules;
 pub mod signals;
 pub mod strategy;
 
-pub use classifier::{classify_query_intent, extract_code_identifiers, is_filename_query, should_use_path_index};
+pub use classifier::{
+    classify_query_intent, extract_code_identifiers, is_filename_query, should_use_path_index,
+};
 pub use oce_core::intent::{IntentPrediction, IntentProvider, IntentProviderError, QueryIntent};
 pub use planner::HeuristicQueryPlanner;
 pub use resolver::{IntentDecision, IntentResolver, resolve_rules};

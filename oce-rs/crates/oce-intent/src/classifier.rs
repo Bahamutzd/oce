@@ -14,7 +14,11 @@ pub fn extract_code_identifiers(query: &str) -> Vec<String> {
 
 /// 是否为文件名查询，返回 `(判定, 置信度)`。
 pub fn is_filename_query(query: &str) -> (bool, f64) {
-    if classify_query_intent(query) == QueryIntent::Path { (true, 0.9) } else { (false, 0.0) }
+    if classify_query_intent(query) == QueryIntent::Path {
+        (true, 0.9)
+    } else {
+        (false, 0.0)
+    }
 }
 
 /// 是否走路径索引：规则判为 PATH 时为真。

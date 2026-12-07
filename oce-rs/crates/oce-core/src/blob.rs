@@ -150,7 +150,10 @@ mod tests {
         assert!(!blob.increment_retry(3));
         assert!(blob.increment_retry(3));
         assert_eq!(blob.status, BlobStatus::Error);
-        assert_eq!(blob.error_message.as_deref(), Some("Failed after 3 retries"));
+        assert_eq!(
+            blob.error_message.as_deref(),
+            Some("Failed after 3 retries")
+        );
         blob.reset_retry();
         assert_eq!(blob.status, BlobStatus::Pending);
         assert_eq!(blob.retry_count, 0);

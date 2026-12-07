@@ -105,7 +105,10 @@ impl QueryIntent {
 
 /// 按规范顺序构造 Choice 的 criteria 映射（标签代码 -> 说明）。
 pub fn choice_criteria() -> Vec<(&'static str, &'static str)> {
-    LABELS.into_iter().map(|intent| (intent.code(), intent.criteria())).collect()
+    LABELS
+        .into_iter()
+        .map(|intent| (intent.code(), intent.criteria()))
+        .collect()
 }
 
 /// 概率判定源返回的一次预测；`confidence` 直接取自供应商。
@@ -128,7 +131,9 @@ pub struct IntentProviderError {
 
 impl IntentProviderError {
     pub fn new(reason: impl Into<String>) -> Self {
-        Self { reason: reason.into() }
+        Self {
+            reason: reason.into(),
+        }
     }
 }
 
@@ -153,6 +158,9 @@ mod tests {
 
     #[test]
     fn serde_uses_single_letter_codes() {
-        assert_eq!(serde_json::to_string(&QueryIntent::CallChain).unwrap(), "\"C\"");
+        assert_eq!(
+            serde_json::to_string(&QueryIntent::CallChain).unwrap(),
+            "\"C\""
+        );
     }
 }
