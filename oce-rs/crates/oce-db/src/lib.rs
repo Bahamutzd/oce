@@ -182,6 +182,27 @@ mod tests {
         migrate(&pool).await.unwrap();
     }
 
+    /// `pending_among` 的负条件查询必须走部分索引，而不是全表扫描。
+    #[tokio::test]
+    async fn pending_query_uses_partial_index() {
+        let pool = connect_and_migrate("sqlite+aiosqlite:///:memory:", 1, 0)
+            .await
+            .unwrap();
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!()
+        };
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT blob_name FROM blobs WHERE status NOT IN ('ready', 'error')",
+        )
+        .fetch_all(sqlite)
+        .await
+        .unwrap();
+        assert!(
+            plan.iter().any(|row| row.3.contains("ix_blobs_not_done")),
+            "未使用部分索引: {plan:?}"
+        );
+    }
+
     #[tokio::test]
     async fn file_sqlite_creates_parent_dirs() {
         let dir = std::env::temp_dir().join(format!("oce-db-test-{}", std::process::id()));
