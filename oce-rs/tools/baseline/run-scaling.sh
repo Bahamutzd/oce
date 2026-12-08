@@ -65,7 +65,8 @@ wrap_for() {
             local body=${spec#cg:} pct=${spec#cg:} cpus=""
             if [[ $body == *@* ]]; then pct=${body%%@*}; cpus=${body#*@}; fi
             WRAP=(systemd-run --scope --quiet -p "CPUQuota=${pct}%" --)
-            [[ -n $cpus ]] && WRAP=(taskset -c "$cpus" "${WRAP[@]}")
+            # 用 if 而不是 `[[ ]] && ...`：后者在 cpus 为空时以 1 结束函数，set -e 下会让整个脚本退出。
+            if [[ -n $cpus ]]; then WRAP=(taskset -c "$cpus" "${WRAP[@]}"); fi
             ;;
         *) echo "未知限制 $spec" >&2; exit 2 ;;
     esac
