@@ -280,8 +280,22 @@ impl<M> Table<M> {
     }
 
     pub(crate) fn upsert(&mut self, p: PreparedRow<M>) {
-        let blob = self.intern_blob(p.blob_name);
-        if let Some(&r) = self.id_to_row.get(&p.id) {
+        self.upsert_parts(p.id, p.blob_name, &p.vector, &p.q8, p.q8_scale, p.meta);
+    }
+
+    /// 与 [`Self::upsert`] 同语义，但向量与 int8 副本以切片传入：启动加载可复用同一对缓冲，
+    /// 不必为每行分配 `Vec<f32>`/`Vec<i8>`（未启用量化时 `q8` 传空切片）。
+    pub(crate) fn upsert_parts(
+        &mut self,
+        id: Arc<str>,
+        blob_name: Arc<str>,
+        vector: &[f32],
+        q8_row: &[i8],
+        q8_scale: f32,
+        meta: M,
+    ) {
+        let blob = self.intern_blob(blob_name);
+        if let Some(&r) = self.id_to_row.get(&id) {
             let r = r as usize;
             let old = self.row_blob[r];
             if old != blob {
@@ -292,25 +306,25 @@ impl<M> Table<M> {
                 self.blob_rows[blob as usize].push(r as u32);
                 self.row_blob[r] = blob;
             }
-            self.vecs.set(r, &p.vector);
+            self.vecs.set(r, vector);
             if let Some((q8, scales)) = &mut self.q8 {
-                q8.set(r, &p.q8);
-                scales[r] = p.q8_scale;
+                q8.set(r, q8_row);
+                scales[r] = q8_scale;
             }
-            self.meta[r] = p.meta;
+            self.meta[r] = meta;
             return;
         }
         let r = self.ids.len();
-        self.vecs.push(r, &p.vector);
+        self.vecs.push(r, vector);
         if let Some((q8, scales)) = &mut self.q8 {
-            q8.push(r, &p.q8);
-            scales.push(p.q8_scale);
+            q8.push(r, q8_row);
+            scales.push(q8_scale);
         }
-        self.ids.push(p.id.clone());
+        self.ids.push(id.clone());
         self.row_blob.push(blob);
-        self.meta.push(p.meta);
+        self.meta.push(meta);
         self.blob_rows[blob as usize].push(r as u32);
-        self.id_to_row.insert(p.id, r as u32);
+        self.id_to_row.insert(id, r as u32);
     }
 
     pub(crate) fn remove_blobs(&mut self, blob_names: &[String]) {

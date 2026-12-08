@@ -13,8 +13,8 @@ use oce_core::ports::{PathDoc, PathSearchStore, SearchStore, VectorIndex, Vector
 use oce_core::reports::{VectorCollectionStat, VectorStoreStat};
 use oce_core::search::{PathSearchResult, SearchHit};
 use oce_core::{OceError, OceResult};
+use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row as _, SqlitePool};
 
 use crate::kernel::{self, dot};
 use crate::scan_queue::{ScanKey, ScanQueue};
@@ -28,11 +28,117 @@ const DELETE_BATCH: usize = 500;
 const INSERT_ROWS_PER_STMT: usize = 64;
 /// 估算乘加次数（行数 × 维度 × 查询数）不超过此值的检索直接在调用线程内同步完成（约 1ms 量级）。
 static INLINE_MAX_WORK: AtomicUsize = AtomicUsize::new(2 << 20);
-/// 启动加载时每页读取的行数。
-const LOAD_PAGE: i64 = 2048;
 
 fn infra(context: &str, e: impl std::fmt::Display) -> OceError {
     OceError::Infrastructure(format!("{context}: {e}"))
+}
+
+// ------------------------------------------------------------------ 启动加载
+
+/// 逐行加载用的可复用缓冲。
+struct LoadBufs {
+    vector: Vec<f32>,
+    q8: Vec<i8>,
+}
+
+/// 按 rowid 顺序扫描一张表（第 0/1/2 列必须是 主键/blob_name/vector）并直接追加进内存表；
+/// 返回维度不符而被跳过的行数。`meta` 从第 3 列起取元数据。
+fn load_table<M>(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    dim: usize,
+    quant: bool,
+    table: &mut Table<M>,
+    bufs: &mut LoadBufs,
+    meta: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<M>,
+) -> rusqlite::Result<usize> {
+    let mut skipped = 0usize;
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let bytes = r.get_ref(2)?.as_blob()?;
+        if bytes.len() != dim * 4 {
+            skipped += 1;
+            continue;
+        }
+        // 与 `decode_normalized` 逐位相同：解码、`dot` 求范数、逐元素除。
+        bufs.vector.clear();
+        bufs.vector.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+        );
+        let norm = dot(&bufs.vector, &bufs.vector).sqrt();
+        if norm > 0.0 {
+            for x in &mut bufs.vector {
+                *x /= norm;
+            }
+        }
+        let scale = if quant {
+            kernel::quantize_into(&bufs.vector, &mut bufs.q8)
+        } else {
+            bufs.q8.clear();
+            0.0
+        };
+        table.upsert_parts(
+            Arc::from(r.get_ref(0)?.as_str()?),
+            Arc::from(r.get_ref(1)?.as_str()?),
+            &bufs.vector,
+            &bufs.q8,
+            scale,
+            meta(r)?,
+        );
+    }
+    Ok(skipped)
+}
+
+fn load_state(path: &Path, dim: usize, quant: bool, f16: bool) -> rusqlite::Result<(State, usize)> {
+    use rusqlite::{Connection, OpenFlags};
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    // 一个读事务覆盖两张表：chunks 与 paths 来自同一个 WAL 快照。
+    let tx = conn.transaction()?;
+    let mut state = State::new(dim, quant, f16);
+    let mut bufs = LoadBufs {
+        vector: Vec::with_capacity(dim),
+        q8: Vec::with_capacity(dim),
+    };
+    let mut skipped = load_table(
+        &tx,
+        "SELECT chunk_id, blob_name, vector, content_hash, content, path, start_line, end_line \
+         FROM chunks ORDER BY rowid",
+        dim,
+        quant,
+        &mut state.chunks,
+        &mut bufs,
+        |r| {
+            Ok(ChunkMeta {
+                content_hash: r.get_ref(3)?.as_str()?.to_owned(),
+                content: r.get_ref(4)?.as_str()?.to_owned(),
+                path: r.get_ref(5)?.as_str()?.to_owned(),
+                start_line: r.get::<_, i64>(6)? as u32,
+                end_line: r.get::<_, i64>(7)? as u32,
+            })
+        },
+    )?;
+    skipped += load_table(
+        &tx,
+        "SELECT path_id, blob_name, vector, path, path_document FROM paths ORDER BY rowid",
+        dim,
+        quant,
+        &mut state.paths,
+        &mut bufs,
+        |r| {
+            Ok(PathMeta {
+                path: r.get_ref(3)?.as_str()?.to_owned(),
+                path_document: r.get_ref(4)?.as_str()?.to_owned(),
+            })
+        },
+    )?;
+    drop(tx);
+    Ok((state, skipped))
 }
 
 // ------------------------------------------------------------------ 向量工具
@@ -47,6 +153,7 @@ fn normalized(v: &[f32]) -> Vec<f32> {
 }
 
 /// 读出 f32 小端字节并 L2 归一化；维度不符返回 `None`。一次分配、两遍扫描。
+#[cfg(test)]
 fn decode_normalized(bytes: &[u8], dim: usize) -> Option<Vec<f32>> {
     if bytes.len() != dim * 4 {
         return None;
@@ -65,6 +172,7 @@ fn encode_vector(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+#[cfg(test)]
 fn decode_vector(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
@@ -318,56 +426,16 @@ impl EmbeddedVectorStore {
         Ok(store)
     }
 
-    /// 按 rowid 分页读取并装入内存表（按列序号取值、向量借用行缓冲解码，省掉按名查列与一次 4KB 拷贝）。
+    /// 启动加载：在一个阻塞线程里用独立的只读同步连接，于同一个读事务（WAL 快照）里顺序扫描
+    /// chunks 与 paths 并直接装表。相比 sqlx 分页 `fetch_all`，省掉每行的 `SqliteRow` 值拷贝，
+    /// 向量借用 SQLite 页缓冲解码进可复用的缓冲，归一化/量化也不再每行分配 `Vec`。
     async fn load(&self) -> OceResult<()> {
-        let mut state = State::new(self.dim, self.quant, self.f16);
-        let (dim, quant) = (self.dim, self.quant);
-        let skipped_chunks = self
-            .load_pages(
-                "SELECT rowid AS rid, chunk_id, blob_name, vector, content_hash, content, path, start_line, end_line \
-                 FROM chunks WHERE rowid > ? ORDER BY rowid LIMIT ?",
-                "加载 chunks 向量失败",
-                |r| {
-                    let vector = decode_normalized(r.get::<&[u8], _>(3), dim)?;
-                    Some(PreparedRow::new(
-                        Arc::from(r.get::<&str, _>(1)),
-                        Arc::from(r.get::<&str, _>(2)),
-                        vector,
-                        ChunkMeta {
-                            content_hash: r.get(4),
-                            content: r.get(5),
-                            path: r.get(6),
-                            start_line: r.get::<i64, _>(7) as u32,
-                            end_line: r.get::<i64, _>(8) as u32,
-                        },
-                        quant,
-                    ))
-                },
-                |row| state.chunks.upsert(row),
-            )
-            .await?;
-        let skipped_paths = self
-            .load_pages(
-                "SELECT rowid AS rid, path_id, blob_name, vector, path, path_document \
-                 FROM paths WHERE rowid > ? ORDER BY rowid LIMIT ?",
-                "加载 paths 向量失败",
-                |r| {
-                    let vector = decode_normalized(r.get::<&[u8], _>(3), dim)?;
-                    Some(PreparedRow::new(
-                        Arc::from(r.get::<&str, _>(1)),
-                        Arc::from(r.get::<&str, _>(2)),
-                        vector,
-                        PathMeta {
-                            path: r.get(4),
-                            path_document: r.get(5),
-                        },
-                        quant,
-                    ))
-                },
-                |row| state.paths.upsert(row),
-            )
-            .await?;
-        let skipped = skipped_chunks + skipped_paths;
+        let (path, dim, quant, f16) = (self.path.clone(), self.dim, self.quant, self.f16);
+        let (state, skipped) =
+            tokio::task::spawn_blocking(move || load_state(&path, dim, quant, f16))
+                .await
+                .map_err(|e| infra("加载向量库任务失败", e))?
+                .map_err(|e| infra("加载向量失败", e))?;
         if skipped > 0 {
             tracing::warn!(
                 skipped,
@@ -380,39 +448,6 @@ impl EmbeddedVectorStore {
             .write()
             .map_err(|_| infra("向量库状态", "锁已中毒"))? = state;
         Ok(())
-    }
-
-    /// 分页读取 `sql`（第一列必须是 `rid`，绑定参数为 `rowid > ?` 与 `LIMIT ?`），
-    /// `prepare` 把一行变成待入表的行（返回 `None` 表示维度不符被跳过）。返回被跳过的行数。
-    ///
-    /// 实测过「下一页读取与本页解码并行」的流水线：2 核下启动加载没有更快（瓶颈是 SQLite 逐行取数与
-    /// 分配，不是解码），反而多 ~75MB 峰值内存，所以保持顺序读取。
-    async fn load_pages<M>(
-        &self,
-        sql: &'static str,
-        what: &'static str,
-        prepare: impl Fn(&sqlx::sqlite::SqliteRow) -> Option<PreparedRow<M>>,
-        mut insert: impl FnMut(PreparedRow<M>),
-    ) -> OceResult<usize> {
-        let mut skipped = 0usize;
-        let mut last = 0i64;
-        loop {
-            let rows = sqlx::query(sql)
-                .bind(last)
-                .bind(LOAD_PAGE)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| infra(what, e))?;
-            let Some(tail) = rows.last() else { break };
-            last = tail.get(0);
-            for r in &rows {
-                match prepare(r) {
-                    Some(row) => insert(row),
-                    None => skipped += 1,
-                }
-            }
-        }
-        Ok(skipped)
     }
 
     fn check_dim(&self, v: &[f32]) -> OceResult<()> {
@@ -1038,6 +1073,108 @@ mod tests {
                 for (a, b) in got.iter().zip(&f32hits) {
                     assert!((a.score - b.score).abs() < 2e-4, "quant={quant}");
                 }
+            }
+        }
+    }
+
+    /// 同步只读加载与旧的「解码 → PreparedRow → upsert」路径逐位相同（向量、int8 副本、缩放、元数据），
+    /// 且维度不符的行被跳过；覆盖 f16/f32 与量化开关的组合，以及 paths 表。
+    #[tokio::test]
+    async fn sync_load_matches_prepared_row_path_bitwise() {
+        use crate::kernel::RowStore as _;
+        let dim = 24;
+        let mut rng = Rng(4242);
+        let items: Vec<VectorItem> = (0..300)
+            .map(|i| item(&format!("c{i:04}"), &blob(i % 7), rng.vec(dim)))
+            .collect();
+        let docs: Vec<PathDoc> = (0..40)
+            .map(|i| PathDoc {
+                path_id: format!("p{i:03}"),
+                blob_name: blob(i % 5),
+                path: format!("src/p{i}.rs"),
+                path_document: format!("doc {i}"),
+                path_vector: rng.vec(dim),
+            })
+            .collect();
+        for (quant, f16) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("v.db");
+            let s = EmbeddedVectorStore::open_with_f16(&db, dim, quant, f16)
+                .await
+                .unwrap();
+            s.upsert(&items).await.unwrap();
+            s.insert(&docs).await.unwrap();
+            // 直接塞一行维度不符的脏数据，加载应跳过它。
+            sqlx::query(
+                "INSERT INTO chunks (chunk_id, content_hash, content, blob_name, path, start_line, end_line, vector) \
+                 VALUES ('bad', 'h', 'x', 'b', 'p', 1, 2, x'00000000')",
+            )
+            .execute(&s.pool)
+            .await
+            .unwrap();
+            drop(s);
+            let s = EmbeddedVectorStore::open_with_f16(&db, dim, quant, f16)
+                .await
+                .unwrap();
+            let st = s.state.read().unwrap();
+            assert_eq!(st.chunks.len(), items.len());
+            assert_eq!(st.paths.len(), docs.len());
+            // 参照：旧路径对同一批 f32 字节的处理。
+            let mut want: Table<ChunkMeta> = Table::new(dim, quant, f16);
+            for it in &items {
+                let bytes = encode_vector(&it.dense_vector);
+                want.upsert(PreparedRow::new(
+                    Arc::from(it.chunk_id.as_str()),
+                    Arc::from(it.blob_name.as_str()),
+                    decode_normalized(&bytes, dim).unwrap(),
+                    ChunkMeta {
+                        content_hash: it.content_hash.clone(),
+                        content: it.content.clone(),
+                        path: it.path.clone(),
+                        start_line: it.start_line,
+                        end_line: it.end_line,
+                    },
+                    quant,
+                ));
+            }
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for r in 0..want.len() as u32 {
+                assert_eq!(st.chunks.id(r), want.id(r));
+                assert_eq!(st.chunks.blob_name(r), want.blob_name(r));
+                let (x, y) = (st.chunks.meta(r), want.meta(r));
+                assert_eq!(
+                    (
+                        &x.content_hash,
+                        &x.content,
+                        &x.path,
+                        x.start_line,
+                        x.end_line
+                    ),
+                    (
+                        &y.content_hash,
+                        &y.content,
+                        &y.path,
+                        y.start_line,
+                        y.end_line
+                    )
+                );
+                let va: Vec<u32> = st
+                    .chunks
+                    .row_into(r, &mut a)
+                    .iter()
+                    .map(|f| f.to_bits())
+                    .collect();
+                let vb: Vec<u32> = want
+                    .row_into(r, &mut b)
+                    .iter()
+                    .map(|f| f.to_bits())
+                    .collect();
+                assert_eq!(va, vb, "quant={quant} f16={f16} 行 {r}");
+                let (qa, qb) = (st.chunks.q8_row(r), want.q8_row(r));
+                assert_eq!(
+                    qa.map(|(q, s)| (q.to_vec(), s.to_bits())),
+                    qb.map(|(q, s)| (q.to_vec(), s.to_bits()))
+                );
             }
         }
     }

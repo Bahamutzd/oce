@@ -219,22 +219,28 @@ const RERANK_MIN_POOL: usize = 100;
 
 /// 逐行对称量化：scale = max|x| / 127。
 pub(crate) fn quantize(v: &[f32]) -> (Vec<i8>, f32) {
+    let mut q = Vec::new();
+    let scale = quantize_into(v, &mut q);
+    (q, scale)
+}
+
+/// 同 [`quantize`]，结果写进可复用的缓冲（启动加载逐行量化时省掉每行一次分配）。
+pub(crate) fn quantize_into(v: &[f32], out: &mut Vec<i8>) -> f32 {
+    out.clear();
     let max = v.iter().fold(0f32, |m, x| m.max(x.abs()));
     if max == 0.0 || !max.is_finite() {
-        return (vec![0; v.len()], 0.0);
+        out.resize(v.len(), 0);
+        return 0.0;
     }
     let scale = max / 127.0;
     let inv = 127.0 / max;
-    let q = v
-        .iter()
-        .map(|x| {
-            // 四舍五入写成「加 ±0.5 后截断」：libm 的 roundf 不能向量化，逐元素函数调用在启动加载/写入时
-            // 占了可观的 CPU；粗排量化允许边界值差 1 个量化级。
-            let y = x * inv;
-            (y + 0.5f32.copysign(y)).clamp(-127.0, 127.0) as i8
-        })
-        .collect();
-    (q, scale)
+    out.extend(v.iter().map(|x| {
+        // 四舍五入写成「加 ±0.5 后截断」：libm 的 roundf 不能向量化，逐元素函数调用在启动加载/写入时
+        // 占了可观的 CPU；粗排量化允许边界值差 1 个量化级。
+        let y = x * inv;
+        (y + 0.5f32.copysign(y)).clamp(-127.0, 127.0) as i8
+    }));
+    scale
 }
 
 /// 8 位整数点积。写成「乘后求和」的朴素形式，LLVM 在 AVX2 下会生成 vpmaddwd。
