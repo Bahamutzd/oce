@@ -84,6 +84,12 @@ pub struct EmbeddingSettings {
     pub query_input_type: String,
     /// 同上，文档（建索引）侧取值。
     pub document_input_type: String,
+    /// 文档嵌入的 TPM 稳态速率（`EMBED_TPM_LIMIT`，tokens/分钟）；0 = 关闭 token 速率准入（默认，与旧行为一致）。
+    pub tpm_limit: u64,
+    /// token 桶突发容量（`EMBED_TPM_BURST_TOKENS`）；0 = 默认（约 10 秒的稳态额度）。
+    pub tpm_burst_tokens: u64,
+    /// 乐观启动（`EMBED_TPM_OPTIMISTIC_START`，默认关闭）：首次 429 前不限速，之后切到稳态速率。
+    pub tpm_optimistic_start: bool,
 }
 
 impl Default for EmbeddingSettings {
@@ -104,6 +110,9 @@ impl Default for EmbeddingSettings {
             query_instruction: String::new(),
             query_input_type: String::new(),
             document_input_type: String::new(),
+            tpm_limit: 0,
+            tpm_burst_tokens: 0,
+            tpm_optimistic_start: false,
         }
     }
 }

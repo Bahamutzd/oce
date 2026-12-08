@@ -189,6 +189,9 @@ group!(EmbeddingSettings, "EMBED_", {
     query_instruction: string,
     query_input_type: string,
     document_input_type: string,
+    tpm_limit: int(0, None),
+    tpm_burst_tokens: int(0, None),
+    tpm_optimistic_start: boolean,
 });
 
 group!(RerankSettings, "RERANK_", {
@@ -536,6 +539,24 @@ mod tests {
             let err = Settings::from_vars(&vars(&[(var, val)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={val}: {err}");
         }
+    }
+
+    #[test]
+    fn embed_tpm_settings_default_off_and_parse() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert_eq!(s.embedding.tpm_limit, 0);
+        assert_eq!(s.embedding.tpm_burst_tokens, 0);
+        assert!(!s.embedding.tpm_optimistic_start);
+        let s = Settings::from_vars(&vars(&[
+            ("EMBED_TPM_LIMIT", "1200000"),
+            ("EMBED_TPM_BURST_TOKENS", "200000"),
+            ("EMBED_TPM_OPTIMISTIC_START", "true"),
+        ]))
+        .unwrap();
+        assert_eq!(s.embedding.tpm_limit, 1_200_000);
+        assert_eq!(s.embedding.tpm_burst_tokens, 200_000);
+        assert!(s.embedding.tpm_optimistic_start);
+        assert!(Settings::from_vars(&vars(&[("EMBED_TPM_LIMIT", "-1")])).is_err());
     }
 
     #[test]

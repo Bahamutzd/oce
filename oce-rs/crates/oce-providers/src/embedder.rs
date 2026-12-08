@@ -17,7 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
-use crate::http::{RetryPolicy, client_for_proxy, send_with_retry};
+use crate::embed_throttle::{BatchGate, EmbedThrottle, ThrottleConfig};
+use crate::http::{AttemptGate, RetryPolicy, client_for_proxy, send_with_retry_gated};
 use crate::usage::UsageReporter;
 
 #[derive(Debug, Clone)]
@@ -39,6 +40,12 @@ pub struct EmbedderConfig {
     pub query_input_type: String,
     pub document_input_type: String,
     pub credential_id: i64,
+    /// 文档嵌入的 TPM 稳态速率（tokens/分钟）；0 = 关闭 token 速率准入（行为与引入前完全一致）。
+    pub tpm_limit: u64,
+    /// token 桶突发容量；0 = 默认（10 秒的稳态额度）。仅 `tpm_limit > 0` 时有意义。
+    pub tpm_burst_tokens: u64,
+    /// 乐观启动：首次 429 前不限速（利用服务端空桶的初始突发），首次 429 后切到稳态速率。
+    pub tpm_optimistic_start: bool,
 }
 
 /// 查询向量缓存默认容量（1024 维约 4MB）。
@@ -122,6 +129,8 @@ pub struct OpenAIEmbedder {
     /// 实际在途请求是 C 的数倍，容易触发服务端 429。信号量随实例，凭据 reload 重建实例即重置。
     /// 查询路径（`embed_query`）不占用它：检索永远不用排在几百个建索引请求后面。
     document_permits: Arc<Semaphore>,
+    /// 文档嵌入的 token 速率准入（`tpm_limit > 0` 才有）；查询只记账不等待。
+    throttle: Option<EmbedThrottle>,
 }
 
 /// 请求体：借用输入文本，避免先把整批文本包成 `serde_json::Value` 再序列化。
@@ -206,6 +215,11 @@ impl OpenAIEmbedder {
         let client = client_for_proxy(config.proxy.as_deref())?;
         let usage = UsageReporter::new(metrics, config.credential_id);
         let document_permits = Arc::new(Semaphore::new(config.max_concurrency));
+        let throttle = EmbedThrottle::new(ThrottleConfig {
+            tokens_per_minute: config.tpm_limit,
+            burst_tokens: config.tpm_burst_tokens,
+            optimistic_start: config.tpm_optimistic_start,
+        });
         Ok(Self {
             client,
             config,
@@ -214,7 +228,14 @@ impl OpenAIEmbedder {
             document_retry: RetryPolicy::default().patient_on_rate_limit(),
             query_cache: Mutex::new(QueryCache::new(QUERY_CACHE_CAPACITY)),
             document_permits,
+            throttle,
         })
+    }
+
+    /// 测试用：token 速率 controller 的统计（未启用返回 `None`）。
+    #[cfg(test)]
+    pub(crate) fn throttle_stats(&self) -> Option<crate::embed_throttle::ThrottleStats> {
+        self.throttle.as_ref().map(EmbedThrottle::stats)
     }
 
     /// 调整查询向量缓存容量（0 = 关闭缓存）。
@@ -411,13 +432,29 @@ impl OpenAIEmbedder {
         } else {
             None
         };
-        let raw = send_with_retry("embedding request", retry, || {
-            self.client
-                .post(&self.config.endpoint)
-                .bearer_auth(&self.config.api_key)
-                .timeout(timeout)
-                .json(&body)
-        })
+        // 有 controller 时每次真实 HTTP 尝试（含重试）之前都要先准入；查询路径只记账不等待。
+        let raw_estimate = if self.throttle.is_some() {
+            EmbedThrottle::raw_estimate(&texts)
+        } else {
+            0
+        };
+        let gate = self.throttle.as_ref().map(|throttle| BatchGate {
+            throttle,
+            raw_estimate,
+            wait: use_document_permits,
+        });
+        let (raw, ticket) = send_with_retry_gated(
+            "embedding request",
+            retry,
+            gate.as_ref().map(|g| g as &dyn AttemptGate),
+            || {
+                self.client
+                    .post(&self.config.endpoint)
+                    .bearer_auth(&self.config.api_key)
+                    .timeout(timeout)
+                    .json(&body)
+            },
+        )
         .await?;
         drop(permit);
         let payload: EmbeddingResponse = serde_json::from_slice(&raw).map_err(|e| {
@@ -467,6 +504,9 @@ impl OpenAIEmbedder {
             .unwrap_or(0);
         // embed 无 prompt/completion 之分：总量记入 prompt。
         self.usage.report("embed", &self.config.model, tokens, 0);
+        if let Some(throttle) = &self.throttle {
+            throttle.settle(ticket, raw_estimate, tokens);
+        }
         Ok(vectors)
     }
 }
@@ -616,6 +656,9 @@ mod tests {
             query_input_type: String::new(),
             document_input_type: String::new(),
             credential_id: 0,
+            tpm_limit: 0,
+            tpm_burst_tokens: 0,
+            tpm_optimistic_start: false,
         }
     }
 

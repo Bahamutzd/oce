@@ -154,6 +154,9 @@ impl CredentialConfiguredEmbedder {
                     query_input_type: fb.query_input_type.clone(),
                     document_input_type: fb.document_input_type.clone(),
                     credential_id: 0,
+                    tpm_limit: fb.tpm_limit,
+                    tpm_burst_tokens: fb.tpm_burst_tokens,
+                    tpm_optimistic_start: fb.tpm_optimistic_start,
                 }
             }
             Some(c) => EmbedderConfig {
@@ -176,6 +179,12 @@ impl CredentialConfiguredEmbedder {
                 query_input_type: fb.query_input_type.clone(),
                 document_input_type: fb.document_input_type.clone(),
                 credential_id: c.id,
+                // 凭据显式值优先（显式 0 = 关闭），否则回落环境变量；突发/乐观启动只有环境变量入口。
+                tpm_limit: c
+                    .tpm_limit
+                    .map_or(fb.tpm_limit, |v| u64::try_from(v).unwrap_or(0)),
+                tpm_burst_tokens: fb.tpm_burst_tokens,
+                tpm_optimistic_start: fb.tpm_optimistic_start,
             },
         };
         if config.dimensions != self.expected_dimensions {

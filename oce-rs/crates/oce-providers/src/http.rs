@@ -1,8 +1,10 @@
 //! 共享 HTTP client 与重试退避。
 
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use oce_core::{OceError, OceResult};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 
@@ -112,25 +114,97 @@ pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+/// 一次 HTTP 尝试的准入凭据：由 [`AttemptGate::admit`] 签发，随尝试的结果回传给 gate。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Ticket {
+    /// 准入时的拥塞事件序号，用来判断多个 429 是否属于同一轮。
+    pub epoch: u64,
+    /// 本次尝试预留的 token 数。
+    pub reserved: u64,
+}
+
+/// 重试执行器的可选钩子（opt4）：每次**真实 HTTP 尝试之前**异步准入，429 时回传结果。
+/// 没有 gate 的调用保持原行为（不抖动、不读取丢弃错误体）。
+#[async_trait]
+pub(crate) trait AttemptGate: Send + Sync {
+    async fn admit(&self) -> Ticket;
+    fn rate_limited(&self, ticket: Ticket);
+}
+
+/// 重试前最多读取并丢弃的错误体字节数：小错误体读完才能让连接回到池里复用。
+const DRAIN_LIMIT_BYTES: usize = 8 * 1024;
+
+async fn drain_small_body(mut response: Response) {
+    let mut seen = 0usize;
+    while let Ok(Some(chunk)) = response.chunk().await {
+        seen += chunk.len();
+        if seen > DRAIN_LIMIT_BYTES {
+            break;
+        }
+    }
+}
+
+/// 退避附加小幅抖动（+0%..+10%，上限 1 秒；不是 full jitter），避免同一轮 429 的请求同时醒来再次碰撞。
+fn jittered(delay: Duration) -> Duration {
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut x = COUNTER
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        .wrapping_add(u64::from(nanos));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    let fraction = (x >> 11) as f64 / (1u64 << 53) as f64;
+    delay + delay.mul_f64(0.1 * fraction).min(Duration::from_secs(1))
+}
+
 /// 发送请求并读完响应体；408/409/429/5xx、连接/超时错误以及 2xx 之后读取 body 的失败
 /// （服务端发完头就断开等）都按同一退避策略重试，最终失败返回 `Infrastructure`。
 /// `policy.rate_limit_retries > 0` 时 429 先消耗自己的预算（单独计数、单独退避），用完后再走通用预算。
 /// 成功（2xx）返回完整响应体；其它状态码不会返回 `Ok`。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn send_with_retry(
     what: &str,
     policy: RetryPolicy,
     build: impl Fn() -> RequestBuilder,
 ) -> OceResult<Vec<u8>> {
+    send_with_retry_gated(what, policy, None, build)
+        .await
+        .map(|(body, _)| body)
+}
+
+/// 同 [`send_with_retry`]，但可选挂 [`AttemptGate`]：每次尝试前准入，429 回传；
+/// 有 gate 时重试前有界读取并丢弃错误体，退避附加小幅抖动。成功时一并返回该次尝试的 [`Ticket`]。
+pub(crate) async fn send_with_retry_gated(
+    what: &str,
+    policy: RetryPolicy,
+    gate: Option<&dyn AttemptGate>,
+    build: impl Fn() -> RequestBuilder,
+) -> OceResult<(Vec<u8>, Ticket)> {
     let mut attempt = 0;
     let mut limited = 0;
+    let pause = |delay: Duration| {
+        let delay = if gate.is_some() {
+            jittered(delay)
+        } else {
+            delay
+        };
+        tokio::time::sleep(delay)
+    };
     loop {
+        let ticket = match gate {
+            Some(gate) => gate.admit().await,
+            None => Ticket::default(),
+        };
         match build().send().await {
             Ok(response) if response.status().is_success() => match response.bytes().await {
-                Ok(body) => return Ok(body.to_vec()),
+                Ok(body) => return Ok((body.to_vec(), ticket)),
                 Err(error) => {
                     if attempt < policy.max_retries {
                         tracing::warn!(attempt, "{what} 读取响应体失败，退避重试");
-                        tokio::time::sleep(policy.delay(attempt, None)).await;
+                        pause(policy.delay(attempt, None)).await;
                         attempt += 1;
                         continue;
                     }
@@ -142,17 +216,28 @@ pub(crate) async fn send_with_retry(
             },
             Ok(response) => {
                 let status = response.status();
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    if let Some(gate) = gate {
+                        gate.rate_limited(ticket);
+                    }
+                }
                 if status == StatusCode::TOO_MANY_REQUESTS && limited < policy.rate_limit_retries {
                     let delay = policy.rate_limit_delay(limited, retry_after(&response));
                     tracing::warn!(%status, attempt = limited, ?delay, "{what} 被限流，等待后重试");
-                    tokio::time::sleep(delay).await;
+                    if gate.is_some() {
+                        drain_small_body(response).await;
+                    }
+                    pause(delay).await;
                     limited += 1;
                     continue;
                 }
                 if is_retryable_status(status) && attempt < policy.max_retries {
                     let delay = policy.delay(attempt, retry_after(&response));
                     tracing::warn!(%status, attempt, "{what} 请求失败，退避重试");
-                    tokio::time::sleep(delay).await;
+                    if gate.is_some() {
+                        drain_small_body(response).await;
+                    }
+                    pause(delay).await;
                     attempt += 1;
                     continue;
                 }
@@ -166,7 +251,7 @@ pub(crate) async fn send_with_retry(
             Err(error) => {
                 if (error.is_connect() || error.is_timeout()) && attempt < policy.max_retries {
                     tracing::warn!(attempt, "{what} 连接/超时错误，退避重试");
-                    tokio::time::sleep(policy.delay(attempt, None)).await;
+                    pause(policy.delay(attempt, None)).await;
                     attempt += 1;
                     continue;
                 }

@@ -4,6 +4,7 @@
 //! 用量统一经 [`usage::UsageReporter`] 落账：先同步写请求级账本，再旁路上报 `MetricsSink`。
 
 mod credential;
+mod embed_throttle;
 mod embedder;
 mod http;
 mod intent;
@@ -12,6 +13,8 @@ mod rate_limiter;
 mod reranker;
 mod usage;
 
+#[cfg(test)]
+mod embed_tpm_tests;
 #[cfg(test)]
 mod test_util;
 
