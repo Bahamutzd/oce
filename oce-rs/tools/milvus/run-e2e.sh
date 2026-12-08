@@ -50,7 +50,7 @@ mkdir -p "$DATA" "$OUT"; rm -rf "$OUT/runs"
     for _ in $(seq 1 120); do curl -fs -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null && break; sleep 0.5; done
     .venv/bin/oce bench run --base-url "http://127.0.0.1:$PORT" --repo "$REPO" \
         --repo-root "$ROOT/corpora/$REPO" --tag "e2e-$TAG-$MODE" --timeout 3600 "${reuse[@]}" --runs-dir "$OUT/runs" \
-        > "$OUT/bench.log" 2>&1
+        2>&1 | while IFS= read -r line; do printf '%s %s\n' "$(date +%s.%N)" "$line"; done > "$OUT/bench.log"
     END=$(date +%s.%N)
     echo "$START $END" > "$OUT/wall.txt"
     kill $SPID 2>/dev/null || true; wait $SPID 2>/dev/null || true
@@ -65,6 +65,12 @@ p = lambda q: ms[min(len(ms) - 1, int(round(q * (len(ms) - 1))))] if ms else Non
 s = {"score_pct": r["score_pct"], "top1": r["top1_total"], "ndcg": round(r["ndcg_total"], 2),
      "p50": p(0.5), "p95": p(0.95), "wall_seconds": round(r["wall_seconds"], 1), "uploaded": r["uploaded"],
      "errors": sum(1 for x in r["per_query"] if x.get("error"))}
+# bench.log 逐行带时间戳：从启动到「all blobs indexed」即上传 + 后台 worker 建完索引的耗时。
+start = float((out / "wall.txt").read_text().split()[0])
+idx = next((float(l.split(" ", 1)[0]) for l in (out / "bench.log").read_text().splitlines()
+            if l.split(" ", 1)[-1].startswith("all blobs indexed")), None)
+if idx is not None:
+    s["index_seconds"] = round(idx - start, 1)
 (out / "summary.json").write_text(json.dumps(s))
 print(out.name, json.dumps(s))
 PY
