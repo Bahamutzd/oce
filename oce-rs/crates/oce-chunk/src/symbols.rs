@@ -6,6 +6,9 @@ use oce_core::symbols::{SymbolKind, SymbolOccurrence};
 use once_cell::sync::Lazy;
 use regex::Regex;
 
+/// 词边界一律用 ASCII 版 `(?-u:\b)`：Unicode 版 `\b` 会让 regex 的 DFA 在遇到任何非 ASCII 字节（中文注释、
+/// 字符串里的 emoji）时放弃，整段退回逐位置回溯的慢路径（剖析里占索引 CPU 近 9%）。标识符本身只含 ASCII，
+/// 唯一的行为差别是「标识符后紧跟非 ASCII 字母」这种几乎不存在的写法。
 fn compile(patterns: &[&str]) -> Vec<Regex> {
     // 固定模式；某项编译失败只丢弃该项，不 panic。
     patterns.iter().filter_map(|p| Regex::new(p).ok()).collect()
@@ -14,22 +17,22 @@ fn compile(patterns: &[&str]) -> Vec<Regex> {
 static ENDPOINT_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
     compile(&[
         // Tauri command
-        r"(?ms)#\[(?:tauri::command|pytauri::command)[^\]]*\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        r"(?ms)#\[(?:tauri::command|pytauri::command)[^\]]*\]\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)",
         // Python FastAPI/Flask
-        r"(?m)@(?:app|router)\.(?:get|post|put|patch|delete|websocket)\([^\n]*\)\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        r"(?m)@(?:app|router)\.(?:get|post|put|patch|delete|websocket)\([^\n]*\)\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)",
         // TypeScript/JavaScript 装饰器（Express/NestJS）
-        r"(?m)@(?:Get|Post|Put|Patch|Delete|Controller)\([^\n]*\)\s*(?:async\s+)?(?:function\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\b",
+        r"(?m)@(?:Get|Post|Put|Patch|Delete|Controller)\([^\n]*\)\s*(?:async\s+)?(?:function\s+)?([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)",
     ])
 });
 
 static DEFINITION_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
     compile(&[
         // Rust
-        r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)",
         // Python
-        r"(?m)^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+        r"(?m)^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)",
         // TypeScript/JavaScript
-        r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b",
+        r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)",
         r"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=",
     ])
 });
@@ -113,6 +116,16 @@ mod tests {
         assert_eq!(
             ids(&s, SymbolKind::Definition),
             vec!["User", "main", "handler"]
+        );
+    }
+
+    #[test]
+    fn 含非_ascii_内容照常提取() {
+        let src = "// 中文注释 🚀\nfn 处理() {}\npub struct Config {}\nclass Foo:\n    def bar(self): ...\n";
+        let s = extract_symbols(src, 1, 5);
+        assert_eq!(
+            ids(&s, SymbolKind::Definition),
+            vec!["Config", "Foo", "bar"]
         );
     }
 
