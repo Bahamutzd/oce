@@ -176,8 +176,27 @@ pub(crate) fn quant_enabled() -> bool {
 }
 
 /// 参与扫描的行数低于此值时不值得粗排（精确扫描本来就很快），直接走 f32。
-const DEFAULT_QUANT_MIN_ROWS: usize = 20_000;
-static QUANT_MIN_ROWS: AtomicUsize = AtomicUsize::new(DEFAULT_QUANT_MIN_ROWS);
+///
+/// 阈值取 2048：f32 扫描是内存带宽受限（见 BASELINE），1 万行量级的库 f32 要读 40MB，int8 只读 10MB，
+/// 粗排池 300 行的 f32 精排只多读 1.2MB；更小的库两种路径都在 1ms 内，没必要。
+/// `OCE_VECTOR_QUANT_MIN_ROWS=N` 可覆盖（A/B 对比用）。
+const DEFAULT_QUANT_MIN_ROWS: usize = 2_048;
+/// 0 表示尚未设置，按环境变量/默认值；测试里 `set_quant_min_rows` 写入非零值。
+static QUANT_MIN_ROWS: AtomicUsize = AtomicUsize::new(0);
+
+fn quant_min_rows() -> usize {
+    let v = QUANT_MIN_ROWS.load(AtomicOrdering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    static ENV: OnceLock<usize> = OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var("OCE_VECTOR_QUANT_MIN_ROWS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_QUANT_MIN_ROWS)
+    })
+}
 
 #[cfg(test)]
 pub(crate) fn set_quant_min_rows(v: usize) {
@@ -197,7 +216,12 @@ pub(crate) fn quantize(v: &[f32]) -> (Vec<i8>, f32) {
     let inv = 127.0 / max;
     let q = v
         .iter()
-        .map(|x| (x * inv).round().clamp(-127.0, 127.0) as i8)
+        .map(|x| {
+            // 四舍五入写成「加 ±0.5 后截断」：libm 的 roundf 不能向量化，逐元素函数调用在启动加载/写入时
+            // 占了可观的 CPU；粗排量化允许边界值差 1 个量化级。
+            let y = x * inv;
+            (y + 0.5f32.copysign(y)).clamp(-127.0, 127.0) as i8
+        })
         .collect();
     (q, scale)
 }
@@ -441,7 +465,8 @@ pub(crate) fn search<T: RowStore>(
         return vec![Vec::new(); nq];
     }
     let work = rows.count().saturating_mul(dim).saturating_mul(nq);
-    let pool = scan_pool();
+    // 单线程池（1 核/配额 1 核）时分片并行没有收益，反而多一次线程切换：直接在调用线程里串行扫描。
+    let pool = scan_pool().filter(|p| p.current_num_threads() > 1);
     let max_shards = pool.map_or(1, |p| p.current_num_threads() * 2);
     let n_shards =
         (work / MIN_SHARD_WORK.load(AtomicOrdering::Relaxed).max(1)).clamp(1, max_shards);
@@ -460,8 +485,7 @@ pub(crate) fn search<T: RowStore>(
         }
     }
 
-    let use_quant =
-        store.q8_row(0).is_some() && rows.count() >= QUANT_MIN_ROWS.load(AtomicOrdering::Relaxed);
+    let use_quant = store.q8_row(0).is_some() && rows.count() >= quant_min_rows();
     let (per_shard, cap): (Vec<Heaps<'_>>, usize) = if use_quant {
         let cap = (k * RERANK_FACTOR).max(RERANK_MIN_POOL);
         let (mut qq, mut qs) = (Vec::with_capacity(nq * dim), Vec::with_capacity(nq));
