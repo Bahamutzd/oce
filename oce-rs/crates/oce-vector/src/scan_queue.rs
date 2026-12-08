@@ -258,6 +258,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.len(), 2);
-        assert_eq!(lock(&q.inner).active, 0);
+        // 结果先经 oneshot 送达，leader 随后才在锁内确认队列已空并归还席位，两者之间有一个短暂窗口；
+        // 限时等待席位归还即可（该窗口内新到的请求会被这个 leader 取走，不会丢）。
+        for _ in 0..200 {
+            if lock(&q.inner).active == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(lock(&q.inner).active, 0, "leader 应在队列清空后归还席位");
     }
 }
