@@ -8,6 +8,8 @@ use oce_core::ports::{PathDoc, PathSearchStore, SearchStore, VectorIndex, Vector
 use oce_core::reports::{VectorCollectionStat, VectorStoreStat};
 use oce_core::search::{PathSearchResult, SearchHit};
 use oce_core::{OceError, OceResult};
+use serde::Serialize;
+use serde::ser::{SerializeSeq, Serializer};
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
@@ -40,7 +42,7 @@ fn validate_blob_name(blob_name: &str) -> OceResult<&str> {
 /// 模板参数在 1 万至 20 万个名字下都可用；按批拆分查询再合并 top-k 反而更慢（20 批 x 1000 共约 1.2s，
 /// 单次约 0.7s），还要自己处理合并后的 top-k 语义，所以只用单次模板参数查询。
 /// 名字去重（保持首次出现顺序），避免重复项放大解析代价。
-fn blob_scope(blob_names: &[String]) -> OceResult<(&'static str, Value)> {
+fn blob_scope(blob_names: &[String]) -> OceResult<(&'static str, BlobScopeParams<'_>)> {
     let mut seen = std::collections::HashSet::with_capacity(blob_names.len());
     let mut names = Vec::with_capacity(blob_names.len());
     for b in blob_names {
@@ -49,7 +51,129 @@ fn blob_scope(blob_names: &[String]) -> OceResult<(&'static str, Value)> {
             names.push(b);
         }
     }
-    Ok(("blob_name in {blob_names}", json!({"blob_names": names})))
+    Ok((
+        "blob_name in {blob_names}",
+        BlobScopeParams { blob_names: names },
+    ))
+}
+
+/// `exprParams`：借用型，名字不再复制进 `Value`。
+#[derive(Serialize)]
+struct BlobScopeParams<'a> {
+    blob_names: Vec<&'a str>,
+}
+
+/// 把 `f32` 向量按 `f64` 写进 JSON：与旧实现 `json!(Vec<f32>)`（先转 `Value::Number`，
+/// 即 `f32 as f64`）逐字节一致，例如 0.1f32 写成 `0.10000000149011612`；
+/// 直接序列化 `f32` 会得到最短表示 `0.1`，请求内容就变了。
+struct F32AsF64<'a>(&'a [f32]);
+
+impl Serialize for F32AsF64<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for v in self.0 {
+            seq.serialize_element(&f64::from(*v))?;
+        }
+        seq.end()
+    }
+}
+
+// 下面的请求体结构体字段按字母序声明：`json!` 的对象默认按键排序输出，
+// 保持相同顺序才能让新旧请求体序列化后逐字节一致（测试里有对比）。
+
+#[derive(Serialize)]
+struct UpsertBody<'a, R: Serialize> {
+    #[serde(rename = "collectionName")]
+    collection_name: &'a str,
+    data: Vec<R>,
+}
+
+#[derive(Serialize)]
+struct ChunkMetadata<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_truncated: Option<bool>,
+    end_line: u32,
+    path: &'a str,
+    start_line: u32,
+}
+
+#[derive(Serialize)]
+struct ChunkRow<'a> {
+    blob_name: &'a str,
+    chunk_id: &'a str,
+    content: &'a str,
+    content_hash: &'a str,
+    dense_vector: F32AsF64<'a>,
+    metadata: ChunkMetadata<'a>,
+}
+
+#[derive(Serialize)]
+struct PathRow<'a> {
+    blob_name: &'a str,
+    path: &'a str,
+    path_document: &'a str,
+    path_id: &'a str,
+    path_vector: F32AsF64<'a>,
+}
+
+#[derive(Serialize)]
+struct SearchParams<'a> {
+    #[serde(rename = "metricType")]
+    metric_type: &'a str,
+    params: EfParams,
+}
+
+#[derive(Serialize)]
+struct EfParams {
+    ef: u32,
+}
+
+#[derive(Serialize)]
+struct SearchBody<'a> {
+    #[serde(rename = "annsField")]
+    anns_field: &'a str,
+    #[serde(rename = "collectionName")]
+    collection_name: &'a str,
+    data: [F32AsF64<'a>; 1],
+    #[serde(rename = "exprParams", skip_serializing_if = "Option::is_none")]
+    expr_params: Option<BlobScopeParams<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filter: Option<&'static str>,
+    limit: usize,
+    #[serde(rename = "outputFields")]
+    output_fields: &'a [&'a str],
+    #[serde(rename = "searchParams")]
+    search_params: SearchParams<'a>,
+}
+
+fn chunk_row(it: &VectorItem) -> ChunkRow<'_> {
+    let (content, truncated) = fit_field(&it.content, MAX_CONTENT_BYTES);
+    ChunkRow {
+        blob_name: &it.blob_name,
+        chunk_id: &it.chunk_id,
+        content,
+        content_hash: &it.content_hash,
+        dense_vector: F32AsF64(&it.dense_vector),
+        metadata: ChunkMetadata {
+            content_bytes: truncated.then_some(it.content.len()),
+            content_truncated: truncated.then_some(true),
+            end_line: it.end_line,
+            path: &it.path,
+            start_line: it.start_line,
+        },
+    }
+}
+
+fn path_row(d: &PathDoc) -> PathRow<'_> {
+    PathRow {
+        blob_name: &d.blob_name,
+        path: fit_field(&d.path, MAX_PATH_BYTES).0,
+        path_document: fit_field(&d.path_document, MAX_PATH_DOCUMENT_BYTES).0,
+        path_id: &d.path_id,
+        path_vector: F32AsF64(&d.path_vector),
+    }
 }
 
 /// REST 对 JSON 字段返回的是 JSON 字符串（而不是对象），这里统一还原成 `Value`。
@@ -103,7 +227,7 @@ impl MilvusRestStore {
     }
 
     /// 调用 REST 接口，返回响应里的 `data`；HTTP 非 2xx 或 `code != 0` 都视为失败。
-    async fn call(&self, path: &str, body: Value) -> OceResult<Value> {
+    async fn call(&self, path: &str, body: impl Serialize) -> OceResult<Value> {
         let resp = self
             .http
             .post(format!("{}{path}", self.base))
@@ -119,13 +243,15 @@ impl MilvusRestStore {
         if !status.is_success() {
             return Err(infra(&format!("Milvus {path} HTTP {status}"), text));
         }
-        let v: Value = serde_json::from_str(&text).map_err(|e| infra("解析 Milvus 响应失败", e))?;
+        let mut v: Value =
+            serde_json::from_str(&text).map_err(|e| infra("解析 Milvus 响应失败", e))?;
         let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
         if code != 0 {
             let msg = v.get("message").and_then(Value::as_str).unwrap_or("");
             return Err(infra(&format!("Milvus {path} 返回 code={code}"), msg));
         }
-        Ok(v.get("data").cloned().unwrap_or(Value::Null))
+        // 直接取走 data（可能是上千行的搜索结果），不再克隆一份。
+        Ok(v.get_mut("data").map(Value::take).unwrap_or(Value::Null))
     }
 
     fn index_params(&self, field: &str, hnsw_m: u32) -> Value {
@@ -247,22 +373,26 @@ impl MilvusRestStore {
             return Ok(Vec::new());
         }
         self.ensure_collections().await?;
-        let mut body = json!({
-            "collectionName": collection,
-            "data": [vector],
-            "annsField": anns_field,
-            "limit": top_k,
-            "outputFields": output_fields,
-            "searchParams": {
-                "metricType": self.settings.dense_metric_type,
-                "params": {"ef": ef},
+        let (filter, expr_params) = match allowed {
+            Some(blobs) => {
+                let (filter, params) = blob_scope(blobs)?;
+                (Some(filter), Some(params))
+            }
+            None => (None, None),
+        };
+        let body = SearchBody {
+            anns_field,
+            collection_name: collection,
+            data: [F32AsF64(vector)],
+            expr_params,
+            filter,
+            limit: top_k,
+            output_fields,
+            search_params: SearchParams {
+                metric_type: &self.settings.dense_metric_type,
+                params: EfParams { ef },
             },
-        });
-        if let Some(blobs) = allowed {
-            let (filter, params) = blob_scope(blobs)?;
-            body["filter"] = Value::String(filter.to_owned());
-            body["exprParams"] = params;
-        }
+        };
         match self.call("/v2/vectordb/entities/search", body).await? {
             Value::Array(rows) => Ok(rows),
             _ => Ok(Vec::new()),
@@ -425,32 +555,11 @@ impl VectorIndex for MilvusRestStore {
         }
         self.ensure_collections().await?;
         for batch in items.chunks(UPSERT_BATCH) {
-            let data: Vec<Value> = batch
-                .iter()
-                .map(|it| {
-                    let (content, truncated) = fit_field(&it.content, MAX_CONTENT_BYTES);
-                    let mut metadata = json!({
-                        "path": it.path, "start_line": it.start_line, "end_line": it.end_line,
-                    });
-                    if truncated {
-                        metadata["content_truncated"] = Value::Bool(true);
-                        metadata["content_bytes"] = json!(it.content.len());
-                    }
-                    json!({
-                        "chunk_id": it.chunk_id,
-                        "content_hash": it.content_hash,
-                        "content": content,
-                        "blob_name": it.blob_name,
-                        "metadata": metadata,
-                        "dense_vector": it.dense_vector,
-                    })
-                })
-                .collect();
-            self.call(
-                "/v2/vectordb/entities/upsert",
-                json!({"collectionName": self.settings.collection_name, "data": data}),
-            )
-            .await?;
+            let body = UpsertBody {
+                collection_name: &self.settings.collection_name,
+                data: batch.iter().map(chunk_row).collect(),
+            };
+            self.call("/v2/vectordb/entities/upsert", body).await?;
         }
         Ok(())
     }
@@ -527,23 +636,11 @@ impl PathSearchStore for MilvusRestStore {
         }
         self.ensure_collections().await?;
         for batch in path_docs.chunks(UPSERT_BATCH) {
-            let data: Vec<Value> = batch
-                .iter()
-                .map(|d| {
-                    json!({
-                        "path_id": d.path_id,
-                        "blob_name": d.blob_name,
-                        "path": fit_field(&d.path, MAX_PATH_BYTES).0,
-                        "path_document": fit_field(&d.path_document, MAX_PATH_DOCUMENT_BYTES).0,
-                        "path_vector": d.path_vector,
-                    })
-                })
-                .collect();
-            self.call(
-                "/v2/vectordb/entities/upsert",
-                json!({"collectionName": self.settings.path_collection_name, "data": data}),
-            )
-            .await?;
+            let body = UpsertBody {
+                collection_name: &self.settings.path_collection_name,
+                data: batch.iter().map(path_row).collect(),
+            };
+            self.call("/v2/vectordb/entities/upsert", body).await?;
         }
         Ok(path_docs.len())
     }
@@ -760,5 +857,141 @@ mod tests {
     fn fit_field_boundaries() {
         assert_eq!(fit_field("abc", 10), ("abc", false));
         assert_eq!(fit_field("汉字", 4), ("汉", true));
+    }
+
+    // ---- 请求体：借用型结构体必须与旧的 `json!` 构造逐字节一致 ----
+
+    fn old_chunk_row(it: &VectorItem) -> Value {
+        let (content, truncated) = fit_field(&it.content, MAX_CONTENT_BYTES);
+        let mut metadata = json!({
+            "path": it.path, "start_line": it.start_line, "end_line": it.end_line,
+        });
+        if truncated {
+            metadata["content_truncated"] = Value::Bool(true);
+            metadata["content_bytes"] = json!(it.content.len());
+        }
+        json!({
+            "chunk_id": it.chunk_id,
+            "content_hash": it.content_hash,
+            "content": content,
+            "blob_name": it.blob_name,
+            "metadata": metadata,
+            "dense_vector": it.dense_vector,
+        })
+    }
+
+    fn item(content: String, vector: Vec<f32>) -> VectorItem {
+        VectorItem {
+            chunk_id: "c\"1".into(),
+            content_hash: "h".into(),
+            content,
+            blob_name: "b".repeat(64),
+            path: "src/\u{6c49}.rs".into(),
+            start_line: 3,
+            end_line: 9,
+            dense_vector: vector,
+        }
+    }
+
+    #[test]
+    fn upsert_body_bytes_match_old_json_construction() {
+        let vector = vec![
+            0.1f32,
+            -0.2,
+            1e-7,
+            3.4e38,
+            16_777_217.0,
+            0.0,
+            -0.0,
+            f32::NAN,
+        ];
+        let items = [
+            item("short".into(), vector.clone()),
+            item("\u{6c49}".repeat(30_000), vector.clone()), // 触发截断
+        ];
+        let old = json!({
+            "collectionName": "coll",
+            "data": items.iter().map(old_chunk_row).collect::<Vec<_>>(),
+        });
+        let new = UpsertBody {
+            collection_name: "coll",
+            data: items.iter().map(chunk_row).collect(),
+        };
+        assert_eq!(
+            serde_json::to_string(&new).unwrap(),
+            serde_json::to_string(&old).unwrap()
+        );
+    }
+
+    #[test]
+    fn path_body_bytes_match_old_json_construction() {
+        let doc = PathDoc {
+            path_id: "p1".into(),
+            blob_name: "b".repeat(64),
+            path: "x".repeat(MAX_PATH_BYTES + 50),
+            path_document: "\u{6c49}".repeat(900),
+            path_vector: vec![0.3f32, 0.7, -1.5, 123_456.79],
+        };
+        let old = json!({"collectionName": "pc", "data": [json!({
+            "path_id": doc.path_id,
+            "blob_name": doc.blob_name,
+            "path": fit_field(&doc.path, MAX_PATH_BYTES).0,
+            "path_document": fit_field(&doc.path_document, MAX_PATH_DOCUMENT_BYTES).0,
+            "path_vector": doc.path_vector,
+        })]});
+        let new = UpsertBody {
+            collection_name: "pc",
+            data: vec![path_row(&doc)],
+        };
+        assert_eq!(
+            serde_json::to_string(&new).unwrap(),
+            serde_json::to_string(&old).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn search_body_matches_old_construction_with_and_without_scope() {
+        let (s, log) = start(true).await;
+        let vector = [0.1f32, 0.25, -3.3, 1e-6];
+        let blob = "a".repeat(64);
+        let scope = vec![blob.clone(), blob.clone(), "b".repeat(64)];
+        s.search("q", &vector, Some(&scope), 5, 0.0).await.unwrap();
+        s.search("q", &vector, None, 5, 0.0).await.unwrap();
+        let l = log.lock().unwrap();
+        let bodies: Vec<&Value> = l
+            .iter()
+            .filter(|r| r.0.ends_with("entities/search"))
+            .map(|r| &r.2)
+            .collect();
+        let ef = s.settings.hnsw_ef_search.max(10);
+        let mut old = json!({
+            "collectionName": s.settings.collection_name,
+            "data": [vector],
+            "annsField": "dense_vector",
+            "limit": 5,
+            "outputFields": ["chunk_id", "content_hash", "content", "blob_name", "metadata"],
+            "searchParams": {
+                "metricType": s.settings.dense_metric_type,
+                "params": {"ef": ef},
+            },
+        });
+        assert_eq!(bodies[1], &old);
+        old["filter"] = Value::String("blob_name in {blob_names}".into());
+        old["exprParams"] = json!({"blob_names": [blob, "b".repeat(64)]});
+        assert_eq!(bodies[0], &old);
+    }
+
+    #[test]
+    fn f32_vectors_keep_f64_widened_text() {
+        // 旧实现经 `Value::Number(f32 as f64)`，文本是放宽后的 f64 表示。
+        let v = [0.1f32];
+        assert_eq!(
+            serde_json::to_string(&F32AsF64(&v)).unwrap(),
+            serde_json::to_string(&json!(v)).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&F32AsF64(&v)).unwrap(),
+            "[0.10000000149011612]"
+        );
     }
 }
