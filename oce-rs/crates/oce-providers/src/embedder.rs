@@ -15,7 +15,7 @@ use reqwest::Client;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::embed_throttle::{BatchGate, EmbedThrottle, ThrottleConfig};
 use crate::http::{AttemptGate, RetryPolicy, client_for_proxy, send_with_retry_gated};
@@ -46,6 +46,61 @@ pub struct EmbedderConfig {
     pub tpm_burst_tokens: u64,
     /// 乐观启动：首次 429 前不限速（利用服务端空桶的初始突发），首次 429 后切到稳态速率。
     pub tpm_optimistic_start: bool,
+}
+
+/// 查询 single-flight 表的容量上限；满了就绕过合并直接请求（只失去合并，不影响正确性）。
+const MAX_QUERY_FLIGHTS: usize = 256;
+
+/// 一次进行中的查询请求的状态，等待者通过 watch 订阅。
+#[derive(Clone)]
+enum FlightState {
+    Pending,
+    Done(Result<Arc<Vec<f32>>, String>),
+    /// leader 被取消（future 被丢弃）：等待者重新竞争，由其中一个接手重试。
+    Abandoned,
+}
+
+struct Flight {
+    tx: watch::Sender<FlightState>,
+}
+
+/// leader 的 RAII：无论正常结束还是被取消，都会摘掉表项并唤醒等待者。
+struct LeaderGuard<'a> {
+    flights: &'a Mutex<HashMap<String, Arc<Flight>>>,
+    key: String,
+    flight: Arc<Flight>,
+    finished: bool,
+}
+
+impl LeaderGuard<'_> {
+    fn finish(mut self, outcome: Result<Arc<Vec<f32>>, String>) {
+        self.publish(FlightState::Done(outcome));
+    }
+
+    fn publish(&mut self, state: FlightState) {
+        self.finished = true;
+        // 先摘表项再通知：之后到达的请求不会挂到已结束的 flight 上（成功结果此时已在 LRU 中）。
+        self.flights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.key);
+        self.flight.tx.send_replace(state);
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.publish(FlightState::Abandoned);
+        }
+    }
+}
+
+enum FlightRole<'a> {
+    Lead(LeaderGuard<'a>),
+    Wait(watch::Receiver<FlightState>),
+    /// 表已满：不合并，直接请求。
+    Direct,
 }
 
 /// 查询向量缓存默认容量（1024 维约 4MB）。
@@ -131,6 +186,8 @@ pub struct OpenAIEmbedder {
     document_permits: Arc<Semaphore>,
     /// 文档嵌入的 token 速率准入（`tpm_limit > 0` 才有）；查询只记账不等待。
     throttle: Option<EmbedThrottle>,
+    /// 查询 single-flight：同一完整缓存 key 的并发冷查询共享一次模型调用。随实例，reload 即重置。
+    flights: Mutex<HashMap<String, Arc<Flight>>>,
 }
 
 /// 请求体：借用输入文本，避免先把整批文本包成 `serde_json::Value` 再序列化。
@@ -229,6 +286,7 @@ impl OpenAIEmbedder {
             query_cache: Mutex::new(QueryCache::new(QUERY_CACHE_CAPACITY)),
             document_permits,
             throttle,
+            flights: Mutex::new(HashMap::new()),
         })
     }
 
@@ -530,26 +588,90 @@ impl Embedder for OpenAIEmbedder {
             "{}\0{}\0{}",
             self.config.model, self.config.dimensions, text
         );
-        if let Some(hit) = self
-            .query_cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
-        {
-            return Ok(hit.as_ref().clone());
+        loop {
+            if let Some(hit) = self
+                .query_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+            {
+                return Ok(hit.as_ref().clone());
+            }
+            match self.join_flight(&key) {
+                FlightRole::Direct => {
+                    return Ok(self.fetch_query(&key, text).await?.as_ref().clone());
+                }
+                FlightRole::Lead(guard) => {
+                    // leader 在这里被取消时 guard 的 Drop 会通知等待者重新竞争。
+                    let outcome = self.fetch_query(&key, text).await;
+                    guard.finish(match &outcome {
+                        Ok(vector) => Ok(vector.clone()),
+                        Err(OceError::Infrastructure(message)) => Err(message.clone()),
+                        Err(other) => Err(other.to_string()),
+                    });
+                    return outcome.map(|v| v.as_ref().clone());
+                }
+                FlightRole::Wait(mut rx) => {
+                    // 等待者不发请求，因此也不记账：供应商用量只由 leader 的那一次调用记录一次
+                    // （与缓存命中同语义：命中/合并的请求没有产生新的供应商用量）。
+                    loop {
+                        let state = rx.borrow_and_update().clone();
+                        match state {
+                            FlightState::Pending => {
+                                if rx.changed().await.is_err() {
+                                    break;
+                                }
+                            }
+                            FlightState::Done(Ok(vector)) => return Ok(vector.as_ref().clone()),
+                            // 失败只广播给当前等待者，不缓存；之后的新请求会重新发起。
+                            FlightState::Done(Err(message)) => {
+                                return Err(OceError::Infrastructure(message));
+                            }
+                            FlightState::Abandoned => break,
+                        }
+                    }
+                }
+            }
         }
+    }
+}
+
+impl OpenAIEmbedder {
+    /// 加入或发起同一 key 的 in-flight 请求。
+    fn join_flight(&self, key: &str) -> FlightRole<'_> {
+        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(flight) = flights.get(key) {
+            return FlightRole::Wait(flight.tx.subscribe());
+        }
+        if flights.len() >= MAX_QUERY_FLIGHTS {
+            return FlightRole::Direct;
+        }
+        let (tx, _) = watch::channel(FlightState::Pending);
+        let flight = Arc::new(Flight { tx });
+        flights.insert(key.to_owned(), flight.clone());
+        FlightRole::Lead(LeaderGuard {
+            flights: &self.flights,
+            key: key.to_owned(),
+            flight,
+            finished: false,
+        })
+    }
+
+    /// 真正的一次查询嵌入；成功写入 LRU（先于 flight 结束，之后到达的请求直接命中缓存），失败不缓存。
+    async fn fetch_query(&self, key: &str, text: &str) -> OceResult<Arc<Vec<f32>>> {
         let prompt = format!("{}{}", self.config.query_instruction, text);
         let mut vectors = self
             .embed_texts(&[prompt], &self.config.query_input_type, self.retry, false)
             .await?;
-        let vector = vectors
-            .pop()
-            .ok_or_else(|| OceError::infra("Embedding returned no vector"))?;
-        // 失败不入缓存（上面已用 ? 返回）。
+        let vector = Arc::new(
+            vectors
+                .pop()
+                .ok_or_else(|| OceError::infra("Embedding returned no vector"))?,
+        );
         self.query_cache
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .put(key, Arc::new(vector.clone()));
+            .put(key.to_owned(), vector.clone());
         Ok(vector)
     }
 }
@@ -1185,5 +1307,118 @@ mod tests {
         assert_eq!(out[2][0], 1.0);
         let norm: f32 = out[1].iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm - 1.0).abs() < 1e-5);
+    }
+
+    // ---- S8 查询 single-flight ----
+
+    #[tokio::test]
+    async fn concurrent_identical_cold_queries_share_one_http_call() {
+        let (mock, url) = start(Mock::default()).await;
+        let embedder = Arc::new(OpenAIEmbedder::new(config(url), None).unwrap());
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let embedder = embedder.clone();
+            tasks.push(tokio::spawn(async move {
+                oce_core::usage::collect_usage(embedder.embed_query("same question")).await
+            }));
+        }
+        let mut totals = Vec::new();
+        let mut first: Option<Vec<f32>> = None;
+        for task in tasks {
+            let (res, total) = task.await.unwrap();
+            let vector = res.unwrap();
+            assert_eq!(first.get_or_insert_with(|| vector.clone()), &vector);
+            totals.push(total);
+        }
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        // 供应商用量只记 leader 的那一次（mock 每次返回 7），等待者的请求级账本为 0（同缓存命中语义）。
+        assert_eq!(totals.iter().sum::<u64>(), 7);
+        assert_eq!(totals.iter().filter(|t| **t == 7).count(), 1);
+        // 之后命中 LRU，仍是 1 次调用。
+        embedder.embed_query("same question").await.unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn different_queries_are_not_merged() {
+        let (mock, url) = start(Mock::default()).await;
+        let embedder = Arc::new(OpenAIEmbedder::new(config(url), None).unwrap());
+        let (a, b) = tokio::join!(embedder.embed_query("a"), embedder.embed_query("bb"));
+        assert_ne!(a.unwrap(), b.unwrap());
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn leader_error_is_broadcast_but_not_cached() {
+        // 前 3 次调用（leader 的 1 次尝试 + 2 次重试）失败，第 4 次起成功。
+        let (mock, url) = start(Mock {
+            fail_first: 3,
+            ..Mock::default()
+        })
+        .await;
+        let embedder = Arc::new(
+            OpenAIEmbedder::new(config(url), None)
+                .unwrap()
+                .with_retry_policy(fast_retry()),
+        );
+        let results = futures::future::join_all((0..5).map(|_| embedder.embed_query("q"))).await;
+        assert!(results.iter().all(Result::is_err));
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+        // 失败不缓存：之后的请求重新发起并成功。
+        embedder.embed_query("q").await.unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn waiter_takes_over_when_leader_is_cancelled() {
+        let (mock, url) = start(Mock::default()).await;
+        let embedder = Arc::new(OpenAIEmbedder::new(config(url), None).unwrap());
+        let leader = {
+            let embedder = embedder.clone();
+            tokio::spawn(async move { embedder.embed_query("q").await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let waiter = {
+            let embedder = embedder.clone();
+            tokio::spawn(async move { embedder.embed_query("q").await })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        leader.abort();
+        let _ = leader.await;
+        // 等待者没有永久挂起，也没有收到 leader 的取消：它接手重新请求并成功。
+        let vector = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("等待者不应挂起")
+            .unwrap()
+            .unwrap();
+        assert_eq!(vector.len(), 4);
+        assert!(mock.calls.load(Ordering::SeqCst) <= 2);
+        assert!(embedder.flights.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_affect_leader_or_others() {
+        let (mock, url) = start(Mock::default()).await;
+        let embedder = Arc::new(OpenAIEmbedder::new(config(url), None).unwrap());
+        let leader = {
+            let embedder = embedder.clone();
+            tokio::spawn(async move { embedder.embed_query("q").await })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let doomed = {
+            let embedder = embedder.clone();
+            tokio::spawn(async move { embedder.embed_query("q").await })
+        };
+        let kept = {
+            let embedder = embedder.clone();
+            tokio::spawn(async move { embedder.embed_query("q").await })
+        };
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        doomed.abort();
+        let _ = doomed.await;
+        leader.await.unwrap().unwrap();
+        kept.await.unwrap().unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        assert!(embedder.flights.lock().unwrap().is_empty());
     }
 }
