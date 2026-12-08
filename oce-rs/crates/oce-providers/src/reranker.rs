@@ -9,7 +9,8 @@ use oce_core::SearchHit;
 use oce_core::metrics::MetricsSink;
 use oce_core::ports::Reranker;
 use reqwest::Client;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::http::{client_for_proxy, truncate};
 use crate::usage::UsageReporter;
@@ -107,16 +108,15 @@ impl OpenAIReranker {
     }
 
     async fn request(&self, query: &str, documents: &[String]) -> Result<Value, String> {
-        let mut body = json!({
-            "model": self.config.model,
-            "query": query,
-            "documents": documents,
-            "top_n": self.config.top_n.min(documents.len()),
-            "return_documents": false,
-        });
-        if let Some(instruct) = &self.config.instruct {
-            body["instruction"] = json!(instruct);
-        }
+        // 借用型请求体：不把候选文档克隆进 `Value` DOM。
+        let body = RerankRequest {
+            model: &self.config.model,
+            query,
+            documents,
+            top_n: self.config.top_n.min(documents.len()),
+            return_documents: false,
+            instruction: self.config.instruct.as_deref(),
+        };
         let response = self
             .client
             .post(&self.config.endpoint)
@@ -133,6 +133,17 @@ impl OpenAIReranker {
         }
         response.json::<Value>().await.map_err(|e| e.to_string())
     }
+}
+
+#[derive(Serialize)]
+struct RerankRequest<'a> {
+    model: &'a str,
+    query: &'a str,
+    documents: &'a [String],
+    top_n: usize,
+    return_documents: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<&'a str>,
 }
 
 /// 水位线：使 `sum(min(len, cap)) <= budget` 的最大 cap；总长不超预算时返回 `usize::MAX`。
@@ -234,6 +245,7 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::post;
     use axum::{Json, Router};
+    use serde_json::json;
 
     use super::*;
     use crate::test_util::spawn;

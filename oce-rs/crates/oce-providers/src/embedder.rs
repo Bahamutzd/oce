@@ -12,7 +12,10 @@ use oce_core::metrics::MetricsSink;
 use oce_core::ports::Embedder;
 use oce_core::{OceError, OceResult};
 use reqwest::Client;
-use serde_json::{Value, json};
+use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use crate::http::{RetryPolicy, client_for_proxy, send_with_retry};
 use crate::usage::UsageReporter;
@@ -114,6 +117,68 @@ pub struct OpenAIEmbedder {
     /// 查询向量缓存。缓存随嵌入器实例存活：凭据 reload 会构造新的嵌入器，旧缓存随之丢弃，
     /// 因此不会把旧模型/旧维度的向量带到新配置下；key 里仍带模型与维度作为双保险。
     query_cache: Mutex<QueryCache>,
+    /// 文档嵌入路径在途 HTTP 请求的统一上限（许可数 = `max_concurrency`）。
+    /// 之前每次 `embed_segments` 自己 `buffered(C)`，上游（indexing）又叠一层，多个管线/上传同时进行时
+    /// 实际在途请求是 C 的数倍，容易触发服务端 429。信号量随实例，凭据 reload 重建实例即重置。
+    /// 查询路径（`embed_query`）不占用它：检索永远不用排在几百个建索引请求后面。
+    document_permits: Arc<Semaphore>,
+}
+
+/// 请求体：借用输入文本，避免先把整批文本包成 `serde_json::Value` 再序列化。
+#[derive(Serialize)]
+struct EmbeddingRequest<'a> {
+    model: &'a str,
+    input: &'a [String],
+    dimensions: usize,
+    encoding_format: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    input_type: &'a str,
+}
+
+/// 响应：只抽取需要的字段，不构造完整 `Value` DOM。
+#[derive(Deserialize)]
+struct EmbeddingResponse {
+    data: Option<Vec<EmbeddingItem>>,
+    usage: Option<EmbeddingUsage>,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingItem {
+    /// 保留为标量 `Value`：沿用旧语义（`as_i64` 取不到就按位置回退）。
+    index: Option<Value>,
+    embedding: Option<F32Vec>,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingUsage {
+    total_tokens: Option<Value>,
+}
+
+/// 逐元素 `f64 -> f32`：与旧实现 `Value::as_f64() as f32` 的位模式完全一致
+/// （整数先转 f64 再转 f32，不走 serde 内置 f32 的直接转换，避免大整数双重舍入差异）。
+struct F32Vec(Vec<f32>);
+
+impl<'de> Deserialize<'de> for F32Vec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = F32Vec;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an array of numbers")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<F32Vec, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 16));
+                while let Some(value) = seq.next_element::<Option<f64>>()? {
+                    let value = value.ok_or_else(|| {
+                        de::Error::custom("Embedding response contains non-numeric values")
+                    })?;
+                    out.push(value as f32);
+                }
+                Ok(F32Vec(out))
+            }
+        }
+        deserializer.deserialize_seq(V)
+    }
 }
 
 impl OpenAIEmbedder {
@@ -143,6 +208,7 @@ impl OpenAIEmbedder {
         }
         let client = client_for_proxy(config.proxy.as_deref())?;
         let usage = UsageReporter::new(metrics, config.credential_id);
+        let document_permits = Arc::new(Semaphore::new(config.max_concurrency));
         Ok(Self {
             client,
             config,
@@ -150,6 +216,7 @@ impl OpenAIEmbedder {
             retry: RetryPolicy::default(),
             document_retry: RetryPolicy::default().patient_on_rate_limit(),
             query_cache: Mutex::new(QueryCache::new(QUERY_CACHE_CAPACITY)),
+            document_permits,
         })
     }
 
@@ -178,20 +245,48 @@ impl OpenAIEmbedder {
         texts: &[String],
         input_type: &str,
         retry: RetryPolicy,
+        use_document_permits: bool,
     ) -> OceResult<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        let groups: Vec<Vec<String>> = texts.iter().map(|t| self.split_input(t)).collect();
-        let segments: Vec<String> = groups.iter().flatten().cloned().collect();
-        let vectors = self.embed_segments(segments, input_type, retry).await?;
+        // 只保留一份文本：扁平的 segments 交给批处理，每个输入只记段数；
+        // 仅多段输入才额外记各段字符数（池化权重），单段输入（绝大多数）直接移动向量。
+        let mut segments: Vec<String> = Vec::with_capacity(texts.len());
+        let mut counts: Vec<usize> = Vec::with_capacity(texts.len());
+        let mut weights: Vec<usize> = Vec::new();
+        for text in texts {
+            let parts = self.split_input(text);
+            counts.push(parts.len());
+            if parts.len() > 1 {
+                weights.extend(parts.iter().map(|s| s.chars().count().max(1)));
+            }
+            segments.extend(parts);
+        }
+        let total = segments.len();
+        let vectors = self
+            .embed_segments(segments, input_type, retry, use_document_permits)
+            .await?;
+        if vectors.len() != total {
+            return Err(OceError::infra("Embedding segment count mismatch"));
+        }
 
-        let mut output = Vec::with_capacity(groups.len());
-        let mut offset = 0;
-        for group in &groups {
-            let next = offset + group.len();
-            output.push(self.pool_vectors(&vectors[offset..next], group)?);
-            offset = next;
+        let mut output = Vec::with_capacity(counts.len());
+        let mut vectors = vectors.into_iter();
+        let mut weights = weights.as_slice();
+        for count in counts {
+            if count == 1 {
+                output.push(
+                    vectors
+                        .next()
+                        .ok_or_else(|| OceError::infra("Embedding segment count mismatch"))?,
+                );
+                continue;
+            }
+            let group: Vec<Vec<f32>> = vectors.by_ref().take(count).collect();
+            let (head, rest) = weights.split_at(count.min(weights.len()));
+            weights = rest;
+            output.push(self.pool_vectors(&group, head)?);
         }
         Ok(output)
     }
@@ -201,11 +296,12 @@ impl OpenAIEmbedder {
         texts: Vec<String>,
         input_type: &str,
         retry: RetryPolicy,
+        use_document_permits: bool,
     ) -> OceResult<Vec<Vec<f32>>> {
         let batches = self.make_batches(texts);
         // buffered 保持输入顺序，同时限制并发度。
         let results: Vec<Vec<Vec<f32>>> = stream::iter(batches)
-            .map(|batch| self.embed_batch(batch, input_type, retry))
+            .map(|batch| self.embed_batch(batch, input_type, retry, use_document_permits))
             .buffered(self.config.max_concurrency)
             .try_collect()
             .await?;
@@ -237,10 +333,11 @@ impl OpenAIEmbedder {
     /// 超长输入按窗口分段，尽量在换行/空格处断开（只在窗口后半段找断点），相邻段重叠。
     fn split_input(&self, text: &str) -> Vec<String> {
         let max = self.config.max_input_chars;
-        let chars: Vec<char> = text.chars().collect();
-        if chars.len() <= max {
+        // 短输入（绝大多数）只数到 max+1 个字符，不构造 Vec<char>（4 字节/字符）。
+        if text.chars().take(max + 1).count() <= max {
             return vec![text.to_owned()];
         }
+        let chars: Vec<char> = text.chars().collect();
         let mut segments = Vec::new();
         let mut start = 0;
         while start < chars.len() {
@@ -264,18 +361,12 @@ impl OpenAIEmbedder {
         segments
     }
 
-    /// 多段向量按段长加权平均后 L2 归一化。
-    fn pool_vectors(&self, vectors: &[Vec<f32>], segments: &[String]) -> OceResult<Vec<f32>> {
-        if vectors.len() != segments.len() || vectors.is_empty() {
+    /// 多段向量按段长（字符数）加权平均后 L2 归一化。`weights` 与 `vectors` 一一对应。
+    fn pool_vectors(&self, vectors: &[Vec<f32>], weights: &[usize]) -> OceResult<Vec<f32>> {
+        if vectors.len() != weights.len() || vectors.len() < 2 {
             return Err(OceError::infra("Embedding segment count mismatch"));
         }
-        if vectors.len() == 1 {
-            return Ok(vectors[0].clone());
-        }
-        let weights: Vec<f64> = segments
-            .iter()
-            .map(|s| s.chars().count().max(1) as f64)
-            .collect();
+        let weights: Vec<f64> = weights.iter().map(|w| *w as f64).collect();
         let total: f64 = weights.iter().sum();
         let mut pooled = vec![0f64; self.config.dimensions];
         for (vector, weight) in vectors.iter().zip(&weights) {
@@ -301,17 +392,28 @@ impl OpenAIEmbedder {
         texts: Vec<String>,
         input_type: &str,
         retry: RetryPolicy,
+        use_document_permits: bool,
     ) -> OceResult<Vec<Vec<f32>>> {
-        let mut body = json!({
-            "model": self.config.model,
-            "input": texts,
-            "dimensions": self.config.dimensions,
-            "encoding_format": "float",
-        });
-        if !input_type.is_empty() {
-            body["input_type"] = json!(input_type);
-        }
+        let body = EmbeddingRequest {
+            model: &self.config.model,
+            input: &texts,
+            dimensions: self.config.dimensions,
+            encoding_format: "float",
+            input_type,
+        };
         let timeout = Duration::from_secs_f64(self.config.timeout_seconds.max(0.001));
+        // 许可持有到响应读完（含 429/5xx 退避等待）：被限流的请求继续占着名额，
+        // 其它批不会在服务端喊慢点的时候继续加压。
+        let permit = if use_document_permits {
+            Some(
+                self.document_permits
+                    .acquire()
+                    .await
+                    .map_err(|_| OceError::infra("Embedding concurrency limiter closed"))?,
+            )
+        } else {
+            None
+        };
         let raw = send_with_retry("embedding request", retry, || {
             self.client
                 .post(&self.config.endpoint)
@@ -320,30 +422,31 @@ impl OpenAIEmbedder {
                 .json(&body)
         })
         .await?;
-        let payload: Value = serde_json::from_slice(&raw)
-            .map_err(|e| OceError::infra(format!("Embedding response is not valid JSON: {e}")))?;
+        drop(permit);
+        let payload: EmbeddingResponse = serde_json::from_slice(&raw).map_err(|e| {
+            if e.is_data() {
+                OceError::infra(format!("Embedding response is malformed: {e}"))
+            } else {
+                OceError::infra(format!("Embedding response is not valid JSON: {e}"))
+            }
+        })?;
+        drop(raw);
 
         let mut items: Vec<(i64, Vec<f32>)> = payload
-            .get("data")
-            .and_then(Value::as_array)
+            .data
             .ok_or_else(|| OceError::infra("Embedding response missing `data`"))?
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(position, item)| {
                 let index = item
-                    .get("index")
+                    .index
+                    .as_ref()
                     .and_then(Value::as_i64)
                     .unwrap_or(position as i64);
                 let embedding = item
-                    .get("embedding")
-                    .and_then(Value::as_array)
+                    .embedding
                     .ok_or_else(|| OceError::infra("Embedding response item missing `embedding`"))?
-                    .iter()
-                    .map(|v| v.as_f64().map(|f| f as f32))
-                    .collect::<Option<Vec<f32>>>()
-                    .ok_or_else(|| {
-                        OceError::infra("Embedding response contains non-numeric values")
-                    })?;
+                    .0;
                 Ok((index, embedding))
             })
             .collect::<OceResult<_>>()?;
@@ -360,8 +463,9 @@ impl OpenAIEmbedder {
             return Err(OceError::infra("Embedding response dimension mismatch"));
         }
         let tokens = payload
-            .pointer("/usage/total_tokens")
-            .and_then(Value::as_u64)
+            .usage
+            .and_then(|u| u.total_tokens)
+            .and_then(|v| v.as_u64())
             .unwrap_or(0);
         // embed 无 prompt/completion 之分：总量记入 prompt。
         self.usage.report("embed", &self.config.model, tokens, 0);
@@ -372,8 +476,13 @@ impl OpenAIEmbedder {
 #[async_trait]
 impl Embedder for OpenAIEmbedder {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
-        self.embed_texts(texts, &self.config.document_input_type, self.document_retry)
-            .await
+        self.embed_texts(
+            texts,
+            &self.config.document_input_type,
+            self.document_retry,
+            true,
+        )
+        .await
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
@@ -393,7 +502,7 @@ impl Embedder for OpenAIEmbedder {
         }
         let prompt = format!("{}{}", self.config.query_instruction, text);
         let mut vectors = self
-            .embed_texts(&[prompt], &self.config.query_input_type, self.retry)
+            .embed_texts(&[prompt], &self.config.query_input_type, self.retry, false)
             .await?;
         let vector = vectors
             .pop()
@@ -417,6 +526,7 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::post;
     use axum::{Json, Router};
+    use serde_json::json;
 
     use super::*;
     use crate::test_util::spawn;
@@ -791,5 +901,201 @@ mod tests {
         let mut cfg = config("http://x".into());
         cfg.input_overlap_chars = 20;
         assert!(OpenAIEmbedder::new(cfg, None).is_err());
+    }
+
+    /// 慢响应 mock 的在途请求峰值（含所有并发调用）。
+    #[tokio::test]
+    async fn in_flight_requests_capped_across_concurrent_calls() {
+        let (mock, url) = start(Mock::default()).await;
+        let mut cfg = config(url);
+        cfg.max_batch_size = 1;
+        cfg.max_concurrency = 3;
+        let embedder = Arc::new(OpenAIEmbedder::new(cfg, None).unwrap());
+        let mut tasks = Vec::new();
+        for call in 0..4usize {
+            let embedder = embedder.clone();
+            tasks.push(tokio::spawn(async move {
+                let texts: Vec<String> = (1..=6).map(|n| "a".repeat(n + call)).collect();
+                let out = embedder.embed_documents(&texts).await.unwrap();
+                // 顺序不变：向量首分量是该输入字符数。
+                for (n, v) in (1..=6).zip(&out) {
+                    assert_eq!(v[0] as usize, n + call);
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 24);
+        // 4 个调用各自 buffered(3)，叠加后进程内在途请求仍不超过 3。
+        assert!(mock.max_in_flight.load(Ordering::SeqCst) <= 3);
+        assert!(mock.max_in_flight.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn query_not_starved_by_document_backlog() {
+        let (mock, url) = start(Mock::default()).await;
+        let mut cfg = config(url);
+        cfg.max_batch_size = 1;
+        cfg.max_concurrency = 1;
+        let embedder = Arc::new(OpenAIEmbedder::new(cfg, None).unwrap());
+        let docs = {
+            let embedder = embedder.clone();
+            tokio::spawn(async move {
+                let texts: Vec<String> = (0..20).map(|_| "doc".to_owned()).collect();
+                embedder.embed_documents(&texts).await.unwrap();
+                std::time::Instant::now()
+            })
+        };
+        // 让文档请求先排满队。
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        embedder.embed_query("q").await.unwrap();
+        let query_done = std::time::Instant::now();
+        let docs_done = docs.await.unwrap();
+        // 文档 20 批串行 >= 600ms；查询不排队，应远早于文档结束。
+        assert!(query_done + Duration::from_millis(200) < docs_done);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 21);
+    }
+
+    #[tokio::test]
+    async fn rate_limited_requests_keep_permit_and_retry_budget() {
+        let patient = RetryPolicy {
+            rate_limit_retries: 6,
+            ..fast_retry()
+        };
+        let (mock, url) = start(Mock {
+            fail_first: 4,
+            rate_limited: true,
+            ..Mock::default()
+        })
+        .await;
+        let mut cfg = config(url);
+        cfg.max_batch_size = 1;
+        cfg.max_concurrency = 2;
+        let embedder = OpenAIEmbedder::new(cfg, None)
+            .unwrap()
+            .with_retry_policy(fast_retry())
+            .with_document_retry_policy(patient);
+        let texts: Vec<String> = (1..=4).map(|n| "a".repeat(n)).collect();
+        let out = embedder.embed_documents(&texts).await.unwrap();
+        assert_eq!(out.len(), 4);
+        assert!(mock.max_in_flight.load(Ordering::SeqCst) <= 2);
+    }
+
+    /// 固定响应：逐元素位模式必须与旧实现（`Value::as_f64() as f32`）一致，
+    /// 缺 index 按位置回退、乱序按 index 排序。
+    #[tokio::test]
+    async fn response_parsing_matches_value_semantics_bitwise() {
+        let raw = r#"{"data":[
+            {"index":1,"embedding":[1, 16777217, 0.1, -3.4e38]},
+            {"embedding":[1e-45, 123456789.123456789, 2.5e-10, 7]},
+            {"index":2.0,"embedding":[0.30000000000000004, 1e39, 5e-324, -0.0]}
+        ],"usage":{"total_tokens":11}}"#;
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(move || async move { ([("content-type", "application/json")], raw.to_owned()) }),
+        );
+        let addr = spawn(app).await;
+        let mut cfg = config(format!("http://{addr}/v1/embeddings"));
+        cfg.max_batch_size = 10;
+        let embedder = OpenAIEmbedder::new(cfg, None).unwrap();
+        let (res, total) = oce_core::usage::collect_usage(embedder.embed_documents(&[
+            "a".into(),
+            "b".into(),
+            "c".into(),
+        ]))
+        .await;
+        assert_eq!(total, 11);
+        let out = res.unwrap();
+
+        // 旧实现参考：先解析为 Value，再 as_f64() as f32，按 (index|位置) 排序。
+        let payload: Value = serde_json::from_str(raw).unwrap();
+        let mut expected: Vec<(i64, Vec<f32>)> = payload["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(pos, item)| {
+                let index = item
+                    .get("index")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(pos as i64);
+                let v = item["embedding"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_f64().unwrap() as f32)
+                    .collect();
+                (index, v)
+            })
+            .collect();
+        expected.sort_by_key(|(i, _)| *i);
+        assert_eq!(out.len(), 3);
+        for (got, (_, want)) in out.iter().zip(&expected) {
+            let got: Vec<u32> = got.iter().map(|x| x.to_bits()).collect();
+            let want: Vec<u32> = want.iter().map(|x| x.to_bits()).collect();
+            assert_eq!(got, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_responses_are_infra_errors() {
+        for raw in [
+            r#"{"nodata":1}"#,
+            r#"{"data":[{"index":0}]}"#,
+            r#"{"data":[{"embedding":[1,"x",3,4]}]}"#,
+            "not json",
+        ] {
+            let app = Router::new().route(
+                "/v1/embeddings",
+                post(
+                    move || async move { ([("content-type", "application/json")], raw.to_owned()) },
+                ),
+            );
+            let addr = spawn(app).await;
+            let embedder =
+                OpenAIEmbedder::new(config(format!("http://{addr}/v1/embeddings")), None).unwrap();
+            assert!(
+                embedder.embed_documents(&["a".into()]).await.is_err(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_body_matches_previous_json_shape() {
+        let texts = vec!["a".to_owned(), "b".to_owned()];
+        let mk = |input_type: &str| {
+            serde_json::to_value(EmbeddingRequest {
+                model: "m",
+                input: &texts,
+                dimensions: 4,
+                encoding_format: "float",
+                input_type,
+            })
+            .unwrap()
+        };
+        let mut old = json!({"model":"m","input":texts,"dimensions":4,"encoding_format":"float"});
+        assert_eq!(mk(""), old);
+        old["input_type"] = json!("query");
+        assert_eq!(mk("query"), old);
+    }
+
+    #[tokio::test]
+    async fn multi_segment_and_single_segment_mix_pools_in_order() {
+        let (_mock, url) = start(Mock::default()).await;
+        let mut cfg = config(url);
+        cfg.max_batch_size = 10;
+        let embedder = OpenAIEmbedder::new(cfg, None).unwrap();
+        let long = "a".repeat(50);
+        let out = embedder
+            .embed_documents(&["xy".into(), long, "z".into()])
+            .await
+            .unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0][0], 2.0);
+        assert_eq!(out[2][0], 1.0);
+        let norm: f32 = out[1].iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
     }
 }
