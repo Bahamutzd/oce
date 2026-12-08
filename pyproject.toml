@@ -75,6 +75,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/oce"]
 
+# Rust 版（oce-rs/）有独立的构建与发布流程，不进 Python 源码包。
+[tool.hatch.build.targets.sdist]
+exclude = ["oce-rs"]
+
 # 评测数据集源在仓库根 bench/datasets/（与 profiles/runs 同级、源码树干净），
 # 构建 wheel 时 force-include 进包——uv tool install 后 oce bench run 即可用。
 # 注意：editable 安装（uv run）不带 force-include 的拷贝，checkout 场景由
