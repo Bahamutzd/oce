@@ -583,8 +583,13 @@ async fn run(cli: Cli, totals: SpanTotals) -> Result<(), String> {
             Some((queries, search_concurrency, iterations, reuse_index)),
         ),
     };
+    let corpus_start = Instant::now();
     let files = load_files(&common.repo);
     let uploads = scaled(&files, common.scale);
+    eprintln!(
+        "corpus_ms={:.0}",
+        corpus_start.elapsed().as_secs_f64() * 1000.0
+    );
     if uploads.is_empty() {
         return Err("仓库里没有可索引的文件".into());
     }
@@ -594,7 +599,11 @@ async fn run(cli: Cli, totals: SpanTotals) -> Result<(), String> {
         common.scale,
         uploads.len()
     );
+    let env_start = Instant::now();
     let env = build_env(common.data_dir.as_ref()).await?;
+    // 装配（含向量库启动加载与迁移）耗时：已有索引的数据目录上主要是向量加载。
+    let env_build_ms = round1(env_start.elapsed().as_secs_f64() * 1000.0);
+    eprintln!("env_build_ms={env_build_ms}");
     let reuse = search.as_ref().is_some_and(|s| s.3);
     let index = if reuse {
         let blob_names = uploads
@@ -614,6 +623,7 @@ async fn run(cli: Cli, totals: SpanTotals) -> Result<(), String> {
         "scale": common.scale,
         "batch": common.batch,
         "index_concurrency": common.concurrency,
+        "env_build_ms": env_build_ms,
         "index": index.summary,
     });
     if let Some((queries, concurrency, iterations, _)) = search {
