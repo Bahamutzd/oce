@@ -199,11 +199,7 @@ pub(crate) async fn send_with_retry_gated(
     let mut limited = 0;
     let polite = gate.is_some_and(|g| g.polite_retries());
     let pause = |delay: Duration| {
-        let delay = if polite {
-            jittered(delay)
-        } else {
-            delay
-        };
+        let delay = if polite { jittered(delay) } else { delay };
         tokio::time::sleep(delay)
     };
     loop {
@@ -408,7 +404,11 @@ mod tests {
         assert_eq!(body, b"{}");
         assert_eq!(count.load(Ordering::SeqCst), 2);
         // 被 1 秒回收上限截断，而不是等到 20 秒请求超时。
-        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -428,7 +428,11 @@ mod tests {
         .await
         .expect("重试成功");
         assert_eq!(count.load(Ordering::SeqCst), 2);
-        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

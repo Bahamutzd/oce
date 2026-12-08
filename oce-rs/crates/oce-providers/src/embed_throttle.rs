@@ -417,7 +417,10 @@ mod tests {
         // 桶在 0.1s 时为空：第一批最早 ~10.1s，之后每批间隔 >= 10s。
         assert!(times[0] >= Duration::from_millis(10_000), "{times:?}");
         for pair in times.windows(2) {
-            assert!(pair[1] - pair[0] >= Duration::from_millis(9_900), "{times:?}");
+            assert!(
+                pair[1] - pair[0] >= Duration::from_millis(9_900),
+                "{times:?}"
+            );
         }
         assert!(times[2] < Duration::from_secs(31), "{times:?}");
         assert_eq!(t.stats().congestion_events, 1);
