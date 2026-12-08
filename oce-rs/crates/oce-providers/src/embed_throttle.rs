@@ -281,6 +281,11 @@ impl AttemptGate for BatchGate<'_> {
     fn rate_limited(&self, ticket: Ticket) {
         self.throttle.rate_limited(ticket);
     }
+
+    /// 查询路径（`wait == false`）保持快速失败：重试节奏与改动前完全一致，不回收错误体、不加抖动。
+    fn polite_retries(&self) -> bool {
+        self.wait
+    }
 }
 
 #[cfg(test)]
