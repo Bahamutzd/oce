@@ -114,7 +114,13 @@ impl CastChunker {
             .max((self.max_chunk_chars as f64 * MIN_NWS_DENSITY) as usize)
     }
 
+    /// 带作用域链的切块（等价于 `chunk_scoped(.., true)`）。
     pub fn chunk(&self, content: &str, path: &str) -> Vec<Chunk> {
+        self.chunk_scoped(content, path, true)
+    }
+
+    /// `with_scope=false` 时完全跳过 AST 定位与签名字符串分配（路由层默认关闭 scope）。
+    pub fn chunk_scoped(&self, content: &str, path: &str, with_scope: bool) -> Vec<Chunk> {
         if content.is_empty() {
             return Vec::new();
         }
@@ -154,8 +160,11 @@ impl CastChunker {
                     continue;
                 }
                 if let Ok(c) = Chunk::new(path, text, s, e, Some("ast".into())) {
-                    let scope = scope_chain(root, content, &offsets, s);
-                    chunks.push(c.with_scope(scope));
+                    chunks.push(if with_scope {
+                        c.with_scope(scope_chain(root, content, &offsets, s))
+                    } else {
+                        c
+                    });
                 }
             }
         }
@@ -689,6 +698,35 @@ mod tests {
             "lua",
         ] {
             assert!(CastChunker::supports(lang), "grammar 不可用: {lang}");
+        }
+    }
+
+    #[test]
+    fn 关闭作用域与开启后清空等价() {
+        let long_fn: String = (0..120)
+            .map(|i| format!("        total += compute({i}) + helper({i})\n"))
+            .collect();
+        let py = format!(
+            "class A:\n    class B:\n        def deep(self):\n{long_fn}\n    def other(self):\n        return 1\n\ndef top():\n    return 2\n"
+        );
+        let rs = "struct S;\nimpl S {\n    fn a(&self) -> i32 {\n        1\n    }\n    fn b(&self) -> i32 {\n        2\n    }\n}\nmod m {\n    pub fn f() {\n        let x = 1;\n    }\n}\n";
+        let java = "package p;\npublic class A {\n    public int m() {\n        return 1;\n    }\n    static class In {\n        void q() {\n            int y = 2;\n        }\n    }\n}\n";
+        let samples: [(&str, &str); 3] = [("a.py", &py), ("a.rs", rs), ("A.java", java)];
+        for (path, src) in samples {
+            for size in [20, 40, 1500] {
+                let c = chunker(size);
+                let on = c.chunk_scoped(src, path, true);
+                let off = c.chunk_scoped(src, path, false);
+                assert!(!on.is_empty(), "{path}");
+                assert_eq!(on.len(), off.len(), "{path}");
+                for (a, b) in on.iter().zip(&off) {
+                    assert!(b.scope.is_none());
+                    let mut a2 = a.clone();
+                    a2.scope = None;
+                    assert_eq!(&a2, b, "{path}");
+                }
+                assert_eq!(on, c.chunk(src, path));
+            }
         }
     }
 }

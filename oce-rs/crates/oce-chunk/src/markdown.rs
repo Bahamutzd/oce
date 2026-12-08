@@ -47,7 +47,13 @@ impl MarkdownChunker {
         })
     }
 
+    /// 带标题路径 scope 的切块（等价于 `chunk_scoped(.., true)`）。
     pub fn chunk(&self, content: &str, path: &str) -> Vec<Chunk> {
+        self.chunk_scoped(content, path, true)
+    }
+
+    /// `with_scope=false` 时完全跳过标题路径计算（路由层默认关闭 scope，丢弃前计算纯属浪费）。
+    pub fn chunk_scoped(&self, content: &str, path: &str, with_scope: bool) -> Vec<Chunk> {
         if !is_meaningful(content) {
             return Vec::new();
         }
@@ -63,7 +69,7 @@ impl MarkdownChunker {
         } else {
             self.merge_short(&tile(&starts, total), &lines)
         };
-        let chunks = self.emit(&spans, &lines, path);
+        let chunks = self.emit(&spans, &lines, &starts, path, with_scope);
         if chunks.is_empty() {
             return self.fallback.chunk(content, path);
         }
@@ -98,9 +104,16 @@ impl MarkdownChunker {
         merged
     }
 
-    fn emit(&self, spans: &[(u32, u32)], lines: &[&str], path: &str) -> Vec<Chunk> {
+    fn emit(
+        &self,
+        spans: &[(u32, u32)],
+        lines: &[&str],
+        headings: &[u32],
+        path: &str,
+        with_scope: bool,
+    ) -> Vec<Chunk> {
         let mut chunks = Vec::new();
-        let headings = heading_starts(lines);
+        let mut tracker = HeadingTracker::new(lines, headings);
         for &(start, end) in spans {
             let trimmed = trim_trailing_blank_lines(lines, start, end);
             for (s, e, text) in cap_span(lines, start, trimmed, self.max_chunk_chars) {
@@ -108,7 +121,11 @@ impl MarkdownChunker {
                     continue;
                 }
                 if let Ok(c) = Chunk::new(path, text, s, e, Some("markdown".into())) {
-                    chunks.push(c.with_scope(heading_path(lines, &headings, s)));
+                    chunks.push(if with_scope {
+                        c.with_scope(tracker.path(s))
+                    } else {
+                        c
+                    });
                 }
             }
         }
@@ -116,39 +133,72 @@ impl MarkdownChunker {
     }
 }
 
-/// 块起始行之前（不含）的标题路径：栈里只留比后来者更高层级的标题，拼成 `外层 > 内层`。
-/// 起始行本身的标题已在块文本里，不重复。
-fn heading_path(lines: &[&str], headings: &[u32], start: u32) -> Option<String> {
-    let mut stack: Vec<(usize, &str)> = Vec::new();
-    for line in headings {
-        if *line >= start {
-            break;
-        }
-        let text = lines[*line as usize - 1].trim_start();
-        let level = text.bytes().take_while(|&b| b == b'#').count();
-        while stack.last().is_some_and(|(l, _)| *l >= level) {
-            stack.pop();
-        }
-        stack.push((level, text[level..].trim()));
-    }
-    // 块自己以标题开头：同级及更深的标题属于它自己，不是它的上文。
-    if headings.contains(&start) {
-        let own = lines[start as usize - 1]
-            .trim_start()
-            .bytes()
-            .take_while(|&b| b == b'#')
-            .count();
-        while stack.last().is_some_and(|(l, _)| *l >= own) {
-            stack.pop();
+/// 顺序维护标题栈的路径计算器：块按起始行升序到来时，标题只会被压栈一次（总体 O(标题数 + 块数)）。
+/// 若调用方传入的起始行回退，则重置后重新扫描，结果仍与从头重建一致。
+struct HeadingTracker<'a> {
+    lines: &'a [&'a str],
+    headings: &'a [u32],
+    /// 下一个待压栈的标题下标。
+    next: usize,
+    last_start: u32,
+    stack: Vec<(usize, &'a str)>,
+}
+
+impl<'a> HeadingTracker<'a> {
+    fn new(lines: &'a [&'a str], headings: &'a [u32]) -> Self {
+        Self {
+            lines,
+            headings,
+            next: 0,
+            last_start: 0,
+            stack: Vec::new(),
         }
     }
-    (!stack.is_empty()).then(|| {
-        stack
-            .iter()
-            .map(|(_, t)| *t)
-            .collect::<Vec<_>>()
-            .join(" > ")
-    })
+
+    /// 块起始行之前（不含）的标题路径：栈里只留比后来者更高层级的标题，拼成 `外层 > 内层`。
+    /// 起始行本身的标题已在块文本里，不重复。
+    fn path(&mut self, start: u32) -> Option<String> {
+        if start < self.last_start {
+            self.next = 0;
+            self.stack.clear();
+        }
+        self.last_start = start;
+        while let Some(&line) = self.headings.get(self.next) {
+            if line >= start {
+                break;
+            }
+            let text = self.lines[line as usize - 1].trim_start();
+            let level = text.bytes().take_while(|&b| b == b'#').count();
+            while self.stack.last().is_some_and(|(l, _)| *l >= level) {
+                self.stack.pop();
+            }
+            self.stack.push((level, text[level..].trim()));
+            self.next += 1;
+        }
+        // 栈内层级严格递增；块自己以标题开头时，同级及更深的标题属于它自己，不是它的上文。
+        let keep = if self.headings.binary_search(&start).is_ok() {
+            let own = self.lines[start as usize - 1]
+                .trim_start()
+                .bytes()
+                .take_while(|&b| b == b'#')
+                .count();
+            self.stack.partition_point(|(l, _)| *l < own)
+        } else {
+            self.stack.len()
+        };
+        let kept = &self.stack[..keep];
+        if kept.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for (i, (_, t)) in kept.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" > ");
+            }
+            out.push_str(t);
+        }
+        Some(out)
+    }
 }
 
 /// 是否 h1–h3 标题行（允许最多 3 个前导空格，`#` 后必须有空白与内容）。
@@ -263,6 +313,75 @@ mod tests {
         let c = MarkdownChunker::new(Arc::new(RecursiveChunker::default()));
         for ch in c.chunk(&long, "a.md") {
             assert!(ch.content.chars().count() <= 6000);
+        }
+    }
+
+    /// 旧实现（每块从头重建标题栈）的参照，用于验证顺序标题栈与其逐块一致。
+    fn heading_path_reference(lines: &[&str], headings: &[u32], start: u32) -> Option<String> {
+        let mut stack: Vec<(usize, &str)> = Vec::new();
+        for line in headings {
+            if *line >= start {
+                break;
+            }
+            let text = lines[*line as usize - 1].trim_start();
+            let level = text.bytes().take_while(|&b| b == b'#').count();
+            while stack.last().is_some_and(|(l, _)| *l >= level) {
+                stack.pop();
+            }
+            stack.push((level, text[level..].trim()));
+        }
+        if headings.contains(&start) {
+            let own = lines[start as usize - 1]
+                .trim_start()
+                .bytes()
+                .take_while(|&b| b == b'#')
+                .count();
+            while stack.last().is_some_and(|(l, _)| *l >= own) {
+                stack.pop();
+            }
+        }
+        (!stack.is_empty()).then(|| {
+            stack
+                .iter()
+                .map(|(_, t)| *t)
+                .collect::<Vec<_>>()
+                .join(" > ")
+        })
+    }
+
+    #[test]
+    fn 顺序标题栈与旧实现一致() {
+        let skip = "# A\ntext\n### C 跳级\nx\n## B\ny\n#### 四级不算\n# A2\n  ## 缩进\n```\n# 围栏\n```\n### D\nz\n";
+        let big: String = (0..300)
+            .map(|i| {
+                let h = "#".repeat(i % 3 + 1);
+                format!("{h} H{i}\n{}\n", "body text line\n".repeat(i % 7 + 1))
+            })
+            .collect();
+        let docs = [DOC, skip, "plain\ntext\n", &big];
+        for min in [0usize, 700] {
+            for max in [800usize, 6000] {
+                let c =
+                    MarkdownChunker::with_limits(Arc::new(RecursiveChunker::default()), max, min)
+                        .unwrap();
+                for doc in docs {
+                    let lines = split_lines(doc);
+                    let headings = heading_starts(&lines);
+                    let on = c.chunk_scoped(doc, "a.md", true);
+                    let off = c.chunk_scoped(doc, "a.md", false);
+                    assert_eq!(on.len(), off.len());
+                    for (a, b) in on.iter().zip(&off) {
+                        assert!(b.scope.is_none());
+                        let mut a2 = a.clone();
+                        a2.scope = None;
+                        assert_eq!(&a2, b);
+                        assert_eq!(
+                            a.scope,
+                            heading_path_reference(&lines, &headings, a.start_line)
+                        );
+                    }
+                }
+            }
         }
     }
 }

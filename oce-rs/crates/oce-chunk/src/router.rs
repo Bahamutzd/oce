@@ -49,19 +49,18 @@ impl Chunker for LanguageChunkerRouter {
         if content.trim().is_empty() {
             return Vec::new();
         }
-        let mut chunks = match detect_language(path) {
-            Some("markdown") => self.markdown.chunk(content, path),
+        // scope 关闭时在具体 chunker 内就不计算；vue/jsp/递归回落不产生 scope。
+        match detect_language(path) {
+            Some("markdown") => self
+                .markdown
+                .chunk_scoped(content, path, self.scope_enabled),
             Some("jsp") => self.jsp.chunk(content, path),
             Some("vue") | Some("svelte") => self.vue.chunk(content, path),
-            Some(lang) if CastChunker::supports(lang) => self.cast.chunk(content, path),
-            _ => self.fallback.chunk(content, path),
-        };
-        if !self.scope_enabled {
-            for chunk in &mut chunks {
-                chunk.scope = None;
+            Some(lang) if CastChunker::supports(lang) => {
+                self.cast.chunk_scoped(content, path, self.scope_enabled)
             }
+            _ => self.fallback.chunk(content, path),
         }
-        chunks
     }
 }
 
@@ -86,5 +85,41 @@ mod tests {
             .map(|c| c.scope)
             .collect();
         assert_eq!(scopes, [None, Some("A".to_owned())]);
+    }
+
+    #[test]
+    fn 关闭scope与开启后清空逐字段一致() {
+        let section = "text line for the section body\n".repeat(30);
+        let md = format!("# A\n\n{section}\n### C\n\n{section}\n## B\n\n{section}");
+        let py =
+            "class A:\n    def m(self):\n        return 1\n\n    def n(self):\n        return 2\n"
+                .repeat(20);
+        let rs = "impl S {\n    fn a(&self) -> i32 {\n        1\n    }\n}\n".repeat(80);
+        let files = [
+            ("a.md", md.as_str()),
+            ("b.py", py.as_str()),
+            ("c.rs", rs.as_str()),
+            ("d.txt", "plain text\nmore\n"),
+            (
+                "e.vue",
+                "<template>\n<div/>\n</template>\n<script>\nexport default {}\n</script>\n",
+            ),
+        ];
+        let off = LanguageChunkerRouter::new(&ChunkingSettings::default());
+        let on = LanguageChunkerRouter::new(&ChunkingSettings {
+            scope_enabled: true,
+            ..ChunkingSettings::default()
+        });
+        for (path, src) in files {
+            let a = on.chunk(src, path);
+            let b = off.chunk(src, path);
+            assert_eq!(a.len(), b.len(), "{path}");
+            for (x, y) in a.iter().zip(&b) {
+                assert!(y.scope.is_none(), "{path}");
+                let mut x2 = x.clone();
+                x2.scope = None;
+                assert_eq!(&x2, y, "{path}");
+            }
+        }
     }
 }
