@@ -50,9 +50,9 @@ impl ChunkLookup for SqlChunkLookup {
             for group in batches(&names, IN_BATCH) {
                 let rows: Vec<LocatedRow> = on!(&mut conn, |c, Db| {
                     let mut qb = QueryBuilder::<Db>::new(
-                        "SELECT blob_name, content_hash, path, content, start_line, end_line FROM ( \
+                        "SELECT blob_name, content_hash, path, content, start_line, end_line, scope FROM ( \
                          SELECT bc.blob_name AS blob_name, ch.content_hash AS content_hash, b.path AS path, \
-                         ch.content AS content, bc.start_line AS start_line, bc.end_line AS end_line, \
+                         ch.content AS content, bc.start_line AS start_line, bc.end_line AS end_line, bc.scope AS scope, \
                          ROW_NUMBER() OVER (PARTITION BY bc.blob_name \
                                             ORDER BY bc.start_line, bc.chunk_index) AS rn \
                          FROM blob_chunks bc \
@@ -72,6 +72,7 @@ impl ChunkLookup for SqlChunkLookup {
                             r.try_get("content")?,
                             r.try_get("start_line")?,
                             r.try_get("end_line")?,
+                            r.try_get("scope")?,
                         ));
                     }
                     Ok::<_, sqlx::Error>(parsed)

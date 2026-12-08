@@ -100,6 +100,7 @@ impl MarkdownChunker {
 
     fn emit(&self, spans: &[(u32, u32)], lines: &[&str], path: &str) -> Vec<Chunk> {
         let mut chunks = Vec::new();
+        let headings = heading_starts(lines);
         for &(start, end) in spans {
             let trimmed = trim_trailing_blank_lines(lines, start, end);
             for (s, e, text) in cap_span(lines, start, trimmed, self.max_chunk_chars) {
@@ -107,12 +108,47 @@ impl MarkdownChunker {
                     continue;
                 }
                 if let Ok(c) = Chunk::new(path, text, s, e, Some("markdown".into())) {
-                    chunks.push(c);
+                    chunks.push(c.with_scope(heading_path(lines, &headings, s)));
                 }
             }
         }
         chunks
     }
+}
+
+/// 块起始行之前（不含）的标题路径：栈里只留比后来者更高层级的标题，拼成 `外层 > 内层`。
+/// 起始行本身的标题已在块文本里，不重复。
+fn heading_path(lines: &[&str], headings: &[u32], start: u32) -> Option<String> {
+    let mut stack: Vec<(usize, &str)> = Vec::new();
+    for line in headings {
+        if *line >= start {
+            break;
+        }
+        let text = lines[*line as usize - 1].trim_start();
+        let level = text.bytes().take_while(|&b| b == b'#').count();
+        while stack.last().is_some_and(|(l, _)| *l >= level) {
+            stack.pop();
+        }
+        stack.push((level, text[level..].trim()));
+    }
+    // 块自己以标题开头：同级及更深的标题属于它自己，不是它的上文。
+    if headings.contains(&start) {
+        let own = lines[start as usize - 1]
+            .trim_start()
+            .bytes()
+            .take_while(|&b| b == b'#')
+            .count();
+        while stack.last().is_some_and(|(l, _)| *l >= own) {
+            stack.pop();
+        }
+    }
+    (!stack.is_empty()).then(|| {
+        stack
+            .iter()
+            .map(|(_, t)| *t)
+            .collect::<Vec<_>>()
+            .join(" > ")
+    })
 }
 
 /// 是否 h1–h3 标题行（允许最多 3 个前导空格，`#` 后必须有空白与内容）。
@@ -172,6 +208,18 @@ mod tests {
     }
 
     const DOC: &str = "# Title\nintro text\n\n## Install\n```bash\n# not a heading\nnpm i\n```\n\n## Usage\nrun it\n\n### Deep\ndetails\n";
+
+    #[test]
+    fn 块带标题路径() {
+        let chunks = chunker().chunk(DOC, "README.md");
+        let scopes: Vec<Option<&str>> = chunks.iter().map(|c| c.scope.as_deref()).collect();
+        // Title / Install 各自从标题行起，Usage 同级不继承 Install；Deep 继承 Usage。
+        assert_eq!(scopes[0], None);
+        assert_eq!(scopes[1], Some("Title"));
+        assert_eq!(scopes[2], Some("Title"));
+        assert_eq!(scopes[3], Some("Title > Usage"));
+        // 段内被预算切开的后半块带上本节标题。
+    }
 
     #[test]
     fn 按标题分节且围栏内不切() {

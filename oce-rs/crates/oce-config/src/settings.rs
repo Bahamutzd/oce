@@ -171,6 +171,9 @@ pub struct ChunkingSettings {
     /// AST 语义块目标窗口（非空白字符数）。
     pub ast_max_size: usize,
     pub ast_overlap: usize,
+    /// 为 chunk 记录结构上下文（作用域链 / 标题路径）并写进嵌入文本。默认关闭：真实模型评测里
+    /// 两份基准都没有收益（见 tools/realmodel/quality-experiments.md 第五节）。改动后需重建索引。
+    pub scope_enabled: bool,
 }
 
 impl Default for ChunkingSettings {
@@ -180,6 +183,7 @@ impl Default for ChunkingSettings {
             recursive_overlap: 200,
             ast_max_size: 1_500,
             ast_overlap: 0,
+            scope_enabled: false,
         }
     }
 }
@@ -204,6 +208,9 @@ pub struct RetrievalSettings {
     pub query_rewrite_enabled: bool,
     pub query_rewrite_model: String,
     pub query_rewrite_num: usize,
+    /// `expand`：多角度改写（文件名/英文关键词/功能描述）；`translate`：只把非英文问题译成英文检索句与标识符猜测，
+    /// 纯 ASCII 问题不调用 LLM。
+    pub query_rewrite_mode: String,
     pub path_index_enabled: bool,
     pub path_boost_weight: f64,
     /// 词面（BM25）召回通道：开关、RRF 权重、每次召回条数。
@@ -242,6 +249,7 @@ impl Default for RetrievalSettings {
             query_rewrite_enabled: false,
             query_rewrite_model: "Qwen/Qwen2.5-7B-Instruct".into(),
             query_rewrite_num: 3,
+            query_rewrite_mode: "expand".into(),
             path_index_enabled: true,
             path_boost_weight: 0.5,
             lexical_enabled: false,

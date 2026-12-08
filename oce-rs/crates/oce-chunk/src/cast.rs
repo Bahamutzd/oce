@@ -154,7 +154,8 @@ impl CastChunker {
                     continue;
                 }
                 if let Ok(c) = Chunk::new(path, text, s, e, Some("ast".into())) {
-                    chunks.push(c);
+                    let scope = scope_chain(root, content, &offsets, s);
+                    chunks.push(c.with_scope(scope));
                 }
             }
         }
@@ -325,6 +326,55 @@ fn split_oversized(
     } else {
         assign(&kids, ctx, windows, depth + 1, false, src);
     }
+}
+
+/// 作用域链最多保留的层数（取最内层）与单层签名的字符上限：嵌入文本里这一行只是线索，不该喧宾夺主。
+const MAX_SCOPE_DEPTH: usize = 4;
+const MAX_SCOPE_SIGNATURE_CHARS: usize = 100;
+
+/// 声明了名字/类型/declarator 并带 `body` 的节点才算作用域（类、函数、impl、模块……）；
+/// 靠语法字段识别而非逐语言的节点表，闭包、控制流语句没有这些字段，不会混入。
+fn is_scope_node(node: Node) -> bool {
+    node.is_named()
+        && node.child_by_field_name("body").is_some()
+        && ["name", "type", "declarator"]
+            .iter()
+            .any(|field| node.child_by_field_name(field).is_some())
+}
+
+/// 节点首行去掉行尾的 `{` / `:` 后的签名文本。
+fn signature_line(node: Node, content: &str) -> String {
+    let text = content
+        .get(node.start_byte()..node.end_byte())
+        .unwrap_or("");
+    let line = text.lines().next().unwrap_or("");
+    let line = line.trim().trim_end_matches(['{', ':']).trim_end();
+    line.chars().take(MAX_SCOPE_SIGNATURE_CHARS).collect()
+}
+
+/// 以第 `line` 行首个非空白字符为起点向上找「起点早于该行」的作用域祖先，拼成 `外层 > 内层`。
+/// 起点就在该行的定义已在块文本里，不重复列出。
+fn scope_chain(root: Node, content: &str, offsets: &[usize], line: u32) -> Option<String> {
+    let row_start = *offsets.get(line as usize - 1)?;
+    let row = content.get(row_start..)?.split('\n').next()?;
+    let position = row_start + (row.len() - row.trim_start().len());
+    let mut node = root.descendant_for_byte_range(position, position)?;
+    let mut chain: Vec<String> = Vec::new();
+    loop {
+        if (node.start_position().row as u32) + 1 < line && is_scope_node(node) {
+            let signature = signature_line(node, content);
+            if !signature.is_empty() {
+                chain.push(signature);
+            }
+        }
+        match node.parent() {
+            Some(parent) => node = parent,
+            None => break,
+        }
+    }
+    chain.truncate(MAX_SCOPE_DEPTH);
+    chain.reverse();
+    (!chain.is_empty()).then(|| chain.join(" > "))
 }
 
 /// 节点是否「带主体」：有 `body` 字段，或（浅层内）有 block/body/suite 之类的子节点。
@@ -542,6 +592,43 @@ mod tests {
             );
             check(&chunks, src);
         }
+    }
+
+    #[test]
+    fn 块带作用域链() {
+        let body: String = (0..150)
+            .map(|i| {
+                format!(
+                    "        self.value_{i} = compute(self.value_{}) + 1\n",
+                    i.max(1) - 1
+                )
+            })
+            .collect();
+        let src = format!(
+            "class Flask(App):\n    def wsgi_app(self, environ, start_response):\n{body}\n    def other(self):\n        return 1\n\ndef top():\n    return 2\n"
+        );
+        let chunks = chunker(40).chunk(&src, "a.py");
+        check(&chunks, &src);
+        // 被切开的方法体：链上有类与方法；顶层函数没有作用域。
+        assert!(
+            chunks.iter().any(|c| c.scope.as_deref()
+                == Some("class Flask(App) > def wsgi_app(self, environ, start_response)")),
+            "{:?}",
+            chunks
+                .iter()
+                .map(|c| (&c.scope, c.start_line))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.content.contains("def top") && c.scope.is_none())
+        );
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.scope.as_deref().is_none_or(|s| !s.contains("compute")))
+        );
     }
 
     #[test]

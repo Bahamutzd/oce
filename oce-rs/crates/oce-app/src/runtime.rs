@@ -126,11 +126,14 @@ pub(crate) fn build_stack(
         ));
         llm_clients.push(client.clone());
         let client: Arc<dyn LLMClient> = client;
-        Some(QueryRewriter::new(
-            client,
-            retrieval.query_rewrite_model.clone(),
-            retrieval.query_rewrite_num,
-        ))
+        Some(
+            QueryRewriter::new(
+                client,
+                retrieval.query_rewrite_model.clone(),
+                retrieval.query_rewrite_num,
+            )
+            .with_translate_only(retrieval.query_rewrite_mode == "translate"),
+        )
     } else {
         None
     };

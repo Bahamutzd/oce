@@ -871,3 +871,52 @@ async fn postgres_batch_write_paths_when_configured() {
     .await;
     batch_write_paths(pool).await;
 }
+
+/// 作用域跟随出现位置：同一内容在两个文件里可带不同的 scope，读回（blob / pending / first_chunks）保持一致。
+#[tokio::test]
+async fn chunk_scope_follows_occurrence() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let c = chunk("def run(self): pass");
+    let mut with_scope = blob(1, "a.py", &[(&c, 1, 1)]);
+    with_scope.chunks[0].scope = Some("class A".into());
+    let without = blob(2, "b.py", &[(&c, 1, 1)]);
+    commit(&factory, async |uow| {
+        uow.chunks()
+            .save_many(std::slice::from_ref(&c))
+            .await
+            .unwrap();
+        uow.blobs()
+            .save_many(&[with_scope.clone(), without.clone()])
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let uow = factory.begin().await.unwrap();
+    let names = [bname(1), bname(2)];
+    let mut scopes: Vec<_> = uow
+        .chunks()
+        .find_pending_for_blobs(&names, None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|l| (l.path, l.scope))
+        .collect();
+    scopes.sort();
+    assert_eq!(
+        scopes,
+        [
+            ("a.py".to_owned(), Some("class A".to_owned())),
+            ("b.py".to_owned(), None)
+        ]
+    );
+    let loaded = uow.blobs().get(&bname(1)).await.unwrap().unwrap();
+    assert_eq!(loaded.chunks[0].scope.as_deref(), Some("class A"));
+    let first = SqlChunkLookup::new(pool)
+        .first_chunks(&names)
+        .await
+        .unwrap();
+    assert!(first.iter().any(|l| l.scope.as_deref() == Some("class A")));
+    uow.rollback().await.unwrap();
+}

@@ -28,6 +28,7 @@ fn row_to_domain(content_hash: String, content: String, chunk_type: Option<Strin
         start_line: 1,
         end_line: line_count,
         chunk_type,
+        scope: None,
     }
 }
 
@@ -61,8 +62,8 @@ pub(crate) async fn get_many_on(
     Ok(out)
 }
 
-/// 定位 chunk 的行映射：(blob_name, content_hash, path, content, start_line, end_line)。
-pub(crate) type LocatedRow = (String, String, String, String, i64, i64);
+/// 定位 chunk 的行映射：(blob_name, content_hash, path, content, start_line, end_line, scope)。
+pub(crate) type LocatedRow = (String, String, String, String, i64, i64, Option<String>);
 
 pub(crate) fn located(row: LocatedRow) -> LocatedChunk {
     LocatedChunk {
@@ -72,6 +73,7 @@ pub(crate) fn located(row: LocatedRow) -> LocatedChunk {
         content: row.3,
         start_line: to_u32(row.4),
         end_line: to_u32(row.5),
+        scope: row.6,
     }
 }
 
@@ -173,7 +175,7 @@ impl ChunkRepository for SqlChunkRepository {
             };
             let rows: Vec<LocatedRow> = on!(&mut conn, |c, Db| {
                 let mut qb = QueryBuilder::<Db>::new(
-                    "SELECT bc.blob_name, ch.content_hash, b.path, ch.content, bc.start_line, bc.end_line \
+                    "SELECT bc.blob_name, ch.content_hash, b.path, ch.content, bc.start_line, bc.end_line, bc.scope \
                      FROM blob_chunks bc \
                      JOIN chunks ch ON ch.content_hash = bc.content_hash \
                      JOIN blobs b ON b.blob_name = bc.blob_name \
@@ -194,6 +196,7 @@ impl ChunkRepository for SqlChunkRepository {
                         r.try_get("content")?,
                         r.try_get("start_line")?,
                         r.try_get("end_line")?,
+                        r.try_get("scope")?,
                     ));
                 }
                 Ok::<_, sqlx::Error>(parsed)

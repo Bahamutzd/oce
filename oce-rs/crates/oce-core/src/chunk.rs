@@ -11,6 +11,8 @@ pub struct ChunkRef {
     pub content_hash: String,
     pub start_line: u32,
     pub end_line: u32,
+    /// 该出现位置的结构上下文（作用域链 / 标题路径），随位置而非内容保存。
+    pub scope: Option<String>,
 }
 
 impl ChunkRef {
@@ -21,6 +23,7 @@ impl ChunkRef {
             content_hash,
             start_line,
             end_line,
+            scope: None,
         })
     }
 }
@@ -34,6 +37,9 @@ pub struct Chunk {
     pub start_line: u32,
     pub end_line: u32,
     pub chunk_type: Option<String>,
+    /// 结构上下文（cAST 作用域链，文档为标题路径）。内容寻址的 chunk 可出现在不同上下文，
+    /// 所以它不进 `chunks` 表，只随 `blob_chunks` 的出现位置持久化（见 `ChunkRef::scope`）。
+    pub scope: Option<String>,
 }
 
 impl Chunk {
@@ -54,7 +60,14 @@ impl Chunk {
             start_line,
             end_line,
             chunk_type,
+            scope: None,
         })
+    }
+
+    /// 附带结构上下文；空串视为没有。
+    pub fn with_scope(mut self, scope: Option<String>) -> Self {
+        self.scope = scope.filter(|s| !s.trim().is_empty());
+        self
     }
 
     pub fn compute_hash(content: &str) -> String {
@@ -66,6 +79,7 @@ impl Chunk {
             content_hash: self.content_hash.clone(),
             start_line: self.start_line,
             end_line: self.end_line,
+            scope: self.scope.clone(),
         }
     }
 
@@ -83,6 +97,7 @@ pub struct LocatedChunk {
     pub content: String,
     pub start_line: u32,
     pub end_line: u32,
+    pub scope: Option<String>,
 }
 
 impl LocatedChunk {
@@ -95,9 +110,12 @@ impl LocatedChunk {
         sha256_hex(raw.as_bytes())
     }
 
-    /// 送去嵌入的文本：带文件路径头，使路径信息参与语义。
+    /// 送去嵌入的文本：带文件路径头与（若有）作用域行，使路径与结构信息参与语义。
     pub fn embedding_text(&self) -> String {
-        format!("File: {}\n\n{}", self.path, self.content)
+        match self.scope.as_deref().filter(|s| !s.is_empty()) {
+            Some(scope) => format!("File: {}\nScope: {}\n\n{}", self.path, scope, self.content),
+            None => format!("File: {}\n\n{}", self.path, self.content),
+        }
     }
 }
 
@@ -147,8 +165,17 @@ mod tests {
             content: "print(1)".into(),
             start_line: 1,
             end_line: 2,
+            scope: None,
         };
         assert_eq!(located.chunk_id(), sha256_hex(b"b\nh\n1:2"));
         assert_eq!(located.embedding_text(), "File: src/a.py\n\nprint(1)");
+        let scoped = LocatedChunk {
+            scope: Some("class A > def f".into()),
+            ..located
+        };
+        assert_eq!(
+            scoped.embedding_text(),
+            "File: src/a.py\nScope: class A > def f\n\nprint(1)"
+        );
     }
 }

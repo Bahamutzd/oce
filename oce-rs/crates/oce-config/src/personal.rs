@@ -154,6 +154,8 @@ EMBED_API_KEY=your_embedding_api_key_here
 # RETRIEVAL_MAX_CHUNKS_PER_PATH=2
 # 是否启用 LLM 查询改写（需配置 LLM_API_KEY）
 # RETRIEVAL_QUERY_REWRITE_ENABLED=false
+# 改写方式：expand（多角度改写）/ translate（非英文问题译成英文检索句，纯 ASCII 问题不调 LLM）
+# RETRIEVAL_QUERY_REWRITE_MODE=expand
 # 是否启用路径索引（文件名查询增强）
 # RETRIEVAL_PATH_INDEX_ENABLED=true
 # 允许调用外部意图判定源；无任何凭据时降级为纯规则

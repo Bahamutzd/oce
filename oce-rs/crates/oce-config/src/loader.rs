@@ -217,6 +217,7 @@ group!(ChunkingSettings, "CHUNK_", {
     recursive_overlap: int(0, None),
     ast_max_size: int(1, None),
     ast_overlap: int(0, None),
+    scope_enabled: boolean,
 });
 
 group!(RetrievalSettings, "RETRIEVAL_", {
@@ -238,6 +239,7 @@ group!(RetrievalSettings, "RETRIEVAL_", {
     query_rewrite_enabled: boolean,
     query_rewrite_model: string,
     query_rewrite_num: int(1, Some(5)),
+    query_rewrite_mode: string,
     path_index_enabled: boolean,
     path_boost_weight: float(Bound::Ge(0.0), Some(2.0)),
     lexical_enabled: boolean,

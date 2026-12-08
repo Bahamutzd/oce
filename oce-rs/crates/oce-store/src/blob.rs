@@ -94,7 +94,7 @@ async fn load_chunks_many(
     for group in batches(names, IN_BATCH) {
         let rows = on!(conn, |c, Db| {
             let mut qb = QueryBuilder::<Db>::new(
-                "SELECT blob_name, content_hash, start_line, end_line FROM blob_chunks WHERE blob_name IN ",
+                "SELECT blob_name, content_hash, start_line, end_line, scope FROM blob_chunks WHERE blob_name IN ",
             );
             push_in_list(&mut qb, group);
             qb.push(" ORDER BY blob_name, chunk_index");
@@ -105,15 +105,17 @@ async fn load_chunks_many(
                 let hash: String = r.try_get("content_hash")?;
                 let start: i64 = r.try_get("start_line")?;
                 let end: i64 = r.try_get("end_line")?;
-                parsed.push((name, hash, start, end));
+                let scope: Option<String> = r.try_get("scope")?;
+                parsed.push((name, hash, start, end, scope));
             }
             Ok::<_, sqlx::Error>(parsed)
         })?;
-        for (name, hash, start, end) in rows {
+        for (name, hash, start, end, scope) in rows {
             result.entry(name).or_default().push(ChunkRef {
                 content_hash: hash,
                 start_line: to_u32(start),
                 end_line: to_u32(end),
+                scope,
             });
         }
     }
@@ -279,17 +281,18 @@ impl BlobRepository for SqlBlobRepository {
                     .map(move |(i, r)| (b.blob_name.as_str(), i, r))
             })
             .collect();
-        for group in batches(&rows, rows_per_batch(5)) {
+        for group in batches(&rows, rows_per_batch(6)) {
             on!(&mut conn, |c, Db| {
                 let mut qb = QueryBuilder::<Db>::new(
-                    "INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index) ",
+                    "INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index, scope) ",
                 );
                 qb.push_values(group.iter(), |mut b, (name, index, r)| {
                     b.push_bind(*name)
                         .push_bind(r.content_hash.as_str())
                         .push_bind(i64::from(r.start_line))
                         .push_bind(i64::from(r.end_line))
-                        .push_bind(i64::try_from(*index).unwrap_or(i64::MAX));
+                        .push_bind(i64::try_from(*index).unwrap_or(i64::MAX))
+                        .push_bind(r.scope.as_deref());
                 });
                 qb.push(" ON CONFLICT (blob_name, content_hash, start_line, end_line) DO NOTHING");
                 qb.build().execute(&mut *c).await?;
@@ -640,17 +643,18 @@ impl BlobRepository for SqlBlobRepository {
                     .map(move |(i, r)| (w.blob_name.as_str(), i, r))
             })
             .collect();
-        for group in batches(&links, rows_per_batch(5)) {
+        for group in batches(&links, rows_per_batch(6)) {
             on!(&mut conn, |c, Db| {
                 let mut qb = QueryBuilder::<Db>::new(
-                    "INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index) ",
+                    "INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index, scope) ",
                 );
                 qb.push_values(group.iter(), |mut b, (name, index, r)| {
                     b.push_bind(*name)
                         .push_bind(r.content_hash.as_str())
                         .push_bind(i64::from(r.start_line))
                         .push_bind(i64::from(r.end_line))
-                        .push_bind(i64::try_from(*index).unwrap_or(i64::MAX));
+                        .push_bind(i64::try_from(*index).unwrap_or(i64::MAX))
+                        .push_bind(r.scope.as_deref());
                 });
                 qb.push(" ON CONFLICT (blob_name, content_hash, start_line, end_line) DO NOTHING");
                 qb.build().execute(&mut *c).await?;

@@ -19,6 +19,7 @@ pub struct LanguageChunkerRouter {
     jsp: JspChunker,
     vue: VueChunker,
     fallback: Arc<RecursiveChunker>,
+    scope_enabled: bool,
 }
 
 impl LanguageChunkerRouter {
@@ -37,6 +38,7 @@ impl LanguageChunkerRouter {
             jsp: JspChunker::new(fallback.clone()),
             vue: VueChunker::new(fallback.clone()),
             fallback,
+            scope_enabled: settings.scope_enabled,
         }
     }
 }
@@ -47,12 +49,42 @@ impl Chunker for LanguageChunkerRouter {
         if content.trim().is_empty() {
             return Vec::new();
         }
-        match detect_language(path) {
+        let mut chunks = match detect_language(path) {
             Some("markdown") => self.markdown.chunk(content, path),
             Some("jsp") => self.jsp.chunk(content, path),
             Some("vue") | Some("svelte") => self.vue.chunk(content, path),
             Some(lang) if CastChunker::supports(lang) => self.cast.chunk(content, path),
             _ => self.fallback.chunk(content, path),
+        };
+        if !self.scope_enabled {
+            for chunk in &mut chunks {
+                chunk.scope = None;
+            }
         }
+        chunks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_default_off_and_opt_in() {
+        // 每节超过 markdown 的最小块长，否则会被合并成一块。
+        let section = "text line for the section body\n".repeat(30);
+        let doc = format!("# A\n\n{section}\n## B\n\n{section}");
+        let off = LanguageChunkerRouter::new(&ChunkingSettings::default());
+        assert!(off.chunk(&doc, "a.md").iter().all(|c| c.scope.is_none()));
+        let on = LanguageChunkerRouter::new(&ChunkingSettings {
+            scope_enabled: true,
+            ..ChunkingSettings::default()
+        });
+        let scopes: Vec<_> = on
+            .chunk(&doc, "a.md")
+            .into_iter()
+            .map(|c| c.scope)
+            .collect();
+        assert_eq!(scopes, [None, Some("A".to_owned())]);
     }
 }
