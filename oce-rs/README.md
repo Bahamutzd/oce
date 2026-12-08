@@ -115,5 +115,23 @@ cargo fmt --all --check
 
 速度优化前后（`oce-perf`，进程内零延迟 embedder，只测 Rust 自身开销）：索引 cc-switch 24.2 s → 8.8 s；
 2 万文件 / 16.5 万向量规模下单请求检索 p50 578 ms → 31 ms、8 并发吞吐 4.1 → 34.8 qps。
+
+核数受限（`taskset` 1/2/4/8 核，cc-switch 1030 文件，checkpoint 检索）：
+
+| 核数 | 单并发 p50 | 峰值 qps | 索引耗时 |
+|---|---:|---:|---:|
+| 1 | 5.5 ms | 56 | 19.7 s |
+| 2 | 4.8 ms | 111 | 13.3 s |
+| 4 | 4.7 ms | 188 | 11.7 s |
+| 8 | 4.8 ms | 259 | 9.6 s |
+
+线程池按可用核数（含 cgroup `cpu.max` 配额）自动缩放；少核时加并发只是排队，不会因线程过多而变慢。
+测试机是云主机，宿主机对每个 vCPU 有约 30% 的 CPU 配额节流（满载时 steal 约 70%），绝对吞吐偏保守、p95/p99 有 60–80 ms
+的节流尾巴；A/B 对比均为同一时段交替运行。
+
+服务模式（PostgreSQL + Redis + 真实 Milvus 3.0）已用真实模型跑完整评测，得分与个人模式一致，见
+[`tools/milvus/README.md`](tools/milvus/README.md)。可选开关：`RETRIEVAL_QUERY_REWRITE_MODE=translate`（中文问题先译成英文
+再检索，四组得分不降、约 +1–2 分，每个中文请求多一次 LLM 调用，默认关）、`CHUNK_SCOPE_ENABLED`（嵌入文本加类/函数作用域链，
+本基准下变差，默认关）。
 完整数据与方法见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9、
 [`crates/oce-perf/BASELINE.md`](crates/oce-perf/BASELINE.md) 与 [`tools/realmodel/quality-experiments.md`](tools/realmodel/quality-experiments.md)。
