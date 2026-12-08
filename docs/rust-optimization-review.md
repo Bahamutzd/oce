@@ -5,6 +5,10 @@
 与 openidea 实测数据作为背景，要求给出代码证据、量化估算、风险与验证方法。以下为原文（仅把链接改为相对路径）。
 其中「分配器留存」一项已在提示词里排除：随后由 `oce-alloc`（Linux glibc 下定期 `malloc_trim`）解决。
 
+**实施情况（opt3，2026-12-08）**：下文「前八优先级」1–8 项已全部实现（5 个子 agent 并行，主会话集成），A/B 结果见
+`rust-rewrite-plan.md` §9.6；9–11 项（启动加载、历史 blob 回收、查询 single-flight）未做，转入第二轮审阅
+[`rust-optimization-review-2.md`](rust-optimization-review-2.md)。
+
 ---
 
 **审查结论**

@@ -414,13 +414,49 @@ NVIDIA API Catalog（`https://integrate.api.nvidia.com/v1`，`nvidia/nemotron-3.
 为接入这类非对称模型，嵌入器新增 `EMBED_QUERY_INPUT_TYPE` / `EMBED_DOCUMENT_INPUT_TYPE`：查询与建索引分别在请求里带
 `input_type`；两者都未配置时，`nvidia/*embed*` 模型默认 `query` / `passage`，其它模型不发送（行为不变）。
 
-### 9.6 后续可做
+### 9.6 第三轮优化 opt3（codex 审阅 1–8 项，2026-12-08）
+
+按 [`rust-optimization-review.md`](rust-optimization-review.md) 的前 8 项，5 个子 agent 在独立 worktree 并行开发，主会话
+cherry-pick 到集成分支 `rust/opt3`，统一做全量测试（403 个）、A/B、codex 审阅后合并：
+
+| 项 | 改动 | 主要落点 |
+|---|---|---|
+| 1 | HTTP 成功路径按值消费 JSON `Value`，不再整份复制字符串（422 结构逐字节不变） | `oce-server/src/errors.rs` |
+| 2 | scope 关闭时不再计算作用域链；开启时标题栈顺序维护 | `oce-chunk` |
+| 3 | SQLite 写连接与向量库 `cache_size` 64 → 16 MiB；只读事务用默认小缓存 | `oce-store/src/conn.rs`、`oce-vector/src/embedded.rs` |
+| 4 | `pending_among` 负条件查询加部分索引 `ix_blobs_not_done`（迁移 0004，SQLite/PG） | `oce-db` |
+| 5 | 索引纯读取改 `begin_read()` 只读事务（SQLite 延迟 BEGIN、PG READ ONLY 快照）；同步上传只处理 pending | `oce-core`、`oce-store`、`oce-app` |
+| 6 | provider 实例上信号量统一限制文档嵌入在途 HTTP（= `EMBED_MAX_CONCURRENCY`，退避期间仍持有），查询不占；服务模式 worker 有界微批 + Redis 连接复用 | `oce-providers`、`oce-app/src/worker.rs`、`oce-queue` |
+| 7 | 嵌入/Milvus 请求响应去 JSON DOM（f32 位模式、请求字节与旧实现一致），`usage` 宽松解析 | `oce-providers`、`oce-vector/src/milvus.rs` |
+| 8 | 并发 chunk 检索同 scope/top_k/阈值的请求合并成一次扫描（leader/follower，无等待窗口，结果逐位相同） | `oce-vector/src/scan_queue.rs` |
+
+**结果不变**：确定性本地假模型下，基线 `8ae71ef`、opt3 去掉第 8 项、opt3 最终版三者在 flask/cc-switch 共 200 题上逐题返回路径
+与得分完全相同；服务模式（假模型）得分也逐位相同。真实模型下关 rerank 得分有极小浮动（flask 79.0166 → 79.0222、
+cc-switch 70.0554 → 70.2482），原因是**硅基流动对同一文本在不同批/批内位置返回的向量逐位不同（余弦约 0.99994）**，
+而第 5 项改变了同步建索引的分批边界；服务模式真实模型得分与基线逐位一致（70.05543）。
+
+**检索吞吐**（oce-perf，交替各 3 次中位数，checkpoint/added 两种工作集）：2 核 c8 openidea 26.0 → 37.3 qps（added，+43%）、
+35.0 → 43.8（checkpoint，+25%），p99 597 → 380 / 477 → 279 ms；2 核 c8 cc-switch +17–18%；8 核 c8 openidea added
+73.8 → 99.2（+34%），checkpoint 与 cc-switch 持平；单并发持平。建索引 2–8% 波动内略快。
+
+**内存**（openidea，真实服务 + 本地假模型，交替各 2 次）：重启后 453 → 405 MB，检索后 482–487 → 432–434 MB，
+建完索引 604–618 → 542–544 MB，建索引峰值 737–791 → 700–705 MB，建索引耗时不变。
+
+**服务模式**（PG + Redis + Milvus，cc-switch，假模型，交替各 2 次）：上传 + worker 建完索引 63.6 / 42.2 → 34.7 / 24.7 s（约 1.8×）。
+
+**硅基流动建 openidea 索引**：429 等待 1476 → 972 次（重试序号 0/1/2/3 = 964/465/44/3 → 920/47/5/0），建索引 1052 → 1066 s
+（受服务端 TPM 约 125 万 token/分 限制），峰值 RSS 800 → 583 MB。首次 429 几乎没减少：统一的是在途请求数而不是 token 速率，
+见第二轮审阅 [`rust-optimization-review-2.md`](rust-optimization-review-2.md) 的 R1–R6。
+
+**codex 审阅**：对 opt3 全部改动提出 1 条 P2（类型化解析把可选 `usage` 设为结构体，兼容端点返回 `[]`/`false` 时整个响应失败），
+已改为宽松解析并补回归测试，复审无新问题。集成中另修 1 个测试竞态（scan_queue 结果送达与 leader 归还席位之间的窗口）。
+
+### 9.7 后续可做
 
 - 并发请求合并成一次库扫描（多个请求共享一次内存读取）：少核、大库、高并发时扫描受内存带宽限制，这是剩下最大的检索吞吐空间。
-- codex 只读审阅给出的 11 条速度/内存机会见 [`rust-optimization-review.md`](rust-optimization-review.md)，按收益/成本排前列的：
-  HTTP 成功路径消费 JSON `Value` 免一次字符串复制；scope 关闭时不再计算作用域链；SQLite `cache_size` 是**每连接** 64 MiB
-  （元数据库 5 连接 + 向量库 1 连接，预算最高约 384 MiB，运行期可降）；`pending_among` 的负条件查询加部分索引；
-  索引纯读取不占写锁；服务模式 worker 单 blob 处理改微批、嵌入两层 `buffered` 叠加使实际 HTTP 并发可达 `max_concurrency` 的数倍。
+- codex 第二轮审阅（[`rust-optimization-review-2.md`](rust-optimization-review-2.md)）：429 方向推荐 token 加权准入 + usage 校准 +
+  共享 429 反馈（新增 `EMBED_TPM_LIMIT` 等，默认关闭）；速度/内存方向推荐动态 SQL 语句缓存消融、worker 预算读取只读化、
+  文本生命周期、查询 single-flight、启动加载原型、专用 SQLite 写连接、无序完成、候选选择与合并批上限、历史 blob 回收。
 - 内存：精排副本改 f16（每行省 2 KB，约 -40%，但返回分数有约 1e-4 偏差）；或 chunk 正文不常驻、命中后回库读取。
 - 建索引：4 核以上被 SQLite 单写者限制；客户端并行上传时模型服务的吞吐才能用满。
 - `added_blobs` 整仓声明的每请求开销（9000 个名字约 7–15 ms）。

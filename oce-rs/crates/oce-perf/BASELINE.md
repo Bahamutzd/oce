@@ -618,3 +618,26 @@ checkpoint 方式，p50 ms / qps：
 `tools/baseline/fake-index-memory.sh openidea <标签>`（`SETTLE_SECS=15`），trim / 原版交替各 2 次：建完索引 15 秒后 RSS
 826/819 → 586/593 MB，建索引峰值 822/814 → 734/749 MB，建索引 117.5/110.0 → 122.9/111.2 s、CPU 95.3/94.4 → 103.7/94.5 s（噪声范围内），
 重启后 453 MB、检索 p50 13–14 ms 两版相同。`OCE_MALLOC_TRIM_INTERVAL_SECS=0` 可关闭。
+
+## 第三轮优化 opt3（2026-12-08）
+codex 审阅 1–8 项全部实现（见 `docs/rust-rewrite-plan.md` §9.6）。`run-scaling-ab.sh /data/oce-bench/results/opt3-ab-scaling 3
+base=<8ae71ef oce-perf> opt3=<opt3 oce-perf> --limits "ts:0-1 ts:0-7" --corpora "cc-switch openidea" --conc "1 8" --iterations 2`，
+交替各 3 次中位数（p50 / p95 / p99 ms, qps）：
+
+| 限制 | 语料 | 并发 | 方式 | base | opt3 |
+|---|---|---|---|---|---|
+| ts:0-1 | cc-switch | 8 | added | 88.5 / 185.2 / 199.8, 100.4 | 86.1 / 103.4 / 113.2, 117.5 |
+| ts:0-1 | cc-switch | 8 | checkpoint | 85.1 / 117.8 / 187.5, 112.3 | 83.3 / 98.4 / 122.7, 133.0 |
+| ts:0-1 | openidea | 8 | added | 297.3 / 512.0 / 597.0, 26.0 | 199.6 / 308.9 / 380.4, 37.3 |
+| ts:0-1 | openidea | 8 | checkpoint | 205.5 / 401.0 / 476.9, 35.0 | 189.2 / 274.7 / 278.8, 43.8 |
+| ts:0-7 | cc-switch | 8 | added | 10.9 / 86.0 / 93.4, 251.5 | 10.2 / 77.8 / 85.4, 296.7 |
+| ts:0-7 | cc-switch | 8 | checkpoint | 8.5 / 79.8 / 87.2, 334.5 | 9.3 / 79.2 / 85.1, 328.2 |
+| ts:0-7 | openidea | 8 | added | 101.0 / 189.8 / 201.8, 73.8 | 89.8 / 105.7 / 118.4, 99.2 |
+| ts:0-7 | openidea | 8 | checkpoint | 84.0 / 104.4 / 106.6, 117.4 | 83.0 / 101.4 / 103.9, 120.8 |
+| ts:0-1 | openidea | 1 | checkpoint | 12.2 / 83.1 / 85.0, 28.6 | 12.9 / 80.0 / 81.0, 29.9 |
+| ts:0-7 | openidea | 1 | checkpoint | 9.5 / 64.9 / 68.4, 54.3 | 8.5 / 67.0 / 70.1, 54.5 |
+
+索引（中位数 s）：ts:0-1 cc-switch 13.1 → 12.1、openidea 115.1 → 112.5；ts:0-7 cc-switch 8.1 → 7.9、openidea 81.4 → 79.1。
+
+内存（`fake-index-memory.sh openidea`，真实服务 + 本地假模型，base/opt3 交替各 2 次）：建索引 94.9/100.3 → 94.9/94.6 s，
+峰值 737/791 → 705/700 MB，建完 15 秒后 604/618 → 544/542 MB，重启后 453 → 405 MB，检索后 487/481 → 432/434 MB。
