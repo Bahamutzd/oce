@@ -2,6 +2,7 @@
 //!
 //! 与 Python 版的差异：不经 openai SDK，直接 POST 完整 endpoint URL；字符预算按 Unicode 字符计数。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -194,7 +195,7 @@ pub struct OpenAIEmbedder {
 #[derive(Serialize)]
 struct EmbeddingRequest<'a> {
     model: &'a str,
-    input: &'a [String],
+    input: &'a [Cow<'a, str>],
     dimensions: usize,
     encoding_format: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -328,7 +329,8 @@ impl OpenAIEmbedder {
         }
         // 只保留一份文本：扁平的 segments 交给批处理，每个输入只记段数；
         // 仅多段输入才额外记各段字符数（池化权重），单段输入（绝大多数）直接移动向量。
-        let mut segments: Vec<String> = Vec::with_capacity(texts.len());
+        // 短输入借用原文（`Cow::Borrowed`），只有超长输入分段时才产生拥有所有权的段。
+        let mut segments: Vec<Cow<'_, str>> = Vec::with_capacity(texts.len());
         let mut counts: Vec<usize> = Vec::with_capacity(texts.len());
         let mut weights: Vec<usize> = Vec::new();
         for text in texts {
@@ -367,26 +369,31 @@ impl OpenAIEmbedder {
         Ok(output)
     }
 
-    async fn embed_segments(
+    async fn embed_segments<'t>(
         &self,
-        texts: Vec<String>,
+        texts: Vec<Cow<'t, str>>,
         input_type: &str,
         retry: RetryPolicy,
         use_document_permits: bool,
     ) -> OceResult<Vec<Vec<f32>>> {
         let batches = self.make_batches(texts);
         // buffered 保持输入顺序，同时限制并发度。
-        let results: Vec<Vec<Vec<f32>>> = stream::iter(batches)
+        // 先物化成 future 列表再 buffered：futures 本身惰性，不会提前发请求；
+        // 避免 `map` 闭包对借用的 `Cow` 批做高阶生命周期推断（会让 async_trait 的 Send 检查失败）。
+        let pending: Vec<_> = batches
+            .into_iter()
             .map(|batch| self.embed_batch(batch, input_type, retry, use_document_permits))
+            .collect();
+        let results: Vec<Vec<Vec<f32>>> = stream::iter(pending)
             .buffered(self.config.max_concurrency)
             .try_collect()
             .await?;
         Ok(results.into_iter().flatten().collect())
     }
 
-    fn make_batches(&self, texts: Vec<String>) -> Vec<Vec<String>> {
+    fn make_batches<'t>(&self, texts: Vec<Cow<'t, str>>) -> Vec<Vec<Cow<'t, str>>> {
         let mut batches = Vec::new();
-        let mut batch: Vec<String> = Vec::new();
+        let mut batch: Vec<Cow<'t, str>> = Vec::new();
         let mut batch_chars = 0usize;
         for text in texts {
             let text_chars = text.chars().count().max(1);
@@ -407,11 +414,11 @@ impl OpenAIEmbedder {
     }
 
     /// 超长输入按窗口分段，尽量在换行/空格处断开（只在窗口后半段找断点），相邻段重叠。
-    fn split_input(&self, text: &str) -> Vec<String> {
+    fn split_input<'t>(&self, text: &'t str) -> Vec<Cow<'t, str>> {
         let max = self.config.max_input_chars;
         // 短输入（绝大多数）只数到 max+1 个字符，不构造 Vec<char>（4 字节/字符）。
         if text.chars().take(max + 1).count() <= max {
-            return vec![text.to_owned()];
+            return vec![Cow::Borrowed(text)];
         }
         let chars: Vec<char> = text.chars().collect();
         let mut segments = Vec::new();
@@ -428,7 +435,7 @@ impl OpenAIEmbedder {
                     end = boundary + 1;
                 }
             }
-            segments.push(chars[start..end].iter().collect());
+            segments.push(Cow::Owned(chars[start..end].iter().collect()));
             if end >= chars.len() {
                 break;
             }
@@ -463,9 +470,9 @@ impl OpenAIEmbedder {
             .collect())
     }
 
-    async fn embed_batch(
+    async fn embed_batch<'t>(
         &self,
-        texts: Vec<String>,
+        texts: Vec<Cow<'t, str>>,
         input_type: &str,
         retry: RetryPolicy,
         use_document_permits: bool,
@@ -1274,7 +1281,7 @@ mod tests {
 
     #[test]
     fn request_body_matches_previous_json_shape() {
-        let texts = vec!["a".to_owned(), "b".to_owned()];
+        let texts: Vec<Cow<str>> = vec![Cow::Borrowed("a"), Cow::Owned("b".to_owned())];
         let mk = |input_type: &str| {
             serde_json::to_value(EmbeddingRequest {
                 model: "m",
@@ -1285,7 +1292,8 @@ mod tests {
             })
             .unwrap()
         };
-        let mut old = json!({"model":"m","input":texts,"dimensions":4,"encoding_format":"float"});
+        let mut old =
+            json!({"model":"m","input":["a","b"],"dimensions":4,"encoding_format":"float"});
         assert_eq!(mk(""), old);
         old["input_type"] = json!("query");
         assert_eq!(mk("query"), old);
@@ -1420,5 +1428,56 @@ mod tests {
         kept.await.unwrap().unwrap();
         assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
         assert!(embedder.flights.lock().unwrap().is_empty());
+    }
+
+    // ---- S3（provider 部分）短输入借用 ----
+
+    #[test]
+    fn short_input_is_borrowed_and_long_input_is_owned() {
+        let embedder = OpenAIEmbedder::new(config("http://x".into()), None).unwrap();
+        let short = embedder.split_input("abc");
+        assert!(matches!(short.as_slice(), [Cow::Borrowed("abc")]));
+        let long = "a".repeat(50);
+        let parts = embedder.split_input(&long);
+        assert!(parts.len() > 1 && parts.iter().all(|p| matches!(p, Cow::Owned(_))));
+    }
+
+    /// Cow 请求体与旧的 `Vec<String>` 请求体逐字节相同。
+    #[test]
+    fn cow_request_body_is_byte_identical_to_owned_strings() {
+        #[derive(Serialize)]
+        struct Old<'a> {
+            model: &'a str,
+            input: &'a [String],
+            dimensions: usize,
+            encoding_format: &'static str,
+            #[serde(skip_serializing_if = "str::is_empty")]
+            input_type: &'a str,
+        }
+        let owned = vec!["a\"b\n".to_owned(), "你好".to_owned(), String::new()];
+        let cows: Vec<Cow<str>> = vec![
+            Cow::Borrowed("a\"b\n"),
+            Cow::Owned("你好".to_owned()),
+            Cow::Borrowed(""),
+        ];
+        for input_type in ["", "passage"] {
+            let old = serde_json::to_vec(&Old {
+                model: "m",
+                input: &owned,
+                dimensions: 4,
+                encoding_format: "float",
+                input_type,
+            })
+            .unwrap();
+            let new = serde_json::to_vec(&EmbeddingRequest {
+                model: "m",
+                input: &cows,
+                dimensions: 4,
+                encoding_format: "float",
+                input_type,
+            })
+            .unwrap();
+            assert_eq!(old, new);
+        }
     }
 }
