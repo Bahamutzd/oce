@@ -1,0 +1,9 @@
+{
+  "repository": {
+    "name": "openidea",
+    "remote": "https://github.com/l0ng-ai/openidea.git",
+    "commit": "ab79e18",
+    "describe": "抽查用 30 题（非正式基准，答案只标一个主文件）"
+  },
+  "questions": 30
+}

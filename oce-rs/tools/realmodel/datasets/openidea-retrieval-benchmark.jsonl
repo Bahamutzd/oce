@@ -1,0 +1,30 @@
+{"id": "Q01", "category": "file_exact_match", "difficulty": 1, "query": "HTTP 客户端里 PAC 代理自动配置脚本是怎么解析的？", "expected_files": ["crates/ide-http/src/pac.rs"], "must_contain": []}
+{"id": "Q02", "category": "api_usage", "difficulty": 2, "query": "把 HTTP 请求导入或导出为 curl 命令的实现在哪里？", "expected_files": ["crates/ide-http/src/curl.rs"], "must_contain": []}
+{"id": "Q03", "category": "component_location", "difficulty": 2, "query": "SSH 连接里 SFTP 文件传输的实现在哪个文件？", "expected_files": ["crates/ide-ssh/src/sftp.rs"], "must_contain": []}
+{"id": "Q04", "category": "semantic_feature", "difficulty": 2, "query": "SSH 登录时 askpass 密码提示是怎么处理的？", "expected_files": ["crates/ide-ssh/src/askpass.rs"], "must_contain": []}
+{"id": "Q05", "category": "component_location", "difficulty": 2, "query": "调试器里 Python debugpy 适配器的启动逻辑在哪里？", "expected_files": ["crates/ide-dap/src/debugpy.rs"], "must_contain": []}
+{"id": "Q06", "category": "semantic_feature", "difficulty": 3, "query": "调试时反汇编视图的指令数据是从哪里获取的？", "expected_files": ["crates/ide-dap/src/disassembly.rs"], "must_contain": []}
+{"id": "Q07", "category": "component_location", "difficulty": 2, "query": "Git blame 逐行注解的计算在哪个文件？", "expected_files": ["crates/ide-vcs/src/blame.rs"], "must_contain": []}
+{"id": "Q08", "category": "call_chain", "difficulty": 3, "query": "cherry-pick 的执行计划是如何生成的？", "expected_files": ["crates/ide-vcs/src/cherry_pick_plan.rs"], "must_contain": []}
+{"id": "Q09", "category": "semantic_feature", "difficulty": 3, "query": "版本控制中合并冲突的解决逻辑在哪里？", "expected_files": ["crates/ide-vcs/src/conflict_resolution.rs"], "must_contain": []}
+{"id": "Q10", "category": "component_location", "difficulty": 2, "query": "全局搜索中的批量替换（Replace in Files）在哪里实现？", "expected_files": ["crates/ide-search/src/replace.rs"], "must_contain": []}
+{"id": "Q11", "category": "component_location", "difficulty": 2, "query": "终端的滚动缓冲区（scrollback）是怎么管理的？", "expected_files": ["crates/ide-terminal/src/scrollback.rs"], "must_contain": []}
+{"id": "Q12", "category": "component_location", "difficulty": 2, "query": "数据库工具里对 ClickHouse 的支持在哪个文件？", "expected_files": ["crates/ide-db/src/clickhouse.rs"], "must_contain": []}
+{"id": "Q13", "category": "architecture_understanding", "difficulty": 3, "query": "MCP 服务器通过标准输入输出通信的实现在哪里？", "expected_files": ["crates/ide-mcp/src/stdio.rs"], "must_contain": []}
+{"id": "Q14", "category": "api_usage", "difficulty": 2, "query": "与 Docker 引擎的连接是如何建立的？", "expected_files": ["crates/ide-docker/src/connection.rs"], "must_contain": []}
+{"id": "Q15", "category": "semantic_feature", "difficulty": 3, "query": "文件系统变更监听的事件流水线在哪里实现？", "expected_files": ["crates/ide-vfs/src/watch.rs"], "must_contain": []}
+{"id": "Q16", "category": "semantic_feature", "difficulty": 3, "query": "打开文件时的字符编码检测与解码在哪个模块？", "expected_files": ["crates/ide-vfs/src/encoding.rs"], "must_contain": []}
+{"id": "Q17", "category": "configuration_lookup", "difficulty": 2, "query": "Angular 语言服务器的 LSP 配置在哪里？", "expected_files": ["crates/ide-lsp/src/angular.rs"], "must_contain": []}
+{"id": "Q18", "category": "component_location", "difficulty": 2, "query": "clang-tidy 诊断是怎么接入语言服务的？", "expected_files": ["crates/ide-lsp/src/clang_tidy.rs"], "must_contain": []}
+{"id": "Q19", "category": "component_location", "difficulty": 2, "query": "桌面应用的原生菜单栏在哪里构建？", "expected_files": ["src-tauri/src/menu.rs"], "must_contain": []}
+{"id": "Q20", "category": "component_location", "difficulty": 2, "query": "窗口标题栏的定制逻辑在哪里？", "expected_files": ["src-tauri/src/titlebar.rs"], "must_contain": []}
+{"id": "Q21", "category": "semantic_feature", "difficulty": 2, "query": "应用自动检查更新的实现在哪里？", "expected_files": ["src-tauri/src/updates.rs"], "must_contain": []}
+{"id": "Q22", "category": "component_location", "difficulty": 2, "query": "WSL 远程开发的支持在哪个文件？", "expected_files": ["src-tauri/src/remote_wsl.rs"], "must_contain": []}
+{"id": "Q23", "category": "component_location", "difficulty": 2, "query": "前端 Vim 模拟功能的代码在哪个目录？", "expected_files": ["src/features/vim/*"], "must_contain": []}
+{"id": "Q24", "category": "component_location", "difficulty": 2, "query": "前端 TODO 工具窗口在哪里实现？", "expected_files": ["src/features/todo/*"], "must_contain": []}
+{"id": "Q25", "category": "architecture_understanding", "difficulty": 3, "query": "代码索引的数据是如何持久化存储的？", "expected_files": ["crates/ide-index/src/store.rs"], "must_contain": []}
+{"id": "Q26", "category": "component_location", "difficulty": 3, "query": "AI 智能体的会话（conversation）管理在哪里？", "expected_files": ["crates/ide-agent/src/conversation.rs"], "must_contain": []}
+{"id": "Q27", "category": "file_exact_match", "difficulty": 1, "query": "界面的俄语翻译文件在哪里？", "expected_files": ["src/platform/locales/text/ru.json"], "must_contain": []}
+{"id": "Q28", "category": "semantic_feature", "difficulty": 3, "query": "智能体向用户追问补充信息（elicitation）是怎么处理的？", "expected_files": ["crates/ide-agent/src/elicitation.rs"], "must_contain": []}
+{"id": "Q29", "category": "component_location", "difficulty": 2, "query": "生成或校验 Git 提交信息的逻辑在哪里？", "expected_files": ["crates/ide-vcs/src/commit_message.rs"], "must_contain": []}
+{"id": "Q30", "category": "component_location", "difficulty": 2, "query": "SSH 会话中远程 Shell 的实现在哪里？", "expected_files": ["crates/ide-ssh/src/shell.rs"], "must_contain": []}
