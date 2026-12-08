@@ -105,10 +105,12 @@ pub(crate) use with_pool_conn;
 /// - `wal_autocheckpoint`：默认 1000 页（4MB）就在提交线程里做一次带 fsync 的 checkpoint，
 ///   索引写入（symbol_occurrences 有 3 个索引）几乎每两批就触发一次，实测 `COMMIT` 占 chunk_write 的 70%；
 ///   放大到 10000 页让同一页的多次改写在 checkpoint 时只落盘一次，fsync 次数降一个数量级。
-/// - `cache_size`（64MB）减少大索引的页换入换出；`temp_store=MEMORY` 避免排序/索引临时文件。
+/// - `cache_size`（16MB）减少大索引的页换入换出。它是「每个写过的池连接」各自一份且不会归还（池默认 5 条连接），
+///   原先的 64MB 乘连接数是纯 RSS 开销：openidea 实测降到 16MB 后建索引耗时不变（130s），索引期 RSS 低 20–27MB；
+///   只读连接（含 `begin_read`）不设置，保持 SQLite 默认小缓存。`temp_store=MEMORY` 避免排序/索引临时文件。
 const SQLITE_WRITE_PRAGMAS: [&str; 3] = [
     "PRAGMA wal_autocheckpoint = 10000",
-    "PRAGMA cache_size = -65536",
+    "PRAGMA cache_size = -16384",
     "PRAGMA temp_store = MEMORY",
 ];
 

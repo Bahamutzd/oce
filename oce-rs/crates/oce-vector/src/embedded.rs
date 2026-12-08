@@ -256,7 +256,9 @@ impl EmbeddedVectorStore {
             // 与元数据库同样的写事务调优（持久性设置 synchronous=NORMAL 不变）：
             // 默认 1000 页就 checkpoint 一次，大批量写入时 checkpoint 频繁且每次都 fsync。
             .pragma("wal_autocheckpoint", "10000")
-            .pragma("cache_size", "-65536")
+            // 页缓存只给 16MiB：启动时整库顺序读进内存表后，页缓存再留 64MiB 就是纯重复占用
+            // （向量已在内存表里）；写入是追加为主，16MiB 足够，实测建索引耗时不变、RSS 低约 50MB。
+            .pragma("cache_size", "-16384")
             .pragma("temp_store", "MEMORY");
         // 单连接：写入本就串行，也避免多连接的锁竞争。
         let pool = SqlitePoolOptions::new()
