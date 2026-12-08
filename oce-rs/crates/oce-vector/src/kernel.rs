@@ -23,7 +23,8 @@ pub(crate) fn set_min_shard_work(v: usize) {
 
 /// 扫描表的只读视图。
 pub(crate) trait RowStore: Sync {
-    fn row(&self, r: u32) -> &[f32];
+    /// 取第 `r` 行的 f32 视图：f32 副本直接借用；f16 副本批量转换进 `scratch` 后借用它。
+    fn row_into<'s>(&'s self, r: u32, scratch: &'s mut Vec<f32>) -> &'s [f32];
     /// 同分时按主键升序决定先后，保证结果确定。
     fn id(&self, r: u32) -> &str;
     /// int8 粗排副本与该行的缩放系数；未启用量化时为 `None`。
@@ -175,6 +176,16 @@ pub(crate) fn quant_enabled() -> bool {
     })
 }
 
+/// 是否把精排向量副本存成 f16（省一半内存，分数误差约 1e-5 量级，实测 Top-1 不变）。默认开启；
+/// `OCE_VECTOR_F16=off` 回到 f32 副本（结果与未引入 f16 时逐位相同）。
+pub(crate) fn f16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("OCE_VECTOR_F16")
+            .map_or(true, |v| !matches!(v.as_str(), "off" | "0" | "false"))
+    })
+}
+
 /// 参与扫描的行数低于此值时不值得粗排（精确扫描本来就很快），直接走 f32。
 ///
 /// 阈值取 2048：f32 扫描是内存带宽受限（见 BASELINE），1 万行量级的库 f32 要读 40MB，int8 只读 10MB，
@@ -300,8 +311,8 @@ struct ScanOp<'a, 'q, T: RowStore> {
 impl<'a, 'q, T: RowStore> ScanOp<'a, 'q, T> {
     /// 同一行对 Q 条查询连续计算：行数据在 L1，只从内存读一遍。
     #[inline(always)]
-    fn scan_row<D: Dot>(&self, d: &D, r: u32, heaps: &mut Heaps<'a>) {
-        let v = self.store.row(r);
+    fn scan_row<D: Dot>(&self, d: &D, r: u32, heaps: &mut Heaps<'a>, scratch: &mut Vec<f32>) {
+        let v = self.store.row_into(r, scratch);
         for (q, heap) in self.queries.chunks_exact(self.dim).zip(heaps.iter_mut()) {
             let score = d.dot(v, q);
             if score.is_nan() || f64::from(score) < self.threshold {
@@ -317,11 +328,12 @@ impl<'a, 'q, T: RowStore> ScanOp<'a, 'q, T> {
         let mut heaps: Heaps<'a> = (0..nq)
             .map(|_| BinaryHeap::with_capacity(self.k + 1))
             .collect();
+        let mut scratch = Vec::new();
         let (lo, hi) = self.range;
         match self.rows {
             RowSet::All(_) => {
                 for r in lo..hi {
-                    self.scan_row(d, r as u32, &mut heaps);
+                    self.scan_row(d, r as u32, &mut heaps, &mut scratch);
                 }
             }
             RowSet::Bits { words, .. } => {
@@ -329,7 +341,7 @@ impl<'a, 'q, T: RowStore> ScanOp<'a, 'q, T> {
                     let mut bits = word;
                     while bits != 0 {
                         let r = (lo + w) * 64 + bits.trailing_zeros() as usize;
-                        self.scan_row(d, r as u32, &mut heaps);
+                        self.scan_row(d, r as u32, &mut heaps, &mut scratch);
                         bits &= bits - 1;
                     }
                 }
@@ -534,11 +546,12 @@ pub(crate) fn search<T: RowStore>(
             c.sort_unstable();
             c.truncate(cap);
             if use_quant {
-                // 精排：候选池里用 f32 精确点积重新打分、过阈值、取 top-k。
+                // 精排：候选池里用 f32（f16 副本则先转回 f32）点积重新打分、过阈值、取 top-k。
+                let mut scratch = Vec::new();
                 let mut exact: Vec<Cand<'_>> = c
                     .into_iter()
                     .map(|c| Cand {
-                        score: dot(store.row(c.row), q),
+                        score: dot(store.row_into(c.row, &mut scratch), q),
                         ..c
                     })
                     .filter(|c| !c.score.is_nan() && f64::from(c.score) >= threshold)

@@ -115,10 +115,10 @@ struct State {
 }
 
 impl State {
-    fn new(dim: usize, quant: bool) -> Self {
+    fn new(dim: usize, quant: bool, f16: bool) -> Self {
         Self {
-            chunks: Table::new(dim, quant),
-            paths: Table::new(dim, quant),
+            chunks: Table::new(dim, quant, f16),
+            paths: Table::new(dim, quant, f16),
         }
     }
 }
@@ -153,7 +153,7 @@ fn path_row(d: &PathDoc, quant: bool) -> PreparedRow<PathMeta> {
 }
 
 fn table_stat<M: RowMeta>(name: &str, t: &Table<M>, dim: usize) -> VectorCollectionStat {
-    let vec_bytes = dim * 4;
+    let vec_bytes = dim * t.vec_elem_bytes();
     let est: usize = t
         .iter_rows()
         .map(|(id, blob, m)| vec_bytes + id.len() + blob.len() + m.est_bytes())
@@ -233,6 +233,8 @@ pub struct EmbeddedVectorStore {
     dim: usize,
     /// 是否维护 int8 粗排副本（见 `kernel::quant_enabled`）。
     quant: bool,
+    /// 精排副本是否存 f16（见 `kernel::f16_enabled`）。
+    f16: bool,
     /// chunk 检索的扫描合并队列（并发请求共享一次库扫描）。
     scan_queue: Arc<ScanQueue>,
 }
@@ -243,8 +245,27 @@ impl EmbeddedVectorStore {
         Self::open_with(path, dim, kernel::quant_enabled()).await
     }
 
+    /// 显式指定 int8 粗排与 f16 精排副本两个开关（测试与基准用）。
+    pub async fn open_with_f16(
+        path: impl AsRef<Path>,
+        dim: usize,
+        quant: bool,
+        f16: bool,
+    ) -> OceResult<Self> {
+        Self::open_inner(path, dim, quant, f16).await
+    }
+
     /// 显式指定是否启用 int8 粗排 + f32 精排（默认开启，环境变量 `OCE_VECTOR_QUANT=off` 可关闭）。
     pub async fn open_with(path: impl AsRef<Path>, dim: usize, quant: bool) -> OceResult<Self> {
+        Self::open_inner(path, dim, quant, kernel::f16_enabled()).await
+    }
+
+    async fn open_inner(
+        path: impl AsRef<Path>,
+        dim: usize,
+        quant: bool,
+        f16: bool,
+    ) -> OceResult<Self> {
         let path = path.as_ref().to_path_buf();
         // WAL + NORMAL：提交不再每次 fsync，批量写入明显更快；崩溃最多丢最近几次提交，
         // 而向量可由 chunk 重新嵌入补齐（pending 机制），不影响一致性。
@@ -285,11 +306,12 @@ impl EmbeddedVectorStore {
         }
         let store = Self {
             pool,
-            state: Arc::new(RwLock::new(State::new(dim, quant))),
+            state: Arc::new(RwLock::new(State::new(dim, quant, f16))),
             write_gate: Arc::new(tokio::sync::Mutex::new(())),
             path,
             dim,
             quant,
+            f16,
             scan_queue: Arc::new(ScanQueue::new()),
         };
         store.load().await?;
@@ -298,7 +320,7 @@ impl EmbeddedVectorStore {
 
     /// 按 rowid 分页读取并装入内存表（按列序号取值、向量借用行缓冲解码，省掉按名查列与一次 4KB 拷贝）。
     async fn load(&self) -> OceResult<()> {
-        let mut state = State::new(self.dim, self.quant);
+        let mut state = State::new(self.dim, self.quant, self.f16);
         let (dim, quant) = (self.dim, self.quant);
         let skipped_chunks = self
             .load_pages(
@@ -790,7 +812,7 @@ mod tests {
 
     /// 测试默认走精确扫描（朴素对照要求分数与顺序严格一致）；量化路径在专门的用例里显式开启。
     async fn open(dir: &tempfile::TempDir, dim: usize) -> EmbeddedVectorStore {
-        EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, false)
+        EmbeddedVectorStore::open_with_f16(dir.path().join("v.db"), dim, false, false)
             .await
             .unwrap()
     }
@@ -969,6 +991,57 @@ mod tests {
         assert_eq!(s.search_paths(&[1.0, 0.0], None, 5).await.unwrap().len(), 1);
     }
 
+    /// f16 开启时：分数与「先把文档向量转 f16 再读回 f32 做点积」的参照实现逐位相同；
+    /// 与 f32 副本的分数误差在 2e-4 内（含 int8 粗排 + f16 精排路径）。
+    #[tokio::test]
+    async fn f16_scores_match_roundtrip_reference_and_f32_within_tolerance() {
+        crate::kernel::set_quant_min_rows(1);
+        crate::kernel::set_min_shard_work(64);
+        let dim = 64;
+        let mut rng = Rng(777);
+        let data: Vec<Vec<f32>> = (0..500).map(|_| rng.vec(dim)).collect();
+        let items: Vec<VectorItem> = data
+            .iter()
+            .enumerate()
+            .map(|(i, v)| item(&format!("c{i:04}"), &blob(i % 5), v.clone()))
+            .collect();
+        for quant in [false, true] {
+            let d16 = tempfile::tempdir().unwrap();
+            let d32 = tempfile::tempdir().unwrap();
+            let p16 = d16.path().join("v.db");
+            let s16 = EmbeddedVectorStore::open_with_f16(&p16, dim, quant, true)
+                .await
+                .unwrap();
+            let s32 =
+                EmbeddedVectorStore::open_with_f16(d32.path().join("v.db"), dim, quant, false)
+                    .await
+                    .unwrap();
+            s16.upsert(&items).await.unwrap();
+            s32.upsert(&items).await.unwrap();
+            // 重启后（从 SQLite 的 f32 加载）结果不变。
+            drop(s16);
+            let s16 = EmbeddedVectorStore::open_with_f16(&p16, dim, quant, true)
+                .await
+                .unwrap();
+            for _ in 0..5 {
+                let q = rng.vec(dim);
+                let qn = normalized(&q);
+                let got = s16.search("", &q, None, 20, -2.0).await.unwrap();
+                let f32hits = s32.search("", &q, None, 20, -2.0).await.unwrap();
+                assert_eq!(got.len(), 20);
+                for h in &got {
+                    let i: usize = h.content["content c".len()..].parse().unwrap();
+                    let doc = roundtrip_f16(&normalized(&data[i]));
+                    let want = f64::from(crate::kernel::dot(&doc, &qn));
+                    assert_eq!(h.score.to_bits(), want.to_bits(), "quant={quant} c{i}");
+                }
+                for (a, b) in got.iter().zip(&f32hits) {
+                    assert!((a.score - b.score).abs() < 2e-4, "quant={quant}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn rejects_dimension_mismatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -1001,6 +1074,19 @@ mod tests {
         }
     }
 
+    /// 模型里存的文档向量：f16 模式为 `f16(normalized(v))` 读回 f32，否则原向量。
+    fn model_vec(v: &[f32], f16: bool) -> Vec<f32> {
+        if f16 {
+            roundtrip_f16(&normalized(v))
+        } else {
+            v.to_vec()
+        }
+    }
+
+    fn roundtrip_f16(v: &[f32]) -> Vec<f32> {
+        v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect()
+    }
+
     type Model = std::collections::BTreeMap<String, (String, Vec<f32>)>;
 
     /// 朴素实现：全表 f64 cosine，分数降序、同分按主键升序。
@@ -1010,8 +1096,11 @@ mod tests {
         scope: Option<&[String]>,
         k: usize,
         threshold: f64,
+        unit_docs: bool,
     ) -> Vec<(String, f64)> {
         let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+        // f16 模式下文档向量是「归一化后再舍入」的副本，服务端按它直接点积，不再除以其范数。
+        let doc_norm = |v: &[f32]| if unit_docs { 1.0 } else { norm(v) };
         let mut all: Vec<(String, f64)> = model
             .iter()
             .filter(|(_, (b, _))| scope.is_none_or(|s| s.contains(b)))
@@ -1021,7 +1110,7 @@ mod tests {
                     .zip(q)
                     .map(|(x, y)| f64::from(*x) * f64::from(*y))
                     .sum();
-                (id.clone(), d / (norm(v) * norm(q)))
+                (id.clone(), d / (doc_norm(v) * norm(q)))
             })
             .filter(|(_, s)| *s >= threshold)
             .collect();
@@ -1044,7 +1133,20 @@ mod tests {
 
     #[tokio::test]
     async fn random_ops_match_naive_model() {
-        random_ops_match_naive(false).await;
+        random_ops_match_naive(false, false).await;
+    }
+
+    /// f16 精排副本：模型向量先走与服务端相同的「归一化 → f16 往返」，朴素实现再对其做精确 cosine
+    /// （文档向量按单位向量处理），结果须与服务端一致。
+    #[tokio::test]
+    async fn random_ops_match_naive_model_f16() {
+        random_ops_match_naive(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn random_ops_match_naive_model_with_quant_f16() {
+        crate::kernel::set_quant_min_rows(1);
+        random_ops_match_naive(true, true).await;
     }
 
     /// 启用 int8 粗排：候选池（≥100）大于全库行数时精排覆盖全部行，结果必须与朴素实现完全一致，
@@ -1052,15 +1154,15 @@ mod tests {
     #[tokio::test]
     async fn random_ops_match_naive_model_with_quant() {
         crate::kernel::set_quant_min_rows(1);
-        random_ops_match_naive(true).await;
+        random_ops_match_naive(true, false).await;
     }
 
-    async fn random_ops_match_naive(quant: bool) {
+    async fn random_ops_match_naive(quant: bool, f16: bool) {
         // 把分片阈值降到最低，让小数据也走多分片 + 线程池路径。
         crate::kernel::set_min_shard_work(64);
         let dir = tempfile::tempdir().unwrap();
         let dim = 8;
-        let s = EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, quant)
+        let s = EmbeddedVectorStore::open_with_f16(dir.path().join("v.db"), dim, quant, f16)
             .await
             .unwrap();
         let mut rng = Rng(0xC0FFEE);
@@ -1072,7 +1174,7 @@ mod tests {
                     let id = format!("c{:03}", rng.below(150));
                     let b = blob(rng.below(12));
                     let v = rng.vec(dim);
-                    model.insert(id.clone(), (b.clone(), v.clone()));
+                    model.insert(id.clone(), (b.clone(), model_vec(&v, f16)));
                     item(&id, &b, v)
                 })
                 .collect();
@@ -1095,19 +1197,19 @@ mod tests {
                 let got = s.search("", &q, scope.as_deref(), k, thr).await.unwrap();
                 assert_same(
                     &got,
-                    &naive(&model, &q, scope.as_deref(), k, thr),
+                    &naive(&model, &q, scope.as_deref(), k, thr, f16),
                     &format!("round {round}"),
                 );
             }
         }
         // 重启后内存状态与落盘一致。
         drop(s);
-        let s = EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, quant)
+        let s = EmbeddedVectorStore::open_with_f16(dir.path().join("v.db"), dim, quant, f16)
             .await
             .unwrap();
         let q = rng.vec(dim);
         let got = s.search("", &q, None, 30, -2.0).await.unwrap();
-        assert_same(&got, &naive(&model, &q, None, 30, -2.0), "reopen");
+        assert_same(&got, &naive(&model, &q, None, 30, -2.0, f16), "reopen");
     }
 
     /// 量化粗排的召回率：随机向量是区分度最差的情形（分数挤在一起），top-30 召回仍须 >= 0.99，
@@ -1120,7 +1222,7 @@ mod tests {
         let dim = 128;
         let exact = open(&dir, dim).await;
         let dir2 = tempfile::tempdir().unwrap();
-        let quant = EmbeddedVectorStore::open_with(dir2.path().join("v.db"), dim, true)
+        let quant = EmbeddedVectorStore::open_with_f16(dir2.path().join("v.db"), dim, true, false)
             .await
             .unwrap();
         let mut rng = Rng(2024);
@@ -1245,7 +1347,7 @@ mod tests {
             let scope = vec![blob(1), blob(7), blob(20), blob(38)];
             for sc in [None, Some(scope.as_slice())] {
                 let got = s.search("", &q, sc, 25, -2.0).await.unwrap();
-                assert_same(&got, &naive(&model, &q, sc, 25, -2.0), "segments");
+                assert_same(&got, &naive(&model, &q, sc, 25, -2.0, false), "segments");
             }
         }
         assert_eq!(
@@ -1398,6 +1500,7 @@ mod tests {
 
     async fn queue_store(
         quant: bool,
+        f16: bool,
         rows: usize,
         dim: usize,
         seed: u64,
@@ -1405,7 +1508,7 @@ mod tests {
         crate::kernel::set_min_shard_work(64);
         crate::kernel::set_quant_min_rows(1);
         let dir = tempfile::tempdir().unwrap();
-        let s = EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, quant)
+        let s = EmbeddedVectorStore::open_with_f16(dir.path().join("v.db"), dim, quant, f16)
             .await
             .unwrap();
         let mut rng = Rng(seed);
@@ -1418,8 +1521,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn queued_requests_merge_into_one_scan_bit_identical() {
-        for quant in [false, true] {
-            let (_d, s, mut rng) = queue_store(quant, 600, 12, 21).await;
+        for (quant, f16) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_d, s, mut rng) = queue_store(quant, f16, 600, 12, 21).await;
             let scope = Some(vec![blob(1), blob(4), blob(8)]);
             let reqs: Vec<Req> = (0..6)
                 .map(|_| (rng.vec(12), scope.clone(), 7, -2.0))
@@ -1435,10 +1538,14 @@ mod tests {
             assert_eq!(
                 (batches, merged),
                 (2, 1),
-                "quant={quant}: 首个单独 + 其余 5 个合并"
+                "quant={quant} f16={f16}: 首个单独 + 其余 5 个合并"
             );
             for (r, got) in reqs.iter().zip(out) {
-                same_bits(&got.unwrap(), &reference(&s, r), &format!("quant={quant}"));
+                same_bits(
+                    &got.unwrap(),
+                    &reference(&s, r),
+                    &format!("quant={quant} f16={f16}"),
+                );
             }
             let hit = s
                 .search("", &reqs[2].0, scope.as_deref(), 3, -2.0)
@@ -1450,8 +1557,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn queued_requests_with_different_keys_do_not_cross_contaminate() {
-        for quant in [false, true] {
-            let (_d, s, mut rng) = queue_store(quant, 500, 8, 77).await;
+        for (quant, f16) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_d, s, mut rng) = queue_store(quant, f16, 500, 8, 77).await;
             // 加一批同分向量，覆盖同分按主键升序。
             let ties: Vec<VectorItem> = (0..40)
                 .map(|i| item(&format!("t{i:03}"), &blob(3 + i % 2), vec![1.0; 8]))
@@ -1494,13 +1601,13 @@ mod tests {
                     keys.push(k);
                 }
             }
-            assert_eq!(batches as usize, 1 + keys.len(), "quant={quant}");
+            assert_eq!(batches as usize, 1 + keys.len(), "quant={quant} f16={f16}");
             assert!(merged >= 1);
             for (i, (r, got)) in reqs.iter().zip(out).enumerate() {
                 same_bits(
                     &got.unwrap(),
                     &reference(&s, r),
-                    &format!("quant={quant} req{i}"),
+                    &format!("quant={quant} f16={f16} req{i}"),
                 );
             }
         }
@@ -1508,7 +1615,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancelled_queued_requests_are_skipped_and_do_not_affect_others() {
-        let (_d, s, mut rng) = queue_store(true, 400, 8, 5).await;
+        let (_d, s, mut rng) = queue_store(true, true, 400, 8, 5).await;
         let reqs: Vec<Req> = (0..7).map(|_| (rng.vec(8), None, 6, -2.0)).collect();
         let out = run_held(&s, &reqs, &[2, 5], |_| {}).await;
         assert!(out[2].is_none() && out[5].is_none());
@@ -1526,7 +1633,7 @@ mod tests {
     /// 经队列的并发检索（真实调度，批次组成不确定）与单独执行逐位相同。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_queued_searches_equal_individual() {
-        let (_d, s, mut rng) = queue_store(true, 800, 8, 9).await;
+        let (_d, s, mut rng) = queue_store(true, true, 800, 8, 9).await;
         let reqs: Vec<Req> = (0..24)
             .map(|i| {
                 let scope = (i % 3 == 0).then(|| vec![blob(i % 9), blob(2)]);

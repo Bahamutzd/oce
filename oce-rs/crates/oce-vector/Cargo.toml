@@ -18,6 +18,7 @@ tokio.workspace = true
 sqlx.workspace = true
 tracing.workspace = true
 rayon = "1"
+half = { version = "2", features = ["std"] }
 pulp = "0.21"
 futures.workspace = true
 

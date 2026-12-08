@@ -1,5 +1,6 @@
 //! 内存向量表：分段连续存储（行主序、已 L2 归一化）+ blob 倒排。
 //!
+//! - 精排向量副本默认以 f16 存储（`OCE_VECTOR_F16=off` 回到 f32），计算时批量转回 f32；
 //! - 向量放进若干固定行数的大段 `Vec<f32>`：扫描是顺序内存访问，且增长时不会整体搬迁几百 MB；
 //! - blob_name 只在入口处一次性映射成 `u32` blob id，扫描过程不再做字符串哈希/比较；
 //! - 每个 blob 维护其行号列表（倒排），scope 过滤 = 把这些行置位到行位图；
@@ -8,6 +9,9 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
+
+use half::f16;
+use half::slice::HalfFloatSliceExt;
 
 use crate::kernel::{self, RowSet, RowStore};
 
@@ -107,6 +111,62 @@ impl<T: Copy> Segs<T> {
     }
 }
 
+/// 精排向量副本：f32（`OCE_VECTOR_F16=off`）或 f16（默认，每个元素省 2 字节）。
+/// 写入入口都收 f32 行，f16 在这里一次性转换；读取在扫描内核里按行批量转回 f32。
+enum VecStore {
+    F32(Segs<f32>),
+    F16(Segs<f16>),
+}
+
+impl VecStore {
+    fn new(dim: usize, f16: bool) -> Self {
+        if f16 {
+            Self::F16(Segs::new(dim))
+        } else {
+            Self::F32(Segs::new(dim))
+        }
+    }
+
+    fn set(&mut self, r: usize, v: &[f32]) {
+        match self {
+            Self::F32(s) => s.set(r, v),
+            Self::F16(s) => {
+                let off = (r & (SEG_ROWS - 1)) * s.width;
+                let dst = &mut s.segs[r >> SEG_BITS][off..off + s.width];
+                for (d, x) in dst.iter_mut().zip(v) {
+                    *d = f16::from_f32(*x);
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, r: usize, v: &[f32]) {
+        match self {
+            Self::F32(s) => s.push(r, v),
+            Self::F16(s) => {
+                if r >> SEG_BITS == s.segs.len() {
+                    s.segs.push(Vec::with_capacity(SEG_ROWS * s.width));
+                }
+                s.segs[r >> SEG_BITS].extend(v.iter().map(|x| f16::from_f32(*x)));
+            }
+        }
+    }
+
+    fn copy_row(&mut self, from: usize, to: usize) {
+        match self {
+            Self::F32(s) => s.copy_row(from, to),
+            Self::F16(s) => s.copy_row(from, to),
+        }
+    }
+
+    fn pop(&mut self, last: usize) {
+        match self {
+            Self::F32(s) => s.pop(last),
+            Self::F16(s) => s.pop(last),
+        }
+    }
+}
+
 /// 估算内存占用用：每行元数据的字节数。
 pub(crate) trait RowMeta {
     fn est_bytes(&self) -> usize;
@@ -149,7 +209,7 @@ impl<M> PreparedRow<M> {
 }
 
 pub(crate) struct Table<M> {
-    vecs: Segs<f32>,
+    vecs: VecStore,
     /// int8 粗排副本（仅启用量化时有内容）与每行缩放系数。
     q8: Option<(Segs<i8>, Vec<f32>)>,
     ids: Vec<Arc<str>>,
@@ -164,9 +224,9 @@ pub(crate) struct Table<M> {
 }
 
 impl<M> Table<M> {
-    pub(crate) fn new(dim: usize, quant: bool) -> Self {
+    pub(crate) fn new(dim: usize, quant: bool, f16: bool) -> Self {
         Self {
-            vecs: Segs::new(dim),
+            vecs: VecStore::new(dim, f16),
             q8: quant.then(|| (Segs::new(dim), Vec::new())),
             ids: Vec::new(),
             row_blob: Vec::new(),
@@ -175,6 +235,14 @@ impl<M> Table<M> {
             blob_index: FastMap::default(),
             blob_names: Vec::new(),
             blob_rows: Vec::new(),
+        }
+    }
+
+    /// 精排副本每个元素占的字节数（估算内存用）。
+    pub(crate) fn vec_elem_bytes(&self) -> usize {
+        match self.vecs {
+            VecStore::F32(_) => 4,
+            VecStore::F16(_) => 2,
         }
     }
 
@@ -333,8 +401,18 @@ impl<M> Table<M> {
 
 impl<M: Sync> RowStore for Table<M> {
     #[inline(always)]
-    fn row(&self, r: u32) -> &[f32] {
-        self.vecs.row(r as usize)
+    fn row_into<'s>(&'s self, r: u32, scratch: &'s mut Vec<f32>) -> &'s [f32] {
+        match &self.vecs {
+            VecStore::F32(s) => s.row(r as usize),
+            VecStore::F16(s) => {
+                let src = s.row(r as usize);
+                // 长度由 resize 保证相等，`convert_to_f32_slice` 不会 panic；
+                // half 在 x86 上带 F16C 时走硬件批量转换，否则走软件实现。
+                scratch.resize(src.len(), 0.0);
+                src.convert_to_f32_slice(scratch);
+                scratch
+            }
+        }
     }
 
     #[inline(always)]
@@ -346,5 +424,96 @@ impl<M: Sync> RowStore for Table<M> {
     fn q8_row(&self, r: u32) -> Option<(&[i8], f32)> {
         let (q8, scales) = self.q8.as_ref()?;
         Some((q8.row(r as usize), scales[r as usize]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(seed: u32, dim: usize) -> Vec<f32> {
+        let v: Vec<f32> = (0..dim)
+            .map(|i| {
+                (((i as u32).wrapping_mul(2654435761) ^ seed.wrapping_mul(40503)) % 2001) as f32
+                    / 1000.0
+                    - 1.0
+            })
+            .collect();
+        let n = kernel::dot(&v, &v).sqrt();
+        v.iter().map(|x| x / n).collect()
+    }
+
+    fn row(id: usize, blob: &str, v: Vec<f32>, quant: bool) -> PreparedRow<()> {
+        PreparedRow::new(
+            Arc::from(format!("c{id:05}").as_str()),
+            Arc::from(blob),
+            v,
+            (),
+            quant,
+        )
+    }
+
+    fn rounded(v: &[f32]) -> Vec<f32> {
+        v.iter().map(|x| f16::from_f32(*x).to_f32()).collect()
+    }
+
+    /// f16 往返：读回值恰好等于 `f16::from_f32` 的舍入结果，相对误差不超过 2^-11；
+    /// 覆盖跨段追加、覆盖写（set，含换 blob）与 swap-remove（copy_row/pop）。
+    #[test]
+    fn f16_rows_round_trip_across_segments_and_swap_remove() {
+        let dim = 12;
+        let n = SEG_ROWS + 50;
+        let mut t = Table::<()>::new(dim, false, true);
+        for i in 0..n {
+            t.upsert(row(i, &format!("b{}", i % 3), unit(i as u32, dim), false));
+        }
+        t.upsert(row(3, "b2", unit(9999, dim), false));
+        t.remove_blobs(&["b1".to_string()]);
+        let mut scratch = Vec::new();
+        assert!(t.len() < n && t.len() > n / 2);
+        for r in 0..t.len() as u32 {
+            let id: usize = t.id(r)[1..].parse().unwrap();
+            let src = if id == 3 {
+                unit(9999, dim)
+            } else {
+                unit(id as u32, dim)
+            };
+            let got = t.row_into(r, &mut scratch);
+            assert_eq!(got, &rounded(&src)[..], "行 {id}");
+            for (a, b) in got.iter().zip(&src) {
+                assert!((a - b).abs() <= b.abs() * 2f32.powi(-11) + 1e-8);
+            }
+        }
+        assert_eq!(t.vec_elem_bytes(), 2);
+    }
+
+    /// int8 粗排副本始终由原始 f32 量化得到，与精排副本是 f16 还是 f32 无关（逐位相同）。
+    #[test]
+    fn q8_comes_from_f32_regardless_of_f16() {
+        let dim = 33;
+        let mut a = Table::<()>::new(dim, true, false);
+        let mut b = Table::<()>::new(dim, true, true);
+        for i in 0..200 {
+            let v = unit(i as u32 + 7, dim);
+            a.upsert(row(i, "b", v.clone(), true));
+            b.upsert(row(i, "b", v.clone(), true));
+            let (q, s) = kernel::quantize(&v);
+            let (gb, sb) = b.q8_row(i as u32).unwrap();
+            assert_eq!((gb, sb.to_bits()), (&q[..], s.to_bits()));
+            let (ga, sa) = a.q8_row(i as u32).unwrap();
+            assert_eq!((ga, sa.to_bits()), (gb, sb.to_bits()));
+        }
+    }
+
+    /// 关闭 f16 时精排副本与输入逐位相同（回到旧行为）。
+    #[test]
+    fn f32_mode_rows_are_bit_identical() {
+        let dim = 20;
+        let mut t = Table::<()>::new(dim, false, false);
+        let v = unit(1, dim);
+        t.upsert(row(0, "b", v.clone(), false));
+        let mut scratch = Vec::new();
+        assert_eq!(t.row_into(0, &mut scratch), &v[..]);
+        assert_eq!(t.vec_elem_bytes(), 4);
     }
 }
