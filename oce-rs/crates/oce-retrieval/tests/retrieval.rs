@@ -164,6 +164,7 @@ impl ChunkLookup for FakeLookup {
                 content: "first chunk".to_owned(),
                 start_line: 1,
                 end_line: 3,
+                scope: None,
             })
             .collect())
     }
@@ -1176,4 +1177,62 @@ async fn selector_uses_settings_max_chunks_per_path_without_intent() {
         let out = pipeline.search("q", &all_blobs(&["a.rs"])).await.unwrap();
         assert_eq!(out.hits.len(), expected, "max_chunks_per_path={cap}");
     }
+}
+
+#[tokio::test]
+async fn translate_mode_skips_ascii_and_keeps_first_line() {
+    // 纯 ASCII 问题不调用 LLM。
+    let client = FakeLlm::ok("ignored");
+    let rewriter = QueryRewriter::new(client.clone(), "m", 3).with_translate_only(true);
+    assert_eq!(
+        rewriter.rewrite("how is the config loaded").await,
+        vec!["how is the config loaded"]
+    );
+    assert_eq!(client.calls(), 0);
+
+    // 非 ASCII 问题：原查询 + 英文句，多余的行被丢弃。
+    let client = FakeLlm::ok("how to load config\nextra line");
+    let rewriter = QueryRewriter::new(client.clone(), "m", 3).with_translate_only(true);
+    let out = rewriter.rewrite("如何加载配置").await;
+    assert_eq!(out, vec!["如何加载配置", "how to load config"]);
+    let messages = client.messages.lock().unwrap();
+    assert!(messages[0][0].content.contains("如何加载配置"));
+}
+
+/// 记录收到的重排查询，原样返回候选。
+#[derive(Default)]
+struct RecordingReranker {
+    queries: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Reranker for RecordingReranker {
+    async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        self.queries.lock().unwrap().push(query.to_owned());
+        Ok(hits)
+    }
+}
+
+#[tokio::test]
+async fn translate_mode_appends_english_hint_to_rerank_query() {
+    let run = |translate: bool| async move {
+        let store = FakeStore {
+            default: vec![hit("a.rs", 1, 2, 0.5)],
+            ..Default::default()
+        };
+        let mut h = deps_with(store, None, None);
+        let reranker = Arc::new(RecordingReranker::default());
+        h.deps.reranker = reranker.clone();
+        let llm = FakeLlm::ok("how to load config");
+        h.deps.rewriter = Some(QueryRewriter::new(llm, "m", 3).with_translate_only(translate));
+        let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+        pipeline
+            .search_with_intent("如何加载配置", &all_blobs(&["a.rs"]), QueryIntent::Feature)
+            .await
+            .unwrap();
+        reranker.queries.lock().unwrap().clone()
+    };
+    assert_eq!(run(true).await, ["如何加载配置\nhow to load config"]);
+    // 扩展模式不改重排查询。
+    assert_eq!(run(false).await, ["如何加载配置"]);
 }

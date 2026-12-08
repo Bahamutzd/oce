@@ -274,6 +274,21 @@ impl RetrievalPipeline {
         audit: &mut RetrievalAudit,
     ) -> OceResult<Vec<SearchHit>> {
         let mut queries = self.rewrite_queries(query, strategy, audit).await;
+        // 词面通道的查询 = 原查询 + 改写出的额外查询（如英文检索句），
+        // 让中文问题也能命中英文标识符；未改写时就是原查询。
+        let lexical_query = match queries.iter().filter(|q| q.as_str() != query).count() {
+            0 => query.to_owned(),
+            _ => queries.join(" "),
+        };
+        // 翻译模式下把英文检索句附在重排查询后：重排模型同时看到原问题与译文，
+        // 比只看中文问题更容易判断英文代码是否相关（真实模型评测里 rerank 开启时四组均不降）。
+        // 必须在复合查询拆分前取：拆分会往 `queries` 追加子句，下标 1 就不再是译文了。
+        let rerank_hint = self
+            .deps
+            .rewriter
+            .as_ref()
+            .filter(|r| r.translate_only && self.use_rewrite(strategy))
+            .and_then(|_| queries.get(1).cloned());
 
         // 复合查询拆分：策略表里只有 COMPOUND 的 split_clauses 为真。
         if strategy.split_clauses {
@@ -302,7 +317,7 @@ impl RetrievalPipeline {
         };
         let lexical = async {
             let t = Instant::now();
-            let result = self.recall_lexical(query, scope).await;
+            let result = self.recall_lexical(&lexical_query, scope).await;
             (result, elapsed_ms(t))
         };
         let ((dense_result, dense_ms), (exact_hits, exact_ms), (lexical_hits, lexical_ms)) =
@@ -329,6 +344,7 @@ impl RetrievalPipeline {
             source_priority_factor,
             detected,
             detected,
+            rerank_hint.as_deref(),
             audit,
         )
         .await
@@ -344,9 +360,14 @@ impl RetrievalPipeline {
         factor: fn(&str) -> f64,
         promote_intent: Option<QueryIntent>,
         applied_intent: Option<QueryIntent>,
+        rerank_hint: Option<&str>,
         audit: &mut RetrievalAudit,
     ) -> OceResult<Vec<SearchHit>> {
         let use_llm = self.use_llm_rerank(strategy);
+        let rerank_query = match rerank_hint {
+            Some(hint) => format!("{query}\n{hint}"),
+            None => query.to_owned(),
+        };
 
         // API rerank 会同时「按 top_n 截断」和「按 min_score 淘汰」，而 `Reranker` 端口只返回幸存者，
         // 两种丢弃无法区分。要交给 LLM 重排时，在管线侧对「没出现在结果里的候选」继续追加 rerank：
@@ -354,14 +375,18 @@ impl RetrievalPipeline {
         // 继续评分。这样被明确淘汰的候选不会带着旧分数回流给 LLM。
         let t = Instant::now();
         let fused_order = hits.clone();
-        let (mut reranked, tail) = match self.deps.reranker.rerank(query, hits.clone()).await {
-            Ok(first) if use_llm => self.rerank_until_exhausted(query, hits, first).await,
-            Ok(first) => (first, Vec::new()),
-            Err(error) => {
-                warn!("Rerank failed: {error}, keeping fused order");
-                (hits, Vec::new())
-            }
-        };
+        let (mut reranked, tail) =
+            match self.deps.reranker.rerank(&rerank_query, hits.clone()).await {
+                Ok(first) if use_llm => {
+                    self.rerank_until_exhausted(&rerank_query, hits, first)
+                        .await
+                }
+                Ok(first) => (first, Vec::new()),
+                Err(error) => {
+                    warn!("Rerank failed: {error}, keeping fused order");
+                    (hits, Vec::new())
+                }
+            };
         // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
         if reranked.is_empty() && tail.is_empty() {
             reranked = fused_order;
@@ -758,6 +783,7 @@ impl RetrievalPipeline {
             path_query_priority_factor,
             None,
             detected,
+            None,
             audit,
         )
         .await

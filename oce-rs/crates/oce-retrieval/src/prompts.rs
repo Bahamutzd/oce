@@ -101,6 +101,17 @@ Requirements:
 
 Output the rewritten queries directly (one per line):"##;
 
+/// 翻译模式：问题可能不是英文，而代码、标识符、注释、文件名都是英文。
+/// 只给任务与输出格式，不举具体仓库/问题的例子，避免提示词与评测题耦合。
+/// 只要一行：实验里「英文句 + 标识符猜测」两路融合不如只用英文句（小模型猜的标识符多为噪声），且输出更短、延迟更低。
+pub const TRANSLATE_PROMPT_TEMPLATE: &str = r##"You help search a source-code repository. The question below may be written in a language other than English, while the code, identifiers, comments and file names in the repository are in English.
+
+Question: {query}
+
+Rewrite the question as one concise English search query (5-15 words). Keep any identifiers, paths or quoted names unchanged.
+
+Output only that single line, with no numbering, labels or explanation."##;
+
 /// 单趟替换 `{key}` 占位符；未知占位符与其它花括号原样保留。
 pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());

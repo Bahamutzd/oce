@@ -9,7 +9,10 @@ use oce_core::search::SearchHit;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::prompts::{RERANK_SYSTEM_PROMPT, RERANK_USER_TEMPLATE, REWRITE_PROMPT_TEMPLATE, render};
+use crate::prompts::{
+    RERANK_SYSTEM_PROMPT, RERANK_USER_TEMPLATE, REWRITE_PROMPT_TEMPLATE, TRANSLATE_PROMPT_TEMPLATE,
+    render,
+};
 
 /// 基于 LLM 的语义重排序器。
 #[derive(Clone)]
@@ -176,6 +179,7 @@ const PROMPT_ECHO_MARKERS: [&str; 12] = [
 
 /// 改写结果是搜索关键词，超长说明模型在输出解释或指令。
 const MAX_REWRITE_CHARS: usize = 80;
+const MAX_TRANSLATE_CHARS: usize = 160;
 
 /// 基于 LLM 的查询改写器，生成多角度查询提升召回（特别是中文查询 vs 英文文件名）。
 #[derive(Clone)]
@@ -183,6 +187,8 @@ pub struct QueryRewriter {
     pub client: Arc<dyn LLMClient>,
     pub model: String,
     pub num_rewrites: usize,
+    /// 翻译模式：只处理含非 ASCII 字符的问题，产出一句英文检索语句，纯 ASCII 问题不调 LLM。
+    pub translate_only: bool,
 }
 
 impl QueryRewriter {
@@ -191,12 +197,18 @@ impl QueryRewriter {
             client,
             model: model.into(),
             num_rewrites,
+            translate_only: false,
         }
+    }
+
+    pub fn with_translate_only(mut self, translate_only: bool) -> Self {
+        self.translate_only = translate_only;
+        self
     }
 
     /// 返回改写后的查询列表（保证包含原查询）；失败时只返回原查询。
     pub async fn rewrite(&self, query: &str) -> Vec<String> {
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || (self.translate_only && query.is_ascii()) {
             return vec![query.to_owned()];
         }
         match self.llm_rewrite(query).await {
@@ -214,8 +226,12 @@ impl QueryRewriter {
     }
 
     pub fn is_valid_rewrite(candidate: &str) -> bool {
+        Self::is_valid_with_limit(candidate, MAX_REWRITE_CHARS)
+    }
+
+    fn is_valid_with_limit(candidate: &str, max_chars: usize) -> bool {
         let chars = candidate.chars().count();
-        if !(3..=MAX_REWRITE_CHARS).contains(&chars) {
+        if !(3..=max_chars).contains(&chars) {
             return false;
         }
         !PROMPT_ECHO_MARKERS
@@ -224,19 +240,31 @@ impl QueryRewriter {
     }
 
     async fn llm_rewrite(&self, query: &str) -> OceResult<Vec<String>> {
-        let prompt = render(
-            REWRITE_PROMPT_TEMPLATE,
-            &[
-                ("num_rewrites", &self.num_rewrites.to_string()),
-                ("query", query),
-            ],
-        );
-        let options = json!({"model": self.model, "temperature": 0.2});
+        let prompt = if self.translate_only {
+            render(TRANSLATE_PROMPT_TEMPLATE, &[("query", query)])
+        } else {
+            render(
+                REWRITE_PROMPT_TEMPLATE,
+                &[
+                    ("num_rewrites", &self.num_rewrites.to_string()),
+                    ("query", query),
+                ],
+            )
+        };
+        // 翻译要稳定可复现，不需要多样性。
+        let temperature = if self.translate_only { 0.0 } else { 0.2 };
+        let options = json!({"model": self.model, "temperature": temperature});
         let response = self
             .client
             .chat(&[ChatMessage::user(prompt)], &options)
             .await?;
 
+        // 英文检索句比关键词变体长，翻译模式放宽上限。
+        let max_chars = if self.translate_only {
+            MAX_TRANSLATE_CHARS
+        } else {
+            MAX_REWRITE_CHARS
+        };
         let mut queries = Vec::new();
         let mut rejected = 0usize;
         for line in response.trim().split('\n') {
@@ -247,13 +275,19 @@ impl QueryRewriter {
             if cleaned.is_empty() {
                 continue;
             }
-            if Self::is_valid_rewrite(cleaned) {
+            if Self::is_valid_with_limit(cleaned, max_chars) {
                 queries.push(cleaned.to_owned());
             } else {
                 rejected += 1;
             }
         }
-        queries.truncate(self.num_rewrites);
+        // 翻译模式只取第一行（英文检索句），与 num_rewrites 无关。
+        let keep = if self.translate_only {
+            1
+        } else {
+            self.num_rewrites
+        };
+        queries.truncate(keep);
         if rejected > 0 {
             warn!("Query rewrite dropped {rejected} invalid lines");
         }
