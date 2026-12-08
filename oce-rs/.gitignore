@@ -1,0 +1,3 @@
+/target
+# 根 .gitignore 忽略所有名为 data 的目录（Python 版本地数据）；crate 内的测试数据需要入库。
+!crates/*/tests/data/

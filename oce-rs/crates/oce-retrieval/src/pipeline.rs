@@ -1,0 +1,890 @@
+//! 检索管线编排（对应 Python `domain/services/retrieval.py::RetrievalPipeline`）。
+//!
+//! 流程：intent -> (路径分支 | rewrite -> clause split -> planner)
+//!   -> dense 与 exact 并发召回 -> 加权 RRF 融合 -> 合并 exact -> API rerank
+//!   -> source priority -> LLM rerank -> promote -> confidence floor -> CoverageSelector。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::join_all;
+use oce_config::RetrievalSettings;
+use oce_core::errors::OceResult;
+use oce_core::intent::QueryIntent;
+use oce_core::ports::{
+    ChunkLookup, Embedder, ExactSearchStore, PathSearchStore, Reranker, SearchStore,
+};
+use oce_core::search::SearchHit;
+use oce_intent::{
+    HeuristicQueryPlanner, IntentResolver, RetrievalStrategy, extract_symbols, get_strategy,
+    should_use_path_index, split_independent_clauses,
+};
+use oce_lexical::LexicalSearchStore;
+use tokio::sync::OnceCell;
+use tracing::{debug, info, warn};
+
+use crate::audit::RetrievalAudit;
+use crate::llm::{LLMReranker, QueryRewriter};
+use crate::ranking::{
+    path_query_priority_factor, promote_symbol_endpoints, source_priority_factor,
+};
+use crate::selector::{CoverageSelector, HitKey, search_hit_key};
+
+/// 路径索引每个查询变体的召回数。
+const PATH_TOP_K: usize = 20;
+
+/// 管线依赖；由 app 装配层构造。
+pub struct RetrievalDeps {
+    pub embedder: Arc<dyn Embedder>,
+    pub store: Arc<dyn SearchStore>,
+    pub exact_store: Option<Arc<dyn ExactSearchStore>>,
+    pub path_store: Option<Arc<dyn PathSearchStore>>,
+    /// 词面（BM25）召回；缺失或 `lexical_enabled=false` 时不启用。
+    pub lexical_store: Option<Arc<dyn LexicalSearchStore>>,
+    /// 路径召回回填首个 chunk 用；缺失时路径召回只对内容命中加权。
+    pub chunk_lookup: Option<Arc<dyn ChunkLookup>>,
+    pub reranker: Arc<dyn Reranker>,
+    pub llm_reranker: Option<LLMReranker>,
+    pub rewriter: Option<QueryRewriter>,
+    pub intent_resolver: Option<IntentResolver>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchOutcome {
+    pub hits: Vec<SearchHit>,
+    pub audit: RetrievalAudit,
+}
+
+pub struct RetrievalPipeline {
+    deps: RetrievalDeps,
+    settings: RetrievalSettings,
+    llm_rerank_enabled: bool,
+    planner: HeuristicQueryPlanner,
+    /// 精确召回与端点提升使用的标识符提取函数；默认 `oce_intent::extract_symbols`，测试可注入。
+    symbol_extractor: fn(&str) -> Vec<String>,
+}
+
+type EmbedCell = Arc<OnceCell<Arc<Vec<f32>>>>;
+
+/// 请求内 embedding 缓存：同一文本只 embed 一次（并发请求同一文本时共享同一次调用）。
+struct EmbedCache<'a> {
+    embedder: &'a dyn Embedder,
+    cells: Mutex<HashMap<String, EmbedCell>>,
+}
+
+impl<'a> EmbedCache<'a> {
+    fn new(embedder: &'a dyn Embedder) -> Self {
+        Self {
+            embedder,
+            cells: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn embed_query(&self, text: &str) -> OceResult<Arc<Vec<f32>>> {
+        let cell = {
+            let mut cells = self
+                .cells
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cells.entry(text.to_owned()).or_default().clone()
+        };
+        let vector = cell
+            .get_or_try_init(|| async { self.embedder.embed_query(text).await.map(Arc::new) })
+            .await?;
+        Ok(vector.clone())
+    }
+}
+
+fn elapsed_ms(start: Instant) -> i64 {
+    i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+fn sort_by_score_desc(hits: &mut [SearchHit]) {
+    // 稳定排序：同分保持原有相对顺序。
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+impl RetrievalPipeline {
+    pub fn new(deps: RetrievalDeps, settings: RetrievalSettings, llm_rerank_enabled: bool) -> Self {
+        let max_queries = if settings.query_decomposition_enabled {
+            settings.query_max_queries
+        } else {
+            1
+        };
+        let planner = HeuristicQueryPlanner::new(max_queries, settings.query_min_facet_chars);
+        Self {
+            deps,
+            settings,
+            llm_rerank_enabled,
+            planner,
+            symbol_extractor: extract_symbols,
+        }
+    }
+
+    /// 替换标识符提取函数（测试与评测使用）。
+    pub fn with_symbol_extractor(mut self, extractor: fn(&str) -> Vec<String>) -> Self {
+        self.symbol_extractor = extractor;
+        self
+    }
+
+    /// 执行一次检索。`allowed_blob_names` 为空 = 没有可搜索内容，直接返回空结果。
+    pub async fn search(
+        &self,
+        query: &str,
+        allowed_blob_names: &[String],
+    ) -> OceResult<SearchOutcome> {
+        self.search_impl(query, allowed_blob_names, None, false)
+            .await
+    }
+
+    /// 与 `search` 相同，但调用方保证 `scope` 已排序去重（例如来自缓存的 checkpoint 成员），
+    /// 省掉每次请求的复制与排序（2 万个 blob 时约数毫秒到十几毫秒）。
+    pub async fn search_presorted(
+        &self,
+        query: &str,
+        scope: &[String],
+    ) -> OceResult<SearchOutcome> {
+        self.search_impl(query, scope, None, true).await
+    }
+
+    /// 跳过意图判定、直接指定意图（评测与测试使用）；此时也不再用 `should_use_path_index` 启发式。
+    pub async fn search_with_intent(
+        &self,
+        query: &str,
+        allowed_blob_names: &[String],
+        intent: QueryIntent,
+    ) -> OceResult<SearchOutcome> {
+        self.search_impl(query, allowed_blob_names, Some(intent), false)
+            .await
+    }
+
+    async fn search_impl(
+        &self,
+        query: &str,
+        allowed_blob_names: &[String],
+        forced_intent: Option<QueryIntent>,
+        presorted: bool,
+    ) -> OceResult<SearchOutcome> {
+        let started = Instant::now();
+        let mut audit = RetrievalAudit {
+            scope_size: Some(allowed_blob_names.len()),
+            ..Default::default()
+        };
+        if allowed_blob_names.is_empty() {
+            return Ok(SearchOutcome {
+                hits: Vec::new(),
+                audit,
+            });
+        }
+        // 排序后传给存储实现，保证请求可复现；整个请求只构造一次，各召回通道按引用共享。
+        let owned: Vec<String>;
+        let scope: &[String] = if presorted {
+            allowed_blob_names
+        } else {
+            let mut v: Vec<String> = allowed_blob_names.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            owned = v;
+            &owned
+        };
+
+        // 1. 意图
+        let mut detected: Option<QueryIntent> = forced_intent;
+        if forced_intent.is_none() && self.settings.intent_classification_enabled {
+            if let Some(resolver) = &self.deps.intent_resolver {
+                let t = Instant::now();
+                let decision = resolver.resolve(query).await;
+                audit.add_stage("intent", elapsed_ms(t));
+                audit.intent_source = Some(decision.source.to_owned());
+                audit.intent_decision_reason = Some(decision.reason.clone());
+                detected = Some(decision.intent);
+            }
+        }
+        audit.intent = detected.map(|i| i.code().to_owned());
+        // 未启用/未判定意图时按 FEATURE 的默认策略。
+        let strategy = get_strategy(detected.unwrap_or(QueryIntent::Feature));
+        debug!("Query intent: {:?}, strategy: {:?}", detected, strategy);
+
+        let cache = EmbedCache::new(self.deps.embedder.as_ref());
+
+        // 2. 路径分支
+        let use_path_index = strategy.enable_path_index
+            || (forced_intent.is_none()
+                && self.deps.path_store.is_some()
+                && should_use_path_index(query));
+        let hits =
+            if use_path_index && self.deps.path_store.is_some() && self.settings.path_index_enabled
+            {
+                audit.path_boosted = true;
+                self.search_with_path_boost(query, scope, &strategy, detected, &cache, &mut audit)
+                    .await?
+            } else {
+                self.search_content(query, scope, &strategy, detected, &cache, &mut audit)
+                    .await?
+            };
+
+        audit.hit_count = hits.len();
+        audit.total_ms = elapsed_ms(started);
+        Ok(SearchOutcome { hits, audit })
+    }
+
+    fn use_rewrite(&self, strategy: &RetrievalStrategy) -> bool {
+        self.settings.query_rewrite_enabled
+            && self.deps.rewriter.is_some()
+            && strategy.enable_query_rewrite
+    }
+
+    fn use_llm_rerank(&self, strategy: &RetrievalStrategy) -> bool {
+        self.llm_rerank_enabled && self.deps.llm_reranker.is_some() && strategy.enable_llm_rerank
+    }
+
+    /// rewrite 阶段：改写结果已包含原查询，非空时整体替换。
+    async fn rewrite_queries(
+        &self,
+        query: &str,
+        strategy: &RetrievalStrategy,
+        audit: &mut RetrievalAudit,
+    ) -> Vec<String> {
+        let mut queries = vec![query.to_owned()];
+        if self.use_rewrite(strategy) {
+            if let Some(rewriter) = &self.deps.rewriter {
+                let t = Instant::now();
+                let rewritten = rewriter.rewrite(query).await;
+                audit.add_stage("rewrite", elapsed_ms(t));
+                if !rewritten.is_empty() {
+                    queries = rewritten;
+                }
+            }
+        }
+        queries
+    }
+
+    async fn search_content(
+        &self,
+        query: &str,
+        scope: &[String],
+        strategy: &RetrievalStrategy,
+        detected: Option<QueryIntent>,
+        cache: &EmbedCache<'_>,
+        audit: &mut RetrievalAudit,
+    ) -> OceResult<Vec<SearchHit>> {
+        let mut queries = self.rewrite_queries(query, strategy, audit).await;
+        // 词面通道的查询 = 原查询 + 改写出的额外查询（如英文检索句），
+        // 让中文问题也能命中英文标识符；未改写时就是原查询。
+        let lexical_query = match queries.iter().filter(|q| q.as_str() != query).count() {
+            0 => query.to_owned(),
+            _ => queries.join(" "),
+        };
+        // 翻译模式下把英文检索句附在重排查询后：重排模型同时看到原问题与译文，
+        // 比只看中文问题更容易判断英文代码是否相关（真实模型评测里 rerank 开启时四组均不降）。
+        // 必须在复合查询拆分前取：拆分会往 `queries` 追加子句，下标 1 就不再是译文了。
+        let rerank_hint = self
+            .deps
+            .rewriter
+            .as_ref()
+            .filter(|r| r.translate_only && self.use_rewrite(strategy))
+            .and_then(|_| queries.get(1).cloned());
+
+        // 复合查询拆分：策略表里只有 COMPOUND 的 split_clauses 为真。
+        if strategy.split_clauses {
+            let parts = split_independent_clauses(query);
+            if parts.len() >= 2 {
+                let known: HashSet<String> = queries.iter().cloned().collect();
+                queries.extend(parts.iter().filter(|p| !known.contains(*p)).cloned());
+                info!(
+                    "Compound query split into {} retrieval branches",
+                    queries.len()
+                );
+                audit.compound_parts = Some(parts);
+            }
+        }
+
+        // dense 与 exact 并发；各自计时（墙钟会重叠）。
+        let dense = async {
+            let t = Instant::now();
+            let result = self.recall_dense(&queries, scope, cache).await;
+            (result, elapsed_ms(t))
+        };
+        let exact = async {
+            let t = Instant::now();
+            let result = self.recall_exact(query, scope).await;
+            (result, elapsed_ms(t))
+        };
+        let lexical = async {
+            let t = Instant::now();
+            let result = self.recall_lexical(&lexical_query, scope).await;
+            (result, elapsed_ms(t))
+        };
+        let ((dense_result, dense_ms), (exact_hits, exact_ms), (lexical_hits, lexical_ms)) =
+            futures::join!(dense, exact, lexical);
+        audit.add_stage("dense", dense_ms);
+        audit.add_stage("exact", exact_ms);
+        if self.lexical_active() {
+            audit.add_stage("lexical", lexical_ms);
+        }
+        let result_lists = dense_result?;
+        if result_lists.is_empty() && exact_hits.is_empty() && lexical_hits.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let t = Instant::now();
+        let fused = self.fuse_channels(result_lists, lexical_hits);
+        let hits = self.merge_exact_hits(exact_hits, fused, detected);
+        audit.add_stage("fuse", elapsed_ms(t));
+
+        self.finish(
+            query,
+            hits,
+            strategy,
+            source_priority_factor,
+            detected,
+            detected,
+            rerank_hint.as_deref(),
+            audit,
+        )
+        .await
+    }
+
+    /// rerank -> source priority -> LLM rerank -> promote -> confidence floor -> select。
+    #[allow(clippy::too_many_arguments)] // 路径分支不做 symbol 提升，promote_intent 与 applied_intent 需分开传
+    async fn finish(
+        &self,
+        query: &str,
+        hits: Vec<SearchHit>,
+        strategy: &RetrievalStrategy,
+        factor: fn(&str) -> f64,
+        promote_intent: Option<QueryIntent>,
+        applied_intent: Option<QueryIntent>,
+        rerank_hint: Option<&str>,
+        audit: &mut RetrievalAudit,
+    ) -> OceResult<Vec<SearchHit>> {
+        let use_llm = self.use_llm_rerank(strategy);
+        let rerank_query = match rerank_hint {
+            Some(hint) => format!("{query}\n{hint}"),
+            None => query.to_owned(),
+        };
+
+        // API rerank 会同时「按 top_n 截断」和「按 min_score 淘汰」，而 `Reranker` 端口只返回幸存者，
+        // 两种丢弃无法区分。要交给 LLM 重排时，在管线侧对「没出现在结果里的候选」继续追加 rerank：
+        // 某一轮返回空即说明剩余候选全被 min_score 淘汰，不再恢复；仍有返回说明是 top_n 截断，
+        // 继续评分。这样被明确淘汰的候选不会带着旧分数回流给 LLM。
+        let t = Instant::now();
+        let fused_order = hits.clone();
+        let (mut reranked, tail) =
+            match self.deps.reranker.rerank(&rerank_query, hits.clone()).await {
+                Ok(first) if use_llm => {
+                    self.rerank_until_exhausted(&rerank_query, hits, first)
+                        .await
+                }
+                Ok(first) => (first, Vec::new()),
+                Err(error) => {
+                    warn!("Rerank failed: {error}, keeping fused order");
+                    (hits, Vec::new())
+                }
+            };
+        // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
+        if reranked.is_empty() && tail.is_empty() {
+            reranked = fused_order;
+        }
+        audit.add_stage("rerank", elapsed_ms(t));
+
+        let mut hits = apply_source_priority(reranked, factor);
+        hits.extend(apply_source_priority(tail, factor));
+
+        if use_llm {
+            if let Some(llm) = &self.deps.llm_reranker {
+                let t = Instant::now();
+                hits = llm.rerank(query, hits, None).await;
+                audit.add_stage("llm_rerank", elapsed_ms(t));
+            }
+        }
+        if promote_intent == Some(QueryIntent::Symbol) {
+            hits = promote_symbol_endpoints(query, &(self.symbol_extractor)(query), hits);
+        }
+
+        let t = Instant::now();
+        let floor = self.settings.confidence_floor;
+        hits.retain(|h| h.score * factor(&h.path) >= floor);
+        let selected = self
+            .selector_for(strategy, applied_intent)?
+            .select(&hits, self.settings.final_select_k);
+        audit.add_stage("select", elapsed_ms(t));
+        Ok(selected)
+    }
+
+    /// 对 API rerank 没覆盖到的候选继续 rerank，直到返回空（剩余的都被 min_score 淘汰）。
+    /// 返回 `(评分幸存者, 因轮数上限仍未评分的候选)`；后者按「未评分」保留给 LLM。
+    async fn rerank_until_exhausted(
+        &self,
+        query: &str,
+        all: Vec<SearchHit>,
+        first: Vec<SearchHit>,
+    ) -> (Vec<SearchHit>, Vec<SearchHit>) {
+        // 每轮一次 API 调用；上限避免异常 reranker（总返回非空）造成长时间循环。
+        const MAX_ROUNDS: usize = 8;
+        let mut kept: HashSet<HitKey> = first.iter().map(search_hit_key).collect();
+        let mut survivors = first;
+        let mut residual: Vec<SearchHit> = all
+            .into_iter()
+            .filter(|h| !kept.contains(&search_hit_key(h)))
+            .collect();
+        for _ in 1..MAX_ROUNDS {
+            // 首轮就为空：没有「被截断」的信号，剩余候选都算被淘汰。
+            if residual.is_empty() || survivors.is_empty() {
+                return (survivors, Vec::new());
+            }
+            let round = match self.deps.reranker.rerank(query, residual.clone()).await {
+                Ok(round) => round,
+                Err(error) => {
+                    warn!("Rerank continuation failed: {error}");
+                    return (survivors, residual);
+                }
+            };
+            let fresh: Vec<SearchHit> = round
+                .into_iter()
+                .filter(|h| kept.insert(search_hit_key(h)))
+                .collect();
+            if fresh.is_empty() {
+                return (survivors, Vec::new());
+            }
+            residual.retain(|h| !kept.contains(&search_hit_key(h)));
+            survivors.extend(fresh);
+        }
+        (survivors, residual)
+    }
+
+    /// 按意图返回选择器。`prefer_breadth`（U）要跨文件铺开，单文件上限压到 1。
+    /// 单文件上限：只有实际判定了意图才用策略的覆盖值；关闭意图分类或未判定时用
+    /// `settings.max_chunks_per_path`（可热改）。
+    fn selector_for(
+        &self,
+        strategy: &RetrievalStrategy,
+        applied_intent: Option<QueryIntent>,
+    ) -> OceResult<CoverageSelector> {
+        let max_per_path = match applied_intent {
+            Some(_) if strategy.prefer_breadth => 1,
+            Some(_) => strategy.max_chunks_per_path,
+            None => self.settings.max_chunks_per_path,
+        };
+        CoverageSelector::new(
+            max_per_path,
+            self.settings.max_context_chars,
+            self.settings.overlap_threshold,
+        )
+    }
+
+    /// 对每个（改写后的）查询做 planner 拆分，所有子查询并发 embed + 向量检索。
+    async fn recall_dense(
+        &self,
+        queries: &[String],
+        scope: &[String],
+        cache: &EmbedCache<'_>,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        let mut jobs: Vec<(String, usize)> = Vec::new();
+        for search_query in queries {
+            let planned = self.planner.plan(search_query);
+            let count = planned.len();
+            jobs.extend(planned.into_iter().map(|q| (q, count)));
+        }
+        // 先并发 embed（同文本只算一次），再按 top_k 分组，每组用 `search_batch` 一次扫描完成。
+        let vectors = join_all(jobs.iter().map(|(q, _)| cache.embed_query(q))).await;
+        let mut vectors_ok = Vec::with_capacity(vectors.len());
+        for v in vectors {
+            vectors_ok.push(v?);
+        }
+        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (index, (_, count)) in jobs.iter().enumerate() {
+            groups
+                .entry(self.top_k_for(*count))
+                .or_default()
+                .push(index);
+        }
+        let mut results: Vec<Vec<SearchHit>> = vec![Vec::new(); jobs.len()];
+        let calls = groups.into_iter().map(|(top_k, indexes)| {
+            let batch: Vec<(String, Vec<f32>)> = indexes
+                .iter()
+                .map(|&i| (jobs[i].0.clone(), vectors_ok[i].as_ref().clone()))
+                .collect();
+            async move {
+                let found = self
+                    .deps
+                    .store
+                    .search_batch(&batch, Some(scope), top_k, self.settings.vector_threshold)
+                    .await;
+                (indexes, found)
+            }
+        });
+        for (indexes, found) in join_all(calls).await {
+            for (index, hits) in indexes.into_iter().zip(found?) {
+                results[index] = hits;
+            }
+        }
+        Ok(results)
+    }
+
+    /// 单查询用 default_top_k，多查询每路用 per_query_top_k。
+    fn top_k_for(&self, num_queries: usize) -> usize {
+        if num_queries == 1 {
+            self.settings.default_top_k
+        } else {
+            self.settings.per_query_top_k
+        }
+    }
+
+    /// 精确标识符召回：超出 scope 上限跳过，超时或失败都降级为空（不影响语义召回）。
+    async fn recall_exact(&self, query: &str, scope: &[String]) -> Vec<SearchHit> {
+        let Some(store) = &self.deps.exact_store else {
+            return Vec::new();
+        };
+        let limit = self.settings.exact_max_scope_blobs;
+        if limit == 0 || scope.len() > limit {
+            debug!(
+                "Skipping exact recall for scope size {} (limit {})",
+                scope.len(),
+                limit
+            );
+            return Vec::new();
+        }
+        let identifiers = (self.symbol_extractor)(query);
+        if identifiers.is_empty() {
+            return Vec::new();
+        }
+        let call = store.search_exact(&identifiers, Some(scope), self.settings.default_top_k);
+        let outcome = if self.settings.exact_timeout_seconds > 0.0 {
+            match tokio::time::timeout(
+                Duration::from_secs_f64(self.settings.exact_timeout_seconds),
+                call,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    warn!("Exact identifier recall timed out; using semantic candidates");
+                    return Vec::new();
+                }
+            }
+        } else {
+            call.await
+        };
+        outcome.unwrap_or_else(|error| {
+            warn!("Exact identifier recall failed; using semantic candidates: {error}");
+            Vec::new()
+        })
+    }
+
+    fn lexical_active(&self) -> bool {
+        self.settings.lexical_enabled && self.deps.lexical_store.is_some()
+    }
+
+    /// 词面召回：失败降级为空，不影响其它通道。
+    async fn recall_lexical(&self, query: &str, scope: &[String]) -> Vec<SearchHit> {
+        let Some(store) = self
+            .deps
+            .lexical_store
+            .as_ref()
+            .filter(|_| self.lexical_active())
+        else {
+            return Vec::new();
+        };
+        let mut hits = store
+            .search_lexical(query, scope, self.settings.lexical_top_k)
+            .await
+            .unwrap_or_else(|error| {
+                warn!("Lexical recall failed; using other channels: {error}");
+                Vec::new()
+            });
+        // 词面命中先按源码优先先验重排：文档/测试里词频再高也不应挤掉实现文件。
+        for h in &mut hits {
+            h.score *= source_priority_factor(&h.path);
+        }
+        sort_by_score_desc(&mut hits);
+        hits
+    }
+
+    /// dense 各路 + 词面一路统一进加权 RRF；没有词面命中时与原行为完全一致。
+    fn fuse_channels(
+        &self,
+        mut dense_lists: Vec<Vec<SearchHit>>,
+        lexical_hits: Vec<SearchHit>,
+    ) -> Vec<SearchHit> {
+        if lexical_hits.is_empty() {
+            return if dense_lists.is_empty() {
+                Vec::new()
+            } else {
+                self.fuse(dense_lists)
+            };
+        }
+        let weights_tail = self.settings.lexical_weight;
+        dense_lists.push(lexical_hits);
+        self.fuse_weighted(dense_lists, Some(weights_tail))
+    }
+
+    fn fuse(&self, result_lists: Vec<Vec<SearchHit>>) -> Vec<SearchHit> {
+        self.fuse_weighted(result_lists, None)
+    }
+
+    /// 加权 RRF 融合：原查询权重 1，其余子查询 `query_facet_weight`；分数归一到 [0, 1]。
+    /// `lexical_weight` 为 `Some` 时，最后一路是词面召回，用该权重；其余路按原规则。
+    fn fuse_weighted(
+        &self,
+        mut result_lists: Vec<Vec<SearchHit>>,
+        lexical_weight: Option<f64>,
+    ) -> Vec<SearchHit> {
+        if result_lists.len() == 1 {
+            return result_lists.swap_remove(0);
+        }
+        let rrf_k = f64::from(self.settings.rrf_k);
+        let dense_count = result_lists.len() - usize::from(lexical_weight.is_some());
+        let mut weights: Vec<f64> = std::iter::once(1.0)
+            .chain(std::iter::repeat_n(
+                self.settings.query_facet_weight,
+                dense_count.saturating_sub(1),
+            ))
+            .take(dense_count)
+            .collect();
+        weights.extend(lexical_weight);
+        let max_score: f64 = weights.iter().map(|w| w / (rrf_k + 1.0)).sum();
+
+        let mut scores: HashMap<HitKey, f64> = HashMap::new();
+        let mut first_seen: HashMap<HitKey, usize> = HashMap::new();
+        let mut order: Vec<(HitKey, SearchHit)> = Vec::new();
+        for (weight, hits) in weights.iter().zip(result_lists) {
+            for (index, hit) in hits.into_iter().enumerate() {
+                let key = search_hit_key(&hit);
+                if !first_seen.contains_key(&key) {
+                    first_seen.insert(key.clone(), order.len());
+                    order.push((key.clone(), hit));
+                }
+                *scores.entry(key).or_insert(0.0) += weight / (rrf_k + (index + 1) as f64);
+            }
+        }
+        // order 本身就是首次出现顺序，稳定排序即可得到 (-score, first_seen)。
+        let mut fused: Vec<SearchHit> = order
+            .into_iter()
+            .map(|(key, mut hit)| {
+                hit.score = scores.get(&key).copied().unwrap_or(0.0) / max_score;
+                hit
+            })
+            .collect();
+        sort_by_score_desc(&mut fused);
+        fused.truncate(self.settings.default_top_k);
+        fused
+    }
+
+    fn merge_exact_hits(
+        &self,
+        exact_hits: Vec<SearchHit>,
+        semantic_hits: Vec<SearchHit>,
+        intent: Option<QueryIntent>,
+    ) -> Vec<SearchHit> {
+        let top_k = self.settings.default_top_k;
+        if intent == Some(QueryIntent::CallChain) && !semantic_hits.is_empty() {
+            // 调用链：精确命中只占约 1/3 名额，且分数封顶到锚点，避免挤掉语义召回。
+            let semantic_keys: HashSet<HitKey> = semantic_hits.iter().map(search_hit_key).collect();
+            let exact_only: Vec<SearchHit> = exact_hits
+                .into_iter()
+                .filter(|h| !semantic_keys.contains(&search_hit_key(h)))
+                .collect();
+            let window = top_k.min(
+                self.deps
+                    .llm_reranker
+                    .as_ref()
+                    .map_or(top_k, |l| l.max_candidates),
+            );
+            let reserved = exact_only.len().min((window / 3).max(1));
+            let semantic_slots = window.saturating_sub(reserved).max(1);
+            let anchor_index = semantic_slots.min(semantic_hits.len()) - 1;
+            let anchor_score = semantic_hits[anchor_index].score;
+            let mut merged = semantic_hits;
+            merged.extend(exact_only.into_iter().take(reserved).map(|mut h| {
+                h.score = h.score.min(anchor_score);
+                h
+            }));
+            sort_by_score_desc(&mut merged);
+            merged.truncate(top_k);
+            return merged;
+        }
+
+        let mut merged: Vec<SearchHit> = Vec::new();
+        let mut positions: HashMap<HitKey, usize> = HashMap::new();
+        for hit in exact_hits.into_iter().chain(semantic_hits) {
+            let key = search_hit_key(&hit);
+            match positions.get(&key) {
+                None => {
+                    positions.insert(key, merged.len());
+                    merged.push(hit);
+                }
+                Some(&position) if hit.score > merged[position].score => merged[position] = hit,
+                Some(_) => {}
+            }
+        }
+        sort_by_score_desc(&mut merged);
+        merged.truncate(top_k);
+        merged
+    }
+
+    /// 路径索引增强检索：路径索引回答「哪个文件」，内容索引回答「文件里哪一段」，
+    /// 按 chunk 粒度合并——路径命中的文件已有内容命中则加权提分，不替换。
+    async fn search_with_path_boost(
+        &self,
+        query: &str,
+        scope: &[String],
+        strategy: &RetrievalStrategy,
+        detected: Option<QueryIntent>,
+        cache: &EmbedCache<'_>,
+        audit: &mut RetrievalAudit,
+    ) -> OceResult<Vec<SearchHit>> {
+        info!("Path-boosted search");
+        let queries = self.rewrite_queries(query, strategy, audit).await;
+
+        // 路径索引与内容索引共用改写变体，并发召回；同一文本的 embedding 只算一次。
+        let mut variants: Vec<String> = vec![query.to_owned()];
+        for q in &queries {
+            if !variants.contains(q) {
+                variants.push(q.clone());
+            }
+        }
+        let t = Instant::now();
+        let path_fut = self.recall_paths(&variants, scope, cache);
+        let content_fut = self.recall_dense(&queries, scope, cache);
+        let lexical_fut = self.recall_lexical(query, scope);
+        let (path_scores, content_lists, lexical_hits) =
+            futures::join!(path_fut, content_fut, lexical_fut);
+        audit.add_stage("dense", elapsed_ms(t));
+
+        let content_hits = match content_lists {
+            Ok(lists) => self.fuse_channels(lists, lexical_hits),
+            // 路径索引有结果时内容检索失败可降级；两边都没有就必须把错误交还调用方。
+            Err(error) if !path_scores.is_empty() => {
+                warn!("Content search failed: {error}");
+                Vec::new()
+            }
+            Err(error) => return Err(error),
+        };
+
+        let t = Instant::now();
+        let hits = if path_scores.is_empty() {
+            content_hits
+        } else {
+            self.merge_path_and_content(&path_scores, content_hits)
+                .await
+        };
+        audit.add_stage("fuse", elapsed_ms(t));
+
+        self.finish(
+            query,
+            hits,
+            strategy,
+            path_query_priority_factor,
+            None,
+            detected,
+            None,
+            audit,
+        )
+        .await
+    }
+
+    /// 每个变体检索一次路径索引，每个 blob 取最高路径分；失败降级为空。
+    async fn recall_paths(
+        &self,
+        variants: &[String],
+        scope: &[String],
+        cache: &EmbedCache<'_>,
+    ) -> BTreeMap<String, f64> {
+        let mut scores: BTreeMap<String, f64> = BTreeMap::new();
+        let Some(path_store) = &self.deps.path_store else {
+            return scores;
+        };
+        let results = join_all(variants.iter().map(|variant| async move {
+            let vector = cache.embed_query(variant).await?;
+            path_store
+                .search_paths(&vector, Some(scope), PATH_TOP_K)
+                .await
+        }))
+        .await;
+        for result in results {
+            match result {
+                Ok(found) => {
+                    for r in found {
+                        let entry = scores.entry(r.blob_name).or_insert(f64::NEG_INFINITY);
+                        if r.score > *entry {
+                            *entry = r.score;
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!("Path index search failed: {error}, falling back to content-only")
+                }
+            }
+        }
+        scores
+    }
+
+    async fn merge_path_and_content(
+        &self,
+        path_scores: &BTreeMap<String, f64>,
+        content_hits: Vec<SearchHit>,
+    ) -> Vec<SearchHit> {
+        let weight = self.settings.path_boost_weight;
+        let mut covered: HashSet<String> = HashSet::new();
+        let mut merged: Vec<SearchHit> = Vec::with_capacity(content_hits.len());
+        for mut hit in content_hits {
+            if let Some(boost) = path_scores.get(&hit.blob_name) {
+                covered.insert(hit.blob_name.clone());
+                hit.score += weight * boost;
+            }
+            merged.push(hit);
+        }
+
+        // 内容召回完全没覆盖的文件才回填首个 chunk，保住纯文件名查询的召回；一次批量查询。
+        let missing: Vec<String> = path_scores
+            .keys()
+            .filter(|n| !covered.contains(*n))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            if let Some(lookup) = &self.deps.chunk_lookup {
+                match lookup.first_chunks(&missing).await {
+                    Ok(chunks) => {
+                        let mut filled: HashSet<String> = HashSet::new();
+                        for chunk in chunks {
+                            let Some(score) = path_scores.get(&chunk.blob_name) else {
+                                continue;
+                            };
+                            if !filled.insert(chunk.blob_name.clone()) {
+                                continue;
+                            }
+                            merged.push(SearchHit {
+                                blob_name: chunk.blob_name,
+                                path: chunk.path,
+                                content: chunk.content,
+                                score: *score,
+                                content_hash: chunk.content_hash,
+                                start_line: chunk.start_line,
+                                end_line: chunk.end_line,
+                            });
+                        }
+                    }
+                    Err(error) => warn!("Failed to fetch content for paths: {error}"),
+                }
+            }
+        }
+        sort_by_score_desc(&mut merged);
+        merged
+    }
+}
+
+/// 按 `score × 路径因子` 稳定重排（只重排，不改分数）。
+fn apply_source_priority(mut hits: Vec<SearchHit>, factor: fn(&str) -> f64) -> Vec<SearchHit> {
+    hits.sort_by(|a, b| {
+        (b.score * factor(&b.path))
+            .partial_cmp(&(a.score * factor(&a.path)))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits
+}

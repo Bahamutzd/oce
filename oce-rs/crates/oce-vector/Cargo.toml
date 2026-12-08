@@ -1,0 +1,30 @@
+[package]
+name = "oce-vector"
+description = "向量索引：Milvus REST v2 与嵌入式 SQLite 向量两种实现"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+oce-config.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+rayon = "1"
+pulp = "0.21"
+futures.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+axum.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

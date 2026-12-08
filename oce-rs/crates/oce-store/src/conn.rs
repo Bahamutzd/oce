@@ -1,0 +1,183 @@
+//! 双方言连接抽象。
+//!
+//! 仓储方法的 SQL 只写一份：用 `on!` 宏把同一段函数体分别针对 SQLite / PostgreSQL 展开，
+//! 占位符差异（`?` / `$n`）由 `sqlx::QueryBuilder` 自动处理，因此这里没有手写的占位符转换。
+
+use oce_core::OceError;
+use oce_db::{DbPool, MAX_BIND_PARAMS};
+use sqlx::{PgConnection, Postgres, SqliteConnection, Transaction};
+use tokio::sync::Mutex;
+
+/// 借用的连接（事务内或池连接），按方言分派。
+pub(crate) enum Conn<'a> {
+    Sqlite(&'a mut SqliteConnection),
+    Pg(&'a mut PgConnection),
+}
+
+/// `IN (...)` 列表的分批大小：给同一条语句里的其它绑定参数留出余量。
+pub(crate) const IN_BATCH: usize = MAX_BIND_PARAMS - 100;
+
+/// 多行 INSERT 每批行数（`columns` = 每行绑定参数个数）。
+pub(crate) fn rows_per_batch(columns: usize) -> usize {
+    (MAX_BIND_PARAMS / columns.max(1)).max(1)
+}
+
+pub(crate) fn db_err(err: sqlx::Error) -> OceError {
+    OceError::infra(err)
+}
+
+/// 针对当前方言展开同一段 sqlx 代码。`$db` 是展开处可用的方言类型别名（`Sqlite` / `Postgres`），
+/// `$c` 是 `&mut` 具体连接。函数体必须返回 `Result<_, sqlx::Error>`。
+macro_rules! on {
+    ($conn:expr, |$c:ident, $db:ident| $body:block) => {{
+        let r: ::std::result::Result<_, ::sqlx::Error> = match &mut *$conn {
+            $crate::conn::Conn::Sqlite(inner) => {
+                #[allow(dead_code)]
+                type $db = ::sqlx::Sqlite;
+                let $c: &mut ::sqlx::SqliteConnection = &mut **inner;
+                async { $body }.await
+            }
+            $crate::conn::Conn::Pg(inner) => {
+                #[allow(dead_code)]
+                type $db = ::sqlx::Postgres;
+                let $c: &mut ::sqlx::PgConnection = &mut **inner;
+                async { $body }.await
+            }
+        };
+        r.map_err($crate::conn::db_err)
+    }};
+}
+pub(crate) use on;
+
+/// 事务（按方言）。
+pub(crate) enum Tx {
+    Sqlite(Transaction<'static, sqlx::Sqlite>),
+    Pg(Transaction<'static, Postgres>),
+}
+
+impl Tx {
+    pub(crate) fn conn(&mut self) -> Conn<'_> {
+        match self {
+            Tx::Sqlite(tx) => Conn::Sqlite(tx),
+            Tx::Pg(tx) => Conn::Pg(tx),
+        }
+    }
+}
+
+/// 一个事务，被三个仓储视图共享。`None` 表示已提交/回滚。
+pub(crate) struct Shared {
+    pub(crate) tx: Mutex<Option<Tx>>,
+}
+
+/// 取得共享事务的连接：`acquire!(self.shared, conn)`。
+macro_rules! acquire {
+    ($shared:expr, $conn:ident) => {
+        let mut guard = $shared.tx.lock().await;
+        let tx = guard
+            .as_mut()
+            .ok_or_else(|| ::oce_core::OceError::infra("transaction already finished"))?;
+        let mut $conn = tx.conn();
+    };
+}
+pub(crate) use acquire;
+
+/// 从池里借一条连接并执行（事务外只读查询用）。
+macro_rules! with_pool_conn {
+    ($pool:expr, $conn:ident, $body:block) => {{
+        match $pool {
+            ::oce_db::DbPool::Sqlite(pool) => {
+                let mut pooled = pool.acquire().await.map_err($crate::conn::db_err)?;
+                let mut $conn = $crate::conn::Conn::Sqlite(&mut *pooled);
+                $body
+            }
+            ::oce_db::DbPool::Postgres(pool) => {
+                let mut pooled = pool.acquire().await.map_err($crate::conn::db_err)?;
+                let mut $conn = $crate::conn::Conn::Pg(&mut *pooled);
+                $body
+            }
+        }
+    }};
+}
+pub(crate) use with_pool_conn;
+
+/// 写事务连接的 SQLite 调优（均为连接级设置，不改变持久性：`synchronous=NORMAL` 与 WAL 保持不变）。
+/// 池在 `oce-db` 里建，这里每次开事务时补设一次（几条 PRAGMA，微秒级）：
+/// - `wal_autocheckpoint`：默认 1000 页（4MB）就在提交线程里做一次带 fsync 的 checkpoint，
+///   索引写入（symbol_occurrences 有 3 个索引）几乎每两批就触发一次，实测 `COMMIT` 占 chunk_write 的 70%；
+///   放大到 10000 页让同一页的多次改写在 checkpoint 时只落盘一次，fsync 次数降一个数量级。
+/// - `cache_size`（64MB）减少大索引的页换入换出；`temp_store=MEMORY` 避免排序/索引临时文件。
+const SQLITE_WRITE_PRAGMAS: [&str; 3] = [
+    "PRAGMA wal_autocheckpoint = 10000",
+    "PRAGMA cache_size = -65536",
+    "PRAGMA temp_store = MEMORY",
+];
+
+/// 开始事务。SQLite 用 `BEGIN IMMEDIATE`：先拿写锁，避免「先读后写」升级时
+/// 因快照过期立即报 SQLITE_BUSY_SNAPSHOT；多个写事务靠 busy_timeout 排队。
+pub(crate) async fn begin(pool: &DbPool) -> Result<Tx, OceError> {
+    match pool {
+        DbPool::Sqlite(pool) => {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(db_err)?;
+            {
+                let mut conn = Conn::Sqlite(&mut tx);
+                on!(&mut conn, |c, Db| {
+                    for pragma in SQLITE_WRITE_PRAGMAS {
+                        sqlx::query(pragma).execute(&mut *c).await?;
+                    }
+                    Ok::<_, sqlx::Error>(())
+                })?;
+            }
+            Ok(Tx::Sqlite(tx))
+        }
+        DbPool::Postgres(pool) => Ok(Tx::Pg(pool.begin().await.map_err(db_err)?)),
+    }
+}
+
+/// 把一个值序列按 `size` 分批（至少一批以内的元素；空输入无批次）。
+pub(crate) fn batches<T>(items: &[T], size: usize) -> impl Iterator<Item = &[T]> {
+    items.chunks(size.max(1))
+}
+
+/// 去重并保持首次出现顺序。
+pub(crate) fn dedup_names(names: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    names
+        .iter()
+        .filter(|n| seen.insert(n.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// 向 QueryBuilder 追加 `(?, ?, ...)` 形式的 IN 列表。
+pub(crate) fn push_in_list<'a, DB>(qb: &mut sqlx::QueryBuilder<'a, DB>, items: &'a [String])
+where
+    DB: sqlx::Database,
+    &'a str: sqlx::Encode<'a, DB> + sqlx::Type<DB>,
+{
+    qb.push("(");
+    let mut sep = qb.separated(", ");
+    for item in items {
+        sep.push_bind(item.as_str());
+    }
+    sep.push_unseparated(")");
+}
+
+/// 库里的整数列在领域层是 u32 的场景：负值/溢出收敛为 0，不让脏数据 panic。
+pub(crate) fn to_u32(value: i64) -> u32 {
+    u32::try_from(value).unwrap_or(0)
+}
+
+/// 构造带绑定参数的 QueryBuilder：SQL 文本里用 `{}` 当占位符，按顺序绑定实参，
+/// 方言相关的 `?` / `$n` 由 QueryBuilder 生成。
+macro_rules! qb {
+    ($db:ty; $sql:expr; $($arg:expr),* $(,)?) => {{
+        let mut parts = $sql.split("{}");
+        let mut builder = ::sqlx::QueryBuilder::<$db>::new(parts.next().unwrap_or(""));
+        $(
+            builder.push_bind($arg);
+            builder.push(parts.next().unwrap_or(""));
+        )*
+        builder
+    }};
+}
+pub(crate) use qb;

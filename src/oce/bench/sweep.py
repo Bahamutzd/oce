@@ -26,12 +26,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from oce.application.commands.reconfigure import (
-    HOT_FLAG_FIELDS,
-    HOT_MILVUS_FIELDS,
-    HOT_RERANK_FIELDS,
-    HOT_RETRIEVAL_FIELDS,
-)
 from oce.bench.client import BenchClient, ConfigSnapshot
 from oce.bench.harness import (
     EvaluationRun,
@@ -49,6 +43,62 @@ from oce.bench.runrecord import (
     pipeline_token,
     save_record,
 )
+
+# ---- 热改白名单：``application/commands/reconfigure.py`` 的内联副本 ----
+# 客户端不得 import 服务端模块；单测 test_bench_isolation 断言与服务端逐项相等，防漂移。
+HOT_RETRIEVAL_FIELDS: frozenset[str] = frozenset(
+    {
+        # 向量召回 / 融合 / 门槛（pipeline.search 调用时读）
+        "default_top_k",
+        "vector_threshold",
+        "final_select_k",
+        "rrf_k",
+        "confidence_floor",
+        "per_query_top_k",
+        "query_facet_weight",
+        "path_boost_weight",
+        # 精确标识符召回（双份捕获，工厂重建 symbol store 覆盖）
+        "exact_max_scope_blobs",
+        "exact_timeout_seconds",
+        # 查询分解（构造期固化进 query_planner，靠重建生效）
+        "query_decomposition_enabled",
+        "query_max_queries",
+        "query_min_facet_chars",
+        # 上下文剪枝（构造期固化进 selector，靠重建生效）
+        "max_chunks_per_path",
+        "max_context_chars",
+        "overlap_threshold",
+        # LLM 查询改写（门控 + 构造期参数，靠重建生效）
+        "query_rewrite_enabled",
+        "query_rewrite_model",
+        "query_rewrite_num",
+        # 路径索引 / 意图分类（门控，靠重建生效）
+        "path_index_enabled",
+        "intent_classification_enabled",
+        "intent_provider_enabled",
+        "intent_provider_base_url",
+        "intent_provider_model",
+        "intent_provider_timeout_seconds",
+        "intent_provider_min_confidence",
+        "intent_provider_cache_size",
+    }
+)
+
+# 跨组开关：不在 RetrievalSettings 里，但控制 pipeline 组件挂载，作为一等评测旋钮。
+#   rerank_enabled     -> RerankSettings.enabled    （API 重排器开/关）
+#   llm_rerank_enabled -> LLMSettings.rerank_enabled（LLM 语义重排开/关）
+HOT_FLAG_FIELDS: dict[str, tuple[str, str]] = {
+    "rerank_enabled": ("rerank", "enabled"),
+    "llm_rerank_enabled": ("llm", "rerank_enabled"),
+}
+
+# MilvusSettings 里唯一 call-time 读取的热参数。hnsw_m / hnsw_ef_construction 是建库期
+# 参数（L1，改了要 reindex），dense_dim 是 L2，均不可热改。
+HOT_MILVUS_FIELDS: frozenset[str] = frozenset({"hnsw_ef_search"})
+
+# RerankSettings 里被烤进 delegate、可经 setattr+reload 热改的质量旋钮。endpoint/model/
+# api_key 属凭证范畴（走 /admin/credentials），不在此。enabled 由 HOT_FLAG_FIELDS 管。
+HOT_RERANK_FIELDS: frozenset[str] = frozenset({"top_n", "min_score"})
 
 # ParamSet 的四组 patch 名（与 client.reconfigure 的关键字参数一一对应）。
 _PATCH_GROUPS: tuple[str, ...] = ("retrieval", "flags", "milvus", "rerank")

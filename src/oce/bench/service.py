@@ -19,6 +19,8 @@ reset 硬闸（照搬 reset_bench.py，是防呆红线）：
 from __future__ import annotations
 
 import os
+import signal
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
@@ -131,6 +133,73 @@ def serve(
     )
 
 
+def build_server_command(
+    server_bin: str | Path, *, data_dir: Path, host: str, port: int
+) -> list[str]:
+    """外部（Rust）服务端的启动命令行：``<bin> serve --data-dir --host --port``。"""
+    return [
+        str(server_bin),
+        "serve",
+        "--data-dir",
+        str(data_dir),
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+
+
+def serve_external(
+    profile: Profile,
+    tag: str,
+    *,
+    server_bin: str | Path,
+    data_dir: Path,
+    port: int | None = None,
+    host: str | None = None,
+    env_file: str | None = None,
+) -> int:
+    """用外部服务端二进制（Rust 版 ``oce``）起评测服务，阻塞到其退出，返回退出码。
+
+    环境与 Python 路径同源（prepare_serve_env：profile + 热改闸），另加
+    ``OCE_DISABLE_DOTENV=1`` 让服务端不读 CWD 的 ``.env``。不 import 任何服务端模块，
+    迁移由服务端二进制自己负责。SIGINT/SIGTERM 转发给子进程，由它优雅退出。
+    """
+    bin_path = Path(server_bin).expanduser()
+    if not bin_path.exists() or not os.access(bin_path, os.X_OK):
+        raise ServiceError(f"server binary not found or not executable: {bin_path}")
+
+    env = prepare_serve_env(profile, tag, data_dir=data_dir, env_file=env_file)
+    child_env = dict(os.environ)
+    child_env["OCE_DISABLE_DOTENV"] = "1"
+    effective_host = host or profile.service.host
+    effective_port = port or profile.service.port
+    cmd = build_server_command(
+        bin_path, data_dir=data_dir, host=effective_host, port=effective_port
+    )
+    print(
+        f"[bench serve] tag={tag} port={effective_port} server_bin={bin_path} "
+        f"model={profile.embedding.model} dim={profile.embedding.dimensions} "
+        f"collection={env['MILVUS_COLLECTION_NAME']}",
+        flush=True,
+    )
+
+    proc = subprocess.Popen(cmd, env=child_env)  # 继承 stdout/stderr，透传日志
+
+    def _forward(signum: int, _frame: object) -> None:
+        if proc.poll() is None:
+            proc.send_signal(signum)
+
+    previous = {
+        sig: signal.signal(sig, _forward) for sig in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        return proc.wait()
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 # ---------------------------------------------------------------------------
 # reset：纯规划（含硬闸）+ 脏执行
 # ---------------------------------------------------------------------------
@@ -191,7 +260,7 @@ class ResetPlan:
     protected_skipped: tuple[str, ...]
     # 容器模式：milvus server 端点（drop collection 用）
     milvus_endpoint: str = ""
-    # 本地模式：sqlite 库文件 / milvus-lite 文件（存在才删）
+    # 本地模式：sqlite 库文件 / milvus-lite 文件（存在才删；``-wal``/``-shm`` 附属文件一并删）
     sqlite_db_path: Path | None = None
     milvus_lite_path: Path | None = None
 
@@ -262,13 +331,11 @@ def execute_reset(plan: ResetPlan, *, keep_db: bool = False) -> dict[str, object
 
     if plan.is_sqlite:
         # 本地模式：删文件（存在才删）。DB 文件受 keep_db 保护；向量文件总是删。
+        # Rust 版把 milvus_path 当嵌入式 SQLite 文件，同样带 -wal/-shm，必须一并清。
         if not keep_db and plan.sqlite_db_path is not None:
-            if plan.sqlite_db_path.exists():
-                plan.sqlite_db_path.unlink()
-                deleted.append(str(plan.sqlite_db_path))
-        if plan.milvus_lite_path is not None and plan.milvus_lite_path.exists():
-            plan.milvus_lite_path.unlink()
-            deleted.append(str(plan.milvus_lite_path))
+            deleted.extend(_unlink_with_sidecars(plan.sqlite_db_path))
+        if plan.milvus_lite_path is not None:
+            deleted.extend(_unlink_with_sidecars(plan.milvus_lite_path))
     else:
         # 容器模式：TRUNCATE 表 + drop collection。
         if not keep_db:
@@ -285,8 +352,30 @@ def execute_reset(plan: ResetPlan, *, keep_db: bool = False) -> dict[str, object
     }
 
 
+SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm")
+
+
+def sqlite_files(path: Path) -> list[Path]:
+    """SQLite 主文件 + WAL/SHM 附属文件的路径列表（纯函数，不检查存在性）。"""
+    return [path, *(path.with_name(path.name + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES)]
+
+
+def _unlink_with_sidecars(path: Path) -> list[str]:
+    """删除主文件及其 -wal/-shm（存在才删）；返回实际删掉的路径。"""
+    removed: list[str] = []
+    for candidate in sqlite_files(path):
+        if candidate.exists():
+            candidate.unlink()
+            removed.append(str(candidate))
+    return removed
+
+
 def _truncate_postgres(db_url: str) -> int:
-    """TRUNCATE 内容/状态表（RESTART IDENTITY CASCADE）；返回实际清空的表数。"""
+    """TRUNCATE 内容/状态表（RESTART IDENTITY CASCADE）；返回实际清空的表数。
+
+    只清 RESET_TABLES 白名单里**实际存在**的表：缺失的表（Rust 版 schema 可能少表）跳过不报错，
+    Rust 版额外的 ``_sqlx_migrations`` 不在白名单内，永不被清（清了会触发重复迁移）。
+    """
     import asyncio
 
     from sqlalchemy import text

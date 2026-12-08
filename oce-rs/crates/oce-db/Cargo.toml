@@ -1,0 +1,16 @@
+[package]
+name = "oce-db"
+description = "数据库连接池（PostgreSQL / SQLite）、URL 解析与 schema 迁移"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+oce-core.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

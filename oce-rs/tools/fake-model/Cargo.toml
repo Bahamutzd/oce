@@ -1,0 +1,19 @@
+[package]
+name = "oce-fake-model"
+description = "确定性的 OpenAI 兼容模型服务替身（embeddings / rerank / chat），供契约测试与性能基线使用"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

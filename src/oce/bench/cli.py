@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -347,12 +348,28 @@ def _cmd_list(args: argparse.Namespace) -> None:
 
 def _cmd_serve(args: argparse.Namespace) -> None:
     """起一个隔离的评测服务（阻塞）。注入 OCE_BENCH_HOT_CONFIG=allow 放行热改。"""
-    from oce.bench.service import ServiceError, serve
+    from oce.bench.service import ServiceError, serve, serve_external
 
     profile = _resolve_profile(args.profile)
     data_dir = Path(args.data_dir).expanduser().resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
+    server_bin = args.server_bin or os.environ.get("OCE_BENCH_SERVER_BIN")
     try:
+        if server_bin:
+            # 外部（Rust）服务端：不 import Python 服务端，退出码原样透传。
+            code = serve_external(
+                profile,
+                args.tag,
+                server_bin=server_bin,
+                data_dir=data_dir,
+                port=args.port,
+                host=args.host,
+                env_file=args.env_file,
+            )
+            if code != 0:
+                # 子进程被信号杀死时 returncode 为负，按 shell 惯例转成 128+signo。
+                raise SystemExit(code if code > 0 else 128 - code)
+            return
         serve(
             profile,
             args.tag,
@@ -641,6 +658,11 @@ def build_bench_commands(bench_sub: argparse._SubParsersAction) -> None:
     p_serve.add_argument("--port", type=int, default=None)
     p_serve.add_argument("--data-dir", default=str(_DEFAULT_BENCH_DATA_DIR))
     p_serve.add_argument("--env-file", default=None)
+    p_serve.add_argument(
+        "--server-bin",
+        default=None,
+        help="外部服务端二进制（如 Rust 版 oce）；也可用环境变量 OCE_BENCH_SERVER_BIN",
+    )
     p_serve.set_defaults(handler=_guard(_cmd_serve))
 
     # --- reset ---

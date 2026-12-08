@@ -1,0 +1,309 @@
+//! 运维面（对应 Python `api/admin_router.py`）。鉴权由 `build_router` 在整组路由上挂载。
+
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, Uri};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use oce_app::api::{
+    GcResult, QueueStatus, ReloadResult, RequeueStaleResult, ResetMode, ResetQueueResult,
+    RetrievalConfigResult,
+};
+use oce_core::credentials::CredentialRecord;
+use oce_core::reports::{
+    ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, RetrievalReport,
+    StorageReport, TokensReport,
+};
+use serde_json::Value;
+
+use super::QueryParams;
+use crate::AppState;
+use crate::dto::{
+    CredentialCreateRequest, CredentialDuplicateRequest, CredentialListResponse,
+    CredentialPatchRequest, GcRequest, QueueResetMode, QueueResetRequest, RequeueStaleRequest,
+    RetrievalConfigPatchRequest, RetrievalConfigResponse, RetrievalQueryListResponse,
+    normalize_effective,
+};
+use crate::errors::{ApiError, ApiJson, ApiResult, FieldError};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/admin/credentials",
+            get(list_credentials).post(create_credential),
+        )
+        .route("/admin/credentials/reload", post(reload_credentials))
+        .route(
+            "/admin/credentials/{credential_id}",
+            patch(update_credential).delete(delete_credential),
+        )
+        .route(
+            "/admin/credentials/{credential_id}/duplicate",
+            post(duplicate_credential),
+        )
+        .route(
+            "/admin/bench/retrieval-config",
+            get(get_retrieval_config).post(post_retrieval_config),
+        )
+        .route("/admin/queue", get(queue_status))
+        .route("/admin/queue/reset", post(reset_queue))
+        .route("/admin/queue/requeue-stale", post(requeue_stale))
+        .route("/admin/gc", post(run_gc))
+        .route("/admin/stats", get(admin_stats))
+        .route("/admin/reports/api-calls", get(report_api_calls))
+        .route("/admin/reports/retrieval", get(report_retrieval))
+        .route(
+            "/admin/reports/retrieval/slow-queries",
+            get(report_slow_queries),
+        )
+        .route(
+            "/admin/reports/retrieval/empty-queries",
+            get(report_empty_queries),
+        )
+        .route("/admin/reports/tokens", get(report_tokens))
+        .route(
+            "/admin/reports/index-inventory",
+            get(report_index_inventory),
+        )
+        .route("/admin/reports/resources", get(report_resources))
+        .route("/admin/reports/storage", get(report_storage))
+}
+
+fn parse_credential_id(raw: &str) -> Result<i64, ApiError> {
+    raw.parse::<i64>().map_err(|_| {
+        ApiError::validation(FieldError::new(
+            "int_parsing",
+            vec!["path".into(), "credential_id".into()],
+            "Input should be a valid integer, unable to parse string as an integer",
+            Value::String(raw.to_string()),
+        ))
+    })
+}
+
+// ---------------------------------------------------------------- 凭据
+
+async fn list_credentials(
+    State(state): State<AppState>,
+) -> ApiResult<Json<CredentialListResponse>> {
+    let credentials = state.admin.list_credentials().await?;
+    Ok(Json(CredentialListResponse { credentials }))
+}
+
+async fn create_credential(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<CredentialCreateRequest>,
+) -> ApiResult<(StatusCode, Json<CredentialRecord>)> {
+    let record = state.admin.create_credential(request.into()).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn update_credential(
+    State(state): State<AppState>,
+    Path(credential_id): Path<String>,
+    ApiJson(request): ApiJson<CredentialPatchRequest>,
+) -> ApiResult<Json<CredentialRecord>> {
+    let id = parse_credential_id(&credential_id)?;
+    Ok(Json(
+        state.admin.update_credential(id, request.into()).await?,
+    ))
+}
+
+async fn delete_credential(
+    State(state): State<AppState>,
+    Path(credential_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let id = parse_credential_id(&credential_id)?;
+    state.admin.delete_credential(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn duplicate_credential(
+    State(state): State<AppState>,
+    Path(credential_id): Path<String>,
+    ApiJson(request): ApiJson<CredentialDuplicateRequest>,
+) -> ApiResult<(StatusCode, Json<CredentialRecord>)> {
+    let id = parse_credential_id(&credential_id)?;
+    let record = state
+        .admin
+        .duplicate_credential(id, request.0.into())
+        .await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn reload_credentials(State(state): State<AppState>) -> ApiResult<Json<ReloadResult>> {
+    Ok(Json(state.admin.reload_credentials().await?))
+}
+
+// ---------------------------------------------------------------- 热改
+
+fn config_response(result: RetrievalConfigResult) -> Json<RetrievalConfigResponse> {
+    Json(RetrievalConfigResponse {
+        generation: result.generation,
+        effective: normalize_effective(&result.effective),
+        reranker_reloaded: result.reranker_reloaded,
+    })
+}
+
+/// 热改闸（`OCE_BENCH_HOT_CONFIG=allow`）由应用层判定，未开启时返回 `OceError::Conflict`。
+async fn get_retrieval_config(
+    State(state): State<AppState>,
+) -> ApiResult<Json<RetrievalConfigResponse>> {
+    Ok(config_response(state.admin.retrieval_config().await?))
+}
+
+async fn post_retrieval_config(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<RetrievalConfigPatchRequest>,
+) -> ApiResult<Json<RetrievalConfigResponse>> {
+    let result = state
+        .admin
+        .reconfigure_retrieval(request.into_patch())
+        .await?;
+    Ok(config_response(result))
+}
+
+// ---------------------------------------------------------------- 队列 / GC
+
+async fn queue_status(State(state): State<AppState>) -> ApiResult<Json<QueueStatus>> {
+    Ok(Json(state.admin.queue_status().await?))
+}
+
+async fn reset_queue(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<QueueResetRequest>,
+) -> ApiResult<Json<ResetQueueResult>> {
+    let mode = match request.mode {
+        QueueResetMode::Sync => ResetMode::Sync,
+        QueueResetMode::Purge => ResetMode::Purge,
+    };
+    Ok(Json(state.admin.reset_queue(mode, request.requeue).await?))
+}
+
+async fn requeue_stale(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<RequeueStaleRequest>,
+) -> ApiResult<Json<RequeueStaleResult>> {
+    Ok(Json(
+        state
+            .admin
+            .requeue_stale(request.stale_hours, request.limit)
+            .await?,
+    ))
+}
+
+async fn run_gc(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<GcRequest>,
+) -> ApiResult<Json<GcResult>> {
+    Ok(Json(
+        state
+            .admin
+            .run_gc(request.ttl_days, request.dry_run, request.limit)
+            .await?,
+    ))
+}
+
+// ---------------------------------------------------------------- 统计与报表
+
+/// `/admin/stats` 的 window_hours 不 clamp（与 Python 一致）。
+async fn admin_stats(State(state): State<AppState>, uri: Uri) -> ApiResult<Json<MonitoringStats>> {
+    let window_hours = QueryParams::from_uri(&uri)?.int("window_hours", 24)?;
+    Ok(Json(state.admin.monitoring_stats(window_hours).await?))
+}
+
+fn clamp_window(window_hours: i64) -> i64 {
+    window_hours.clamp(1, 720)
+}
+
+fn clamp_limit(limit: i64) -> i64 {
+    limit.clamp(1, 500)
+}
+
+fn validate_bucket(bucket: String) -> Result<String, ApiError> {
+    if bucket == "hour" || bucket == "day" {
+        Ok(bucket)
+    } else {
+        Err(ApiError::Detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Value::String("bucket must be 'hour' or 'day'".into()),
+        ))
+    }
+}
+
+/// 解析 `window_hours` + `bucket`（报表通用入参）。
+fn window_and_bucket(uri: &Uri) -> Result<(i64, String), ApiError> {
+    let query = QueryParams::from_uri(uri)?;
+    let window = clamp_window(query.int("window_hours", 24)?);
+    let bucket = validate_bucket(query.string("bucket", "hour"))?;
+    Ok((window, bucket))
+}
+
+async fn report_api_calls(
+    State(state): State<AppState>,
+    uri: Uri,
+) -> ApiResult<Json<ApiCallsReport>> {
+    let (window, bucket) = window_and_bucket(&uri)?;
+    Ok(Json(state.admin.api_calls_report(window, &bucket).await?))
+}
+
+async fn report_retrieval(
+    State(state): State<AppState>,
+    uri: Uri,
+) -> ApiResult<Json<RetrievalReport>> {
+    let (window, bucket) = window_and_bucket(&uri)?;
+    Ok(Json(state.admin.retrieval_report(window, &bucket).await?))
+}
+
+fn window_and_limit(uri: &Uri) -> Result<(i64, i64), ApiError> {
+    let query = QueryParams::from_uri(uri)?;
+    Ok((
+        clamp_window(query.int("window_hours", 24)?),
+        clamp_limit(query.int("limit", 50)?),
+    ))
+}
+
+async fn report_slow_queries(
+    State(state): State<AppState>,
+    uri: Uri,
+) -> ApiResult<Json<RetrievalQueryListResponse>> {
+    let (window_hours, limit) = window_and_limit(&uri)?;
+    let items = state.admin.slow_queries(window_hours, limit).await?;
+    Ok(Json(RetrievalQueryListResponse {
+        window_hours,
+        items,
+    }))
+}
+
+async fn report_empty_queries(
+    State(state): State<AppState>,
+    uri: Uri,
+) -> ApiResult<Json<RetrievalQueryListResponse>> {
+    let (window_hours, limit) = window_and_limit(&uri)?;
+    let items = state.admin.empty_queries(window_hours, limit).await?;
+    Ok(Json(RetrievalQueryListResponse {
+        window_hours,
+        items,
+    }))
+}
+
+async fn report_tokens(State(state): State<AppState>, uri: Uri) -> ApiResult<Json<TokensReport>> {
+    let (window, bucket) = window_and_bucket(&uri)?;
+    Ok(Json(state.admin.tokens_report(window, &bucket).await?))
+}
+
+async fn report_index_inventory(
+    State(state): State<AppState>,
+) -> ApiResult<Json<IndexInventoryReport>> {
+    Ok(Json(state.admin.index_inventory().await?))
+}
+
+async fn report_resources(
+    State(state): State<AppState>,
+    uri: Uri,
+) -> ApiResult<Json<ResourcesReport>> {
+    let (window, bucket) = window_and_bucket(&uri)?;
+    Ok(Json(state.admin.resources_report(window, &bucket).await?))
+}
+
+async fn report_storage(State(state): State<AppState>) -> ApiResult<Json<StorageReport>> {
+    Ok(Json(state.admin.storage_report().await?))
+}

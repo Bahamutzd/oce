@@ -1,0 +1,1278 @@
+//! 嵌入式向量存储：SQLite 文件持久化 + 内存暴力 cosine 检索。
+//!
+//! 向量在内存里保存 L2 归一化后的副本（检索即点积），SQLite 里保存原始向量（f32 小端）。
+//! 写入顺序为「先 SQLite、后内存」，落盘失败时内存不会领先于磁盘。
+//! 内存布局与扫描内核见 [`crate::table`] 与 [`crate::kernel`]。
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use async_trait::async_trait;
+use oce_core::ports::{PathDoc, PathSearchStore, SearchStore, VectorIndex, VectorItem};
+use oce_core::reports::{VectorCollectionStat, VectorStoreStat};
+use oce_core::search::{PathSearchResult, SearchHit};
+use oce_core::{OceError, OceResult};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{Row as _, SqlitePool};
+
+use crate::kernel::{self, dot};
+use crate::table::{PreparedRow, RowMeta, Table};
+
+const CHUNKS_TABLE: &str = "chunks";
+const PATHS_TABLE: &str = "paths";
+/// SQLite 绑定参数上限保守取值。
+const DELETE_BATCH: usize = 500;
+/// 一条多行 INSERT 的行数（8 列 × 64 = 512 个绑定参数，远低于上限）。
+const INSERT_ROWS_PER_STMT: usize = 64;
+/// 估算乘加次数（行数 × 维度 × 查询数）不超过此值的检索直接在调用线程内同步完成（约 1ms 量级）。
+static INLINE_MAX_WORK: AtomicUsize = AtomicUsize::new(2 << 20);
+/// 启动加载时每页读取的行数。
+const LOAD_PAGE: i64 = 2048;
+
+fn infra(context: &str, e: impl std::fmt::Display) -> OceError {
+    OceError::Infrastructure(format!("{context}: {e}"))
+}
+
+// ------------------------------------------------------------------ 向量工具
+
+fn normalized(v: &[f32]) -> Vec<f32> {
+    let norm = dot(v, v).sqrt();
+    if norm > 0.0 {
+        v.iter().map(|x| x / norm).collect()
+    } else {
+        v.to_vec()
+    }
+}
+
+/// 读出 f32 小端字节并 L2 归一化；维度不符返回 `None`。一次分配、两遍扫描。
+fn decode_normalized(bytes: &[u8], dim: usize) -> Option<Vec<f32>> {
+    if bytes.len() != dim * 4 {
+        return None;
+    }
+    let mut v = decode_vector(bytes);
+    let norm = dot(&v, &v).sqrt();
+    if norm > 0.0 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    Some(v)
+}
+
+fn encode_vector(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn decode_vector(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+/// `INSERT OR REPLACE INTO table (cols) VALUES (?,..),(?,..)`，行数相同的语句文本一致，sqlx 会复用 prepared 语句。
+fn insert_sql(table: &str, cols: &[&str], rows: usize) -> String {
+    let group = format!("({})", vec!["?"; cols.len()].join(","));
+    format!(
+        "INSERT OR REPLACE INTO {table} ({}) VALUES {}",
+        cols.join(", "),
+        vec![group; rows].join(",")
+    )
+}
+
+// ------------------------------------------------------------------ 内存表
+
+struct ChunkMeta {
+    content_hash: String,
+    content: String,
+    path: String,
+    start_line: u32,
+    end_line: u32,
+}
+
+impl RowMeta for ChunkMeta {
+    fn est_bytes(&self) -> usize {
+        self.content.len() + self.path.len() + self.content_hash.len()
+    }
+}
+
+struct PathMeta {
+    path: String,
+    path_document: String,
+}
+
+impl RowMeta for PathMeta {
+    fn est_bytes(&self) -> usize {
+        self.path.len() + self.path_document.len()
+    }
+}
+
+struct State {
+    chunks: Table<ChunkMeta>,
+    paths: Table<PathMeta>,
+}
+
+impl State {
+    fn new(dim: usize, quant: bool) -> Self {
+        Self {
+            chunks: Table::new(dim, quant),
+            paths: Table::new(dim, quant),
+        }
+    }
+}
+
+fn chunk_row(it: &VectorItem, quant: bool) -> PreparedRow<ChunkMeta> {
+    PreparedRow::new(
+        Arc::from(it.chunk_id.as_str()),
+        Arc::from(it.blob_name.as_str()),
+        normalized(&it.dense_vector),
+        ChunkMeta {
+            content_hash: it.content_hash.clone(),
+            content: it.content.clone(),
+            path: it.path.clone(),
+            start_line: it.start_line,
+            end_line: it.end_line,
+        },
+        quant,
+    )
+}
+
+fn path_row(d: &PathDoc, quant: bool) -> PreparedRow<PathMeta> {
+    PreparedRow::new(
+        Arc::from(d.path_id.as_str()),
+        Arc::from(d.blob_name.as_str()),
+        normalized(&d.path_vector),
+        PathMeta {
+            path: d.path.clone(),
+            path_document: d.path_document.clone(),
+        },
+        quant,
+    )
+}
+
+fn table_stat<M: RowMeta>(name: &str, t: &Table<M>, dim: usize) -> VectorCollectionStat {
+    let vec_bytes = dim * 4;
+    let est: usize = t
+        .iter_rows()
+        .map(|(id, blob, m)| vec_bytes + id.len() + blob.len() + m.est_bytes())
+        .sum();
+    VectorCollectionStat {
+        name: name.to_owned(),
+        rows: t.len() as i64,
+        est_bytes: est as i64,
+    }
+}
+
+/// 在已持有读锁的状态上跑一次（多查询）chunk 检索。
+fn scan_chunks(
+    st: &State,
+    scope: Option<&[u32]>,
+    qs: &[Vec<f32>],
+    dim: usize,
+    top_k: usize,
+    vector_threshold: f64,
+) -> Vec<Vec<SearchHit>> {
+    let t = &st.chunks;
+    let rows = t.rowset(scope);
+    kernel::search(t, &rows, qs, dim, top_k, vector_threshold)
+        .into_iter()
+        .map(|hits| {
+            hits.into_iter()
+                .map(|(score, r)| {
+                    let m = t.meta(r);
+                    SearchHit {
+                        blob_name: t.blob_name(r).to_string(),
+                        path: m.path.clone(),
+                        content: m.content.clone(),
+                        score: f64::from(score),
+                        content_hash: m.content_hash.clone(),
+                        start_line: m.start_line,
+                        end_line: m.end_line,
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 同上，路径向量表。
+fn scan_paths(
+    st: &State,
+    scope: Option<&[u32]>,
+    qs: &[Vec<f32>],
+    dim: usize,
+    top_k: usize,
+) -> Vec<PathSearchResult> {
+    let t = &st.paths;
+    let rows = t.rowset(scope);
+    kernel::search(t, &rows, qs, dim, top_k, f64::NEG_INFINITY)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(score, r)| PathSearchResult {
+            path: t.meta(r).path.clone(),
+            blob_name: t.blob_name(r).to_string(),
+            score: f64::from(score),
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ 存储
+
+/// 个人模式向量存储，克隆开销为一次 `Arc` 计数。
+#[derive(Clone)]
+pub struct EmbeddedVectorStore {
+    pool: SqlitePool,
+    state: Arc<RwLock<State>>,
+    /// 串行化写入，避免「SQLite 已写、内存次序相反」的交错。
+    write_gate: Arc<tokio::sync::Mutex<()>>,
+    path: PathBuf,
+    dim: usize,
+    /// 是否维护 int8 粗排副本（见 `kernel::quant_enabled`）。
+    quant: bool,
+}
+
+impl EmbeddedVectorStore {
+    /// 打开（不存在则创建）SQLite 文件并把全部向量载入内存。
+    pub async fn open(path: impl AsRef<Path>, dim: usize) -> OceResult<Self> {
+        Self::open_with(path, dim, kernel::quant_enabled()).await
+    }
+
+    /// 显式指定是否启用 int8 粗排 + f32 精排（默认开启，环境变量 `OCE_VECTOR_QUANT=off` 可关闭）。
+    pub async fn open_with(path: impl AsRef<Path>, dim: usize, quant: bool) -> OceResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        // WAL + NORMAL：提交不再每次 fsync，批量写入明显更快；崩溃最多丢最近几次提交，
+        // 而向量可由 chunk 重新嵌入补齐（pending 机制），不影响一致性。
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+            // 只对新建库生效：一行向量 4KB+正文，默认 4KB 页会让每行都落进溢出页链，
+            // 16KB 页让一行基本落在一个页内，写入页数与读取（启动加载）都更少。
+            .page_size(16384)
+            // 与元数据库同样的写事务调优（持久性设置 synchronous=NORMAL 不变）：
+            // 默认 1000 页就 checkpoint 一次，大批量写入时 checkpoint 频繁且每次都 fsync。
+            .pragma("wal_autocheckpoint", "10000")
+            .pragma("cache_size", "-65536")
+            .pragma("temp_store", "MEMORY");
+        // 单连接：写入本就串行，也避免多连接的锁竞争。
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(|e| infra("打开向量库失败", e))?;
+        for ddl in [
+            "CREATE TABLE IF NOT EXISTS chunks (chunk_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, \
+             content TEXT NOT NULL, blob_name TEXT NOT NULL, path TEXT NOT NULL, \
+             start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, vector BLOB NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_chunks_blob ON chunks(blob_name)",
+            "CREATE TABLE IF NOT EXISTS paths (path_id TEXT PRIMARY KEY, blob_name TEXT NOT NULL, \
+             path TEXT NOT NULL, path_document TEXT NOT NULL, vector BLOB NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS idx_paths_blob ON paths(blob_name)",
+        ] {
+            sqlx::query(ddl)
+                .execute(&pool)
+                .await
+                .map_err(|e| infra("初始化向量库表失败", e))?;
+        }
+        let store = Self {
+            pool,
+            state: Arc::new(RwLock::new(State::new(dim, quant))),
+            write_gate: Arc::new(tokio::sync::Mutex::new(())),
+            path,
+            dim,
+            quant,
+        };
+        store.load().await?;
+        Ok(store)
+    }
+
+    /// 按 rowid 分页读取并装入内存表（按列序号取值、向量借用行缓冲解码，省掉按名查列与一次 4KB 拷贝）。
+    async fn load(&self) -> OceResult<()> {
+        let mut state = State::new(self.dim, self.quant);
+        let (dim, quant) = (self.dim, self.quant);
+        let skipped_chunks = self
+            .load_pages(
+                "SELECT rowid AS rid, chunk_id, blob_name, vector, content_hash, content, path, start_line, end_line \
+                 FROM chunks WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                "加载 chunks 向量失败",
+                |r| {
+                    let vector = decode_normalized(r.get::<&[u8], _>(3), dim)?;
+                    Some(PreparedRow::new(
+                        Arc::from(r.get::<&str, _>(1)),
+                        Arc::from(r.get::<&str, _>(2)),
+                        vector,
+                        ChunkMeta {
+                            content_hash: r.get(4),
+                            content: r.get(5),
+                            path: r.get(6),
+                            start_line: r.get::<i64, _>(7) as u32,
+                            end_line: r.get::<i64, _>(8) as u32,
+                        },
+                        quant,
+                    ))
+                },
+                |row| state.chunks.upsert(row),
+            )
+            .await?;
+        let skipped_paths = self
+            .load_pages(
+                "SELECT rowid AS rid, path_id, blob_name, vector, path, path_document \
+                 FROM paths WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                "加载 paths 向量失败",
+                |r| {
+                    let vector = decode_normalized(r.get::<&[u8], _>(3), dim)?;
+                    Some(PreparedRow::new(
+                        Arc::from(r.get::<&str, _>(1)),
+                        Arc::from(r.get::<&str, _>(2)),
+                        vector,
+                        PathMeta {
+                            path: r.get(4),
+                            path_document: r.get(5),
+                        },
+                        quant,
+                    ))
+                },
+                |row| state.paths.upsert(row),
+            )
+            .await?;
+        let skipped = skipped_chunks + skipped_paths;
+        if skipped > 0 {
+            tracing::warn!(
+                skipped,
+                dim = self.dim,
+                "向量维度与配置不符，已跳过（可能更换了 embedding 模型）"
+            );
+        }
+        *self
+            .state
+            .write()
+            .map_err(|_| infra("向量库状态", "锁已中毒"))? = state;
+        Ok(())
+    }
+
+    /// 分页读取 `sql`（第一列必须是 `rid`，绑定参数为 `rowid > ?` 与 `LIMIT ?`），
+    /// `prepare` 把一行变成待入表的行（返回 `None` 表示维度不符被跳过）。返回被跳过的行数。
+    ///
+    /// 实测过「下一页读取与本页解码并行」的流水线：2 核下启动加载没有更快（瓶颈是 SQLite 逐行取数与
+    /// 分配，不是解码），反而多 ~75MB 峰值内存，所以保持顺序读取。
+    async fn load_pages<M>(
+        &self,
+        sql: &'static str,
+        what: &'static str,
+        prepare: impl Fn(&sqlx::sqlite::SqliteRow) -> Option<PreparedRow<M>>,
+        mut insert: impl FnMut(PreparedRow<M>),
+    ) -> OceResult<usize> {
+        let mut skipped = 0usize;
+        let mut last = 0i64;
+        loop {
+            let rows = sqlx::query(sql)
+                .bind(last)
+                .bind(LOAD_PAGE)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| infra(what, e))?;
+            let Some(tail) = rows.last() else { break };
+            last = tail.get(0);
+            for r in &rows {
+                match prepare(r) {
+                    Some(row) => insert(row),
+                    None => skipped += 1,
+                }
+            }
+        }
+        Ok(skipped)
+    }
+
+    fn check_dim(&self, v: &[f32]) -> OceResult<()> {
+        if v.len() != self.dim {
+            return Err(OceError::Domain(format!(
+                "向量维度不匹配：期望 {}，实际 {}",
+                self.dim,
+                v.len()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn delete_rows(&self, table: &str, blob_names: &[String]) -> OceResult<()> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| infra("开启事务失败", e))?;
+        for batch in blob_names.chunks(DELETE_BATCH) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!("DELETE FROM {table} WHERE blob_name IN ({marks})");
+            let mut q = sqlx::query(&sql);
+            for b in batch {
+                q = q.bind(b);
+            }
+            q.execute(&mut *tx)
+                .await
+                .map_err(|e| infra("删除向量失败", e))?;
+        }
+        tx.commit().await.map_err(|e| infra("提交删除失败", e))
+    }
+
+    /// 在阻塞线程里执行 CPU 密集的检索，不占用 tokio worker；扫描本身再分片投到共享扫描池。
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&State) -> T + Send + 'static,
+    ) -> OceResult<T> {
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || {
+            let guard = state.read().map_err(|_| infra("向量库状态", "锁已中毒"))?;
+            Ok(f(&guard))
+        })
+        .await
+        .map_err(|e| infra("向量检索任务失败", e))?
+    }
+
+    /// 多条查询同一次扫描；`search` 即 Q=1 的特例。
+    async fn search_chunks(
+        &self,
+        queries: Vec<Vec<f32>>,
+        allowed: Option<&[String]>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        let n = queries.len();
+        if n == 0 || top_k == 0 || matches!(allowed, Some([])) {
+            return Ok(vec![Vec::new(); n]);
+        }
+        for q in &queries {
+            self.check_dim(q)?;
+        }
+        let qs: Vec<Vec<f32>> = queries.iter().map(|q| normalized(q)).collect();
+        let dim = self.dim;
+        let scope;
+        {
+            let st = self
+                .state
+                .read()
+                .map_err(|_| infra("向量库状态", "锁已中毒"))?;
+            scope = allowed.map(|names| st.chunks.resolve_blobs(names));
+            // 小库 / 小 scope 的扫描只要几十微秒，直接在当前任务线程里算：
+            // 省掉 spawn_blocking 的线程切换，也避免阻塞线程池冷启动造成的尾延迟。
+            let rows = st.chunks.scope_rows(scope.as_deref());
+            if rows.saturating_mul(dim).saturating_mul(n) <= INLINE_MAX_WORK.load(Ordering::Relaxed)
+            {
+                return Ok(scan_chunks(
+                    &st,
+                    scope.as_deref(),
+                    &qs,
+                    dim,
+                    top_k,
+                    vector_threshold,
+                ));
+            }
+        }
+        self.blocking(move |st| {
+            scan_chunks(st, scope.as_deref(), &qs, dim, top_k, vector_threshold)
+        })
+        .await
+    }
+
+    /// 仅测试 / 基准用：绕过 SQLite 直接填充内存（性能冒烟需要 10 万条大向量）。
+    #[doc(hidden)]
+    pub fn insert_memory_only(&self, items: Vec<VectorItem>) {
+        let rows: Vec<_> = items.iter().map(|i| chunk_row(i, self.quant)).collect();
+        if let Ok(mut st) = self.state.write() {
+            for r in rows {
+                st.chunks.upsert(r);
+            }
+        }
+    }
+}
+
+/// 单个事务里分批多行 INSERT；`binds` 把一行的各列依次绑定到查询上。
+macro_rules! insert_rows {
+    ($self:expr, $table:expr, $cols:expr, $items:expr, $what:expr, |$q:ident, $it:pat_param| $bind:expr) => {{
+        let mut tx = $self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| infra("开启事务失败", e))?;
+        for batch in $items.chunks(INSERT_ROWS_PER_STMT) {
+            let sql = insert_sql($table, $cols, batch.len());
+            let mut query = sqlx::query(&sql);
+            for $it in batch {
+                let $q = query;
+                query = $bind;
+            }
+            query.execute(&mut *tx).await.map_err(|e| infra($what, e))?;
+        }
+        tx.commit().await.map_err(|e| infra("提交写入失败", e))?;
+    }};
+}
+
+#[async_trait]
+impl SearchStore for EmbeddedVectorStore {
+    async fn search(
+        &self,
+        _query: &str,
+        query_vector: &[f32],
+        allowed_blob_names: Option<&[String]>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<SearchHit>> {
+        let mut out = self
+            .search_chunks(
+                vec![query_vector.to_vec()],
+                allowed_blob_names,
+                top_k,
+                vector_threshold,
+            )
+            .await?;
+        Ok(out.pop().unwrap_or_default())
+    }
+
+    async fn search_batch(
+        &self,
+        queries: &[(String, Vec<f32>)],
+        allowed_blob_names: Option<&[String]>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        self.search_chunks(
+            queries.iter().map(|(_, v)| v.clone()).collect(),
+            allowed_blob_names,
+            top_k,
+            vector_threshold,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl VectorIndex for EmbeddedVectorStore {
+    async fn upsert(&self, items: &[VectorItem]) -> OceResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        for it in items {
+            self.check_dim(&it.dense_vector)?;
+        }
+        // 归一化、编码、字符串转 Arc 都在锁外完成，持锁区间只剩落盘与 memcpy。
+        let prepared: Vec<_> = items.iter().map(|i| chunk_row(i, self.quant)).collect();
+        let encoded: Vec<Vec<u8>> = items
+            .iter()
+            .map(|i| encode_vector(&i.dense_vector))
+            .collect();
+        let pairs: Vec<(&VectorItem, &Vec<u8>)> = items.iter().zip(&encoded).collect();
+        let _gate = self.write_gate.lock().await;
+        insert_rows!(
+            self,
+            CHUNKS_TABLE,
+            &[
+                "chunk_id",
+                "content_hash",
+                "content",
+                "blob_name",
+                "path",
+                "start_line",
+                "end_line",
+                "vector",
+            ],
+            pairs,
+            "写入 chunk 向量失败",
+            |q, (it, bytes)| q
+                .bind(&it.chunk_id)
+                .bind(&it.content_hash)
+                .bind(&it.content)
+                .bind(&it.blob_name)
+                .bind(&it.path)
+                .bind(i64::from(it.start_line))
+                .bind(i64::from(it.end_line))
+                .bind(bytes.as_slice())
+        );
+        let mut st = self
+            .state
+            .write()
+            .map_err(|_| infra("向量库状态", "锁已中毒"))?;
+        for row in prepared {
+            st.chunks.upsert(row);
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, blob_names: &[String]) -> OceResult<()> {
+        if blob_names.is_empty() {
+            return Ok(());
+        }
+        let _gate = self.write_gate.lock().await;
+        self.delete_rows(CHUNKS_TABLE, blob_names).await?;
+        self.state
+            .write()
+            .map_err(|_| infra("向量库状态", "锁已中毒"))?
+            .chunks
+            .remove_blobs(blob_names);
+        Ok(())
+    }
+
+    async fn stats(&self) -> OceResult<VectorStoreStat> {
+        let (chunks, paths) = {
+            let st = self
+                .state
+                .read()
+                .map_err(|_| infra("向量库状态", "锁已中毒"))?;
+            (
+                table_stat(CHUNKS_TABLE, &st.chunks, self.dim),
+                table_stat(PATHS_TABLE, &st.paths, self.dim),
+            )
+        };
+        // WAL 模式下未 checkpoint 的数据在 `-wal` 文件里，一并计入占用。
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len() as i64);
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        let file_bytes = size(&self.path) + size(Path::new(&wal));
+        Ok(VectorStoreStat {
+            mode: "embedded".to_owned(),
+            collections: vec![chunks, paths],
+            file_bytes,
+            error: None,
+        })
+    }
+}
+
+#[async_trait]
+impl PathSearchStore for EmbeddedVectorStore {
+    async fn search_paths(
+        &self,
+        query_vector: &[f32],
+        allowed_blob_names: Option<&[String]>,
+        top_k: usize,
+    ) -> OceResult<Vec<PathSearchResult>> {
+        if top_k == 0 || matches!(allowed_blob_names, Some([])) {
+            return Ok(Vec::new());
+        }
+        self.check_dim(query_vector)?;
+        let qs = vec![normalized(query_vector)];
+        let dim = self.dim;
+        let scope;
+        {
+            let st = self
+                .state
+                .read()
+                .map_err(|_| infra("向量库状态", "锁已中毒"))?;
+            scope = allowed_blob_names.map(|names| st.paths.resolve_blobs(names));
+            if st.paths.scope_rows(scope.as_deref()).saturating_mul(dim)
+                <= INLINE_MAX_WORK.load(Ordering::Relaxed)
+            {
+                return Ok(scan_paths(&st, scope.as_deref(), &qs, dim, top_k));
+            }
+        }
+        self.blocking(move |st| scan_paths(st, scope.as_deref(), &qs, dim, top_k))
+            .await
+    }
+
+    async fn insert(&self, path_docs: &[PathDoc]) -> OceResult<usize> {
+        if path_docs.is_empty() {
+            return Ok(0);
+        }
+        for d in path_docs {
+            self.check_dim(&d.path_vector)?;
+        }
+        let prepared: Vec<_> = path_docs.iter().map(|d| path_row(d, self.quant)).collect();
+        let encoded: Vec<Vec<u8>> = path_docs
+            .iter()
+            .map(|d| encode_vector(&d.path_vector))
+            .collect();
+        let pairs: Vec<(&PathDoc, &Vec<u8>)> = path_docs.iter().zip(&encoded).collect();
+        let _gate = self.write_gate.lock().await;
+        insert_rows!(
+            self,
+            PATHS_TABLE,
+            &["path_id", "blob_name", "path", "path_document", "vector"],
+            pairs,
+            "写入路径向量失败",
+            |q, (d, bytes)| q
+                .bind(&d.path_id)
+                .bind(&d.blob_name)
+                .bind(&d.path)
+                .bind(&d.path_document)
+                .bind(bytes.as_slice())
+        );
+        let mut st = self
+            .state
+            .write()
+            .map_err(|_| infra("向量库状态", "锁已中毒"))?;
+        for row in prepared {
+            st.paths.upsert(row);
+        }
+        Ok(path_docs.len())
+    }
+
+    async fn delete_by_blob_names(&self, blob_names: &[String]) -> OceResult<()> {
+        if blob_names.is_empty() {
+            return Ok(());
+        }
+        let _gate = self.write_gate.lock().await;
+        self.delete_rows(PATHS_TABLE, blob_names).await?;
+        self.state
+            .write()
+            .map_err(|_| infra("向量库状态", "锁已中毒"))?
+            .paths
+            .remove_blobs(blob_names);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// 确定性伪随机（xorshift），避免引入 rand 依赖。
+    struct Rng(u64);
+    impl Rng {
+        fn next_f32(&mut self) -> f32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+        fn vec(&mut self, dim: usize) -> Vec<f32> {
+            (0..dim).map(|_| self.next_f32()).collect()
+        }
+    }
+
+    fn blob(n: usize) -> String {
+        format!("{n:064x}")
+    }
+
+    fn item(id: &str, blob_name: &str, v: Vec<f32>) -> VectorItem {
+        VectorItem {
+            chunk_id: id.into(),
+            content_hash: format!("h-{id}"),
+            content: format!("content {id}"),
+            blob_name: blob_name.into(),
+            path: format!("src/{id}.rs"),
+            start_line: 3,
+            end_line: 9,
+            dense_vector: v,
+        }
+    }
+
+    /// 测试默认走精确扫描（朴素对照要求分数与顺序严格一致）；量化路径在专门的用例里显式开启。
+    async fn open(dir: &tempfile::TempDir, dim: usize) -> EmbeddedVectorStore {
+        EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, false)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn upsert_overwrite_and_search_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(&dir, 3).await;
+        let b = blob(1);
+        s.upsert(&[item("c1", &b, vec![1.0, 0.0, 0.0])])
+            .await
+            .unwrap();
+        // 同主键覆盖：向量与内容都更新，行数不增长。
+        let mut again = item("c1", &b, vec![0.0, 1.0, 0.0]);
+        again.content = "new".into();
+        s.upsert(&[again]).await.unwrap();
+        let hits = s.search("q", &[0.0, 5.0, 0.0], None, 5, 0.1).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "new");
+        assert!((hits[0].score - 1.0).abs() < 1e-6);
+        assert_eq!((hits[0].start_line, hits[0].end_line), (3, 9));
+        assert_eq!(hits[0].path, "src/c1.rs");
+        assert_eq!(s.stats().await.unwrap().collections[0].rows, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_filter_threshold_and_empty_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(&dir, 2).await;
+        let (b1, b2) = (blob(1), blob(2));
+        s.upsert(&[
+            item("a", &b1, vec![1.0, 0.0]),
+            item("b", &b2, vec![1.0, 0.1]),
+            item("c", &b2, vec![0.0, 1.0]),
+        ])
+        .await
+        .unwrap();
+        let q = [1.0, 0.0];
+        assert_eq!(s.search("", &q, None, 10, -1.0).await.unwrap().len(), 3);
+        assert!(
+            s.search("", &q, Some(&[]), 10, -1.0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let only_b2 = s
+            .search("", &q, Some(std::slice::from_ref(&b2)), 10, -1.0)
+            .await
+            .unwrap();
+        assert_eq!(only_b2.len(), 2);
+        assert!(only_b2.iter().all(|h| h.blob_name == b2));
+        // 阈值 0.5 过滤掉与查询正交的 c。
+        let th = s.search("", &q, None, 10, 0.5).await.unwrap();
+        assert_eq!(th.len(), 2);
+        s.delete(std::slice::from_ref(&b2)).await.unwrap();
+        let rest = s.search("", &q, None, 10, -1.0).await.unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].blob_name, b1);
+        assert!(
+            s.search("", &q, Some(&[b2]), 10, -1.0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = open(&dir, 2).await;
+            s.upsert(&[
+                item("a", &blob(1), vec![1.0, 0.0]),
+                item("b", &blob(2), vec![0.0, 1.0]),
+            ])
+            .await
+            .unwrap();
+            s.delete(&[blob(2)]).await.unwrap();
+            PathSearchStore::insert(
+                &s,
+                &[PathDoc {
+                    path_id: "p1".into(),
+                    blob_name: blob(1),
+                    path: "a.rs".into(),
+                    path_document: "doc".into(),
+                    path_vector: vec![0.0, 1.0],
+                }],
+            )
+            .await
+            .unwrap();
+        }
+        let s = open(&dir, 2).await;
+        let hits = s.search("", &[1.0, 0.0], None, 10, 0.0).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].blob_name, blob(1));
+        let paths = s.search_paths(&[0.0, 1.0], None, 5).await.unwrap();
+        assert_eq!(paths.len(), 1);
+        let st = s.stats().await.unwrap();
+        assert_eq!(st.mode, "embedded");
+        assert_eq!(st.collections[1].rows, 1);
+        assert!(st.file_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn top_k_matches_naive() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 16;
+        let s = open(&dir, dim).await;
+        let mut rng = Rng(0x9E3779B97F4A7C15);
+        let data: Vec<Vec<f32>> = (0..300).map(|_| rng.vec(dim)).collect();
+        let items: Vec<VectorItem> = data
+            .iter()
+            .enumerate()
+            .map(|(i, v)| item(&format!("c{i:04}"), &blob(i % 7), v.clone()))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        let q = rng.vec(dim);
+        let allowed = vec![blob(1), blob(3)];
+        let cos = |a: &[f32], b: &[f32]| {
+            let d: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+            let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+            f64::from(d / (na * nb))
+        };
+        let mut naive: Vec<(f64, String)> = data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| [1, 3].contains(&(i % 7)))
+            .map(|(i, v)| (cos(&q, v), format!("c{i:04}")))
+            .collect();
+        naive.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let hits = s.search("", &q, Some(&allowed), 10, -2.0).await.unwrap();
+        assert_eq!(hits.len(), 10);
+        for (h, (score, id)) in hits.iter().zip(&naive) {
+            assert!((h.score - score).abs() < 1e-5);
+            assert_eq!(h.content, format!("content {id}"));
+        }
+        assert!(s.search("", &q, None, 0, -2.0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn path_search_filter_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(&dir, 2).await;
+        let mk = |id: &str, b: String, v: Vec<f32>| PathDoc {
+            path_id: id.into(),
+            blob_name: b,
+            path: format!("{id}.rs"),
+            path_document: "d".into(),
+            path_vector: v,
+        };
+        let n = PathSearchStore::insert(
+            &s,
+            &[
+                mk("x", blob(1), vec![1.0, 0.0]),
+                mk("y", blob(2), vec![0.9, 0.1]),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 2);
+        let all = s.search_paths(&[1.0, 0.0], None, 5).await.unwrap();
+        assert_eq!(all[0].path, "x.rs");
+        assert!(
+            s.search_paths(&[1.0, 0.0], Some(&[]), 5)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let only = s
+            .search_paths(&[1.0, 0.0], Some(&[blob(2)]), 5)
+            .await
+            .unwrap();
+        assert_eq!(only.len(), 1);
+        s.delete_by_blob_names(&[blob(1)]).await.unwrap();
+        assert_eq!(s.search_paths(&[1.0, 0.0], None, 5).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_dimension_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(&dir, 3).await;
+        assert!(s.upsert(&[item("a", &blob(1), vec![1.0])]).await.is_err());
+        assert!(s.search("", &[1.0], None, 1, 0.0).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn perf_smoke_100k_x_1024() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 1024;
+        let s = open(&dir, dim).await;
+        let mut rng = Rng(42);
+        let items: Vec<VectorItem> = (0..100_000)
+            .map(|i| item(&format!("c{i}"), &blob(i % 100), rng.vec(dim)))
+            .collect();
+        s.insert_memory_only(items);
+        let q = rng.vec(dim);
+        let t = Instant::now();
+        let hits = s.search("", &q, None, 50, -2.0).await.unwrap();
+        println!("10 万条 x 1024 维检索一次耗时：{:?}", t.elapsed());
+        assert_eq!(hits.len(), 50);
+        assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+    }
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.next_f32().to_bits() as usize % n.max(1)
+        }
+    }
+
+    type Model = std::collections::BTreeMap<String, (String, Vec<f32>)>;
+
+    /// 朴素实现：全表 f64 cosine，分数降序、同分按主键升序。
+    fn naive(
+        model: &Model,
+        q: &[f32],
+        scope: Option<&[String]>,
+        k: usize,
+        threshold: f64,
+    ) -> Vec<(String, f64)> {
+        let norm = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
+        let mut all: Vec<(String, f64)> = model
+            .iter()
+            .filter(|(_, (b, _))| scope.is_none_or(|s| s.contains(b)))
+            .map(|(id, (_, v))| {
+                let d: f64 = v
+                    .iter()
+                    .zip(q)
+                    .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                    .sum();
+                (id.clone(), d / (norm(v) * norm(q)))
+            })
+            .filter(|(_, s)| *s >= threshold)
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        all.truncate(k);
+        all
+    }
+
+    fn assert_same(hits: &[SearchHit], want: &[(String, f64)], ctx: &str) {
+        assert_eq!(hits.len(), want.len(), "{ctx}: 条数");
+        for (h, (id, score)) in hits.iter().zip(want) {
+            assert_eq!(h.content, format!("content {id}"), "{ctx}: 主键顺序");
+            assert!(
+                (h.score - score).abs() < 1e-5,
+                "{ctx}: 分数 {} vs {score}",
+                h.score
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn random_ops_match_naive_model() {
+        random_ops_match_naive(false).await;
+    }
+
+    /// 启用 int8 粗排：候选池（≥100）大于全库行数时精排覆盖全部行，结果必须与朴素实现完全一致，
+    /// 同时覆盖 swap-remove 对 int8 副本与缩放系数的维护。
+    #[tokio::test]
+    async fn random_ops_match_naive_model_with_quant() {
+        crate::kernel::set_quant_min_rows(1);
+        random_ops_match_naive(true).await;
+    }
+
+    async fn random_ops_match_naive(quant: bool) {
+        // 把分片阈值降到最低，让小数据也走多分片 + 线程池路径。
+        crate::kernel::set_min_shard_work(64);
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 8;
+        let s = EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, quant)
+            .await
+            .unwrap();
+        let mut rng = Rng(0xC0FFEE);
+        let mut model = Model::new();
+        for round in 0..40 {
+            // 随机 upsert：含覆盖旧主键，且覆盖时可能换 blob。
+            let items: Vec<VectorItem> = (0..1 + rng.below(40))
+                .map(|_| {
+                    let id = format!("c{:03}", rng.below(150));
+                    let b = blob(rng.below(12));
+                    let v = rng.vec(dim);
+                    model.insert(id.clone(), (b.clone(), v.clone()));
+                    item(&id, &b, v)
+                })
+                .collect();
+            // 同一批里重复主键以最后一次为准，与模型的覆盖语义一致。
+            s.upsert(&items).await.unwrap();
+            if round % 4 == 3 {
+                let gone: Vec<String> =
+                    (0..1 + rng.below(3)).map(|_| blob(rng.below(12))).collect();
+                s.delete(&gone).await.unwrap();
+                model.retain(|_, (b, _)| !gone.contains(b));
+            }
+            for _ in 0..3 {
+                let q = rng.vec(dim);
+                let k = 1 + rng.below(20);
+                let scope: Option<Vec<String>> = (rng.below(3) > 0).then(|| {
+                    // 含重复名与库里不存在的名字。
+                    (0..rng.below(8)).map(|_| blob(rng.below(16))).collect()
+                });
+                let thr = if rng.below(2) == 0 { -2.0 } else { 0.1 };
+                let got = s.search("", &q, scope.as_deref(), k, thr).await.unwrap();
+                assert_same(
+                    &got,
+                    &naive(&model, &q, scope.as_deref(), k, thr),
+                    &format!("round {round}"),
+                );
+            }
+        }
+        // 重启后内存状态与落盘一致。
+        drop(s);
+        let s = EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, quant)
+            .await
+            .unwrap();
+        let q = rng.vec(dim);
+        let got = s.search("", &q, None, 30, -2.0).await.unwrap();
+        assert_same(&got, &naive(&model, &q, None, 30, -2.0), "reopen");
+    }
+
+    /// 量化粗排的召回率：随机向量是区分度最差的情形（分数挤在一起），top-30 召回仍须 >= 0.99，
+    /// 且返回的分数是 f32 精确分（精排后），不带量化误差。
+    #[tokio::test]
+    async fn quantized_recall_at_30_on_random_vectors() {
+        crate::kernel::set_quant_min_rows(1);
+        crate::kernel::set_min_shard_work(1 << 16);
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 128;
+        let exact = open(&dir, dim).await;
+        let dir2 = tempfile::tempdir().unwrap();
+        let quant = EmbeddedVectorStore::open_with(dir2.path().join("v.db"), dim, true)
+            .await
+            .unwrap();
+        let mut rng = Rng(2024);
+        let items: Vec<VectorItem> = (0..6000)
+            .map(|i| item(&format!("c{i:05}"), &blob(i % 50), rng.vec(dim)))
+            .collect();
+        exact.upsert(&items).await.unwrap();
+        quant.upsert(&items).await.unwrap();
+        let (mut hit, mut total) = (0usize, 0usize);
+        for _ in 0..30 {
+            let q = rng.vec(dim);
+            let want = exact.search("", &q, None, 30, -2.0).await.unwrap();
+            let got = quant.search("", &q, None, 30, -2.0).await.unwrap();
+            let want_ids: std::collections::HashSet<_> = want.iter().map(|h| &h.content).collect();
+            hit += got.iter().filter(|h| want_ids.contains(&h.content)).count();
+            total += want.len();
+            for g in &got {
+                let w = want.iter().find(|w| w.content == g.content);
+                if let Some(w) = w {
+                    assert_eq!(w.score, g.score, "精排后的分数必须与精确扫描一致");
+                }
+            }
+        }
+        let recall = hit as f64 / total as f64;
+        assert!(recall >= 0.99, "召回率 {recall}");
+    }
+
+    /// 小库内联路径与 spawn_blocking 路径结果必须完全一致。
+    #[tokio::test]
+    async fn inline_and_blocking_paths_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 10;
+        let s = open(&dir, dim).await;
+        let mut rng = Rng(31);
+        let items: Vec<VectorItem> = (0..300)
+            .map(|i| item(&format!("c{i:04}"), &blob(i % 6), rng.vec(dim)))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        let q = rng.vec(dim);
+        let scope = vec![blob(2), blob(5)];
+        INLINE_MAX_WORK.store(usize::MAX, Ordering::Relaxed);
+        let inline = s.search("", &q, Some(&scope), 12, -2.0).await.unwrap();
+        INLINE_MAX_WORK.store(0, Ordering::Relaxed);
+        let blocking = s.search("", &q, Some(&scope), 12, -2.0).await.unwrap();
+        INLINE_MAX_WORK.store(2 << 20, Ordering::Relaxed);
+        assert_eq!(inline.len(), 12);
+        for (a, b) in inline.iter().zip(&blocking) {
+            assert_eq!((&a.content, a.score), (&b.content, b.score));
+        }
+    }
+
+    #[tokio::test]
+    async fn ties_are_broken_by_id() {
+        crate::kernel::set_min_shard_work(8);
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(&dir, 2).await;
+        // 全部同一向量：分数完全相同，结果必须按主键升序，与插入顺序、分片无关。
+        let items: Vec<VectorItem> = (0..200)
+            .rev()
+            .map(|i| item(&format!("t{i:03}"), &blob(i % 5), vec![1.0, 1.0]))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        let hits = s.search("", &[1.0, 1.0], None, 7, -2.0).await.unwrap();
+        let ids: Vec<String> = hits.iter().map(|h| h.content.clone()).collect();
+        let want: Vec<String> = (0..7).map(|i| format!("content t{i:03}")).collect();
+        assert_eq!(ids, want);
+    }
+
+    #[tokio::test]
+    async fn search_batch_equals_individual_searches() {
+        crate::kernel::set_min_shard_work(64);
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 12;
+        let s = open(&dir, dim).await;
+        let mut rng = Rng(7);
+        let items: Vec<VectorItem> = (0..500)
+            .map(|i| item(&format!("c{i:04}"), &blob(i % 9), rng.vec(dim)))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        let queries: Vec<(String, Vec<f32>)> =
+            (0..5).map(|i| (format!("q{i}"), rng.vec(dim))).collect();
+        let scope = vec![blob(1), blob(4), blob(8)];
+        for allowed in [None, Some(scope.as_slice())] {
+            let batch = s.search_batch(&queries, allowed, 15, 0.0).await.unwrap();
+            assert_eq!(batch.len(), queries.len());
+            for ((text, v), got) in queries.iter().zip(&batch) {
+                let single = s.search(text, v, allowed, 15, 0.0).await.unwrap();
+                assert_eq!(got.len(), single.len());
+                for (a, b) in got.iter().zip(&single) {
+                    assert_eq!(a.content, b.content);
+                    assert_eq!(a.blob_name, b.blob_name);
+                    assert_eq!(a.score, b.score);
+                }
+            }
+        }
+        assert!(s.search_batch(&[], None, 5, 0.0).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn swap_remove_across_segments_stays_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 4;
+        let s = open(&dir, dim).await;
+        let mut rng = Rng(99);
+        let mut model = Model::new();
+        // 超过两个内存段（每段 8192 行）。
+        let items: Vec<VectorItem> = (0..20_000)
+            .map(|i| {
+                let (id, b, v) = (format!("c{i:05}"), blob(i % 40), rng.vec(dim));
+                model.insert(id.clone(), (b.clone(), v.clone()));
+                item(&id, &b, v)
+            })
+            .collect();
+        for chunk in items.chunks(2000) {
+            s.upsert(chunk).await.unwrap();
+        }
+        let gone = vec![blob(0), blob(7), blob(39)];
+        s.delete(&gone).await.unwrap();
+        model.retain(|_, (b, _)| !gone.contains(b));
+        for _ in 0..5 {
+            let q = rng.vec(dim);
+            let scope = vec![blob(1), blob(7), blob(20), blob(38)];
+            for sc in [None, Some(scope.as_slice())] {
+                let got = s.search("", &q, sc, 25, -2.0).await.unwrap();
+                assert_same(&got, &naive(&model, &q, sc, 25, -2.0), "segments");
+            }
+        }
+        assert_eq!(
+            s.stats().await.unwrap().collections[0].rows as usize,
+            model.len()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_searches_and_writes() {
+        crate::kernel::set_min_shard_work(256);
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 16;
+        let s = open(&dir, dim).await;
+        let mut rng = Rng(5);
+        let items: Vec<VectorItem> = (0..1000)
+            .map(|i| item(&format!("c{i:04}"), &blob(i % 10), rng.vec(dim)))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        let mut q = rng.vec(dim);
+        q[0] = 0.0;
+        let expected = s.search("", &q, None, 10, -2.0).await.unwrap();
+        // 写入的是与查询几乎正交的新 blob，不会进入 top-10，检索结果必须恒定。
+        let writer = {
+            let s = s.clone();
+            tokio::spawn(async move {
+                for i in 0..20 {
+                    let mut v = vec![0.0; 16];
+                    v[0] = -1.0;
+                    s.upsert(&[item(&format!("w{i}"), &blob(100 + i), v)])
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        let readers: Vec<_> = (0..16)
+            .map(|_| {
+                let (s, q) = (s.clone(), q.clone());
+                tokio::spawn(async move {
+                    let mut out = Vec::new();
+                    for _ in 0..10 {
+                        out.push(s.search("", &q, None, 10, -2.0).await.unwrap());
+                    }
+                    out
+                })
+            })
+            .collect();
+        writer.await.unwrap();
+        for r in readers {
+            for hits in r.await.unwrap() {
+                // 写入向量为 (-1,0,...)，与随机查询的点积远低于前 10 名。
+                assert_eq!(hits.len(), 10);
+                assert_eq!(
+                    hits.iter().map(|h| &h.content).collect::<Vec<_>>(),
+                    expected.iter().map(|h| &h.content).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}

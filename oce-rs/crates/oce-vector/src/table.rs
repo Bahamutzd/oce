@@ -1,0 +1,350 @@
+//! 内存向量表：分段连续存储（行主序、已 L2 归一化）+ blob 倒排。
+//!
+//! - 向量放进若干固定行数的大段 `Vec<f32>`：扫描是顺序内存访问，且增长时不会整体搬迁几百 MB；
+//! - blob_name 只在入口处一次性映射成 `u32` blob id，扫描过程不再做字符串哈希/比较；
+//! - 每个 blob 维护其行号列表（倒排），scope 过滤 = 把这些行置位到行位图；
+//! - 删除用 swap-remove（把末行搬进空位并修正索引），不留墓碑，扫描区间始终稠密。
+
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
+
+use crate::kernel::{self, RowSet, RowStore};
+
+const SEG_BITS: usize = 13;
+const SEG_ROWS: usize = 1 << SEG_BITS;
+
+/// 面向定长十六进制摘要（blob_name / chunk_id）的轻量哈希：每 8 字节一次乘法，
+/// 比默认 SipHash 快一个数量级；键都来自内部生成的摘要，不存在哈希洪泛风险。
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(buf)).wrapping_mul(K);
+        }
+    }
+
+    /// murmur3 的 64 位终结混合：摘要里可变的只有少数几个字节，必须把高位充分扩散到低位，
+    /// 否则 hashbrown 取低位做桶下标会大量冲突。
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+        h ^ (h >> 33)
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// 定宽行的分段连续存储：每段固定 `SEG_ROWS` 行，增长时不会整体搬迁，行内存连续。
+struct Segs<T> {
+    width: usize,
+    segs: Vec<Vec<T>>,
+}
+
+impl<T: Copy> Segs<T> {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            segs: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn row(&self, r: usize) -> &[T] {
+        let off = (r & (SEG_ROWS - 1)) * self.width;
+        &self.segs[r >> SEG_BITS][off..off + self.width]
+    }
+
+    fn set(&mut self, r: usize, v: &[T]) {
+        let off = (r & (SEG_ROWS - 1)) * self.width;
+        let w = self.width;
+        self.segs[r >> SEG_BITS][off..off + w].copy_from_slice(v);
+    }
+
+    /// 追加到第 `r` 行（`r` 必须等于当前行数）。
+    fn push(&mut self, r: usize, v: &[T]) {
+        if r >> SEG_BITS == self.segs.len() {
+            self.segs.push(Vec::with_capacity(SEG_ROWS * self.width));
+        }
+        self.segs[r >> SEG_BITS].extend_from_slice(v);
+    }
+
+    /// 把第 `from` 行拷到第 `to` 行（`from > to`）。
+    fn copy_row(&mut self, from: usize, to: usize) {
+        let w = self.width;
+        let (src, dst) = ((from & (SEG_ROWS - 1)) * w, (to & (SEG_ROWS - 1)) * w);
+        let (fs, ts) = (from >> SEG_BITS, to >> SEG_BITS);
+        if fs == ts {
+            self.segs[fs].copy_within(src..src + w, dst);
+        } else {
+            // ts < fs：左半段里取目标段，右半段首个就是源所在段。
+            let (head, tail) = self.segs.split_at_mut(fs);
+            head[ts][dst..dst + w].copy_from_slice(&tail[0][src..src + w]);
+        }
+    }
+
+    fn pop(&mut self, last: usize) {
+        let seg = &mut self.segs[last >> SEG_BITS];
+        let new_len = seg.len() - self.width;
+        seg.truncate(new_len);
+        if new_len == 0 {
+            self.segs.pop();
+        }
+    }
+}
+
+/// 估算内存占用用：每行元数据的字节数。
+pub(crate) trait RowMeta {
+    fn est_bytes(&self) -> usize;
+}
+
+/// 写锁外准备好的一行（已归一化、字符串已转 `Arc<str>`），进锁后只剩 memcpy 与索引更新。
+pub(crate) struct PreparedRow<M> {
+    pub id: Arc<str>,
+    pub blob_name: Arc<str>,
+    pub vector: Vec<f32>,
+    /// int8 粗排副本与行缩放系数；未启用量化时为空。
+    pub q8: Vec<i8>,
+    pub q8_scale: f32,
+    pub meta: M,
+}
+
+impl<M> PreparedRow<M> {
+    /// `vector` 须已归一化；启用量化时在锁外一并算好 int8 副本。
+    pub(crate) fn new(
+        id: Arc<str>,
+        blob_name: Arc<str>,
+        vector: Vec<f32>,
+        meta: M,
+        quant: bool,
+    ) -> Self {
+        let (q8, q8_scale) = if quant {
+            kernel::quantize(&vector)
+        } else {
+            (Vec::new(), 0.0)
+        };
+        Self {
+            id,
+            blob_name,
+            vector,
+            q8,
+            q8_scale,
+            meta,
+        }
+    }
+}
+
+pub(crate) struct Table<M> {
+    vecs: Segs<f32>,
+    /// int8 粗排副本（仅启用量化时有内容）与每行缩放系数。
+    q8: Option<(Segs<i8>, Vec<f32>)>,
+    ids: Vec<Arc<str>>,
+    row_blob: Vec<u32>,
+    meta: Vec<M>,
+    id_to_row: FastMap<Arc<str>, u32>,
+    blob_index: FastMap<Arc<str>, u32>,
+    blob_names: Vec<Arc<str>>,
+    /// blob id → 该 blob 的全部行号。blob id 一经分配不回收（空 blob 只留一个空 Vec），
+    /// 这样异步线程里先解析出的 blob id 在稍后的扫描里依然有效。
+    blob_rows: Vec<Vec<u32>>,
+}
+
+impl<M> Table<M> {
+    pub(crate) fn new(dim: usize, quant: bool) -> Self {
+        Self {
+            vecs: Segs::new(dim),
+            q8: quant.then(|| (Segs::new(dim), Vec::new())),
+            ids: Vec::new(),
+            row_blob: Vec::new(),
+            meta: Vec::new(),
+            id_to_row: FastMap::default(),
+            blob_index: FastMap::default(),
+            blob_names: Vec::new(),
+            blob_rows: Vec::new(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(crate) fn meta(&self, r: u32) -> &M {
+        &self.meta[r as usize]
+    }
+
+    pub(crate) fn blob_name(&self, r: u32) -> &Arc<str> {
+        &self.blob_names[self.row_blob[r as usize] as usize]
+    }
+
+    pub(crate) fn iter_rows(&self) -> impl Iterator<Item = (&str, &str, &M)> {
+        (0..self.len()).map(|r| {
+            (
+                &*self.ids[r],
+                &*self.blob_names[self.row_blob[r] as usize],
+                &self.meta[r],
+            )
+        })
+    }
+
+    fn intern_blob(&mut self, name: Arc<str>) -> u32 {
+        if let Some(&b) = self.blob_index.get(&name) {
+            return b;
+        }
+        let b = self.blob_names.len() as u32;
+        self.blob_names.push(name.clone());
+        self.blob_rows.push(Vec::new());
+        self.blob_index.insert(name, b);
+        b
+    }
+
+    pub(crate) fn upsert(&mut self, p: PreparedRow<M>) {
+        let blob = self.intern_blob(p.blob_name);
+        if let Some(&r) = self.id_to_row.get(&p.id) {
+            let r = r as usize;
+            let old = self.row_blob[r];
+            if old != blob {
+                let list = &mut self.blob_rows[old as usize];
+                if let Some(pos) = list.iter().position(|&x| x as usize == r) {
+                    list.swap_remove(pos);
+                }
+                self.blob_rows[blob as usize].push(r as u32);
+                self.row_blob[r] = blob;
+            }
+            self.vecs.set(r, &p.vector);
+            if let Some((q8, scales)) = &mut self.q8 {
+                q8.set(r, &p.q8);
+                scales[r] = p.q8_scale;
+            }
+            self.meta[r] = p.meta;
+            return;
+        }
+        let r = self.ids.len();
+        self.vecs.push(r, &p.vector);
+        if let Some((q8, scales)) = &mut self.q8 {
+            q8.push(r, &p.q8);
+            scales.push(p.q8_scale);
+        }
+        self.ids.push(p.id.clone());
+        self.row_blob.push(blob);
+        self.meta.push(p.meta);
+        self.blob_rows[blob as usize].push(r as u32);
+        self.id_to_row.insert(p.id, r as u32);
+    }
+
+    pub(crate) fn remove_blobs(&mut self, blob_names: &[String]) {
+        for name in blob_names {
+            let Some(&b) = self.blob_index.get(name.as_str()) else {
+                continue;
+            };
+            let mut rows = std::mem::take(&mut self.blob_rows[b as usize]);
+            // 从大到小删：被搬进空位的末行一定不属于本 blob 待删集合。
+            rows.sort_unstable_by(|a, c| c.cmp(a));
+            for r in rows {
+                self.swap_remove_row(r as usize);
+            }
+        }
+    }
+
+    fn swap_remove_row(&mut self, r: usize) {
+        let last = self.ids.len() - 1;
+        self.id_to_row.remove(&self.ids[r]);
+        if r != last {
+            self.vecs.copy_row(last, r);
+            if let Some((q8, scales)) = &mut self.q8 {
+                q8.copy_row(last, r);
+                scales.swap_remove(r);
+            }
+        } else if let Some((_, scales)) = &mut self.q8 {
+            scales.pop();
+        }
+        self.vecs.pop(last);
+        if let Some((q8, _)) = &mut self.q8 {
+            q8.pop(last);
+        }
+        self.ids.swap_remove(r);
+        self.row_blob.swap_remove(r);
+        self.meta.swap_remove(r);
+        if r != last {
+            // 被搬动的行：更新主键索引与所属 blob 的行号列表。
+            if let Some(slot) = self.id_to_row.get_mut(&self.ids[r]) {
+                *slot = r as u32;
+            }
+            let list = &mut self.blob_rows[self.row_blob[r] as usize];
+            if let Some(pos) = list.iter().position(|&x| x as usize == last) {
+                list[pos] = r as u32;
+            }
+        }
+    }
+
+    /// 把 blob 名一次性解析成 blob id（未知名字直接忽略，重复名字无妨）。
+    pub(crate) fn resolve_blobs(&self, names: &[String]) -> Vec<u32> {
+        names
+            .iter()
+            .filter_map(|n| self.blob_index.get(n.as_str()).copied())
+            .collect()
+    }
+
+    /// scope 覆盖的行数上界（blob 重复时会重复计数），只用来估算工作量。
+    pub(crate) fn scope_rows(&self, blobs: Option<&[u32]>) -> usize {
+        match blobs {
+            None => self.len(),
+            Some(b) => b
+                .iter()
+                .map(|&b| self.blob_rows.get(b as usize).map_or(0, Vec::len))
+                .sum(),
+        }
+    }
+
+    /// `None` = 全表；`Some(blob ids)` = 这些 blob 的行集合（位图，天然去重且按行号有序）。
+    pub(crate) fn rowset(&self, blobs: Option<&[u32]>) -> RowSet {
+        let Some(blobs) = blobs else {
+            return RowSet::All(self.len());
+        };
+        let mut words = vec![0u64; self.len().div_ceil(64)];
+        for &b in blobs {
+            if let Some(rows) = self.blob_rows.get(b as usize) {
+                for &r in rows {
+                    words[(r >> 6) as usize] |= 1u64 << (r & 63);
+                }
+            }
+        }
+        let count = words.iter().map(|w| w.count_ones() as usize).sum();
+        if count == self.len() {
+            RowSet::All(count)
+        } else {
+            RowSet::Bits { words, count }
+        }
+    }
+}
+
+impl<M: Sync> RowStore for Table<M> {
+    #[inline(always)]
+    fn row(&self, r: u32) -> &[f32] {
+        self.vecs.row(r as usize)
+    }
+
+    #[inline(always)]
+    fn id(&self, r: u32) -> &str {
+        &self.ids[r as usize]
+    }
+
+    #[inline(always)]
+    fn q8_row(&self, r: u32) -> Option<(&[i8], f32)> {
+        let (q8, scales) = self.q8.as_ref()?;
+        Some((q8.row(r as usize), scales[r as usize]))
+    }
+}

@@ -1,0 +1,137 @@
+# OCE Rust（oce-rs）
+
+[OpenContextEngine](../README.md)（Python 版）的 Rust 重写：**对外 HTTP 接口兼容**，内部实现按 Rust 习惯重构，
+类型、函数、字段命名参照 Python 原代码。目标是更低的内存/CPU 占用与更快的索引与检索，同时单二进制部署。
+总体方案与 HTTP 契约见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md)。
+
+## crate 结构与依赖方向
+
+```
+oce-core         领域类型、OceError、全部跨层 trait（仓储/UoW/向量/Embedder/Reranker/LLM/Queue…）、读模型
+   ^
+   |-- oce-db          sqlx 连接池（SQLite/PostgreSQL）、启动时自动迁移
+   |-- oce-config      Settings 与环境变量加载、个人模式默认值
+   |-- oce-chunk       切块（AST/递归/markdown/vue/jsp）、符号提取；tree-sitter grammar 编译期静态链接
+   |-- oce-intent      查询意图规则与仲裁
+   |-- oce-retrieval   检索管线、策略
+   |-- oce-credentials 凭据解析
+   |-- oce-store       仓储实现（依赖 oce-db）
+   |-- oce-vector      向量索引：Milvus REST v2 / 嵌入式向量文件
+   |-- oce-providers   embedder / reranker / LLM 客户端、限流与重试
+   |-- oce-queue       Redis 队列 / 进程内队列
+   |-- oce-metrics     监控写入与报表
+   `-- oce-app         应用层：各 crate 装配（Container）、worker、热改配置
+         ^
+         `-- oce-server  axum 路由、鉴权、CLI（bin: oce）
+tools/fake-model  确定性的 OpenAI 兼容 embeddings/rerank/chat 替身（bin: oce-fake-model）
+tools/baseline    与 Python 版的评测对比脚本
+tests/contract    黑盒 HTTP 契约测试
+```
+
+依赖方向：叶子 crate 只依赖 `oce-core`（及少量同层的 `oce-db`/`oce-config`），`oce-app` 负责装配，
+`oce-server` 在最上层；下层不得反向依赖上层。
+
+## 本地构建与运行
+
+要求 Rust >= 1.85（edition 2024）。
+
+```bash
+cargo build --release --locked --bin oce
+
+# 个人模式：在数据目录生成 .env（SQLite + 嵌入式向量文件 + 不启 worker）
+./target/release/oce init --data-dir ~/.oce
+# 填好 .env 里的 EMBED_* 等模型配置后启动
+./target/release/oce serve --data-dir ~/.oce --host 127.0.0.1 --port 8986
+
+./target/release/oce --version
+```
+
+`-v` / `-vv` 提高日志级别（须放在子命令之前）；`serve --env-file <path>` 加载指定 .env（最高优先级）。
+
+## 服务模式与 Docker
+
+服务模式使用 PostgreSQL + Redis（可选 Milvus），数据库迁移在启动时自动执行，无需单独运行 alembic。
+
+```bash
+# 构建镜像（上下文为 oce-rs/；需要 BuildKit）
+docker build -t oce-rs .
+
+# 个人模式单容器：数据都在 /data 卷
+docker run -p 8986:8986 -v oce_data:/data -e API_KEY=changeme -e EMBED_API_KEY=... oce-rs
+
+# 服务模式：oce + postgres + redis（向量默认用 /data/oce_vectors.db，Milvus 段在文件中注释可选）
+docker compose up -d --build
+```
+
+镜像为多阶段构建，运行层基于 `debian:bookworm-slim`，以非 root 用户（uid 10001）运行，`EXPOSE 8986`，
+自带基于 `/health` 的 HEALTHCHECK。发布标签 `rust-vX.Y.Z` 会由 CI 推送 `ghcr.io/<owner>/oce-rs:<version>` 与 `latest`。
+
+## 配置要点
+
+配置全部来自环境变量，**与 Python 版同名**（`DB_URL`、`MILVUS_ENDPOINT`、`REDIS_URL`、`WORKER_ENABLED`、
+`API_KEY`、`ADMIN_API_KEY`、`EMBED_*`、`LLM_*`、`RERANK_*`、`RETRIEVAL_*`、`CHUNK_*`、`MONITORING_*` 等），
+定义见 `crates/oce-config/src/settings.rs` 与 `loader.rs`。
+
+- `DB_URL`：`sqlite+aiosqlite:///...`、`postgresql+asyncpg://...`（也接受 `postgres://`）。
+- `MILVUS_ENDPOINT`：`http(s)://` 开头走 Milvus REST v2，否则视为本地嵌入式向量库文件路径。
+- 未设置 `DB_URL` / `MILVUS_ENDPOINT` / `WORKER_ENABLED` 时落到 `--data-dir` 下的个人模式默认值。
+
+与 Python 版行为不同之处：
+
+- **个人模式向量库**：用嵌入式向量文件 `oce_vectors.db` 替代 Milvus Lite（Python 版同进程累积占用大量内存）。
+- **tree-sitter grammar 编译期静态链接**：不再运行时安装/加载语言包，单二进制即可运行。
+- **不支持热重载**：`serve --reload` 仅为兼容参数，被忽略。
+- **修正的 Python 版已知问题**（方案 §5.4）：checkpoint 版本条件更新、LLM 重排候选不再被提前截到 10 条、
+  路径索引校验 blob_name 且空 scope 返回空、始终校验 LLM 证书、同一查询请求内 embedding 缓存且 dense/exact 并发召回、
+  符号只在切块后提取一次、`MONITORING_FLUSH_MAX_BUFFER` 按文档语义实现。
+
+## 测试
+
+```bash
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all --check
+```
+
+- **契约测试**（`tests/contract`，pytest + httpx，只走 HTTP，可对 Python 与 Rust 实例同时验证）：
+  `./tests/contract/run-contract.sh http://127.0.0.1:8986`，细节见 [`tests/contract/README.md`](tests/contract/README.md)。
+  需要配置好 embedding/rerank（可用 `oce-fake-model`）并关闭 LLM intent。
+- **评测对比**（`tools/baseline`）：`run-baseline.sh <python|rust> <flask|cc-switch>`，
+  两版在同配置、同模型替身下对跑并采样 RSS/CPU，见 [`tools/baseline/run-baseline.sh`](tools/baseline/run-baseline.sh)。
+- 依赖 PostgreSQL / Redis / Milvus 的测试在对应环境变量（如 `OCE_TEST_PG_URL`）未设置时跳过。
+
+## 实测对比（2026-12-08，真实模型）
+
+同一台 8 核测试机、同一套评测题（flask、cc-switch 各 100 题）、同一评分代码、同一模型（硅基流动
+`Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`）。BCE 为 better-context-engine（关闭 LLM 路径，检索总是带重排）。
+
+| 指标 | 基准 | **Rust OCE** | Python OCE | BCE |
+|---|---|---:|---:|---:|
+| 准确率（开 rerank） | flask / cc-switch | **86.4 / 76.8** | 79.2 / 68.4 | 68.4 / 63.5 |
+| 准确率（关 rerank） | flask / cc-switch | **79.0 / 70.1** | 71.4 / 61.1 | — |
+| 索引耗时 | flask / cc-switch | **5.1 s / 52 s** | 未单独测（含 100 题总耗时 225 s / 2573 s） | 16 s / 626 s |
+| 检索 p50（开 rerank，含模型往返） | flask / cc-switch | **618 / 624 ms** | 1544 / 19791 ms | 约 800 / 2600–3100 ms |
+| 服务进程峰值内存 | flask / cc-switch | **40 / 49 MB** | 324 / 830 MB | 209 / 209–261 MB（另有 PostgreSQL） |
+
+速度优化前后（`oce-perf`，进程内零延迟 embedder，只测 Rust 自身开销）：索引 cc-switch 24.2 s → 8.8 s；
+2 万文件 / 16.5 万向量规模下单请求检索 p50 578 ms → 31 ms、8 并发吞吐 4.1 → 34.8 qps。
+
+核数受限（`taskset` 1/2/4/8 核，cc-switch 1030 文件，checkpoint 检索）：
+
+| 核数 | 单并发 p50 | 峰值 qps | 索引耗时 |
+|---|---:|---:|---:|
+| 1 | 5.5 ms | 56 | 19.7 s |
+| 2 | 4.8 ms | 111 | 13.3 s |
+| 4 | 4.7 ms | 188 | 11.7 s |
+| 8 | 4.8 ms | 259 | 9.6 s |
+
+线程池按可用核数（含 cgroup `cpu.max` 配额）自动缩放；少核时加并发只是排队，不会因线程过多而变慢。
+测试机是云主机，宿主机对每个 vCPU 有约 30% 的 CPU 配额节流（满载时 steal 约 70%），绝对吞吐偏保守、p95/p99 有 60–80 ms
+的节流尾巴；A/B 对比均为同一时段交替运行。
+
+服务模式（PostgreSQL + Redis + 真实 Milvus 3.0）已用真实模型跑完整评测，得分与个人模式一致，见
+[`tools/milvus/README.md`](tools/milvus/README.md)。可选开关：`RETRIEVAL_QUERY_REWRITE_MODE=translate`（中文问题先译成英文
+再检索，四组得分不降、约 +1–2 分，每个中文请求多一次 LLM 调用，默认关）、`CHUNK_SCOPE_ENABLED`（嵌入文本加类/函数作用域链，
+本基准下变差，默认关）。
+完整数据与方法见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9、
+[`crates/oce-perf/BASELINE.md`](crates/oce-perf/BASELINE.md) 与 [`tools/realmodel/quality-experiments.md`](tools/realmodel/quality-experiments.md)。

@@ -1,0 +1,29 @@
+[package]
+name = "oce-perf"
+description = "索引与检索性能基准：进程内装配完整链路，零延迟确定性 embedder，输出阶段耗时与延迟分位数"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "oce-perf"
+path = "src/main.rs"
+
+[dependencies]
+oce-app.workspace = true
+oce-config.workspace = true
+oce-core.workspace = true
+oce-fake-model = { path = "../../tools/fake-model" }
+async-trait.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

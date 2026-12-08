@@ -1,0 +1,298 @@
+//! 装配根（对应 Python `application/container.py`）。
+//!
+//! `Container::build` 需要的配置：
+//! - `database.url`（SQLite 或 PostgreSQL，自动迁移）、`database.pool_size` / `max_overflow`；
+//! - `milvus.*`（`endpoint` 以 `http(s)://` 开头走 Milvus REST，否则当作本地文件路径走嵌入式向量库）；
+//! - `embedding.*`（无 DB 凭据时作为回落；`dimensions` 必须等于 `milvus.dense_dim`）；
+//! - `worker.enabled=true` 时需要可连接的 Redis（`redis.url` / `redis.queue_name`），否则走同步嵌入；
+//! - `monitoring.enabled` 控制 sink / 资源采样 / 清理任务是否装配。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use oce_chunk::build_chunker;
+use oce_config::Settings;
+use oce_core::credentials::{CredentialAdminStore, CredentialResolver};
+use oce_core::metrics::{MetricsSink, NoopMetricsSink};
+use oce_core::ports::{ChunkLookup, Embedder, Queue, UnitOfWorkFactory};
+use oce_core::reports::{MetricsWriter, ReportsReader};
+use oce_core::{OceError, OceResult};
+use oce_credentials::SqlCredentialStore;
+use oce_db::{DbPool, connect_and_migrate};
+use oce_lexical::SqlLexicalSearchStore;
+use oce_metrics::{
+    MetricsSinkService, MonitoringCleaner, ResourceSampler, SqlMetricsWriter, SqlReportsReader,
+};
+use oce_providers::CredentialConfiguredEmbedder;
+use oce_queue::RedisQueue;
+use oce_store::{SqlChunkLookup, SqlUnitOfWorkFactory};
+use oce_vector::open_vector_backend;
+use tracing::{info, warn};
+
+use crate::admin::{AdminDeps, AdminService, HotConfigGate};
+use crate::api::{AdminApi, RetrievalApi};
+use crate::indexing::IndexingService;
+use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
+use crate::runtime::{RetrievalRuntime, StackDeps};
+use crate::worker::EmbedWorker;
+
+/// 装配选项；默认值即生产行为。
+#[derive(Default)]
+pub struct BuildOptions {
+    /// 显式注入队列（测试用进程内队列）。`None` 时按 `worker.enabled` 决定是否连接 Redis。
+    pub queue: Option<Arc<dyn Queue>>,
+    /// 热改闸门；默认读 `OCE_BENCH_HOT_CONFIG` 环境变量。
+    pub hot_config: HotConfigGate,
+    /// 注入嵌入器（性能基准用进程内确定性实现）；`None` 时用凭据驱动的 HTTP 嵌入器。
+    pub embedder: Option<Arc<dyn Embedder>>,
+    /// 注入指标 sink（基准据此收集检索审计）；`Some` 时视为开启检索审计，监控后台任务仍按
+    /// `monitoring.enabled` 装配。`None` 保持原行为。
+    pub metrics_sink: Option<Arc<dyn MetricsSink>>,
+}
+
+/// 需要随进程启停的后台部件（私有：HTTP 层只通过 `start/shutdown` 管理）。
+struct Lifecycle {
+    pool: DbPool,
+    worker: Option<Arc<EmbedWorker>>,
+    sink: Option<Arc<MetricsSinkService>>,
+    sampler: Option<Arc<ResourceSampler>>,
+    cleaner: Option<Arc<MonitoringCleaner>>,
+}
+
+/// 进程级容器：HTTP 层从这里取门面与监控 sink。
+pub struct Container {
+    pub settings: Settings,
+    pub retrieval: Arc<dyn RetrievalApi>,
+    pub admin: Arc<dyn AdminApi>,
+    /// API 调用指标中间件写这里（监控关闭时是 Noop）。
+    pub metrics: Arc<dyn MetricsSink>,
+    lifecycle: Option<Lifecycle>,
+}
+
+impl Container {
+    /// 连接数据库并迁移、打开向量库、装配全部服务。`data_dir` 只在个人模式下提供（资源采样、存储报表用）。
+    pub async fn build(settings: Settings, data_dir: Option<PathBuf>) -> OceResult<Self> {
+        Self::build_with(settings, data_dir, BuildOptions::default()).await
+    }
+
+    pub async fn build_with(
+        settings: Settings,
+        data_dir: Option<PathBuf>,
+        options: BuildOptions,
+    ) -> OceResult<Self> {
+        settings.validate().map_err(OceError::infra)?;
+        let monitoring = &settings.monitoring;
+
+        let pool = connect_and_migrate(
+            &settings.database.url,
+            settings.database.pool_size,
+            settings.database.max_overflow,
+        )
+        .await?;
+        let backend = open_vector_backend(&settings.milvus).await?;
+
+        // 监控 sink 先于其它部件构造：模型客户端与检索审计都要拿它作为上报落点。
+        // 构造无副作用，后台落库任务在 `start()` 才拉起。
+        let metrics_writer: Arc<dyn MetricsWriter> = Arc::new(SqlMetricsWriter::new(pool.clone()));
+        let sink_service = monitoring
+            .enabled
+            .then(|| MetricsSinkService::new(metrics_writer.clone(), monitoring));
+        let audit_forced = options.metrics_sink.is_some();
+        let sink: Arc<dyn MetricsSink> = match (&options.metrics_sink, &sink_service) {
+            (Some(injected), _) => injected.clone(),
+            (None, Some(service)) => service.clone(),
+            (None, None) => Arc::new(NoopMetricsSink),
+        };
+        let sampler = monitoring.enabled.then(|| {
+            ResourceSampler::new(
+                sink.clone(),
+                monitoring.resource_sample_interval_seconds,
+                data_dir.clone(),
+            )
+        });
+        let cleaner = monitoring
+            .enabled
+            .then(|| MonitoringCleaner::from_settings(metrics_writer, monitoring));
+
+        let credential_store = Arc::new(SqlCredentialStore::new(pool.clone()));
+        let resolver: Arc<dyn CredentialResolver> = credential_store.clone();
+        let credential_admin: Arc<dyn CredentialAdminStore> = credential_store;
+        let uow_factory: Arc<dyn UnitOfWorkFactory> =
+            Arc::new(SqlUnitOfWorkFactory::new(pool.clone()));
+        let chunk_lookup: Arc<dyn ChunkLookup> = Arc::new(SqlChunkLookup::new(pool.clone()));
+
+        let embedder = Arc::new(CredentialConfiguredEmbedder::new(
+            resolver.clone(),
+            settings.embedding.clone(),
+            settings.milvus.dense_dim,
+            Some(sink.clone()),
+        ));
+        let path_index_available = settings.retrieval.path_index_enabled;
+        let runtime = Arc::new(RetrievalRuntime::new(
+            settings.clone(),
+            StackDeps {
+                pool: pool.clone(),
+                resolver,
+                embedder: embedder.clone(),
+                embedder_override: options.embedder.clone(),
+                chunk_lookup: chunk_lookup.clone(),
+                lexical_store: Arc::new(SqlLexicalSearchStore::new(pool.clone())),
+                backend: backend.clone(),
+                sink: sink.clone(),
+                path_index_available,
+                embedding_key: settings.embedding.api_key.clone(),
+            },
+        )?);
+
+        let indexing = Arc::new(
+            IndexingService::new(
+                uow_factory.clone(),
+                build_chunker(&settings.chunking),
+                options
+                    .embedder
+                    .clone()
+                    .unwrap_or(embedder as Arc<dyn Embedder>),
+                backend.index.clone(),
+                path_index_available.then(|| backend.paths.clone()),
+                settings.embedding.enabled,
+            )
+            .with_embed_concurrency(settings.embedding.max_concurrency),
+        );
+
+        // 队列与 worker：个人模式（worker.enabled=false）不建队列，上传走同步嵌入。
+        let queue: Option<Arc<dyn Queue>> = match options.queue {
+            Some(queue) => Some(queue),
+            None if settings.worker.enabled => Some(Arc::new(
+                RedisQueue::connect(&settings.redis.url, &settings.redis.queue_name).await?,
+            )),
+            None => None,
+        };
+        let worker = queue.as_ref().map(|queue| {
+            // 并发不超过 DB 连接池余量与嵌入并发上限。
+            let capacity = usize::try_from(settings.database.pool_size.saturating_sub(1))
+                .unwrap_or(1)
+                .max(1);
+            let concurrency = settings
+                .worker
+                .concurrency
+                .min(capacity)
+                .min(settings.embedding.max_concurrency)
+                .max(1);
+            if concurrency != settings.worker.concurrency {
+                warn!(
+                    "Worker concurrency reduced from {} to {concurrency} to match DB and embedding limits",
+                    settings.worker.concurrency
+                );
+            }
+            Arc::new(EmbedWorker::new(
+                queue.clone(),
+                indexing.clone(),
+                concurrency,
+                settings.worker.max_retries,
+            ))
+        });
+
+        let reports: Arc<dyn ReportsReader> = Arc::new(SqlReportsReader::new(pool.clone()));
+        let retrieval = RetrievalService::new(RetrievalServiceDeps {
+            uow_factory,
+            lookup: chunk_lookup.clone(),
+            indexing: indexing.clone(),
+            runtime: runtime.clone(),
+            queue: queue.clone(),
+            sink: sink.clone(),
+            audit_enabled: audit_forced
+                || (monitoring.enabled && monitoring.retrieval_audit_enabled),
+            store_query_text: monitoring.store_query_text,
+        });
+        let vector_file =
+            (!settings.milvus.is_remote()).then(|| PathBuf::from(&settings.milvus.endpoint));
+        let admin = AdminService::new(AdminDeps {
+            credentials: credential_admin,
+            indexing,
+            runtime,
+            reports,
+            vector_index: backend.index.clone(),
+            queue,
+            worker: worker.clone(),
+            data_dir,
+            vector_file,
+            hot_gate: options.hot_config,
+        });
+
+        info!(
+            "container assembled (worker={}, monitoring={})",
+            worker.is_some(),
+            monitoring.enabled
+        );
+        Ok(Self {
+            settings,
+            retrieval: Arc::new(retrieval),
+            admin: Arc::new(admin),
+            metrics: sink,
+            lifecycle: Some(Lifecycle {
+                pool,
+                worker,
+                sink: sink_service,
+                sampler,
+                cleaner,
+            }),
+        })
+    }
+
+    /// 启动后台任务：worker（若启用）、监控 flush、资源采样、清理。
+    pub async fn start(&self) -> OceResult<()> {
+        let Some(life) = &self.lifecycle else {
+            return Ok(());
+        };
+        if let Some(sink) = &life.sink {
+            sink.start();
+        }
+        if let Some(sampler) = &life.sampler {
+            sampler.start();
+        }
+        if let Some(cleaner) = &life.cleaner {
+            cleaner.start();
+        }
+        if let Some(worker) = &life.worker {
+            worker.start().await?;
+        }
+        Ok(())
+    }
+
+    /// 优雅关闭：停 worker、最后 flush 监控、关闭连接池。
+    pub async fn shutdown(&self) {
+        let Some(life) = &self.lifecycle else {
+            return;
+        };
+        if let Some(worker) = &life.worker {
+            worker.stop().await;
+        }
+        if let Some(sampler) = &life.sampler {
+            sampler.shutdown().await;
+        }
+        if let Some(cleaner) = &life.cleaner {
+            cleaner.shutdown().await;
+        }
+        if let Some(sink) = &life.sink {
+            sink.shutdown().await;
+        }
+        life.pool.close().await;
+    }
+
+    /// 立即把监控缓冲落库（测试与运维排查用；监控关闭时无操作）。
+    pub async fn flush_metrics(&self) {
+        if let Some(sink) = self.lifecycle.as_ref().and_then(|l| l.sink.as_ref()) {
+            sink.flush().await;
+        }
+    }
+
+    /// 后台 worker（未启用时为 `None`）。
+    pub fn worker(&self) -> Option<Arc<EmbedWorker>> {
+        self.lifecycle.as_ref().and_then(|l| l.worker.clone())
+    }
+
+    /// 测试/占位用：监控 sink 为 Noop。
+    pub fn noop_metrics() -> Arc<dyn MetricsSink> {
+        Arc::new(NoopMetricsSink)
+    }
+}
