@@ -468,9 +468,11 @@ impl IndexingService {
 
     /// 阶段 2：嵌入 pending blob 的全部 chunk 并写入向量库，返回已嵌入的 chunk。
     ///
-    /// 两级流水线：嵌入批次在后台任务里并发（上限 `embed_concurrency`，结果保持顺序），
-    /// 通过有界 channel 交给本任务写向量库，因此嵌入第 N+1 批的网络等待与写入第 N 批重叠；
-    /// 已就绪的相邻批次合并成一次 upsert。
+    /// 两级流水线：嵌入批次在后台任务里并发（上限 `embed_concurrency`，**按完成顺序**交付），
+    /// 通过有界 channel 交给本任务写向量库：某个早批遇到 429/慢请求时，后面已完成的批不会被它挡住，
+    /// 可先行写入（upsert 幂等，chunk 内容寻址，写入顺序不影响结果）。已就绪的批次合并成一次 upsert。
+    /// 全部批次成功并写完之后才返回，调用方据此统一标 ready；任一批失败/取消则整体返回错误，
+    /// blob 不会被置 ready（已写入的向量属于尚未 ready 的 blob，检索范围不会包含它们）。
     async fn embed_chunks(&self, blob_names: &[String]) -> OceResult<EmbeddedChunks> {
         let located = async {
             let uow = self.uow_factory.begin_read().await?;
@@ -509,8 +511,8 @@ impl IndexingService {
                 let batch: Vec<LocatedChunk> = remaining.by_ref().take(EMBED_BATCH_SIZE).collect();
                 (!batch.is_empty()).then_some(batch)
             });
-            let mut stream = futures::stream::iter(batches)
-                .map(|chunks| {
+            let mut stream = futures::stream::iter(batches.enumerate())
+                .map(|(batch_no, chunks)| {
                     let embedder = embedder.clone();
                     async move {
                         let texts: Vec<String> =
@@ -519,10 +521,14 @@ impl IndexingService {
                             .embed_documents(&texts)
                             .instrument(info_span!("idx.embed"))
                             .await;
-                        EmbeddedBatch { chunks, vectors }
+                        EmbeddedBatch {
+                            batch_no,
+                            chunks,
+                            vectors,
+                        }
                     }
                 })
-                .buffered(concurrency);
+                .buffer_unordered(concurrency);
             while let Some(batch) = stream.next().await {
                 let failed = batch.vectors.is_err();
                 if tx.send(batch).await.is_err() || failed {
@@ -554,7 +560,8 @@ impl IndexingService {
                 let vectors = batch.vectors?;
                 if vectors.len() != batch.chunks.len() {
                     return Err(OceError::infra(format!(
-                        "Embedding count mismatch: expected {}, got {}",
+                        "Embedding count mismatch in batch {}: expected {}, got {}",
+                        batch.batch_no,
                         batch.chunks.len(),
                         vectors.len()
                     )));
@@ -713,7 +720,11 @@ struct EmbeddedChunks {
 }
 
 /// 一批嵌入结果：chunk 与其向量随任务一起返回，向量与 chunk 的对应关系不依赖到达顺序。
+/// 在途批（`embed_concurrency`）、channel 容量（同值）与写入侧合并上限（`UPSERT_COALESCE_ROWS`）
+/// 共同给出「已完成未写入」的上界，没有无界的重排缓冲。
 struct EmbeddedBatch {
+    /// 批号，仅用于错误信息；配对靠 `chunks` 与 `vectors` 同属一个结果，不靠到达顺序。
+    batch_no: usize,
     chunks: Vec<LocatedChunk>,
     vectors: OceResult<Vec<Vec<f32>>>,
 }

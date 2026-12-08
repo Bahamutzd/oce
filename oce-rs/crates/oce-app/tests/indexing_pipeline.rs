@@ -63,10 +63,11 @@ impl VectorIndex for RecordingIndex {
     }
 }
 
-/// 可注入「含某标记的批慢 / 失败」的确定性 embedder，同时记录在途行数的峰值。
+/// 可注入「首批慢 / 含某标记的批失败」的确定性 embedder，同时记录在途行数的峰值。
 struct ScriptedEmbedder {
     index: Arc<RecordingIndex>,
-    slow_marker: Option<&'static str>,
+    /// 第一次调用（即第 0 批，流在启动时按序轮询）故意变慢。
+    slow_first_call: bool,
     slow_delay: Duration,
     fail_marker: Option<&'static str>,
     started_rows: AtomicUsize,
@@ -81,7 +82,7 @@ impl ScriptedEmbedder {
     fn new(index: Arc<RecordingIndex>) -> Self {
         Self {
             index,
-            slow_marker: None,
+            slow_first_call: false,
             slow_delay: Duration::ZERO,
             fail_marker: None,
             started_rows: AtomicUsize::new(0),
@@ -95,13 +96,13 @@ impl ScriptedEmbedder {
 #[async_trait]
 impl Embedder for ScriptedEmbedder {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let call_no = self.calls.fetch_add(1, Ordering::SeqCst);
         let started = self.started_rows.fetch_add(texts.len(), Ordering::SeqCst) + texts.len();
         let outstanding = started.saturating_sub(self.index.upserted_rows.load(Ordering::SeqCst));
         self.max_outstanding
             .fetch_max(outstanding, Ordering::SeqCst);
         let has = |m: Option<&str>| m.is_some_and(|m| texts.iter().any(|t| t.contains(m)));
-        if has(self.slow_marker) {
+        if self.slow_first_call && call_no == 0 {
             tokio::time::sleep(self.slow_delay).await;
             self.upserted_when_slow_done.store(
                 self.index.upserted_rows.load(Ordering::SeqCst),
@@ -229,4 +230,134 @@ async fn written_vectors_match_deterministic_expectation() {
         "向量必须与各自的 chunk 配对"
     );
     let _ = std::fs::remove_file(path);
+}
+
+const BATCH: usize = 64;
+const LINES_100_BATCHES: usize = BATCH * 100;
+
+/// 首批很慢、后批很快：后批必须先写入向量库（无队头阻塞），在途未写行数有上界，
+/// 且最终结果与有序实现完全相同（逐项配对、blob ready）。
+#[tokio::test]
+async fn slow_first_batch_does_not_block_later_writes_and_stays_bounded() {
+    let (factory, path) = sqlite_factory("slow-first").await;
+    let index = Arc::new(RecordingIndex::default());
+    let mut embedder = ScriptedEmbedder::new(index.clone());
+    embedder.slow_first_call = true;
+    embedder.slow_delay = Duration::from_millis(400);
+    let embedder = Arc::new(embedder);
+    let concurrency = 4;
+    let svc = service(&factory, embedder.clone(), index.clone(), concurrency);
+    let name = ingest_big(&svc, LINES_100_BATCHES).await;
+    let embedded = svc
+        .embed_pending(std::slice::from_ref(&name), true)
+        .await
+        .unwrap();
+    assert_eq!(embedded, LINES_100_BATCHES);
+
+    let upserted_at_slow_done = embedder.upserted_when_slow_done.load(Ordering::SeqCst);
+    assert!(
+        upserted_at_slow_done >= BATCH * 20,
+        "首批完成时后批应已写入大量行，实际 {upserted_at_slow_done}"
+    );
+    // 上界：在途 c 批 + channel c 批 + 手上 1 批 + 写入侧合并上限（512 行 + 最后一批）。
+    let bound = (2 * concurrency + 1) * BATCH + 512 + BATCH;
+    let peak = embedder.max_outstanding.load(Ordering::SeqCst);
+    assert!(peak <= bound, "在途未写行数 {peak} 超过上界 {bound}");
+    assert!(peak < LINES_100_BATCHES / 2, "上界必须远小于总量才有意义");
+    assert_eq!(blob_status(&factory, &name).await, BlobStatus::Ready);
+    assert_eq!(
+        collect_rows(&index, &name),
+        expected_rows(&name, LINES_100_BATCHES)
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+/// 后批失败：整体返回错误、blob 不 ready（置 error），已写入的向量仍与各自 chunk 正确配对，
+/// 且失败后不再继续消耗嵌入调用（后台任务随之结束）。
+#[tokio::test]
+async fn later_batch_failure_fails_whole_group_without_ready() {
+    let (factory, path) = sqlite_factory("late-fail").await;
+    let index = Arc::new(RecordingIndex::default());
+    let mut embedder = ScriptedEmbedder::new(index.clone());
+    embedder.fail_marker = Some("L05000");
+    let embedder = Arc::new(embedder);
+    let svc = service(&factory, embedder.clone(), index.clone(), 4);
+    let name = ingest_big(&svc, LINES_100_BATCHES).await;
+    let result = svc.embed_pending(std::slice::from_ref(&name), true).await;
+    assert!(result.is_err());
+    assert_eq!(blob_status(&factory, &name).await, BlobStatus::Error);
+
+    let expected = expected_rows(&name, LINES_100_BATCHES);
+    let written = collect_rows(&index, &name);
+    assert!(written.len() < LINES_100_BATCHES, "失败批的向量不可能写入");
+    assert!(!written.values().any(|(_, c, _)| c == "L05000"));
+    for (id, row) in &written {
+        assert_eq!(expected.get(id), Some(row), "已写入的向量必须与 chunk 配对");
+    }
+    let calls = embedder.calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        embedder.calls.load(Ordering::SeqCst),
+        calls,
+        "失败后应停止嵌入"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+/// 取消：future 被 drop 后后台嵌入停止、blob 保持 pending、占用释放，随后可正常重跑并 ready。
+#[tokio::test]
+async fn cancel_stops_pipeline_and_allows_rerun() {
+    let (factory, path) = sqlite_factory("cancel").await;
+    let index = Arc::new(RecordingIndex::default());
+    let mut embedder = ScriptedEmbedder::new(index.clone());
+    embedder.slow_first_call = true;
+    embedder.slow_delay = Duration::from_secs(30);
+    let embedder = Arc::new(embedder);
+    let svc = Arc::new(service(&factory, embedder.clone(), index.clone(), 4));
+    let name = ingest_big(&svc, LINES_100_BATCHES).await;
+    let names = vec![name.clone()];
+
+    let (svc2, names2) = (svc.clone(), names.clone());
+    let task = tokio::spawn(async move { svc2.embed_pending(&names2, true).await });
+    // 等到流水线真正起步（首批卡在慢请求里、其余批已在写入）再取消。
+    while embedder.calls.load(Ordering::SeqCst) < 8 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let calls = embedder.calls.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        embedder.calls.load(Ordering::SeqCst),
+        calls,
+        "取消后应停止嵌入"
+    );
+    assert_eq!(blob_status(&factory, &name).await, BlobStatus::Pending);
+
+    // 重跑（此后不再有「第一次调用」变慢）：占用已释放，最终 ready 且配对正确。
+    let embedded = svc.embed_pending(&names, true).await.unwrap();
+    assert_eq!(embedded, LINES_100_BATCHES);
+    assert_eq!(blob_status(&factory, &name).await, BlobStatus::Ready);
+    let expected = expected_rows(&name, LINES_100_BATCHES);
+    for (id, row) in &collect_rows_allow_dups(&index) {
+        assert_eq!(expected.get(id), Some(row));
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+/// 取消后重跑会重复 upsert 同一批（幂等），这里允许重复行，只检查每行配对正确。
+fn collect_rows_allow_dups(index: &RecordingIndex) -> BTreeMap<String, Row> {
+    index
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.chunk_id.clone(),
+                (r.dense_vector.clone(), r.content.clone(), r.start_line),
+            )
+        })
+        .collect()
 }
