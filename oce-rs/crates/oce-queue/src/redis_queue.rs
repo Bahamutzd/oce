@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use oce_core::ports::Queue;
 use oce_core::{OceError, OceResult};
-use redis::aio::ConnectionManager;
+use redis::aio::{ConnectionManager, MultiplexedConnection};
 use redis::{AsyncCommands, Client, Script};
 
 /// SADD pending 新加成功才 LPUSH 主队列；返回 1=新加，0=已在飞。
@@ -33,7 +33,13 @@ pub struct RedisQueue {
     processing: String,
     pending: String,
     enqueue_script: Script,
+    /// 阻塞出队用的空闲独占连接。BLMOVE 会占住整条连接，所以每个等待中的消费者各取一条；
+    /// 用完（且没有被取消）放回复用，避免每次出队（空闲时每 5 秒一次）都重新建连接。
+    idle_blocking: std::sync::Mutex<Vec<MultiplexedConnection>>,
 }
+
+/// 空闲独占连接的保留上限（约等于 worker 并发数，多余的直接关闭）。
+const MAX_IDLE_BLOCKING: usize = 64;
 
 impl RedisQueue {
     pub async fn connect(url: &str, queue_name: &str) -> OceResult<Self> {
@@ -48,7 +54,30 @@ impl RedisQueue {
             processing: format!("{queue_name}:processing"),
             pending: format!("{queue_name}:pending"),
             enqueue_script: Script::new(ENQUEUE_DEDUP_LUA),
+            idle_blocking: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    async fn new_blocking_connection(&self) -> OceResult<MultiplexedConnection> {
+        self.client
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(infra)
+    }
+
+    async fn blmove(
+        &self,
+        conn: &mut MultiplexedConnection,
+        timeout_secs: u64,
+    ) -> redis::RedisResult<Option<String>> {
+        redis::cmd("BLMOVE")
+            .arg(&self.name)
+            .arg(&self.processing)
+            .arg("RIGHT")
+            .arg("LEFT")
+            .arg(timeout_secs)
+            .query_async(conn)
+            .await
     }
 
     async fn snapshot_lists(&self) -> OceResult<(Vec<String>, Vec<String>)> {
@@ -79,23 +108,52 @@ impl Queue for RedisQueue {
     }
 
     /// 不动 pending：blob 从主队列移到处理中仍属「在飞」，ack/fail 才摘除。
-    /// BLMOVE 会阻塞整条连接，所以每次出队用独占连接，避免卡住共享的 ConnectionManager；
-    /// 同时多个 worker 并发出队互不排队。
+    /// BLMOVE 会阻塞整条连接，所以出队用独占连接，避免卡住共享的 ConnectionManager；
+    /// 同时多个 worker 并发出队互不排队。连接从空闲池取、成功后放回；出错或被取消（future 被丢弃）
+    /// 时连接随之丢弃，不会把带着未读回复的连接放回池里。
     async fn dequeue(&self, timeout_secs: u64) -> OceResult<Option<String>> {
-        let mut conn = self
-            .client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(infra)?;
-        redis::cmd("BLMOVE")
-            .arg(&self.name)
-            .arg(&self.processing)
-            .arg("RIGHT")
-            .arg("LEFT")
-            .arg(timeout_secs)
-            .query_async(&mut conn)
-            .await
-            .map_err(infra)
+        let pooled = self
+            .idle_blocking
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop();
+        let (mut conn, reused) = match pooled {
+            Some(conn) => (conn, true),
+            None => (self.new_blocking_connection().await?, false),
+        };
+        let mut result = self.blmove(&mut conn, timeout_secs).await;
+        // 空闲连接可能已被服务端/网络关闭：换一条新连接重试一次（此时命令没有执行，不会丢消息）。
+        if reused
+            && let Err(e) = &result
+            && (e.is_connection_dropped() || e.is_io_error())
+        {
+            conn = self.new_blocking_connection().await?;
+            result = self.blmove(&mut conn, timeout_secs).await;
+        }
+        let item = result.map_err(infra)?;
+        let mut idle = self.idle_blocking.lock().unwrap_or_else(|p| p.into_inner());
+        if idle.len() < MAX_IDLE_BLOCKING {
+            idle.push(conn);
+        }
+        Ok(item)
+    }
+
+    /// 一次流水线发 `max` 条非阻塞 LMOVE（走共享连接即可，不会阻塞）；队列不够时多出的返回 nil。
+    async fn try_dequeue_many(&self, max: usize) -> OceResult<Vec<String>> {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.clone();
+        let mut pipe = redis::pipe();
+        for _ in 0..max {
+            pipe.cmd("LMOVE")
+                .arg(&self.name)
+                .arg(&self.processing)
+                .arg("RIGHT")
+                .arg("LEFT");
+        }
+        let items: Vec<Option<String>> = pipe.query_async(&mut conn).await.map_err(infra)?;
+        Ok(items.into_iter().flatten().collect())
     }
 
     async fn ack(&self, blob_name: &str) -> OceResult<()> {
@@ -247,6 +305,32 @@ mod tests {
 
     fn set(items: &[&str]) -> BTreeSet<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn redis_try_dequeue_many_and_connection_reuse() {
+        let Some(q) = connect().await else { return };
+        for name in ["a", "b", "c", "d"] {
+            q.enqueue(name).await.unwrap();
+        }
+        // 先阻塞取 1 个，再批量补 2 个：保持 FIFO，都已移入处理中。
+        assert_eq!(q.dequeue(1).await.unwrap().as_deref(), Some("a"));
+        assert_eq!(q.try_dequeue_many(2).await.unwrap(), vec!["b", "c"]);
+        assert_eq!(q.size().await.unwrap(), 1);
+        // 队列不够时只返回实际取到的；空队列返回空。
+        assert_eq!(q.try_dequeue_many(5).await.unwrap(), vec!["d"]);
+        assert!(q.try_dequeue_many(5).await.unwrap().is_empty());
+        assert_eq!(q.inflight_set().await.unwrap(), set(&["a", "b", "c", "d"]));
+        // 空队列阻塞出队超时后连接回到空闲池，下一次复用而不是新建。
+        assert_eq!(q.dequeue(1).await.unwrap(), None);
+        assert_eq!(q.idle_blocking.lock().unwrap().len(), 1);
+        q.enqueue("e").await.unwrap();
+        assert_eq!(q.dequeue(1).await.unwrap().as_deref(), Some("e"));
+        assert_eq!(q.idle_blocking.lock().unwrap().len(), 1);
+        for name in ["a", "b", "c", "d", "e"] {
+            q.ack(name).await.unwrap();
+        }
+        assert!(q.inflight_set().await.unwrap().is_empty());
     }
 
     #[tokio::test]

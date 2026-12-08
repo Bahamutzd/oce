@@ -372,6 +372,11 @@ pub trait Queue: Send + Sync {
     async fn enqueue(&self, blob_name: &str) -> OceResult<()>;
     /// 阻塞取一个 blob_name，超时返回 `None`。
     async fn dequeue(&self, timeout_secs: u64) -> OceResult<Option<String>>;
+    /// 非阻塞地再取最多 `max` 个 blob_name（同样已移入处理中，需逐个 ack/fail），队列空时返回空。
+    /// worker 微批用：先 `dequeue` 阻塞取一个，再用它补齐。默认实现不批量（返回空），旧实现者不受影响。
+    async fn try_dequeue_many(&self, _max: usize) -> OceResult<Vec<String>> {
+        Ok(Vec::new())
+    }
     /// 确认完成：从处理中队列移除。
     async fn ack(&self, blob_name: &str) -> OceResult<()>;
     /// 失败：从处理中队列移除（重试逻辑由 DB 层处理）。

@@ -76,6 +76,22 @@ impl Queue for InMemoryQueue {
         }
     }
 
+    async fn try_dequeue_many(&self, max: usize) -> OceResult<Vec<String>> {
+        let mut st = self.state.lock().await;
+        let mut items = Vec::new();
+        while items.len() < max {
+            let Some(item) = st.main.pop_back() else {
+                break;
+            };
+            st.processing.push_front(item.clone());
+            items.push(item);
+        }
+        if !st.main.is_empty() {
+            self.notify.notify_one();
+        }
+        Ok(items)
+    }
+
     async fn ack(&self, blob_name: &str) -> OceResult<()> {
         let mut st = self.state.lock().await;
         remove_first(&mut st.processing, blob_name);
@@ -164,6 +180,21 @@ mod tests {
         assert_eq!(q.size().await.unwrap(), 1);
         assert_eq!(q.dequeue(1).await.unwrap().as_deref(), Some("b"));
         assert_eq!(q.inflight_set().await.unwrap(), set(&["a", "b"]));
+    }
+
+    #[tokio::test]
+    async fn try_dequeue_many_is_nonblocking_fifo_and_moves_to_processing() {
+        let q = InMemoryQueue::new();
+        assert!(q.try_dequeue_many(3).await.unwrap().is_empty());
+        for n in ["a", "b", "c", "d"] {
+            q.enqueue(n).await.unwrap();
+        }
+        assert_eq!(q.try_dequeue_many(3).await.unwrap(), vec!["a", "b", "c"]);
+        assert_eq!(q.size().await.unwrap(), 1);
+        // 已移入处理中：仍属在飞，崩溃恢复能找回。
+        assert_eq!(q.inflight_set().await.unwrap(), set(&["a", "b", "c", "d"]));
+        assert_eq!(q.recover_processing().await.unwrap(), 3);
+        assert_eq!(q.size().await.unwrap(), 4);
     }
 
     #[tokio::test]
