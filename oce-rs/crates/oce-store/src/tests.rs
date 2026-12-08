@@ -869,7 +869,60 @@ async fn postgres_batch_write_paths_when_configured() {
             .unwrap();
     })
     .await;
-    batch_write_paths(pool).await;
+    batch_write_paths(pool.clone()).await;
+    content_sizes_match_get_many(pool).await;
+}
+
+/// `content_sizes` 只读大小列，结果必须与 `get_many` 的 `content_size` 一致；缺失名字不出现。
+async fn content_sizes_match_get_many(pool: DbPool) {
+    let factory = SqlUnitOfWorkFactory::new(pool);
+    let (c1, c2) = (chunk("fn a() {}"), chunk("fn b() {}"));
+    let mut b1 = blob(11, "a.rs", &[(&c1, 1, 1)]);
+    b1.content_size = 1234;
+    let b2 = blob(12, "b.rs", &[(&c2, 1, 1)]);
+    commit(&factory, async |uow| {
+        uow.chunks()
+            .save_many(&[c1.clone(), c2.clone()])
+            .await
+            .unwrap();
+        uow.blobs()
+            .save_many(&[b1.clone(), b2.clone()])
+            .await
+            .unwrap();
+    })
+    .await;
+    let names = vec![
+        b1.blob_name.clone(),
+        b2.blob_name.clone(),
+        bname(99),
+        b1.blob_name.clone(),
+    ];
+    let uow = factory.begin_read().await.unwrap();
+    let sizes = uow.blobs().content_sizes(&names).await.unwrap();
+    let full = uow.blobs().get_many(&names).await.unwrap();
+    uow.rollback().await.unwrap();
+    assert_eq!(sizes.len(), 2);
+    assert_eq!(sizes[&b1.blob_name], 1234);
+    for (name, size) in &sizes {
+        assert_eq!(*size, full[name].content_size);
+    }
+    assert!(!sizes.contains_key(&bname(99)));
+    assert!(
+        factory
+            .begin_read()
+            .await
+            .unwrap()
+            .blobs()
+            .content_sizes(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_content_sizes_match_get_many() {
+    content_sizes_match_get_many(sqlite_pool().await).await;
 }
 
 /// 作用域跟随出现位置：同一内容在两个文件里可带不同的 scope，读回（blob / pending / first_chunks）保持一致。

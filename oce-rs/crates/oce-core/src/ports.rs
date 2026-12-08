@@ -103,6 +103,17 @@ pub trait BlobRepository: Send + Sync {
         Ok(())
     }
 
+    /// 批量读 `content_size`；不存在的名字不出现在结果里。只读，不构造完整 `Blob`（不加载 chunk 引用）。
+    /// 默认实现退回 `get_many`，仓储实现可以覆盖成只查大小列。
+    async fn content_sizes(&self, blob_names: &[String]) -> OceResult<BTreeMap<String, i64>> {
+        Ok(self
+            .get_many(blob_names)
+            .await?
+            .into_iter()
+            .map(|(name, blob)| (name, blob.content_size))
+            .collect())
+    }
+
     async fn delete_staging_many(&self, blob_names: &[String]) -> OceResult<()> {
         for name in blob_names {
             self.delete_staging(name).await?;

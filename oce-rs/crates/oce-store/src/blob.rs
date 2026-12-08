@@ -175,6 +175,30 @@ impl BlobRepository for SqlBlobRepository {
             .collect())
     }
 
+    async fn content_sizes(&self, blob_names: &[String]) -> OceResult<BTreeMap<String, i64>> {
+        if blob_names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        acquire!(self.shared, conn);
+        let mut sizes = BTreeMap::new();
+        for group in batches(&dedup_names(blob_names), IN_BATCH) {
+            let rows: Vec<(String, i64)> = on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "SELECT blob_name, content_size FROM blobs WHERE blob_name IN ",
+                );
+                push_in_list(&mut qb, group);
+                let rows = qb.build().fetch_all(&mut *c).await?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push((r.try_get::<String, _>(0)?, r.try_get::<i64, _>(1)?));
+                }
+                Ok::<_, sqlx::Error>(out)
+            })?;
+            sizes.extend(rows);
+        }
+        Ok(sizes)
+    }
+
     async fn exists(&self, blob_name: &str) -> OceResult<bool> {
         let found = self.exists_many(&[blob_name.to_owned()]).await?;
         Ok(found.get(blob_name).copied().unwrap_or(false))

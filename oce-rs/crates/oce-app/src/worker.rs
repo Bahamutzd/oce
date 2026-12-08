@@ -183,15 +183,18 @@ impl EmbedWorker {
     /// 按 `content_size` 把批切成多组（保持顺序）；查询大小失败就全部单独处理。
     async fn group_by_budget(&self, worker_id: usize, names: Vec<String>) -> Vec<Vec<String>> {
         let sizes = async {
-            let uow = self.uow_factory.begin().await?;
-            uow.blobs().get_many(&names).await
+            // 只读事务：不占 SQLite 写锁，也不加载 chunk 引用，只取 content_size。
+            let uow = self.uow_factory.begin_read().await?;
+            let sizes = uow.blobs().content_sizes(&names).await?;
+            uow.rollback().await?;
+            Ok::<_, oce_core::OceError>(sizes)
         }
         .await;
         match sizes {
-            Ok(blobs) => {
+            Ok(found) => {
                 let sizes: Vec<i64> = names
                     .iter()
-                    .map(|n| blobs.get(n).map_or(0, |b| b.content_size))
+                    .map(|n| found.get(n).copied().unwrap_or(0))
                     .collect();
                 group_by_size(names, &sizes, BATCH_MAX_BYTES)
             }
