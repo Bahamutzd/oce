@@ -6,6 +6,7 @@
 mod embedded;
 mod kernel;
 mod milvus;
+mod scan_queue;
 mod table;
 
 use std::path::PathBuf;

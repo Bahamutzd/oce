@@ -17,6 +17,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{Row as _, SqlitePool};
 
 use crate::kernel::{self, dot};
+use crate::scan_queue::{ScanKey, ScanQueue};
 use crate::table::{PreparedRow, RowMeta, Table};
 
 const CHUNKS_TABLE: &str = "chunks";
@@ -232,6 +233,8 @@ pub struct EmbeddedVectorStore {
     dim: usize,
     /// 是否维护 int8 粗排副本（见 `kernel::quant_enabled`）。
     quant: bool,
+    /// chunk 检索的扫描合并队列（并发请求共享一次库扫描）。
+    scan_queue: Arc<ScanQueue>,
 }
 
 impl EmbeddedVectorStore {
@@ -287,6 +290,7 @@ impl EmbeddedVectorStore {
             path,
             dim,
             quant,
+            scan_queue: Arc::new(ScanQueue::new()),
         };
         store.load().await?;
         Ok(store)
@@ -473,10 +477,34 @@ impl EmbeddedVectorStore {
                 ));
             }
         }
-        self.blocking(move |st| {
-            scan_chunks(st, scope.as_deref(), &qs, dim, top_k, vector_threshold)
-        })
-        .await
+        self.search_chunks_queued(qs, scope, top_k, vector_threshold)
+            .await
+    }
+
+    /// 非内联路径：进扫描合并队列，同 (scope, top_k, 阈值) 且已在排队的请求并成一次扫描。
+    /// 结果与逐请求单独扫描逐位相同（见 `scan_queue` 模块说明）。
+    async fn search_chunks_queued(
+        &self,
+        qs: Vec<Vec<f32>>,
+        scope: Option<Vec<u32>>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        let (state, dim) = (self.state.clone(), self.dim);
+        let key = ScanKey::new(scope, top_k, vector_threshold);
+        self.scan_queue
+            .submit(key, qs, move |key, qs| {
+                let st = state.read().map_err(|_| infra("向量库状态", "锁已中毒"))?;
+                Ok(scan_chunks(
+                    &st,
+                    key.scope.as_deref(),
+                    qs,
+                    dim,
+                    key.top_k,
+                    key.threshold(),
+                ))
+            })
+            .await
     }
 
     /// 仅测试 / 基准用：绕过 SQLite 直接填充内存（性能冒烟需要 10 万条大向量）。
@@ -1275,6 +1303,253 @@ mod tests {
                     expected.iter().map(|h| &h.content).collect::<Vec<_>>()
                 );
             }
+        }
+    }
+
+    // ---------------------------------------------------------- 扫描合并队列
+
+    type Req = (Vec<f32>, Option<Vec<String>>, usize, f64);
+
+    fn same_bits(a: &[Vec<SearchHit>], b: &[Vec<SearchHit>], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: 查询数");
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!(x.len(), y.len(), "{ctx}: 条数");
+            for (h, g) in x.iter().zip(y) {
+                assert_eq!(h.score.to_bits(), g.score.to_bits(), "{ctx}: 分数位模式");
+                assert_eq!(
+                    (&h.blob_name, &h.content, &h.path, h.start_line, h.end_line),
+                    (&g.blob_name, &g.content, &g.path, g.start_line, g.end_line),
+                    "{ctx}: 行"
+                );
+            }
+        }
+    }
+
+    /// 逐请求单独执行的参照结果（直接调内核入口，不经队列）。
+    fn reference(s: &EmbeddedVectorStore, r: &Req) -> Vec<Vec<SearchHit>> {
+        let st = s.state.read().unwrap();
+        let scope = r.1.as_ref().map(|n| st.chunks.resolve_blobs(n));
+        scan_chunks(&st, scope.as_deref(), &[normalized(&r.0)], s.dim, r.2, r.3)
+    }
+
+    /// 让第一个请求成为 leader 并卡在读锁上（测试线程持有写锁），其余请求全部排进队列后再放行，
+    /// 从而确定性地制造「合并批次」。`abort` 里的请求在排队后被取消。返回各请求的结果（被取消的为 None）。
+    async fn run_held(
+        s: &EmbeddedVectorStore,
+        reqs: &[Req],
+        abort: &[usize],
+        mutate: impl FnOnce(&mut State) + Send + 'static,
+    ) -> Vec<Option<Vec<Vec<SearchHit>>>> {
+        s.scan_queue.set_leaders(1);
+        let before = s.scan_queue.stats().0;
+        // 持写锁期间无法再取读锁，scope 提前解析（blob id 只增不复用，写入后仍有效）。
+        let scopes: Vec<Option<Vec<u32>>> = {
+            let st = s.state.read().unwrap();
+            reqs.iter()
+                .map(|r| r.1.as_ref().map(|n| st.chunks.resolve_blobs(n)))
+                .collect()
+        };
+        let state = s.state.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let mut g = state.write().unwrap();
+            ready_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            mutate(&mut g);
+        });
+        ready_rx.recv().unwrap();
+        let spawn_req = |i: usize| {
+            let (s, r, scope) = (s.clone(), reqs[i].clone(), scopes[i].clone());
+            tokio::spawn(async move {
+                s.search_chunks_queued(vec![normalized(&r.0)], scope, r.2, r.3)
+                    .await
+                    .unwrap()
+            })
+        };
+        let mut handles = vec![spawn_req(0)];
+        // 等第一个请求被 leader 取走（批次计数 +1），之后的请求才会排队。
+        while s.scan_queue.stats().0 == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        for i in 1..reqs.len() {
+            handles.push(spawn_req(i));
+        }
+        while s.scan_queue.queued() < reqs.len() - 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        for &i in abort {
+            handles[i].abort();
+        }
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let mut out = Vec::new();
+        for (i, h) in handles.into_iter().enumerate() {
+            out.push(match h.await {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    assert!(e.is_cancelled() && abort.contains(&i));
+                    None
+                }
+            });
+        }
+        out
+    }
+
+    async fn queue_store(
+        quant: bool,
+        rows: usize,
+        dim: usize,
+        seed: u64,
+    ) -> (tempfile::TempDir, EmbeddedVectorStore, Rng) {
+        crate::kernel::set_min_shard_work(64);
+        crate::kernel::set_quant_min_rows(1);
+        let dir = tempfile::tempdir().unwrap();
+        let s = EmbeddedVectorStore::open_with(dir.path().join("v.db"), dim, quant)
+            .await
+            .unwrap();
+        let mut rng = Rng(seed);
+        let items: Vec<VectorItem> = (0..rows)
+            .map(|i| item(&format!("c{i:04}"), &blob(i % 9), rng.vec(dim)))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        (dir, s, rng)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_requests_merge_into_one_scan_bit_identical() {
+        for quant in [false, true] {
+            let (_d, s, mut rng) = queue_store(quant, 600, 12, 21).await;
+            let scope = Some(vec![blob(1), blob(4), blob(8)]);
+            let reqs: Vec<Req> = (0..6)
+                .map(|_| (rng.vec(12), scope.clone(), 7, -2.0))
+                .collect();
+            // 合并期间并发写入：新行与第 3 个查询同向，写入在放锁前完成，
+            // 因此排队的整批（含已被 leader 取走、卡在读锁上的第一个）看到的是同一份写后快照。
+            let hot_item = chunk_row(&item("hot", &blob(4), reqs[2].0.clone()), quant);
+            let out = run_held(&s, &reqs, &[], move |st| {
+                st.chunks.upsert(hot_item);
+            })
+            .await;
+            let (batches, merged) = s.scan_queue.stats();
+            assert_eq!(
+                (batches, merged),
+                (2, 1),
+                "quant={quant}: 首个单独 + 其余 5 个合并"
+            );
+            for (r, got) in reqs.iter().zip(out) {
+                same_bits(&got.unwrap(), &reference(&s, r), &format!("quant={quant}"));
+            }
+            let hit = s
+                .search("", &reqs[2].0, scope.as_deref(), 3, -2.0)
+                .await
+                .unwrap();
+            assert!(hit.iter().any(|h| h.content == "content hot"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_requests_with_different_keys_do_not_cross_contaminate() {
+        for quant in [false, true] {
+            let (_d, s, mut rng) = queue_store(quant, 500, 8, 77).await;
+            // 加一批同分向量，覆盖同分按主键升序。
+            let ties: Vec<VectorItem> = (0..40)
+                .map(|i| item(&format!("t{i:03}"), &blob(3 + i % 2), vec![1.0; 8]))
+                .collect();
+            s.upsert(&ties).await.unwrap();
+            let tie_q = vec![1.0f32; 8];
+            // 阈值边界：取一条真实命中的精确分数（等于边界的必须保留）。
+            let probe = rng.vec(8);
+            let edge = reference(&s, &(probe.clone(), None, 5, -2.0))[0][4].score;
+            let scope_a = Some(vec![blob(1), blob(4)]);
+            // 顺序 / 重复不同但行集合相同：应并入 scope_a 的批次。
+            let scope_a_perm = Some(vec![blob(4), blob(1), blob(4), blob(1)]);
+            let scope_b = Some(vec![blob(2), blob(3), blob(0)]);
+            let reqs: Vec<Req> = vec![
+                (rng.vec(8), scope_a.clone(), 5, 0.0),
+                (probe.clone(), scope_a.clone(), 5, 0.0),
+                (rng.vec(8), scope_a_perm.clone(), 5, 0.0),
+                (rng.vec(8), scope_a.clone(), 9, 0.0), // 不同 k
+                (rng.vec(8), scope_a.clone(), 5, 0.2), // 不同阈值
+                (rng.vec(8), scope_b.clone(), 5, 0.0), // 不同 scope
+                (rng.vec(8), None, 5, 0.0),            // 全表
+                (tie_q.clone(), None, 12, -2.0),       // 同分
+                (probe.clone(), None, 5, edge),        // 阈值边界（等于）
+                (probe.clone(), None, 5, edge + 1e-6), // 刚好越过边界
+                (rng.vec(8), Some(vec![]), 5, 0.0),    // 空 scope
+                (rng.vec(8), Some(vec!["nope".into()]), 5, 0.0), // 全不存在的 blob
+                (rng.vec(8), None, 5, 0.0),
+            ];
+            let out = run_held(&s, &reqs, &[], |_| {}).await;
+            // 批次数 = 首批 + 其余请求里不同 key 的数目。
+            let (batches, merged) = s.scan_queue.stats();
+            let key_of = |r: &Req| {
+                let st = s.state.read().unwrap();
+                ScanKey::new(r.1.as_ref().map(|n| st.chunks.resolve_blobs(n)), r.2, r.3)
+            };
+            let mut keys: Vec<ScanKey> = Vec::new();
+            for r in &reqs[1..] {
+                let k = key_of(r);
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            assert_eq!(batches as usize, 1 + keys.len(), "quant={quant}");
+            assert!(merged >= 1);
+            for (i, (r, got)) in reqs.iter().zip(out).enumerate() {
+                same_bits(
+                    &got.unwrap(),
+                    &reference(&s, r),
+                    &format!("quant={quant} req{i}"),
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancelled_queued_requests_are_skipped_and_do_not_affect_others() {
+        let (_d, s, mut rng) = queue_store(true, 400, 8, 5).await;
+        let reqs: Vec<Req> = (0..7).map(|_| (rng.vec(8), None, 6, -2.0)).collect();
+        let out = run_held(&s, &reqs, &[2, 5], |_| {}).await;
+        assert!(out[2].is_none() && out[5].is_none());
+        for (r, got) in reqs.iter().zip(out) {
+            if let Some(got) = got {
+                same_bits(&got, &reference(&s, r), "cancel");
+            }
+        }
+        assert_eq!(s.scan_queue.queued(), 0);
+        // 取消不应卡住队列：之后的请求照常完成。
+        let after = s.search("", &reqs[0].0, None, 6, -2.0).await.unwrap();
+        same_bits(&[after], &reference(&s, &reqs[0]), "after cancel");
+    }
+
+    /// 经队列的并发检索（真实调度，批次组成不确定）与单独执行逐位相同。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_queued_searches_equal_individual() {
+        let (_d, s, mut rng) = queue_store(true, 800, 8, 9).await;
+        let reqs: Vec<Req> = (0..24)
+            .map(|i| {
+                let scope = (i % 3 == 0).then(|| vec![blob(i % 9), blob(2)]);
+                (rng.vec(8), scope, 4 + i % 3, -2.0)
+            })
+            .collect();
+        let tasks: Vec<_> = reqs
+            .iter()
+            .map(|r| {
+                let (s, r) = (s.clone(), r.clone());
+                tokio::spawn(async move {
+                    let scope = r.1.as_ref().map(|n| {
+                        let st = s.state.read().unwrap();
+                        st.chunks.resolve_blobs(n)
+                    });
+                    s.search_chunks_queued(vec![normalized(&r.0)], scope, r.2, r.3)
+                        .await
+                        .unwrap()
+                })
+            })
+            .collect();
+        for (r, t) in reqs.iter().zip(tasks) {
+            same_bits(&t.await.unwrap(), &reference(&s, r), "concurrent");
         }
     }
 }
