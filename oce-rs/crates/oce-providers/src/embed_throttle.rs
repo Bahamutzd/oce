@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::http::{AttemptGate, Ticket};
@@ -67,6 +68,8 @@ pub struct EmbedThrottle {
     rate_per_sec: f64,
     capacity: f64,
     state: Mutex<State>,
+    /// 拥塞换代广播：正在等待准入的请求立刻醒来重排，不必等各自的旧定时器。
+    epoch_tx: watch::Sender<u64>,
     admissions: AtomicU64,
     congestion_events: AtomicU64,
     rate_limited_responses: AtomicU64,
@@ -74,16 +77,18 @@ pub struct EmbedThrottle {
 }
 
 /// 准入等待被取消（future 被丢弃）时归还预留，避免取消的请求白占额度。
+/// 只在预留所属的 epoch 仍是当前 epoch 时才退款：换代时桶已被整体重置，旧预留早已作废。
 struct Reservation<'a> {
     throttle: &'a EmbedThrottle,
     need: f64,
+    epoch: u64,
     armed: bool,
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.throttle.refund(self.need);
+            self.throttle.refund(self.need, self.epoch);
         }
     }
 }
@@ -104,6 +109,7 @@ impl EmbedThrottle {
         Some(Self {
             rate_per_sec,
             capacity,
+            epoch_tx: watch::channel(0).0,
             state: Mutex::new(State {
                 tokens: capacity,
                 last: now,
@@ -129,8 +135,11 @@ impl EmbedThrottle {
         state.tokens = (state.tokens + elapsed * self.rate_per_sec).min(self.capacity);
     }
 
-    fn refund(&self, need: f64) {
+    fn refund(&self, need: f64, epoch: u64) {
         let mut state = self.lock();
+        if state.epoch != epoch {
+            return;
+        }
         state.tokens = (state.tokens + need).min(self.capacity);
     }
 
@@ -158,7 +167,7 @@ impl EmbedThrottle {
         let started = Instant::now();
         self.admissions.fetch_add(1, Ordering::Relaxed);
         loop {
-            let (need, epoch, delay) = {
+            let (need, epoch, delay, mut epoch_rx) = {
                 let mut state = self.lock();
                 let now = Instant::now();
                 self.refill(&mut state, now);
@@ -178,18 +187,24 @@ impl EmbedThrottle {
                         .max(state.cooldown_until.saturating_duration_since(now))
                 };
                 state.tokens -= need;
-                (need, state.epoch, delay)
+                // 在锁内订阅：换代发生在锁内并同步发布，不会漏掉订阅之后的事件。
+                (need, state.epoch, delay, self.epoch_tx.subscribe())
             };
             let mut reservation = Reservation {
                 throttle: self,
                 need,
+                epoch,
                 armed: true,
             };
             if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-                // 睡眠期间发生了拥塞事件：桶已被清空，原先算出的等待时间作废，归还后重新排队。
+                // 拥塞换代时桶被整体重置，所有旧预留作废；等待者立刻醒来按新状态统一重排，
+                // 否则旧欠账会参与新请求的排期，把原本错开的批次聚到同一时刻。
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    _ = epoch_rx.changed() => {}
+                }
                 if self.lock().epoch != epoch {
-                    continue; // reservation 在此被丢弃并归还
+                    continue; // 旧预留作废（Reservation 的 Drop 因 epoch 不同不会退款）
                 }
             }
             reservation.armed = false;
@@ -209,17 +224,15 @@ impl EmbedThrottle {
         let mut state = self.lock();
         let now = Instant::now();
         self.refill(&mut state, now);
-        state.tokens = (state.tokens + ticket.reserved as f64)
-            .min(self.capacity)
-            .min(0.0);
+        // 旧 epoch 的 429：桶已在换代时重置，它的预留早已作废，不再退款也不再动桶。
         if ticket.epoch == state.epoch {
             state.epoch += 1;
             state.cooldown_until = now + CONGESTION_COOLDOWN;
-            if state.optimistic {
-                // 乐观阶段没有真实的欠账：服务端桶此刻是空的，从 0 开始按稳态速率补充。
-                state.optimistic = false;
-                state.tokens = 0.0;
-            }
+            // 服务端桶此刻是空的：本地清零（含乐观阶段没有真实欠账的情形），按稳态速率重新补充，
+            // 并让所有等待中的预留作废、统一重排。
+            state.optimistic = false;
+            state.tokens = 0.0;
+            self.epoch_tx.send_replace(state.epoch);
             self.congestion_events.fetch_add(1, Ordering::Relaxed);
             tracing::info!(
                 epoch = state.epoch,
@@ -238,9 +251,12 @@ impl EmbedThrottle {
         let mut state = self.lock();
         let now = Instant::now();
         self.refill(&mut state, now);
-        let delta = actual_tokens as f64 - ticket.reserved as f64;
-        // 高估的差额退回（不超过突发容量，不会瞬间变成无限突发）；低估形成欠账，后续准入自然多等。
-        state.tokens = (state.tokens - delta).min(self.capacity);
+        // 旧 epoch 的预留已随换代作废，不再结算差额（仍参与校准）。
+        if ticket.epoch == state.epoch {
+            let delta = actual_tokens as f64 - ticket.reserved as f64;
+            // 高估的差额退回（不超过突发容量，不会瞬间变成无限突发）；低估形成欠账，后续准入自然多等。
+            state.tokens = (state.tokens - delta).min(self.capacity);
+        }
         // 按 token 加权的 EWMA：大批的实测权重更大。
         let alpha = (raw as f64 / 100_000.0).clamp(0.02, 0.25);
         let ratio = actual_tokens as f64 / raw as f64;
@@ -269,6 +285,8 @@ impl AttemptGate for BatchGate<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     fn cfg(tpm: u64, burst: u64, optimistic: bool) -> ThrottleConfig {
@@ -357,6 +375,47 @@ mod tests {
         let again = t.admit(100, true).await;
         t.rate_limited(again);
         assert_eq!(t.stats().congestion_events, 2);
+    }
+
+    /// 6000 TPM（100 token/s）、突发 1000、每批 1000 token、3 个并发批次。
+    /// 首批立即发出并收到 429；另两批原定 10s、20s。换代后三批必须统一按桶空重排：
+    /// 发送时间两两至少相隔 10s（即满足速率与突发容量），不会聚到同一时刻。
+    #[tokio::test(start_paused = true)]
+    async fn epoch_change_requeues_waiters_without_clustering() {
+        let t = Arc::new(EmbedThrottle::new(cfg(6000, 1000, false)).unwrap());
+        let start = Instant::now();
+        let first = t.admit(1000, true).await;
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let t = t.clone();
+            handles.push(tokio::spawn(async move {
+                t.admit(1000, true).await;
+                start.elapsed()
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.rate_limited(first);
+        // 首批的重试也走同一个桶。
+        let retry = {
+            let t = t.clone();
+            tokio::spawn(async move {
+                t.admit(1000, true).await;
+                start.elapsed()
+            })
+        };
+        let mut times = vec![retry.await.unwrap()];
+        for h in handles {
+            times.push(h.await.unwrap());
+        }
+        times.sort();
+        eprintln!("重排后的发送时间: {times:?}");
+        // 桶在 0.1s 时为空：第一批最早 ~10.1s，之后每批间隔 >= 10s。
+        assert!(times[0] >= Duration::from_millis(10_000), "{times:?}");
+        for pair in times.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(9_900), "{times:?}");
+        }
+        assert!(times[2] < Duration::from_secs(31), "{times:?}");
+        assert_eq!(t.stats().congestion_events, 1);
     }
 
     #[tokio::test(start_paused = true)]
