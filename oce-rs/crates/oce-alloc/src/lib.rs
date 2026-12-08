@@ -99,7 +99,8 @@ mod tests {
         let before = trim_count();
         trim_now();
         trim_now();
-        assert_eq!(trim_count(), before + 2);
+        // 计数是进程级全局的：并行运行的后台整理测试也可能计入，所以只要求至少增加 2。
+        assert!(trim_count() >= before + 2);
     }
 
     #[test]
@@ -119,18 +120,21 @@ mod tests {
             return;
         }
         let handle = handle.expect("支持的平台应启动后台任务");
-        // 没有标记时不整理（其它测试可能并行调用 trim_now，所以只比较本测试触发的增量）。
-        CHURN.store(false, Ordering::Relaxed);
-        note_heap_churn();
+        // 计数是进程级全局的，并行测试里的 trim_now 也会让它增加；只有后台任务会取走标记，
+        // 所以以「标记被取走」作为后台任务已动作的依据。
         let before = trim_count();
-        for _ in 0..50 {
+        note_heap_churn();
+        for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            if trim_count() > before {
+            if !CHURN.load(Ordering::Relaxed) && trim_count() > before {
                 break;
             }
         }
-        assert!(trim_count() > before, "标记后应在若干个间隔内整理一次");
-        assert!(!CHURN.load(Ordering::Relaxed), "整理后应清除标记");
+        assert!(
+            !CHURN.load(Ordering::Relaxed),
+            "标记后应在若干个间隔内被后台任务取走"
+        );
+        assert!(trim_count() > before, "取走标记后应整理一次");
         handle.abort();
     }
 }
