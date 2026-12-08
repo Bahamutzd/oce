@@ -176,23 +176,41 @@ where
                 Value::Null,
             )));
         }
-        let value: Value = serde_json::from_slice(&body).map_err(|err| {
-            ApiError::validation(FieldError::new(
-                "json_invalid",
-                vec!["body".into(), err.column().into()],
-                "JSON decode error",
-                Value::Null,
-            ))
-        })?;
-        let parsed: T = serde_path_to_error::deserialize(&value)
-            .map_err(|err| ApiError::validation(serde_error_to_field(&err, &value)))?;
-        let mut errors = Vec::new();
-        parsed.validate(&mut errors);
-        if errors.is_empty() {
-            Ok(Self(parsed))
-        } else {
-            Err(ApiError::Validation(errors))
+        parse_body(&body).map(Self)
+    }
+}
+
+/// 解析并校验请求体（与 axum 无关，便于测试）。
+///
+/// 先构造 `Value`（保证 JSON 语法错误与 lax 输入语义不变），成功路径**按值消费**它，
+/// 让 `String` 所有权直接移进 DTO，避免 `&Value` 反序列化把 content/路径/blob 名整份复制。
+/// 失败时 `Value` 已被消耗，错误映射需要出错字段的原值，所以从原始 body 重新解析一份 DOM（冷路径）。
+pub(crate) fn parse_body<T>(body: &[u8]) -> Result<T, ApiError>
+where
+    T: DeserializeOwned + Validate,
+{
+    let value: Value = serde_json::from_slice(body).map_err(|err| {
+        ApiError::validation(FieldError::new(
+            "json_invalid",
+            vec!["body".into(), err.column().into()],
+            "JSON decode error",
+            Value::Null,
+        ))
+    })?;
+    let parsed: T = match serde_path_to_error::deserialize(value) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            // 同一份字节刚解析成功过，这里不会失败；兜底用 Null 也不会泄露任何内容。
+            let root: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            return Err(ApiError::validation(serde_error_to_field(&err, &root)));
         }
+    };
+    let mut errors = Vec::new();
+    parsed.validate(&mut errors);
+    if errors.is_empty() {
+        Ok(parsed)
+    } else {
+        Err(ApiError::Validation(errors))
     }
 }
 
@@ -303,5 +321,122 @@ fn redact(value: &Value) -> Value {
         ),
         Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dto::{
+        BatchUploadRequest, CodebaseRetrievalRequest, CredentialCreateRequest, FindMissingRequest,
+    };
+
+    /// 改动前的实现（`&Value` 反序列化），作为 422 响应逐字节比对的参照。
+    fn parse_body_old<T: DeserializeOwned + Validate>(body: &[u8]) -> Result<T, ApiError> {
+        let value: Value = serde_json::from_slice(body).map_err(|err| {
+            ApiError::validation(FieldError::new(
+                "json_invalid",
+                vec!["body".into(), err.column().into()],
+                "JSON decode error",
+                Value::Null,
+            ))
+        })?;
+        let parsed: T = serde_path_to_error::deserialize(&value)
+            .map_err(|err| ApiError::validation(serde_error_to_field(&err, &value)))?;
+        let mut errors = Vec::new();
+        parsed.validate(&mut errors);
+        if errors.is_empty() {
+            Ok(parsed)
+        } else {
+            Err(ApiError::Validation(errors))
+        }
+    }
+
+    fn err_json(result: Result<impl std::fmt::Debug, ApiError>) -> Value {
+        match result {
+            Err(ApiError::Validation(errors)) => {
+                Value::Array(errors.iter().map(FieldError::to_json).collect())
+            }
+            other => panic!("期望校验错误，得到 {other:?}"),
+        }
+    }
+
+    fn assert_same<T: DeserializeOwned + Validate + std::fmt::Debug>(body: &str) -> Value {
+        let old = err_json(parse_body_old::<T>(body.as_bytes()));
+        let new = err_json(parse_body::<T>(body.as_bytes()));
+        assert_eq!(old, new, "body={body}");
+        new
+    }
+
+    #[test]
+    fn error_responses_unchanged() {
+        let long = "x".repeat(5000);
+        let cases_find = [
+            r#"{"mem_object_names": "abc"}"#,
+            r#"{"mem_object_names": ["a", 3, "c"]}"#,
+            r#"{"mem_object_names": null}"#,
+            r#"[1,2]"#,
+            r#"{"mem_object_names": [["a"]]}"#,
+        ];
+        for body in cases_find {
+            assert_same::<FindMissingRequest>(body);
+        }
+        for body in [
+            r#"{"blobs": [{"path": "a"}]}"#,
+            r#"{"blobs": [{"path": "a", "content": 1}]}"#,
+            r#"{"blobs": [{"path": "", "content": "c"}]}"#,
+            r#"{"blobs": {"x": 1}}"#,
+            r#"{"blobs": [{"path": "a", "content": "c"}, null]}"#,
+            r#"{"checkpoint_id": 5}"#,
+        ] {
+            assert_same::<BatchUploadRequest>(body);
+        }
+        for body in [
+            r#"{}"#,
+            r#"{"information_request": null}"#,
+            r#"{"information_request": "q", "blobs": {"added_blobs": ["a", 1]}}"#,
+            r#"{"information_request": "q", "blobs": {"deleted_blobs": "zz"}}"#,
+            r#"{"information_request": "", "blobs": null}"#,
+            &format!(
+                r#"{{"information_request": "q", "blobs": {{"added_blobs": ["{long}", 7]}}}}"#
+            ),
+        ] {
+            assert_same::<CodebaseRetrievalRequest>(body);
+        }
+        // 含敏感字段：缺 name 时 input 为脱敏父对象；api_key 类型错误时整体 ***。
+        let v =
+            assert_same::<CredentialCreateRequest>(r#"{"kind": "embed", "api_key": "sk-secret"}"#);
+        assert!(!v.to_string().contains("sk-secret"));
+        let v = assert_same::<CredentialCreateRequest>(
+            r#"{"kind": "embed", "name": "n", "api_key": 12345}"#,
+        );
+        assert!(!v.to_string().contains("12345"));
+        assert_same::<CredentialCreateRequest>(
+            r#"{"kind": "nope", "name": "n", "api_key": "k", "priority": "abc"}"#,
+        );
+    }
+
+    #[test]
+    fn large_bodies_parse_correctly() {
+        let names: Vec<String> = (0..9000).map(|i| format!("blob-{i:064}")).collect();
+        let body = serde_json::json!({
+            "information_request": "找出登录逻辑",
+            "blobs": {"checkpoint_id": "cp", "added_blobs": names, "deleted_blobs": null},
+        })
+        .to_string();
+        let req: CodebaseRetrievalRequest = parse_body(body.as_bytes()).expect("应解析成功");
+        assert_eq!(req.blobs.added_blobs, names);
+        assert!(req.blobs.deleted_blobs.is_empty());
+        assert_eq!(req.blobs.checkpoint_id, "cp");
+
+        let blobs: Vec<Value> = (0..40)
+            .map(|i| serde_json::json!({"path": format!("src/f{i}.rs"), "content": format!("{i}").repeat(100_000)}))
+            .collect();
+        let body = serde_json::json!({"blobs": blobs}).to_string();
+        assert!(body.len() > 3_000_000);
+        let req: BatchUploadRequest = parse_body(body.as_bytes()).expect("应解析成功");
+        assert_eq!(req.blobs.len(), 40);
+        assert_eq!(req.blobs[7].content, "7".repeat(100_000));
+        assert_eq!(req.blobs[7].path, "src/f7.rs");
     }
 }
