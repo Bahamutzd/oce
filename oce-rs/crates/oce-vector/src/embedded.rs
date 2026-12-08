@@ -495,13 +495,42 @@ impl ReaderPool {
     }
 }
 
-/// 扫描 + 回读正文，全程同步（调用方已在扫描所在线程：合并队列的 leader、`spawn_blocking`，
-/// 或小表的内联路径）。
+/// 一次「扫描 + 回读」。读锁只在扫描期间持有，回读与重试之间不持锁。
+/// 返回 `(hits, complete)`：`complete == false` 表示回读发现磁盘与内存不一致（写入正在更新内存），
+/// 调用方应让出执行权后重扫；最后一次尝试时不一致的命中直接丢弃并视为完成。
+/// `after_scan` 只给测试在扫描与回读之间注入并发写入。
+#[allow(clippy::too_many_arguments)]
+fn scan_attempt(
+    state: &RwLock<State>,
+    reader: &ReaderPool,
+    resident: bool,
+    scope: Option<&[u32]>,
+    qs: &[Vec<f32>],
+    dim: usize,
+    top_k: usize,
+    threshold: f64,
+    attempt: usize,
+    after_scan: &mut dyn FnMut(usize),
+) -> OceResult<(Vec<Vec<SearchHit>>, bool)> {
+    let mut hits = {
+        let st = state.read().map_err(|_| infra("向量库状态", "锁已中毒"))?;
+        scan_chunks(&st, scope, qs, dim, top_k, threshold, resident)
+    };
+    if resident {
+        return Ok((hits, true));
+    }
+    after_scan(attempt);
+    let ok = reader.fill(&mut hits, attempt >= CONTENT_MAX_RESCANS)?;
+    Ok((hits, ok))
+}
+
+/// 阻塞线程版（合并队列的 leader、`spawn_blocking`）：扫描 + 回读，不一致时有限次重扫。
 ///
 /// 扫描与回读之间 chunk 可能被删除或改写（写入顺序是先 SQLite 后内存，所以磁盘只会领先内存）。
 /// 选择「有限次重扫、仍不一致则丢弃该命中」：重扫得到写入之后的一致视图，仍能凑满 top-k，
-/// 比直接丢命中更接近常驻模式的语义；写入悬而未决（内存还没跟上磁盘）超过重扫次数才降级为丢弃，
-/// 绝不返回旧正文，也绝不静默返回空正文。`after_scan` 只给测试在扫描与回读之间注入并发写入。
+/// 比直接丢命中更接近常驻模式的语义；写入悬而未决超过重扫次数才降级为丢弃，
+/// 绝不返回旧正文，也绝不静默返回空正文。
+/// 重试之间不持读锁，并睡 1ms：写入方在 tokio worker 上，本线程是独立的阻塞线程，不会挡住它。
 #[allow(clippy::too_many_arguments)]
 fn scan_with_content(
     state: &RwLock<State>,
@@ -515,17 +544,13 @@ fn scan_with_content(
     after_scan: &mut dyn FnMut(usize),
 ) -> OceResult<Vec<Vec<SearchHit>>> {
     for attempt in 0.. {
-        let mut hits = {
-            let st = state.read().map_err(|_| infra("向量库状态", "锁已中毒"))?;
-            scan_chunks(&st, scope, qs, dim, top_k, threshold, resident)
-        };
-        if resident {
+        let (hits, ok) = scan_attempt(
+            state, reader, resident, scope, qs, dim, top_k, threshold, attempt, after_scan,
+        )?;
+        if ok {
             return Ok(hits);
         }
-        after_scan(attempt);
-        if reader.fill(&mut hits, attempt >= CONTENT_MAX_RESCANS)? {
-            return Ok(hits);
-        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     Ok(Vec::new())
 }
@@ -806,6 +831,42 @@ impl EmbeddedVectorStore {
         self.scan_resolved(qs, scope, top_k, vector_threshold).await
     }
 
+    /// 内联路径：在当前任务线程里扫描并同步回读；回读发现不一致时先让出执行权
+    /// （current_thread 运行时里写入任务可能只差一次 `.await` 恢复就能更新内存），再重扫。
+    async fn scan_inline(
+        &self,
+        resident: bool,
+        scope: Option<&[u32]>,
+        qs: &[Vec<f32>],
+        top_k: usize,
+        threshold: f64,
+        after_scan: &mut (dyn FnMut(usize) + Send),
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        for attempt in 0.. {
+            let (hits, ok) = scan_attempt(
+                &self.state,
+                &self.reader,
+                resident,
+                scope,
+                qs,
+                self.dim,
+                top_k,
+                threshold,
+                attempt,
+                after_scan,
+            )?;
+            if ok {
+                return Ok(hits);
+            }
+            if attempt == 0 {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+        Ok(Vec::new())
+    }
+
     /// 解析好 scope 后做一次扫描：小库直接在当前任务线程里算，否则进合并队列。
     async fn scan_resolved(
         &self,
@@ -829,17 +890,16 @@ impl EmbeddedVectorStore {
         if inline {
             // 非常驻时这里的正文回读是同步的 SQLite 小查询（页缓存命中约百微秒），
             // 会在 tokio worker 上短暂阻塞——代价比切到 sqlx 异步通道再回来小得多。
-            return scan_with_content(
-                &self.state,
-                &self.reader,
-                resident,
-                scope.as_deref(),
-                &qs,
-                dim,
-                top_k,
-                vector_threshold,
-                &mut |_| {},
-            );
+            return self
+                .scan_inline(
+                    resident,
+                    scope.as_deref(),
+                    &qs,
+                    top_k,
+                    vector_threshold,
+                    &mut |_| {},
+                )
+                .await;
         }
         self.search_chunks_queued(qs, scope, top_k, vector_threshold)
             .await
@@ -1863,6 +1923,71 @@ mod tests {
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].content, "content c");
+    }
+
+    /// 单 worker（current_thread）运行时：写入已提交到 SQLite、对应异步任务还没来得及更新内存时检索，
+    /// 内联路径必须在重扫前让出执行权，让写入任务推进；最终拿到新数据，`top_k = 1` 也不丢命中、不返回空。
+    #[tokio::test(flavor = "current_thread")]
+    async fn inline_rescan_yields_so_pending_write_can_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v.db");
+        let s = EmbeddedVectorStore::open_with_opts(&db, 4, false, false, false)
+            .await
+            .unwrap();
+        let v = vec![1.0, 0.0, 0.0, 0.0];
+        s.upsert(&[
+            item("a", &blob(1), v.clone()),
+            item("b", &blob(2), vec![0.0, 1.0, 0.0, 0.0]),
+        ])
+        .await
+        .unwrap();
+        let qs = [normalized(&v)];
+
+        // 1) 改写：SQLite 已提交，内存更新留给一个尚未运行的任务。
+        let mut changed = item("a", &blob(1), v.clone());
+        changed.content_hash = "h-new".into();
+        let state = s.state.clone();
+        let mut hook = |attempt: usize| {
+            if attempt == 0 {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute(
+                        "UPDATE chunks SET content_hash = 'h-new', content = 'new text' WHERE chunk_id = 'a'",
+                        [],
+                    )
+                    .unwrap();
+                let (state, row) = (state.clone(), chunk_row(&changed, false, false));
+                tokio::spawn(async move { state.write().unwrap().chunks.upsert(row) });
+            }
+        };
+        let got = s
+            .scan_inline(false, None, &qs, 1, -2.0, &mut hook)
+            .await
+            .unwrap();
+        assert_eq!(got[0].len(), 1, "top_k=1 不能返回空");
+        assert_eq!(got[0][0].content, "new text");
+        assert_eq!(got[0][0].content_hash, "h-new");
+
+        // 2) 删除：SQLite 已删，内存移除留给未运行的任务；重扫后应拿到次优的 b。
+        let state = s.state.clone();
+        let mut hook = |attempt: usize| {
+            if attempt == 0 {
+                rusqlite::Connection::open(&db)
+                    .unwrap()
+                    .execute("DELETE FROM chunks WHERE chunk_id = 'a'", [])
+                    .unwrap();
+                let state = state.clone();
+                tokio::spawn(async move {
+                    state.write().unwrap().chunks.remove_blobs(&[blob(1)]);
+                });
+            }
+        };
+        let got = s
+            .scan_inline(false, None, &qs, 1, -2.0, &mut hook)
+            .await
+            .unwrap();
+        assert_eq!(got[0].len(), 1);
+        assert_eq!(got[0][0].content, "content b");
     }
 
     #[tokio::test]
