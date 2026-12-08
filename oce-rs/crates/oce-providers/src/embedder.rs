@@ -609,13 +609,7 @@ impl Embedder for OpenAIEmbedder {
                     return Ok(self.fetch_query(&key, text).await?.as_ref().clone());
                 }
                 FlightRole::Lead(guard) => {
-                    // leader 在这里被取消时 guard 的 Drop 会通知等待者重新竞争。
-                    let outcome = self.fetch_query(&key, text).await;
-                    guard.finish(match &outcome {
-                        Ok(vector) => Ok(vector.clone()),
-                        Err(OceError::Infrastructure(message)) => Err(message.clone()),
-                        Err(other) => Err(other.to_string()),
-                    });
+                    let outcome = self.lead_query(guard, &key, text).await;
                     return outcome.map(|v| v.as_ref().clone());
                 }
                 FlightRole::Wait(mut rx) => {
@@ -662,6 +656,33 @@ impl OpenAIEmbedder {
             flight,
             finished: false,
         })
+    }
+
+    /// leader 的执行体。取得 leader 身份后必须再查一次 LRU：多线程运行时里，请求可能在第一次未命中之后、
+    /// 注册 flight 之前被抢占，期间原 leader 已写入 LRU 并摘掉了 flight；不复查会重复消耗 token，
+    /// 还可能拿到与已缓存结果不同的向量。命中则把缓存结果发布给该 flight，不发请求。
+    /// leader 在 await 处被取消时，guard 的 Drop 会通知等待者重新竞争。
+    async fn lead_query(
+        &self,
+        guard: LeaderGuard<'_>,
+        key: &str,
+        text: &str,
+    ) -> OceResult<Arc<Vec<f32>>> {
+        let cached = self
+            .query_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key);
+        let outcome = match cached {
+            Some(hit) => Ok(hit),
+            None => self.fetch_query(key, text).await,
+        };
+        guard.finish(match &outcome {
+            Ok(vector) => Ok(vector.clone()),
+            Err(OceError::Infrastructure(message)) => Err(message.clone()),
+            Err(other) => Err(other.to_string()),
+        });
+        outcome
     }
 
     /// 真正的一次查询嵌入；成功写入 LRU（先于 flight 结束，之后到达的请求直接命中缓存），失败不缓存。
@@ -1375,6 +1396,34 @@ mod tests {
         // 失败不缓存：之后的请求重新发起并成功。
         embedder.embed_query("q").await.unwrap();
         assert_eq!(mock.calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// 竞态复现：请求在 LRU 未命中之后、`join_flight` 之前被抢占，期间别人已写入 LRU 并摘掉 flight。
+    /// 该请求成为 leader 后必须复查 LRU：不发请求、返回已缓存的向量，并把它发布给等待者。
+    #[tokio::test]
+    async fn new_leader_rechecks_cache_instead_of_calling_model_again() {
+        let (mock, url) = start(Mock::default()).await;
+        let embedder = OpenAIEmbedder::new(config(url), None).unwrap();
+        let key = format!("{}\0{}\0{}", "m", 4, "raced");
+        let cached = Arc::new(vec![9.0, 9.0, 9.0, 9.0]);
+        // 先注册 flight（模拟「已错过缓存检查的请求」成为 leader），再让别人写入 LRU。
+        let FlightRole::Lead(guard) = embedder.join_flight(&key) else {
+            panic!("应成为 leader");
+        };
+        let FlightRole::Wait(mut rx) = embedder.join_flight(&key) else {
+            panic!("应成为等待者");
+        };
+        embedder
+            .query_cache
+            .lock()
+            .unwrap()
+            .put(key.clone(), cached.clone());
+        let got = embedder.lead_query(guard, &key, "raced").await.unwrap();
+        assert_eq!(got, cached);
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 0);
+        let state = rx.borrow_and_update().clone();
+        assert!(matches!(state, FlightState::Done(Ok(v)) if v == cached));
+        assert!(embedder.flights.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
