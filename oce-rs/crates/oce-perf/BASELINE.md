@@ -641,3 +641,25 @@ base=<8ae71ef oce-perf> opt3=<opt3 oce-perf> --limits "ts:0-1 ts:0-7" --corpora 
 
 内存（`fake-index-memory.sh openidea`，真实服务 + 本地假模型，base/opt3 交替各 2 次）：建索引 94.9/100.3 → 94.9/94.6 s，
 峰值 737/791 → 705/700 MB，建完 15 秒后 604/618 → 544/542 MB，重启后 453 → 405 MB，检索后 487/481 → 432/434 MB。
+
+## 第四轮优化 opt4（2026-12-09）
+见 `docs/rust-rewrite-plan.md` §9.7。`run-scaling-ab.sh ... 2 base=<opt3 oce-perf> opt4c=<opt4 oce-perf> --limits "ts:0-1 ts:0-7"
+--corpora "cc-switch openidea" --conc "1 8" --iterations 2`（交替各 2 次中位数，p50 / p95 / p99 ms, qps）：
+
+| 限制 | 语料 | 并发 | 方式 | opt3 | opt4 |
+|---|---|---|---|---|---|
+| ts:0-1 | cc-switch | 8 | checkpoint | 85.3 / 105.8 / 181.3, 115.1 | 89.8 / 142.0 / 188.0, 100.5 |
+| ts:0-1 | openidea | 8 | added | 248.0 / 376.8 / 434.6, 31.6 | 216.2 / 344.5 / 382.5, 32.5 |
+| ts:0-1 | openidea | 8 | checkpoint | 190.6 / 292.5 / 302.7, 41.6 | 197.9 / 294.4 / 299.4, 41.0 |
+| ts:0-7 | cc-switch | 1 | checkpoint | 4.1 / 45.5 / 67.3, 118.3 | 4.7 / 56.6 / 72.9, 92.5 |
+| ts:0-7 | cc-switch | 8 | checkpoint | 11.8 / 84.8 / 92.1, 254.7 | 12.7 / 86.1 / 92.6, 230.6 |
+| ts:0-7 | openidea | 1 | checkpoint | 10.4 / 68.5 / 80.6, 44.3 | 9.1 / 68.8 / 73.9, 47.7 |
+| ts:0-7 | openidea | 8 | added | 99.8 / 179.1 / 194.1, 75.7 | 94.2 / 142.7 / 176.7, 82.2 |
+| ts:0-7 | openidea | 8 | checkpoint | 85.6 / 105.3 / 139.7, 110.8 | 87.2 / 137.1 / 168.6, 101.5 |
+
+开关对照（同一份 cc-switch 索引、8 核、交替 2 轮，qps added / checkpoint）：opt4 默认 c1 104–118 / 106–109、c8 219–233 / 242–274；
+`OCE_VECTOR_CONTENT_RESIDENT=on` c1 82–111 / 111–138、c8 231–232 / 269–281；opt3 c1 90–94 / 99–120、c8 201–276 / 277–278。
+f16 本身开销在噪声内；正文回读改为扫描线程内同步完成之前，不常驻模式单并发约 −20–25%、8 并发约 −15–20%。
+
+内存（openidea，`fake-index-memory.sh`）：重启后 405 → 195 MB，检索后 434 → 230–245 MB，建完 547–570 → 303–313 MB，
+峰值 691–757 → 477–499 MB，启动加载 5.1–6.8 → 3.1–3.2 s，数据目录 632 → 633 MB；建索引耗时不变。

@@ -77,6 +77,12 @@ docker compose up -d --build
 - `MILVUS_ENDPOINT`：`http(s)://` 开头走 Milvus REST v2，否则视为本地嵌入式向量库文件路径。
 - 未设置 `DB_URL` / `MILVUS_ENDPOINT` / `WORKER_ENABLED` 时落到 `--data-dir` 下的个人模式默认值。
 
+- `OCE_VECTOR_F16`（默认开启，`off` 关闭）：个人模式向量库的精排副本存 f16（每行 1024 维省 2 KB），分数与 f32 误差约 1e-5 量级。
+- `OCE_VECTOR_CONTENT_RESIDENT`（默认关闭，即 chunk 正文不常驻内存，检索命中后按 chunk_id 回读；`on` 恢复常驻，
+  检索每次少一次主键回读、约多占正文大小的内存）。
+- `EMBED_TPM_LIMIT`（默认 0 关闭）/ `EMBED_TPM_BURST_TOKENS` / `EMBED_TPM_OPTIMISTIC_START`：嵌入请求按 token 速率预限流，
+  每次 HTTP 尝试前准入、用响应 usage 校准估算、429 时所有请求共享冷却。硅基流动推荐 `EMBED_TPM_LIMIT=1200000`、
+  `EMBED_TPM_BURST_TOKENS=2000000`（openidea 建索引 429 从 972 降到 200，耗时不变）。
 - `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10，0 关闭）：Linux glibc 下，建索引之后按此间隔调用一次 `malloc_trim(0)`，
   把分配器留住的空闲堆内存还给系统（大仓库建完索引可少占约 200 MB）；其它平台无效。
 
@@ -133,9 +139,10 @@ cargo fmt --all --check
 测试机是云主机，宿主机对每个 vCPU 有约 30% 的 CPU 配额节流（满载时 steal 约 70%），绝对吞吐偏保守、p95/p99 有 60–80 ms
 的节流尾巴；A/B 对比均为同一时段交替运行。
 
-大仓库（openidea，7432 文件 / 82 MB 文本 / 45,246 chunk）：本地假模型下建索引 130–146 s；真实模型下建索引的瓶颈在模型服务
-（硅基流动受 TPM 限额 1052 s，moark 无限流 627 s），服务进程 CPU 只用约 2 分钟；稳定内存约 450–490 MB，检索 p50 93 ms
-（关 rerank，含在线查询嵌入）。详见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.5。嵌入服务遇到 429 时，
+大仓库（openidea，7432 文件 / 82 MB 文本 / 45,246 chunk）：本地假模型下建索引 95–130 s；真实模型下建索引的瓶颈在模型服务
+（硅基流动受 TPM 限额约 1060 s，moark 无限流 627 s），服务进程 CPU 只用约 2 分钟；经 opt3/opt4 两轮优化，重启后常驻约 195 MB、
+检索后约 230–245 MB（最初 453 / 489 MB），启动加载约 3 s，检索 p50 93 ms
+（关 rerank，含在线查询嵌入）。详见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.5–§9.7。嵌入服务遇到 429 时，
 建索引路径会按 `Retry-After` / 指数退避耐心等待限流窗口恢复，检索路径快速失败。
 
 服务模式（PostgreSQL + Redis + 真实 Milvus 3.0）已用真实模型跑完整评测，得分与个人模式一致，见
