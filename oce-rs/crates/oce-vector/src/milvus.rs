@@ -16,7 +16,8 @@ const MAX_PATH_BYTES: usize = 512;
 const MAX_PATH_DOCUMENT_BYTES: usize = 2048;
 /// 单次请求体受 Milvus 消息体上限约束，写入与删除都分批。
 const UPSERT_BATCH: usize = 1000;
-const DELETE_BATCH: usize = 100;
+/// 删除按 blob 过滤；blob 名走表达式模板参数（`exprParams`），请求体很小，批可以放大。
+const DELETE_BATCH: usize = 1000;
 
 fn infra(context: &str, e: impl std::fmt::Display) -> OceError {
     OceError::Infrastructure(format!("{context}: {e}"))
@@ -32,13 +33,32 @@ fn validate_blob_name(blob_name: &str) -> OceResult<&str> {
     Ok(blob_name)
 }
 
-/// 构造 `blob_name in ["..."]`；任一 blob_name 非法即报错。
-fn blob_filter(blob_names: &[String]) -> OceResult<String> {
-    let quoted = blob_names
-        .iter()
-        .map(|b| validate_blob_name(b).map(|b| format!("\"{b}\"")))
-        .collect::<OceResult<Vec<_>>>()?;
-    Ok(format!("blob_name in [{}]", quoted.join(", ")))
+/// 构造 `blob_name in {blob_names}` 过滤表达式及其模板参数（REST v2 的 `exprParams`）；任一 blob_name 非法即报错。
+///
+/// 为什么不把名字拼进表达式字面量：真实 Milvus 3.0 实测 2 万个名字（字面量 1.3MB）能解析，但比模板参数慢约
+/// 40%-60%，且字面量规模随 scope 线性放大请求体与解析开销（10 万名字 6.6MB，约 3.3-5.8s；模板参数约 3.0s）。
+/// 模板参数在 1 万至 20 万个名字下都可用；按批拆分查询再合并 top-k 反而更慢（20 批 x 1000 共约 1.2s，
+/// 单次约 0.7s），还要自己处理合并后的 top-k 语义，所以只用单次模板参数查询。
+/// 名字去重（保持首次出现顺序），避免重复项放大解析代价。
+fn blob_scope(blob_names: &[String]) -> OceResult<(&'static str, Value)> {
+    let mut seen = std::collections::HashSet::with_capacity(blob_names.len());
+    let mut names = Vec::with_capacity(blob_names.len());
+    for b in blob_names {
+        let b = validate_blob_name(b)?;
+        if seen.insert(b) {
+            names.push(b);
+        }
+    }
+    Ok(("blob_name in {blob_names}", json!({"blob_names": names})))
+}
+
+/// REST 对 JSON 字段返回的是 JSON 字符串（而不是对象），这里统一还原成 `Value`。
+fn json_field(row: &Value, key: &str) -> Value {
+    match row.get(key) {
+        Some(Value::String(s)) => serde_json::from_str(s).unwrap_or(Value::Null),
+        Some(v) => v.clone(),
+        None => Value::Null,
+    }
 }
 
 /// 按 UTF-8 字符边界截断到 `max_bytes`，返回 (文本, 是否被截断)。
@@ -167,7 +187,9 @@ impl MilvusRestStore {
         if !has.get("has").and_then(Value::as_bool).unwrap_or(false) {
             self.call(
                 "/v2/vectordb/collections/create",
+                // Strong 一致性：REST 默认 Bounded，写后（含删除后）立即读可能看不到最新数据。
                 json!({"collectionName": name,
+                       "params": {"consistencyLevel": "Strong"},
                        "schema": {"autoId": false, "enableDynamicField": false, "fields": fields}}),
             )
             .await?;
@@ -237,7 +259,9 @@ impl MilvusRestStore {
             },
         });
         if let Some(blobs) = allowed {
-            body["filter"] = Value::String(blob_filter(blobs)?);
+            let (filter, params) = blob_scope(blobs)?;
+            body["filter"] = Value::String(filter.to_owned());
+            body["exprParams"] = params;
         }
         match self.call("/v2/vectordb/entities/search", body).await? {
             Value::Array(rows) => Ok(rows),
@@ -251,9 +275,10 @@ impl MilvusRestStore {
         }
         self.ensure_collections().await?;
         for batch in blob_names.chunks(DELETE_BATCH) {
+            let (filter, params) = blob_scope(batch)?;
             self.call(
                 "/v2/vectordb/entities/delete",
-                json!({"collectionName": collection, "filter": blob_filter(batch)?}),
+                json!({"collectionName": collection, "filter": filter, "exprParams": params}),
             )
             .await?;
         }
@@ -269,6 +294,21 @@ impl MilvusRestStore {
             .await?;
         if !has.get("has").and_then(Value::as_bool).unwrap_or(false) {
             return Ok(None);
+        }
+        // get_stats 的 rowCount 只统计已 flush 的 segment，刚写入的数据读到 0；
+        // count(*) 查询在 Strong 一致性下立即反映写入与删除，失败时才退回 get_stats。
+        if let Ok(Value::Array(rows)) = self
+            .call(
+                "/v2/vectordb/entities/query",
+                json!({"collectionName": name, "filter": "", "outputFields": ["count(*)"]}),
+            )
+            .await
+            && let Some(n) = rows
+                .first()
+                .and_then(|r| r.get("count(*)"))
+                .and_then(Value::as_i64)
+        {
+            return Ok(Some(n));
         }
         let stats = self
             .call(
@@ -341,7 +381,7 @@ impl SearchStore for MilvusRestStore {
             if score < vector_threshold {
                 continue;
             }
-            let meta = row.get("metadata").cloned().unwrap_or(Value::Null);
+            let meta = json_field(&row, "metadata");
             let blob_name = str_field(&row, "blob_name");
             let line = |k: &str| meta.get(k).and_then(Value::as_u64).unwrap_or(1) as u32;
             hits.push(SearchHit {
@@ -549,7 +589,7 @@ mod tests {
             "/v2/vectordb/entities/search" => json!([
                 {"distance": 0.9, "chunk_id": "c1", "content_hash": "h1", "content": "hello",
                  "blob_name": "a".repeat(64),
-                 "metadata": {"path": "src/a.rs", "start_line": 4, "end_line": 8}},
+                 "metadata": "{\"path\":\"src/a.rs\",\"start_line\":4,\"end_line\":8}"},
                 {"distance": 0.05, "chunk_id": "c2", "content_hash": "h2", "content": "low",
                  "blob_name": "b".repeat(64), "metadata": {"path": "x", "start_line": 1, "end_line": 1}},
             ]),
@@ -644,7 +684,8 @@ mod tests {
             .find(|r| r.0.ends_with("entities/search"))
             .unwrap()
             .2;
-        assert_eq!(req["filter"], format!("blob_name in [\"{blob}\"]"));
+        assert_eq!(req["filter"], "blob_name in {blob_names}");
+        assert_eq!(req["exprParams"]["blob_names"], json!([blob]));
         assert_eq!(req["limit"], 10);
         assert_eq!(req["searchParams"]["params"]["ef"], 512);
         assert_eq!(req["annsField"], "dense_vector");
@@ -702,7 +743,7 @@ mod tests {
     #[tokio::test]
     async fn delete_is_batched_and_stats_parse() {
         let (s, log) = start(true).await;
-        let blobs: Vec<String> = (0..250).map(|i| format!("{i:064x}")).collect();
+        let blobs: Vec<String> = (0..2500).map(|i| format!("{i:064x}")).collect();
         s.delete(&blobs).await.unwrap();
         let n = paths(&log)
             .iter()

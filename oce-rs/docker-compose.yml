@@ -101,6 +101,8 @@ services:
   #     MINIO_REGION: us-east-1
   #     ETCD_ENDPOINTS: etcd:2379
   #     MINIO_ADDRESS: minio:9000
+  #     # 关闭 growing segment 的临时索引（IVF_FLAT_CC，recall 约 0.91），小数据量下改为暴力精确搜索，见 tools/milvus/README.md
+  #     QUERYNODE_SEGCORE_INTERIMINDEX_ENABLEINDEX: "false"
   #   volumes:
   #     - milvus_data:/var/lib/milvus
   #   ports:
