@@ -2,6 +2,7 @@
 
 用法（凭据只从环境变量读，不打印）:
   python probe-embed-limits.py <base_url> <model> <api_key_env> [--dims N] [--seconds 40] [--conc 4,8,16]
+                               [--extra '{"input_type": "passage"}'] [--batches 16,32,64,128] [--lengths 2000,8000,32000]
 输入取自 /data/oce-bench/corpora/openidea 的源码片段（每条约 1500 字符），贴近建索引时的真实负载。
 """
 import argparse, asyncio, collections, json, os, pathlib, random, time
@@ -14,6 +15,9 @@ ap.add_argument("--dims", type=int, default=1024)
 ap.add_argument("--seconds", type=float, default=40)
 ap.add_argument("--conc", default="4,8,16")
 ap.add_argument("--batch", type=int, default=16)
+ap.add_argument("--extra", default="{}", help="额外请求字段（JSON），如非对称模型的 input_type")
+ap.add_argument("--batches", default="16,32,64,128")
+ap.add_argument("--lengths", default="2000,8000,32000")
 args = ap.parse_args()
 key = os.environ[args.key_env]
 url = args.base.rstrip("/") + "/embeddings"
@@ -38,6 +42,7 @@ def body(texts):
     b = {"model": args.model, "input": texts, "encoding_format": "float"}
     if args.dims:
         b["dimensions"] = args.dims
+    b.update(json.loads(args.extra))
     return b
 
 
@@ -58,16 +63,16 @@ async def one(client, texts):
 async def main():
     async with httpx.AsyncClient(timeout=120) as c:
         # 1) 单请求条数上限
-        for n in (16, 32, 64, 128):
+        for n in map(int, filter(None, args.batches.split(","))):
             s, dt, tok, err = await one(c, snips[:n])
             print(f"batch={n:<4} HTTP {s} {dt:.2f}s tokens={tok} {err}")
         # 2) 单条长度（约 2k / 8k / 32k 字符）
-        for n in (2000, 8000, 32000):
+        for n in map(int, filter(None, args.lengths.split(","))):
             text = "\n".join(snips)[:n]
             s, dt, tok, err = await one(c, [text])
             print(f"chars={n:<6} HTTP {s} {dt:.2f}s tokens={tok} {err}")
         # 3) 持续压测
-        for conc in map(int, args.conc.split(",")):
+        for conc in map(int, filter(None, args.conc.split(","))):
             stats = collections.Counter(); lat = []; tokens = 0; errs = collections.Counter()
             stop = time.perf_counter() + args.seconds
             idx = 0

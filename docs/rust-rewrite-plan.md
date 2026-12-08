@@ -387,18 +387,29 @@ cgroup 配额 200% / 400% 下为 2 / 4 个，因为 `available_parallelism` 会�
 建索引路径（`embed_documents`）优先按 `Retry-After`，否则按 2、4、8、16、30… 秒退避，最多 8 次（约 2.5 分钟，跨过 60 秒 TPM 窗口）；
 检索路径（`embed_query`）仍然快速失败，不让一次检索被限流拖住几分钟。
 
-**两家平台的接口限制**（`oce-rs/tools/realmodel/probe-embed-limits.py`，输入为 openidea 源码片段，每条约 1500 字符）：
+**三个平台的接口限制**（`oce-rs/tools/realmodel/probe-embed-limits.py`，输入为 openidea 源码片段，每条约 1500 字符）：
 
 | | 单请求 128 条 / 单条 3.2 万字符 | 4 并发 | 8 并发 | 16 并发 |
 |---|---|---|---|---|
 | 硅基流动 Qwen3-Embedding-0.6B | 可以（0.9 s / 0.4 s） | 448 万 token/分，无 429 | 367 万/分，20% 请求 429 | 122 万/分，78% 请求 429 |
 | moark Qwen3-Embedding-0.6B | 可以（2.6 s / 1.1 s） | 169 万/分 | 296 万/分 | 350 万/分，无 429 |
 | moark jina-embeddings-v4 | 可以（11 s / 1.0 s） | 12 条/秒 | 12 条/秒 | — |
+| NVIDIA `nvidia/nemotron-3.5-embed-1b` | 64 条超时（>120 s）/ 9 s；128 条被内容审查拒绝 | 约 1 万 token/分，p50 60 s | 约 2 万 token/分，53% 请求被审查拒绝 | — |
 
 硅基流动表现为令牌桶：起初能冲到约 450 万 token/分，用完后稳定在约 120 万 token/分（`TPM limit reached`）。moark 两分多钟内
 连续消耗约 560 万 token 未触发限流，吞吐只受服务端延迟限制；响应头里两家都没有限流信息。jina-embeddings-v4 忽略 `dimensions`，
 固定返回 2048 维（OCE 需整体配置成 2048 维，向量内存翻倍），用量恒报 0 token，且吞吐只有约 12 条/秒（openidea 约需 70 分钟），
 不建议用于建索引。moark 的重排接口与 OCE 的请求/响应格式完全兼容。
+
+NVIDIA API Catalog（`https://integrate.api.nvidia.com/v1`，`nvidia/nemotron-3.5-embed-1b`）**不可用于建索引**：
+它是非对称模型，不带 `input_type` 直接 400（OCE 已支持，见下）；即使串行、每批 4 条，延迟也在 1.4–41 s，偶有 300 s 超时，
+每批 16 条 40–99 s，持续吞吐约 1–2 万 token/分钟（硅基流动的 1% 左右）；更关键的是带**内容安全审查**：同一批代码片段
+被稳定拒绝（HTTP 422 `input rejected by content safety screening`），按 16 条一批约有 1/4 的批次被拒，整批失败。
+支持 `dimensions` 降到 1024（默认 2048），响应头无限流信息。由于限制远多于硅基流动，未继续做准确度评测（cc-switch 建索引就要数小时，
+且被拒的代码无法入库，分数不能代表模型本身）；如需评估该模型，应改用自部署 NIM（同一 API、无限流与审查）。
+
+为接入这类非对称模型，嵌入器新增 `EMBED_QUERY_INPUT_TYPE` / `EMBED_DOCUMENT_INPUT_TYPE`：查询与建索引分别在请求里带
+`input_type`；两者都未配置时，`nvidia/*embed*` 模型默认 `query` / `passage`，其它模型不发送（行为不变）。
 
 ### 9.6 后续可做
 
@@ -409,7 +420,7 @@ cgroup 配额 200% / 400% 下为 2 / 4 个，因为 `available_parallelism` 会�
 - `added_blobs` 整仓声明的每请求开销（9000 个名字约 7–15 ms）。
 - `cross_language` 覆盖：按语言/目录做多样化选择，或拆成多个子问题。
 - 在无宿主机节流的机器上补跑一遍扩展性矩阵，得到不受 steal 影响的绝对值。
-- 硅基流动与 moark 的 API key 都曾在对话中明文出现，评测结束后建议在各自控制台轮换。
+- 硅基流动、moark、NVIDIA 的 API key 都曾在对话中明文出现，评测结束后建议在各自控制台轮换。
 
 ## 10. 编译、测试与审阅流程
 

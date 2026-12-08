@@ -32,6 +32,9 @@ pub struct EmbedderConfig {
     pub timeout_seconds: f64,
     pub proxy: Option<String>,
     pub query_instruction: String,
+    /// 非对称模型的 `input_type`（查询侧 / 文档侧）；空串表示请求里不带该字段。
+    pub query_input_type: String,
+    pub document_input_type: String,
     pub credential_id: i64,
 }
 
@@ -83,6 +86,13 @@ impl QueryCache {
     }
 }
 
+/// 非对称嵌入模型的默认 `input_type`（查询侧, 文档侧）。NVIDIA API Catalog / NIM 的检索嵌入模型
+/// （`nvidia/nemotron-*-embed-*`、`nvidia/*embedqa*` 等）不带 `input_type` 会直接返回 400；其它模型不发送。
+pub fn default_input_types(model: &str) -> Option<(&'static str, &'static str)> {
+    let model = model.to_lowercase();
+    (model.starts_with("nvidia/") && model.contains("embed")).then_some(("query", "passage"))
+}
+
 /// 指令感知嵌入模型（Qwen3-Embedding）的默认查询前缀：查询侧必须带任务指令，文档侧不带。
 /// 缺省时模型把自然语言问题当普通句子编码，对代码仓库检索掉分明显；其它模型返回空串（不加前缀）。
 pub fn default_query_instruction(model: &str) -> &'static str {
@@ -125,6 +135,12 @@ impl OpenAIEmbedder {
         if config.query_instruction.is_empty() {
             config.query_instruction = default_query_instruction(&config.model).to_owned();
         }
+        if config.query_input_type.is_empty() && config.document_input_type.is_empty() {
+            if let Some((query, document)) = default_input_types(&config.model) {
+                config.query_input_type = query.to_owned();
+                config.document_input_type = document.to_owned();
+            }
+        }
         let client = client_for_proxy(config.proxy.as_deref())?;
         let usage = UsageReporter::new(metrics, config.credential_id);
         Ok(Self {
@@ -157,13 +173,18 @@ impl OpenAIEmbedder {
     }
 
     /// 切分超长输入 → 分批并发请求 → 按原文本加权池化回一条向量。
-    async fn embed_texts(&self, texts: &[String], retry: RetryPolicy) -> OceResult<Vec<Vec<f32>>> {
+    async fn embed_texts(
+        &self,
+        texts: &[String],
+        input_type: &str,
+        retry: RetryPolicy,
+    ) -> OceResult<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
         let groups: Vec<Vec<String>> = texts.iter().map(|t| self.split_input(t)).collect();
         let segments: Vec<String> = groups.iter().flatten().cloned().collect();
-        let vectors = self.embed_segments(segments, retry).await?;
+        let vectors = self.embed_segments(segments, input_type, retry).await?;
 
         let mut output = Vec::with_capacity(groups.len());
         let mut offset = 0;
@@ -178,12 +199,13 @@ impl OpenAIEmbedder {
     async fn embed_segments(
         &self,
         texts: Vec<String>,
+        input_type: &str,
         retry: RetryPolicy,
     ) -> OceResult<Vec<Vec<f32>>> {
         let batches = self.make_batches(texts);
         // buffered 保持输入顺序，同时限制并发度。
         let results: Vec<Vec<Vec<f32>>> = stream::iter(batches)
-            .map(|batch| self.embed_batch(batch, retry))
+            .map(|batch| self.embed_batch(batch, input_type, retry))
             .buffered(self.config.max_concurrency)
             .try_collect()
             .await?;
@@ -277,14 +299,18 @@ impl OpenAIEmbedder {
     async fn embed_batch(
         &self,
         texts: Vec<String>,
+        input_type: &str,
         retry: RetryPolicy,
     ) -> OceResult<Vec<Vec<f32>>> {
-        let body = json!({
+        let mut body = json!({
             "model": self.config.model,
             "input": texts,
             "dimensions": self.config.dimensions,
             "encoding_format": "float",
         });
+        if !input_type.is_empty() {
+            body["input_type"] = json!(input_type);
+        }
         let timeout = Duration::from_secs_f64(self.config.timeout_seconds.max(0.001));
         let raw = send_with_retry("embedding request", retry, || {
             self.client
@@ -346,7 +372,8 @@ impl OpenAIEmbedder {
 #[async_trait]
 impl Embedder for OpenAIEmbedder {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
-        self.embed_texts(texts, self.document_retry).await
+        self.embed_texts(texts, &self.config.document_input_type, self.document_retry)
+            .await
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
@@ -365,7 +392,9 @@ impl Embedder for OpenAIEmbedder {
             return Ok(hit.as_ref().clone());
         }
         let prompt = format!("{}{}", self.config.query_instruction, text);
-        let mut vectors = self.embed_texts(&[prompt], self.retry).await?;
+        let mut vectors = self
+            .embed_texts(&[prompt], &self.config.query_input_type, self.retry)
+            .await?;
         let vector = vectors
             .pop()
             .ok_or_else(|| OceError::infra("Embedding returned no vector"))?;
@@ -476,6 +505,8 @@ mod tests {
             timeout_seconds: 5.0,
             proxy: None,
             query_instruction: String::new(),
+            query_input_type: String::new(),
+            document_input_type: String::new(),
             credential_id: 0,
         }
     }
@@ -631,6 +662,56 @@ mod tests {
             .with_retry_policy(fast_retry());
         assert!(embedder.embed_documents(&["abc".to_owned()]).await.is_err());
         assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn default_input_types_only_for_nvidia_embed_models() {
+        assert_eq!(
+            default_input_types("nvidia/nemotron-3.5-embed-1b"),
+            Some(("query", "passage"))
+        );
+        assert_eq!(
+            default_input_types("NVIDIA/nv-embedqa-mistral-7b-v2"),
+            Some(("query", "passage"))
+        );
+        assert_eq!(default_input_types("Qwen/Qwen3-Embedding-0.6B"), None);
+        assert_eq!(
+            default_input_types("nvidia/llama-3.1-nemotron-70b-instruct"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn input_type_sent_per_path_for_asymmetric_models() {
+        let (mock, url) = start(Mock::default()).await;
+        let mut cfg = config(url);
+        cfg.model = "nvidia/nemotron-3.5-embed-1b".into();
+        let embedder = OpenAIEmbedder::new(cfg, None).unwrap();
+        embedder.embed_documents(&["abc".to_owned()]).await.unwrap();
+        embedder.embed_query("abc").await.unwrap();
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests[0]["input_type"], "passage");
+        assert_eq!(requests[1]["input_type"], "query");
+    }
+
+    #[tokio::test]
+    async fn input_type_absent_by_default_and_overridable() {
+        let (mock, url) = start(Mock::default()).await;
+        let embedder = OpenAIEmbedder::new(config(url.clone()), None).unwrap();
+        embedder.embed_documents(&["abc".to_owned()]).await.unwrap();
+        assert!(mock.requests.lock().unwrap()[0].get("input_type").is_none());
+
+        // 显式配置优先于按模型名推断。
+        let (mock, url) = start(Mock::default()).await;
+        let mut cfg = config(url);
+        cfg.query_input_type = "search_query".into();
+        cfg.document_input_type = "search_document".into();
+        let embedder = OpenAIEmbedder::new(cfg, None).unwrap();
+        embedder.embed_documents(&["abc".to_owned()]).await.unwrap();
+        embedder.embed_query("abc").await.unwrap();
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests[0]["input_type"], "search_document");
+        assert_eq!(requests[1]["input_type"], "search_query");
     }
 
     #[tokio::test]

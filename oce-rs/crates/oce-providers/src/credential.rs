@@ -151,6 +151,8 @@ impl CredentialConfiguredEmbedder {
                     timeout_seconds: fb.timeout_seconds,
                     proxy: fb.proxy.clone(),
                     query_instruction: fb.query_instruction.clone(),
+                    query_input_type: fb.query_input_type.clone(),
+                    document_input_type: fb.document_input_type.clone(),
                     credential_id: 0,
                 }
             }
@@ -171,6 +173,8 @@ impl CredentialConfiguredEmbedder {
                 timeout_seconds: positive_f64(c.timeout_seconds, fb.timeout_seconds),
                 proxy: fb.proxy.clone(),
                 query_instruction: fb.query_instruction.clone(),
+                query_input_type: fb.query_input_type.clone(),
+                document_input_type: fb.document_input_type.clone(),
                 credential_id: c.id,
             },
         };

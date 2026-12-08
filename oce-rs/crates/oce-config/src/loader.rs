@@ -187,6 +187,8 @@ group!(EmbeddingSettings, "EMBED_", {
     timeout_seconds: float(Bound::Gt(0.0), None),
     proxy: opt_string,
     query_instruction: string,
+    query_input_type: string,
+    document_input_type: string,
 });
 
 group!(RerankSettings, "RERANK_", {

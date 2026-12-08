@@ -79,6 +79,11 @@ pub struct EmbeddingSettings {
     pub timeout_seconds: f64,
     pub proxy: Option<String>,
     pub query_instruction: String,
+    /// 非对称嵌入模型（如 NVIDIA `nvidia/nemotron-*-embed-*`）要求的 `input_type`：查询侧取值，空串表示不发送。
+    /// 查询侧与文档侧都为空时按模型名套用默认值（`oce_providers::default_input_types`）。
+    pub query_input_type: String,
+    /// 同上，文档（建索引）侧取值。
+    pub document_input_type: String,
 }
 
 impl Default for EmbeddingSettings {
@@ -97,6 +102,8 @@ impl Default for EmbeddingSettings {
             timeout_seconds: 60.0,
             proxy: None,
             query_instruction: String::new(),
+            query_input_type: String::new(),
+            document_input_type: String::new(),
         }
     }
 }

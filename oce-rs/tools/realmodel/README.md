@@ -20,7 +20,8 @@
 - `datasets/openidea-retrieval-benchmark.jsonl`：openidea 大仓库的 30 道中文抽查题（每题只标一个主文件，非正式基准），
   同步到测试机 `oce-py/bench/datasets/` 后即可 `run-realmodel.sh rust openidea embed`。
 - `probe-embed-limits.py <base_url> <model> <api_key_env>`：探测 OpenAI 兼容嵌入服务的单请求条数/长度上限，以及 4/8/16 并发
-  各持续 40 秒的吞吐与 429（输入取 openidea 源码片段）。
+  各持续 40 秒的吞吐与 429（输入取 openidea 源码片段）。`--extra '{"input_type": "passage"}'` 附加请求字段（非对称模型），
+  `--batches` / `--lengths` / `--conc` 调整探测项。NVIDIA 凭据在测试机 `oce-secrets/nvidia.env`（变量 `NVIDIA_API_KEY`）。
 - `run-all.sh [impl...]`：顺序跑全部 8 组（一次一组，避免互抢 CPU）。`collect.py` 汇总表；`analyze.py <repo>` 按类别对比并列差异题。
 - `results-detail.md`：本次汇总表 + 两基准的类别对比 + 两版 Top-1 不同的题。
 - `local-llama/`：先前尝试的**本地 llama.cpp 方案**（已弃用，见文末），保留脚本供离线复现。
