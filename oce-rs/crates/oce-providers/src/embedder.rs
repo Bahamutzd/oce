@@ -97,7 +97,10 @@ pub struct OpenAIEmbedder {
     client: Client,
     config: EmbedderConfig,
     usage: UsageReporter,
+    /// 检索路径（`embed_query`）的重试策略：快速失败，不让一次检索被限流拖住。
     retry: RetryPolicy,
+    /// 建索引路径（`embed_documents`）的重试策略：遇到 429 耐心等待限流窗口恢复。
+    document_retry: RetryPolicy,
     /// 查询向量缓存。缓存随嵌入器实例存活：凭据 reload 会构造新的嵌入器，旧缓存随之丢弃，
     /// 因此不会把旧模型/旧维度的向量带到新配置下；key 里仍带模型与维度作为双保险。
     query_cache: Mutex<QueryCache>,
@@ -129,6 +132,7 @@ impl OpenAIEmbedder {
             config,
             usage,
             retry: RetryPolicy::default(),
+            document_retry: RetryPolicy::default().patient_on_rate_limit(),
             query_cache: Mutex::new(QueryCache::new(QUERY_CACHE_CAPACITY)),
         })
     }
@@ -139,16 +143,47 @@ impl OpenAIEmbedder {
         self
     }
 
+    /// 同时设置检索与建索引两条路径的重试策略。
     pub fn with_retry_policy(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
+        self.document_retry = retry;
         self
     }
 
-    async fn embed_segments(&self, texts: Vec<String>) -> OceResult<Vec<Vec<f32>>> {
+    /// 只设置建索引路径（`embed_documents`）的重试策略。
+    pub fn with_document_retry_policy(mut self, retry: RetryPolicy) -> Self {
+        self.document_retry = retry;
+        self
+    }
+
+    /// 切分超长输入 → 分批并发请求 → 按原文本加权池化回一条向量。
+    async fn embed_texts(&self, texts: &[String], retry: RetryPolicy) -> OceResult<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let groups: Vec<Vec<String>> = texts.iter().map(|t| self.split_input(t)).collect();
+        let segments: Vec<String> = groups.iter().flatten().cloned().collect();
+        let vectors = self.embed_segments(segments, retry).await?;
+
+        let mut output = Vec::with_capacity(groups.len());
+        let mut offset = 0;
+        for group in &groups {
+            let next = offset + group.len();
+            output.push(self.pool_vectors(&vectors[offset..next], group)?);
+            offset = next;
+        }
+        Ok(output)
+    }
+
+    async fn embed_segments(
+        &self,
+        texts: Vec<String>,
+        retry: RetryPolicy,
+    ) -> OceResult<Vec<Vec<f32>>> {
         let batches = self.make_batches(texts);
         // buffered 保持输入顺序，同时限制并发度。
         let results: Vec<Vec<Vec<f32>>> = stream::iter(batches)
-            .map(|batch| self.embed_batch(batch))
+            .map(|batch| self.embed_batch(batch, retry))
             .buffered(self.config.max_concurrency)
             .try_collect()
             .await?;
@@ -239,7 +274,11 @@ impl OpenAIEmbedder {
             .collect())
     }
 
-    async fn embed_batch(&self, texts: Vec<String>) -> OceResult<Vec<Vec<f32>>> {
+    async fn embed_batch(
+        &self,
+        texts: Vec<String>,
+        retry: RetryPolicy,
+    ) -> OceResult<Vec<Vec<f32>>> {
         let body = json!({
             "model": self.config.model,
             "input": texts,
@@ -247,7 +286,7 @@ impl OpenAIEmbedder {
             "encoding_format": "float",
         });
         let timeout = Duration::from_secs_f64(self.config.timeout_seconds.max(0.001));
-        let raw = send_with_retry("embedding request", self.retry, || {
+        let raw = send_with_retry("embedding request", retry, || {
             self.client
                 .post(&self.config.endpoint)
                 .bearer_auth(&self.config.api_key)
@@ -307,21 +346,7 @@ impl OpenAIEmbedder {
 #[async_trait]
 impl Embedder for OpenAIEmbedder {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        let groups: Vec<Vec<String>> = texts.iter().map(|t| self.split_input(t)).collect();
-        let segments: Vec<String> = groups.iter().flatten().cloned().collect();
-        let vectors = self.embed_segments(segments).await?;
-
-        let mut output = Vec::with_capacity(groups.len());
-        let mut offset = 0;
-        for group in &groups {
-            let next = offset + group.len();
-            output.push(self.pool_vectors(&vectors[offset..next], group)?);
-            offset = next;
-        }
-        Ok(output)
+        self.embed_texts(texts, self.document_retry).await
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
@@ -340,7 +365,7 @@ impl Embedder for OpenAIEmbedder {
             return Ok(hit.as_ref().clone());
         }
         let prompt = format!("{}{}", self.config.query_instruction, text);
-        let mut vectors = self.embed_documents(&[prompt]).await?;
+        let mut vectors = self.embed_texts(&[prompt], self.retry).await?;
         let vector = vectors
             .pop()
             .ok_or_else(|| OceError::infra("Embedding returned no vector"))?;
@@ -373,6 +398,8 @@ mod tests {
         auth: Mutex<Vec<String>>,
         calls: AtomicUsize,
         fail_first: usize,
+        /// 失败时返回 429（默认 503）。
+        rate_limited: bool,
         wrong_dim: bool,
         drop_last: bool,
         in_flight: AtomicUsize,
@@ -387,12 +414,12 @@ mod tests {
     ) -> axum::response::Response {
         let n = mock.calls.fetch_add(1, Ordering::SeqCst);
         if n < mock.fail_first {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [("retry-after", "0")],
-                "busy",
-            )
-                .into_response();
+            let status = if mock.rate_limited {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return (status, [("retry-after", "0")], "busy").into_response();
         }
         let cur = mock.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         mock.max_in_flight.fetch_max(cur, Ordering::SeqCst);
@@ -458,6 +485,8 @@ mod tests {
             max_retries: 2,
             base_delay: Duration::from_millis(5),
             max_delay: Duration::from_millis(50),
+            rate_limit_retries: 0,
+            rate_limit_base_delay: Duration::from_millis(5),
         }
     }
 
@@ -601,6 +630,41 @@ mod tests {
             .unwrap()
             .with_retry_policy(fast_retry());
         assert!(embedder.embed_documents(&["abc".to_owned()]).await.is_err());
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn documents_wait_out_rate_limit_but_queries_fail_fast() {
+        let patient = RetryPolicy {
+            rate_limit_retries: 6,
+            ..fast_retry()
+        };
+        // 建索引：连续 5 次 429 后恢复，限流预算内完成。
+        let (mock, url) = start(Mock {
+            fail_first: 5,
+            rate_limited: true,
+            ..Mock::default()
+        })
+        .await;
+        let embedder = OpenAIEmbedder::new(config(url), None)
+            .unwrap()
+            .with_retry_policy(fast_retry())
+            .with_document_retry_policy(patient);
+        embedder.embed_documents(&["abc".to_owned()]).await.unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 6);
+
+        // 检索：同样的限流只按通用预算重试 2 次就失败。
+        let (mock, url) = start(Mock {
+            fail_first: 5,
+            rate_limited: true,
+            ..Mock::default()
+        })
+        .await;
+        let embedder = OpenAIEmbedder::new(config(url), None)
+            .unwrap()
+            .with_retry_policy(fast_retry())
+            .with_document_retry_policy(patient);
+        assert!(embedder.embed_query("abc").await.is_err());
         assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
     }
 
