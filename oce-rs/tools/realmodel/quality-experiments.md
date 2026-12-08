@@ -105,3 +105,99 @@ top_k=30、final_select_k=10、rrf_k=60、查询分解与意图分类关闭、LL
 - #5 嵌入文本加祖先上下文：需要在 chunk 落库时记录祖先签名（改 `Chunk`/迁移，与 chunk agent 的改动冲突面大），本轮未做。
 - #6 同名文件争位：开 rerank 后 symbol_location/configuration_lookup 已明显改善；其余为定义与调用方并列的歧义题。
 - #7 LLM 改写：见 h1，未开启。
+
+## 五、第二轮：嵌入结构上下文（cAST）与中文问题查英文代码（quality2）
+
+口径同前（硅基流动 Qwen3-Embedding-0.6B / Qwen3-Reranker-0.6B，flask / cc-switch 各 100 题，top_k=30、final_select_k=10、
+意图分类关闭）。本轮在新分支上重跑了基线：二进制 = 当时的 `rust/rewrite`，数据目录重新建索引。
+评测进程一律 `taskset -c 0-3`，串行执行（无 429）。单格 = `score_pct (top1 / nDCG合计)`。
+
+### 5.1 基线复核（q2base）与最终默认（q2fin，含本轮全部改动、新开关全部关闭）
+
+| 标签 | flask 关 | flask 开 | cc-switch 关 | cc-switch 开 |
+|---|---|---|---|---|
+| q2base（改动前二进制） | 79.03 (75/83.06) | 86.35 (83/89.69) | 70.06 (65/75.11) | 76.87 (73/80.75) |
+| q2fin（改动后、开关全关） | 79.03 (75/83.06) | 86.93 (84/89.86) | 70.22 (65/75.44) | 76.89 (73/80.79) |
+
+关 rerank 两组与基线一致（嵌入文本逐字节不变）；差异在已知噪声内。
+
+### 5.2 实验一：嵌入文本加入结构上下文（Scope 行）
+
+实现：`oce-chunk` 的 `CastChunker` 以块首行的 tree-sitter 祖先链（带 `body` 且带 `name`/`type`/`declarator` 字段的节点，
+取其首行签名，最多 4 层、单层 100 字符）生成 `class Flask(App) > def wsgi_app(...)`；`MarkdownChunker` 生成标题路径。
+上下文跟随出现位置：`Chunk.scope` → `ChunkRef.scope` → `blob_chunks.scope`（迁移 `0003_blob_chunks_scope.sql`，SQLite/PG 各一份，
+PG 已在测试机实跑）→ `LocatedChunk.scope` → `embedding_text()` 变为 `File: path\nScope: ...\n\n正文`。
+开关 `CHUNK_SCOPE_ENABLED`（`ChunkingSettings.scope_enabled`），**默认关闭**；关闭时 `embedding_text` 与基线逐字节相同。
+
+| 标签 | 配置 | flask 关 | flask 开 | cc-switch 关 | cc-switch 开 |
+|---|---|---|---|---|---|
+| q2scope | 所有块带完整作用域链（flask 562 块中 98 块有 scope） | 78.20 (74/82.41) | 86.32 (83/89.65) | 68.71 (63/74.42) | 74.47 (70/78.95) |
+| q2cont | 只给「块首行不是定义头」的续块加 scope（被切开的长函数后半段） | 78.26 | 86.91 | 68.70 | 74.98 |
+| 对照 q2base | 无 scope | 79.03 | 86.35 | 70.06 | 76.87 |
+
+结论：**不采纳为默认**。关 rerank 两份基准都下降 0.8–1.4，cc-switch 开 rerank 下降 1.9–2.4；只给续块加 scope 同样下降，
+说明是方向性问题而非噪声——`class X` 这类前缀被同类的所有方法共享，拉近了同类块之间的相似度、稀释了方法自身语义，
+而本基准的失败题主要是「实现 vs 同名/相邻文件」争位，不是缺少上下文。重排候选未加 scope 行（向量库 payload 不含 scope，
+需改 `oce-vector`，且嵌入侧已无收益，未做）。代码、迁移、开关保留，供更长/更碎的代码库或别的嵌入模型再测
+（q2cont 的「只给续块」模式在最终代码里已删除，只保留完整作用域链）。
+
+### 5.3 实验二：中文问题查英文代码
+
+**先查明「LLM 改写没生效」的原因**：不是管线问题。`run-quality.sh` 里写死 `LLM_API_KEY=sk-unused`，Qwen2.5-7B 请求返回 401，
+`QueryRewriter` 失败时只打 `warn` 并退回原查询——所以 h1 既无增益也无延迟变化。用
+`QENV="... LLM_API_KEY=@EMBED_API_KEY"`（引用同一把硅基流动 key，不落盘不打印）后改写真正生效（p50 +0.5–0.8 s）。
+管线默认策略（意图关闭时按 FEATURE）本就允许改写，无需改动。
+
+**重要发现——「cross_language」类不是翻译问题**：该类题（flask 10、cc-switch 10 题）全是「前端 + 后端 / 视图 + 模板 / 实现 + 配套 SQL」
+这种需要同时命中**多个不同语言文件**的问题，失败原因是只召回了一侧语言的文件。所有方案对该类别的 Top-1/nDCG 几乎不变
+（fTH 对 q2fin：flask 关 6→6、开 5→6，cc-switch 关 10→9、开 8→8），收益来自 api_usage / configuration_lookup / call_chain 等类别。
+
+#### 5.3.1 方案与结果（均在同一份索引上复用；rerank 关/开）
+
+| 标签 | 方案 | flask 关 | flask 开 | cc-switch 关 | cc-switch 开 | 结论 |
+|---|---|---|---|---|---|---|
+| h2 | 原「expand」改写（文件名/英文关键词/功能描述 3 变体，key 修好后） | 71.29 | 84.40 | 66.98 | 75.95 | 明显变差：文件名猜测变体污染召回 |
+| t1 | 新「translate」：英文句 + 标识符猜测两路融合 | 80.64 | 84.56 | 68.91 | 77.52 | 关 rerank 有增益，开 rerank flask -1.8 |
+| t3 | t1 + 词面（BM25）通道使用译文 | 77.65 | — | — | — | 词面再次变差（-2.6），中止 |
+| t2 | 只保留英文句（丢掉标识符猜测） | 79.76 | 86.39 | 71.54 | 77.86 | 优于 t1：小模型猜的标识符是噪声 |
+| fT | 最终提示词（单行输出）+ 默认重排查询 | 80.04 | 86.92 | 72.05 | 74.74 | 关 rerank 稳定增益；cc-switch 开 rerank -2.2 |
+| **fTH** | fT + 重排查询附上英文译句（`原问题\n译句`） | **80.72** (77/84.44) | **87.09** (84/90.18) | **72.04** (67/77.08) | **77.89** (74/81.77) | **四组均不低于 q2fin 基线** |
+
+（t1–t3 在 q2scope 索引上跑，与同索引的无改写结果比较；fT/fTH 在 q2fin 索引上跑，与 q2fin 比较。同一方案重复运行的 LLM 输出有波动：
+t1 与 t4 两次关 rerank 同配置相差 0.8；开 rerank 一格的波动可到 ±2。因此依据是 fTH「四组同向」而不是单格数值，且只有单次运行。）
+
+fTH 对 q2fin 基线：flask 关 +1.7、flask 开 +0.2、cc-switch 关 +1.8、cc-switch 开 +1.0；
+按类别（关 rerank）：api_usage（flask top1 8→9、cc-switch 1→3）、call_chain（flask 7→9）、configuration_lookup（cc-switch 5→6，nDCG +1.1）提升，
+architecture_understanding（cc-switch 6→5）与 error_handling / symbol_location（flask 各 -1）小幅回落。
+重排查询附译句的单独收益：t4（译句 + 标识符，提示重排）flask 开 88.15 对 t1 的 84.56，cc-switch 开 76.95 对 77.52（噪声内），fTH 对 fT：cc-switch 开 +3.1、flask 开 +0.2。
+
+#### 5.3.2 实现与开关（默认全部关闭）
+
+- `RETRIEVAL_QUERY_REWRITE_ENABLED=true` + 新增 `RETRIEVAL_QUERY_REWRITE_MODE=translate`（`expand` 为原行为，默认）。
+- translate 模式：**纯 ASCII 问题不调用 LLM**（英文问题零额外延迟）；含非 ASCII 的问题调用一次 `Qwen/Qwen2.5-7B-Instruct`
+  （硅基流动免费模型，temperature 0，单行输出），译句作为第二路 dense 查询（`search_batch` 一次扫描）与原查询 RRF 融合
+  （权重 `query_facet_weight`），同时附在重排查询后。提示词（`prompts.rs::TRANSLATE_PROMPT_TEMPLATE`）只描述任务与输出格式，不含任何基准题内容。
+- 词面通道开启时，查询词 = 原查询 + 改写（实验显示词面通道无增益，默认仍关）。
+- `query_rewrite_mode` 未加入热更新白名单（白名单与 Python 契约固定 27 项）。
+- 运行评测时用 `QENV="RETRIEVAL_QUERY_REWRITE_ENABLED=true RETRIEVAL_QUERY_REWRITE_MODE=translate LLM_API_KEY=@EMBED_API_KEY"`。
+
+#### 5.3.3 延迟与成本（服务端 p50 / p95，ms）
+
+| 配置 | flask 关 | cc-switch 关 | flask 开 | cc-switch 开 |
+|---|---|---|---|---|
+| 基线（q2fin） | 78 / 122 | 83 / 128 | 637 / 802 | 649 / 806 |
+| expand 改写（h2） | 819 / 2983 | 699 / 2222 | 1500 / 2695 | 1484 / 3099 |
+| translate + 重排提示（fTH） | 550 / 2021 | 541 / 4020 | 1173 / 4172 | 1192 / 3913 |
+
+translate 每个中文请求新增一次 LLM 往返：p50 约 +0.45–0.55 s，p95 约 +2–4 s（受硅基流动共享账号负载影响，尾部抖动大）；
+ASCII 问题不受影响。LLM 失败时静默退回原查询（warn 日志），请求不会失败。
+
+**取舍**：translate 在四组上均不退步、两组关 rerank 提升约 +1.7–1.8，代价是每个非英文请求 +0.5 s（p50）/ +2–4 s（p95）与一次免费模型调用；
+收益量级（+1–2 分）接近单次评测噪声，所以**不设为默认**，作为可选开关提供：延迟敏感场景保持关闭，
+「中文提问、英文代码库、不开 rerank」场景建议开启。
+
+### 5.4 未做 / 后续
+- cross_language（多文件跨语言覆盖）：需要「按语言/目录多样化」的选择器或多子问题拆分，与翻译无关，本轮未做。
+- 文档侧扩展（为每个 chunk 生成英文说明）：索引期每块一次 LLM 调用（flask 约 560 块、cc-switch 约 1 万块），
+  成本与索引时长不成比例，且 5.3 已显示查询侧翻译上限只有 +1–2 分，未实验。
+- 中英双语标识符拆分/同义扩展（不依赖 LLM）：词面通道（含译文）已两次验证无增益，未再单独实现。
