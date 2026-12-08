@@ -139,7 +139,9 @@ struct EmbeddingRequest<'a> {
 #[derive(Deserialize)]
 struct EmbeddingResponse {
     data: Option<Vec<EmbeddingItem>>,
-    usage: Option<EmbeddingUsage>,
+    /// 用量只是旁路统计：保持任意 JSON（有的兼容端点会返回 `[]`、`false`、空串），
+    /// 只有对象里的整数 `total_tokens` 才计数，否则记 0——格式异常不能让有效向量被拒。
+    usage: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -147,11 +149,6 @@ struct EmbeddingItem {
     /// 保留为标量 `Value`：沿用旧语义（`as_i64` 取不到就按位置回退）。
     index: Option<Value>,
     embedding: Option<F32Vec>,
-}
-
-#[derive(Deserialize)]
-struct EmbeddingUsage {
-    total_tokens: Option<Value>,
 }
 
 /// 逐元素 `f64 -> f32`：与旧实现 `Value::as_f64() as f32` 的位模式完全一致
@@ -464,8 +461,9 @@ impl OpenAIEmbedder {
         }
         let tokens = payload
             .usage
-            .and_then(|u| u.total_tokens)
-            .and_then(|v| v.as_u64())
+            .as_ref()
+            .and_then(|u| u.get("total_tokens"))
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         // embed 无 prompt/completion 之分：总量记入 prompt。
         self.usage.report("embed", &self.config.model, tokens, 0);
@@ -980,6 +978,53 @@ mod tests {
         let out = embedder.embed_documents(&texts).await.unwrap();
         assert_eq!(out.len(), 4);
         assert!(mock.max_in_flight.load(Ordering::SeqCst) <= 2);
+    }
+
+    /// `usage` 是旁路统计：任何非标准形状都只记 0 用量，向量照常返回（与旧实现一致）。
+    #[tokio::test]
+    async fn malformed_usage_does_not_reject_vectors() {
+        for usage in [
+            "[]",
+            "false",
+            "\"\"",
+            "null",
+            "{\"total_tokens\":\"7\"}",
+            "{\"total_tokens\":-1}",
+            "{}",
+            "3",
+        ] {
+            let raw =
+                format!(r#"{{"data":[{{"index":0,"embedding":[1,0,0,0]}}],"usage":{usage}}}"#);
+            let app = Router::new().route(
+                "/v1/embeddings",
+                post(move || async move { ([("content-type", "application/json")], raw.clone()) }),
+            );
+            let addr = spawn(app).await;
+            let embedder =
+                OpenAIEmbedder::new(config(format!("http://{addr}/v1/embeddings")), None).unwrap();
+            let (res, total) =
+                oce_core::usage::collect_usage(embedder.embed_documents(&["a".to_owned()])).await;
+            let vectors = res.unwrap_or_else(|e| panic!("usage={usage} 不应导致失败: {e}"));
+            assert_eq!(vectors, vec![vec![1.0, 0.0, 0.0, 0.0]], "usage={usage}");
+            assert_eq!(total, 0, "usage={usage}");
+        }
+        // 缺少 usage 字段同样接受。
+        let app = Router::new().route(
+            "/v1/embeddings",
+            post(|| async {
+                (
+                    [("content-type", "application/json")],
+                    r#"{"data":[{"embedding":[0,1,0,0]}]}"#,
+                )
+            }),
+        );
+        let addr = spawn(app).await;
+        let embedder =
+            OpenAIEmbedder::new(config(format!("http://{addr}/v1/embeddings")), None).unwrap();
+        assert_eq!(
+            embedder.embed_documents(&["a".to_owned()]).await.unwrap(),
+            vec![vec![0.0, 1.0, 0.0, 0.0]]
+        );
     }
 
     /// 固定响应：逐元素位模式必须与旧实现（`Value::as_f64() as f32`）一致，
