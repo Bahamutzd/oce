@@ -305,13 +305,7 @@ impl IndexingService {
         // 阶段 3：标记 embedded / ready 并清理 staging。
         async {
             let uow = self.uow_factory.begin().await?;
-            let hashes: Vec<String> = embedded
-                .iter()
-                .map(|c| c.content_hash.clone())
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            uow.chunks().mark_embedded(&hashes).await?;
+            uow.chunks().mark_embedded(&embedded.content_hashes).await?;
             // 条件更新：只把仍为 pending 的置 ready，不用阶段 1 的旧快照整体覆盖
             // （否则会冲掉另一任务/实例已提交的状态）。
             uow.blobs()
@@ -331,7 +325,7 @@ impl IndexingService {
         self.write_paths(path_docs)
             .instrument(info_span!("idx.paths"))
             .await;
-        Ok(embedded.len())
+        Ok(embedded.count)
     }
 
     /// 阶段 1：读 pending blob，必要时从 staging 取原文切块并落库。
@@ -477,7 +471,7 @@ impl IndexingService {
     /// 两级流水线：嵌入批次在后台任务里并发（上限 `embed_concurrency`，结果保持顺序），
     /// 通过有界 channel 交给本任务写向量库，因此嵌入第 N+1 批的网络等待与写入第 N 批重叠；
     /// 已就绪的相邻批次合并成一次 upsert。
-    async fn embed_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>> {
+    async fn embed_chunks(&self, blob_names: &[String]) -> OceResult<EmbeddedChunks> {
         let located = async {
             let uow = self.uow_factory.begin_read().await?;
             let located = uow
@@ -490,40 +484,54 @@ impl IndexingService {
         .instrument(info_span!("idx.embed_read"))
         .await?;
         if located.is_empty() {
-            return Ok(located);
+            return Ok(EmbeddedChunks::default());
         }
 
-        let texts: Vec<Vec<String>> = located
-            .chunks(EMBED_BATCH_SIZE)
-            .map(|batch| batch.iter().map(LocatedChunk::embedding_text).collect())
+        // 调用方只需要完成数量与去重后的 content hash，先取出，之后 located 的所有权整体交给流水线。
+        let total = located.len();
+        let content_hashes: Vec<String> = located
+            .iter()
+            .map(|c| c.content_hash.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
             .collect();
         let concurrency = self.embed_concurrency;
         let embedder = self.embedder.clone();
-        let (tx, mut rx) = mpsc::channel::<OceResult<Vec<Vec<f32>>>>(concurrency);
+        let (tx, mut rx) = mpsc::channel::<EmbeddedBatch>(concurrency);
         // 句柄 drop（含本函数提前返回/被取消）时中止后台嵌入，避免泄漏任务。
         let producer = AbortOnDrop(tokio::spawn(async move {
             use futures::StreamExt;
-            let mut stream = futures::stream::iter(texts)
-                .map(|batch| {
+            // 按批移动 chunk 所有权（不复制正文）；嵌入文本只在批进入在途窗口时才生成，
+            // 嵌入返回后立即释放，整组不再预生成。
+            let mut remaining = located.into_iter();
+            let batches = std::iter::from_fn(move || {
+                let batch: Vec<LocatedChunk> = remaining.by_ref().take(EMBED_BATCH_SIZE).collect();
+                (!batch.is_empty()).then_some(batch)
+            });
+            let mut stream = futures::stream::iter(batches)
+                .map(|chunks| {
                     let embedder = embedder.clone();
                     async move {
-                        embedder
-                            .embed_documents(&batch)
+                        let texts: Vec<String> =
+                            chunks.iter().map(LocatedChunk::embedding_text).collect();
+                        let vectors = embedder
+                            .embed_documents(&texts)
                             .instrument(info_span!("idx.embed"))
-                            .await
+                            .await;
+                        EmbeddedBatch { chunks, vectors }
                     }
                 })
                 .buffered(concurrency);
-            while let Some(result) = stream.next().await {
-                let failed = result.is_err();
-                if tx.send(result).await.is_err() || failed {
+            while let Some(batch) = stream.next().await {
+                let failed = batch.vectors.is_err();
+                if tx.send(batch).await.is_err() || failed {
                     break;
                 }
             }
         }));
 
         let mut offset = 0usize;
-        let mut batches = located.chunks(EMBED_BATCH_SIZE);
         let mut items: Vec<VectorItem> = Vec::new();
         let mut finished = false;
         while !finished {
@@ -534,39 +542,42 @@ impl IndexingService {
                     rx.recv().await
                 } else {
                     match rx.try_recv() {
-                        Ok(result) => Some(result),
+                        Ok(batch) => Some(batch),
                         Err(mpsc::error::TryRecvError::Empty) => break,
                         Err(mpsc::error::TryRecvError::Disconnected) => None,
                     }
                 };
-                let Some(result) = next else {
+                let Some(batch) = next else {
                     finished = true;
                     break;
                 };
-                let vectors = result?;
-                let Some(batch) = batches.next() else {
-                    finished = true;
-                    break;
-                };
-                if vectors.len() != batch.len() {
+                let vectors = batch.vectors?;
+                if vectors.len() != batch.chunks.len() {
                     return Err(OceError::infra(format!(
                         "Embedding count mismatch: expected {}, got {}",
-                        batch.len(),
+                        batch.chunks.len(),
                         vectors.len()
                     )));
                 }
-                offset += batch.len();
+                offset += batch.chunks.len();
                 received += 1;
-                items.extend(batch.iter().zip(vectors).map(|(chunk, vector)| VectorItem {
-                    chunk_id: chunk.chunk_id(),
-                    content_hash: chunk.content_hash.clone(),
-                    content: chunk.content.clone(),
-                    blob_name: chunk.blob_name.clone(),
-                    path: chunk.path.clone(),
-                    start_line: chunk.start_line,
-                    end_line: chunk.end_line,
-                    dense_vector: vector,
-                }));
+                // 消费 chunk 所有权：字符串字段直接移动进写入项，不再克隆正文。
+                items.extend(
+                    batch
+                        .chunks
+                        .into_iter()
+                        .zip(vectors)
+                        .map(|(chunk, vector)| VectorItem {
+                            chunk_id: chunk.chunk_id(),
+                            content_hash: chunk.content_hash,
+                            content: chunk.content,
+                            blob_name: chunk.blob_name,
+                            path: chunk.path,
+                            start_line: chunk.start_line,
+                            end_line: chunk.end_line,
+                            dense_vector: vector,
+                        }),
+                );
             }
             if !items.is_empty() {
                 self.vector_index
@@ -577,13 +588,15 @@ impl IndexingService {
             }
         }
         drop(producer);
-        if offset != located.len() {
+        if offset != total {
             return Err(OceError::infra(format!(
-                "Embedding pipeline ended early: {offset}/{} chunks",
-                located.len()
+                "Embedding pipeline ended early: {offset}/{total} chunks"
             )));
         }
-        Ok(located)
+        Ok(EmbeddedChunks {
+            count: total,
+            content_hashes,
+        })
     }
 
     async fn mark_failed(&self, blobs: &mut [Blob], error: &OceError) {
@@ -689,6 +702,20 @@ impl IndexingService {
         }
         Ok(())
     }
+}
+
+/// 嵌入阶段的产出：只保留标记状态所需的信息（正文已在写入向量库时移动走）。
+#[derive(Default)]
+struct EmbeddedChunks {
+    count: usize,
+    /// 去重并排序后的 content hash。
+    content_hashes: Vec<String>,
+}
+
+/// 一批嵌入结果：chunk 与其向量随任务一起返回，向量与 chunk 的对应关系不依赖到达顺序。
+struct EmbeddedBatch {
+    chunks: Vec<LocatedChunk>,
+    vectors: OceResult<Vec<Vec<f32>>>,
 }
 
 /// 句柄 drop 时中止后台任务。

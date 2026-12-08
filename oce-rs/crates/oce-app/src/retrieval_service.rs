@@ -310,6 +310,8 @@ impl RetrievalApi for RetrievalService {
             .collect();
         let names: Vec<String> = items.iter().map(|i| i.blob_name.clone()).collect();
         let pending = self.indexing.ingest(&items).await?;
+        // 正文已落 staging，同步嵌入会从库里重读；这里立即释放上传正文，不让它撑过嵌入阶段。
+        drop(items);
         match &self.queue {
             Some(queue) => {
                 for name in &pending {
