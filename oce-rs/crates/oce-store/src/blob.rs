@@ -250,7 +250,7 @@ impl BlobRepository for SqlBlobRepository {
                      retry_count = excluded.retry_count, last_seen = excluded.last_seen, \
                      error_message = excluded.error_message",
                 );
-                qb.build().execute(&mut *c).await?;
+                qb.build().persistent(false).execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())
             })?;
         }
@@ -295,7 +295,7 @@ impl BlobRepository for SqlBlobRepository {
                         .push_bind(r.scope.as_deref());
                 });
                 qb.push(" ON CONFLICT (blob_name, content_hash, start_line, end_line) DO NOTHING");
-                qb.build().execute(&mut *c).await?;
+                qb.build().persistent(false).execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())
             })?;
         }
@@ -538,7 +538,7 @@ impl BlobRepository for SqlBlobRepository {
                         .push_bind(now);
                 });
                 qb.push(" ON CONFLICT (identifier, blob_name, content_hash, kind) DO NOTHING");
-                qb.build().execute(&mut *c).await?;
+                qb.build().persistent(false).execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())
             })?;
         }
@@ -586,7 +586,7 @@ impl BlobRepository for SqlBlobRepository {
                         .push_bind(now);
                 });
                 qb.push(" ON CONFLICT (blob_name) DO NOTHING");
-                qb.build().execute(&mut *c).await?;
+                qb.build().persistent(false).execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())
             })?;
         }
@@ -657,7 +657,7 @@ impl BlobRepository for SqlBlobRepository {
                         .push_bind(r.scope.as_deref());
                 });
                 qb.push(" ON CONFLICT (blob_name, content_hash, start_line, end_line) DO NOTHING");
-                qb.build().execute(&mut *c).await?;
+                qb.build().persistent(false).execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())
             })?;
         }
@@ -682,7 +682,7 @@ impl BlobRepository for SqlBlobRepository {
                         .push_bind(now);
                 });
                 qb.push(" ON CONFLICT (identifier, blob_name, content_hash, kind) DO NOTHING");
-                qb.build().execute(&mut *c).await?;
+                qb.build().persistent(false).execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())
             })?;
         }

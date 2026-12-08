@@ -18,6 +18,11 @@ pub(crate) enum Conn<'a> {
 pub(crate) const IN_BATCH: usize = MAX_BIND_PARAMS - 100;
 
 /// 多行 INSERT 每批行数（`columns` = 每行绑定参数个数）。
+///
+/// 这类 `push_values` 语句的 SQL 文本随实际行数变化，按连接的 prepared-statement 缓存
+/// （sqlx 默认每连接 100 条）会留下大量不同形状、最大约 3 万绑定参数的语句。
+/// 因此所有 `push_values` 的执行处都用 `.persistent(false)`：不进缓存、用完即释放；
+/// 固定 SQL 与 SELECT 仍走默认缓存。cc-switch 实测建索引后 RSS 约少 30 MB，耗时无差异。
 pub(crate) fn rows_per_batch(columns: usize) -> usize {
     (MAX_BIND_PARAMS / columns.max(1)).max(1)
 }

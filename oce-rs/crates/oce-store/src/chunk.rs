@@ -122,7 +122,7 @@ impl ChunkRepository for SqlChunkRepository {
                         .push_bind(now);
                 });
                 qb.push(" ON CONFLICT (content_hash) DO NOTHING");
-                qb.build().execute(&mut *c).await?;
+                qb.build().persistent(false).execute(&mut *c).await?;
                 Ok::<_, sqlx::Error>(())
             })?;
         }

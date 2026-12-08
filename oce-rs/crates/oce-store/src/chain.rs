@@ -44,7 +44,7 @@ async fn insert_members(conn: &mut Conn<'_>, chain_id: &str, members: &[String])
                 b.push_bind(chain_id).push_bind(name.as_str());
             });
             qb.push(" ON CONFLICT (chain_id, blob_name) DO NOTHING");
-            qb.build().execute(&mut *c).await?;
+            qb.build().persistent(false).execute(&mut *c).await?;
             Ok::<_, sqlx::Error>(())
         })?;
     }
