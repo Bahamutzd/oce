@@ -302,4 +302,83 @@ mod tests {
         assert!(lookup.pending_among(&[]).await.unwrap().is_empty());
         assert!(lookup.pending_among(&[bname(1)]).await.unwrap().is_empty());
     }
+
+    /// 只读事务不与写事务排队（写事务持有写锁时仍可读），且事务内多次读取看到同一快照。
+    #[tokio::test]
+    async fn begin_read_does_not_wait_for_writer_and_keeps_snapshot() {
+        let pool = pool("beginread").await;
+        let factory = SqlUnitOfWorkFactory::new(pool);
+        let uow = factory.begin().await.unwrap();
+        uow.blobs()
+            .save_many(&[Blob::new(bname(0), "a.rs").unwrap()])
+            .await
+            .unwrap();
+        uow.commit().await.unwrap();
+
+        let reader = factory.begin_read().await.unwrap();
+        let first = reader
+            .blobs()
+            .get_many(&[bname(0), bname(1)])
+            .await
+            .unwrap();
+        assert_eq!(first.len(), 1);
+
+        // 写事务在读事务存活期间可以开始并提交（BEGIN IMMEDIATE 不会被读者挡住）。
+        let writer = factory.begin().await.unwrap();
+        writer
+            .blobs()
+            .save_many(&[Blob::new(bname(1), "b.rs").unwrap()])
+            .await
+            .unwrap();
+        // 另一个只读事务在写事务持锁期间也不应被阻塞。
+        let other = tokio::time::timeout(std::time::Duration::from_secs(2), factory.begin_read())
+            .await
+            .expect("只读事务不应等待写锁")
+            .unwrap();
+        other.rollback().await.unwrap();
+        writer.commit().await.unwrap();
+
+        let second = reader
+            .blobs()
+            .get_many(&[bname(0), bname(1)])
+            .await
+            .unwrap();
+        assert_eq!(second.len(), 1, "读事务内应保持开始时的快照");
+        reader.rollback().await.unwrap();
+        let fresh = factory.begin_read().await.unwrap();
+        assert_eq!(
+            fresh
+                .blobs()
+                .get_many(&[bname(0), bname(1)])
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// 仅设置 `OCE_TEST_PG_URL` 时运行：PG 只读事务可读、拒绝写入；`pending_among` 在 PG 上可执行（含 0004 部分索引迁移）。
+    #[tokio::test]
+    async fn postgres_begin_read_and_pending_when_configured() {
+        let Ok(url) = std::env::var("OCE_TEST_PG_URL") else {
+            return;
+        };
+        let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+        let factory = SqlUnitOfWorkFactory::new(pool.clone());
+        let reader = factory.begin_read().await.unwrap();
+        reader.blobs().get_many(&[bname(900)]).await.unwrap();
+        assert!(
+            reader
+                .blobs()
+                .save_many(&[Blob::new(bname(900), "x.rs").unwrap()])
+                .await
+                .is_err(),
+            "只读事务应拒绝写入"
+        );
+        reader.rollback().await.unwrap();
+        SqlChunkLookup::new(pool)
+            .pending_among(&[bname(900)])
+            .await
+            .unwrap();
+    }
 }

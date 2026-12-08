@@ -316,7 +316,7 @@ impl RetrievalApi for RetrievalService {
                     queue.enqueue(name).await?;
                 }
             }
-            None => self.embed_sync(&names).await?,
+            None => self.embed_sync(&pending).await?,
         }
         // 可选：把本次 blob 直接登记进已有 checkpoint 链（只推进已有链，不会隐式创建）。
         if let Some(token) = checkpoint_id.filter(|c| !c.is_empty()) {

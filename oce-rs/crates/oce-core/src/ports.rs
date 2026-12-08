@@ -196,6 +196,13 @@ pub trait UnitOfWork: Send {
 #[async_trait]
 pub trait UnitOfWorkFactory: Send + Sync {
     async fn begin(&self) -> OceResult<Box<dyn UnitOfWork>>;
+
+    /// 只读工作单元：同一事务内的多次读取看到一致快照，且不占写锁
+    /// （SQLite 用延迟事务而非 `BEGIN IMMEDIATE`，PostgreSQL 用 `REPEATABLE READ READ ONLY`）。
+    /// 只能调用读方法，写入的行为由实现决定（可能报错）。默认退回 `begin()`，其它实现者无需改动。
+    async fn begin_read(&self) -> OceResult<Box<dyn UnitOfWork>> {
+        self.begin().await
+    }
 }
 
 // ---------------------------------------------------------------------------

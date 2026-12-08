@@ -29,11 +29,20 @@ impl SqlUnitOfWorkFactory {
 #[async_trait]
 impl UnitOfWorkFactory for SqlUnitOfWorkFactory {
     async fn begin(&self) -> OceResult<Box<dyn UnitOfWork>> {
-        let tx = conn::begin(&self.pool).await?;
+        Ok(Self::wrap(conn::begin(&self.pool).await?))
+    }
+
+    async fn begin_read(&self) -> OceResult<Box<dyn UnitOfWork>> {
+        Ok(Self::wrap(conn::begin_read(&self.pool).await?))
+    }
+}
+
+impl SqlUnitOfWorkFactory {
+    fn wrap(tx: conn::Tx) -> Box<dyn UnitOfWork> {
         let shared = Arc::new(Shared {
             tx: Mutex::new(Some(tx)),
         });
-        Ok(Box::new(SqlUnitOfWork {
+        Box::new(SqlUnitOfWork {
             blobs: SqlBlobRepository {
                 shared: shared.clone(),
             },
@@ -44,7 +53,7 @@ impl UnitOfWorkFactory for SqlUnitOfWorkFactory {
                 shared: shared.clone(),
             },
             shared,
-        }))
+        })
     }
 }
 

@@ -135,6 +135,20 @@ pub(crate) async fn begin(pool: &DbPool) -> Result<Tx, OceError> {
     }
 }
 
+/// 开始只读事务：SQLite 用延迟 `BEGIN`（首次读才取 WAL 读快照，不占写锁，也不与写事务排队）；
+/// PostgreSQL 用 `REPEATABLE READ READ ONLY`，保证多次读取同一快照。不设写调优 PRAGMA，也就不会
+/// 把只读连接的页缓存放大。
+pub(crate) async fn begin_read(pool: &DbPool) -> Result<Tx, OceError> {
+    match pool {
+        DbPool::Sqlite(pool) => Ok(Tx::Sqlite(pool.begin_with("BEGIN").await.map_err(db_err)?)),
+        DbPool::Postgres(pool) => Ok(Tx::Pg(
+            pool.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await
+                .map_err(db_err)?,
+        )),
+    }
+}
+
 /// 把一个值序列按 `size` 分批（至少一批以内的元素；空输入无批次）。
 pub(crate) fn batches<T>(items: &[T], size: usize) -> impl Iterator<Item = &[T]> {
     items.chunks(size.max(1))

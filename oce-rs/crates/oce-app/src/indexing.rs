@@ -338,7 +338,8 @@ impl IndexingService {
     async fn chunk_pending(&self, blob_names: &[String]) -> OceResult<(Vec<Blob>, Vec<Blob>)> {
         // 读：blob + 需要切块的 staging 原文（一次批量读取）。
         let (blobs, mut contents) = async {
-            let uow = self.uow_factory.begin().await?;
+            // 纯读取：只读事务（保持 blobs 与 staging 两次读取的快照一致），不占 SQLite 写锁。
+            let uow = self.uow_factory.begin_read().await?;
             let blobs = uow.blobs().find_pending(Some(blob_names)).await?;
             let need: Vec<String> = blobs
                 .iter()
@@ -346,6 +347,7 @@ impl IndexingService {
                 .map(|b| b.blob_name.clone())
                 .collect();
             let contents = uow.blobs().get_staging_many(&need).await?;
+            uow.rollback().await?;
             OceResult::Ok((blobs, contents))
         }
         .instrument(info_span!("idx.chunk_read"))
@@ -477,8 +479,13 @@ impl IndexingService {
     /// 已就绪的相邻批次合并成一次 upsert。
     async fn embed_chunks(&self, blob_names: &[String]) -> OceResult<Vec<LocatedChunk>> {
         let located = async {
-            let uow = self.uow_factory.begin().await?;
-            uow.chunks().find_pending_for_blobs(blob_names, None).await
+            let uow = self.uow_factory.begin_read().await?;
+            let located = uow
+                .chunks()
+                .find_pending_for_blobs(blob_names, None)
+                .await?;
+            uow.rollback().await?;
+            OceResult::Ok(located)
         }
         .instrument(info_span!("idx.embed_read"))
         .await?;
