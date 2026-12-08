@@ -3,14 +3,24 @@
 用真实嵌入/重排模型对跑两份基准（flask、cc-switch，各 100 题），结果作为检索质量优化的基线。
 最终采用**硅基流动在线服务**：嵌入 `Qwen/Qwen3-Embedding-0.6B`（1024 维）、重排 `Qwen/Qwen3-Reranker-0.6B`。
 凭据在测试机 `/data/oce-bench/oce-secrets/siliconflow.env`（600 权限），脚本只引用该路径，不含任何密钥。
+另接入了 **moark（模力方舟）**：同名模型 `Qwen3-Embedding-0.6B` / `Qwen3-Reranker-0.6B`，凭据 `/data/oce-bench/oce-secrets/moark.env`
+（变量 `MOARK_API_KEY`），对应 `profile-moark-*.toml`。`run-realmodel.sh` 会加载 `oce-secrets/*.env` 全部文件，用哪把 key 由 profile 的
+`api_key_env` 决定。
 
 ## 文件
 - `profile-embed.toml` / `profile-rerank.toml`：bench profile（rerank 关/开）。端点、模型、维度写在 profile 里
   （profile 对同名环境变量权威覆盖），密钥走 `api_key_env`。其余与 `local.toml` 同口径：
   top_k=30、final_select_k=10、rrf_k=60、查询分解与意图分类关闭；另 `RETRIEVAL_INTENT_PROVIDER_ENABLED=false`，LLM 重排/改写默认关。
-- `run-realmodel.sh <python|rust> <flask|cc-switch> <embed|rerank> [out]`：单组评测（端口 19087）。Python 走
-  `oce bench serve --profile`，Rust 用 `bench-env.py` 生成同一组环境变量直接拉起；采样 RSS/CPU。
-  embed 模式建索引（数据目录 `/data/oce-bench/work/real-<impl>-<repo>`），rerank 模式 `--reuse-index` 复用该索引。
+- `profile-moark-embed.toml` / `profile-moark-rerank.toml`：moark，参数与上面完全相同（嵌入并发 4、每批 16）；
+  `profile-moark8-embed.toml`：并发 8、每批 32，用来看 moark 的吞吐上限。
+- `run-realmodel.sh <python|rust> <repo> <mode> [out]`：单组评测（端口 19087），`mode` 取 `profile-<mode>.toml`。Python 走
+  `oce bench serve --profile`，Rust 用 `bench-env.py` 生成同一组环境变量直接拉起（`OCE_BIN` 可指定二进制）；采样 RSS/CPU，
+  bench 输出逐行带时间戳，summary 里分出建索引耗时/峰值内存与检索阶段。以 `embed` 结尾的 mode 清空数据目录重建索引
+  （`/data/oce-bench/work/real-<impl>-<repo>[-<前缀>]`），以 `rerank` 结尾的 mode `--reuse-index` 复用同前缀的索引。
+- `datasets/openidea-retrieval-benchmark.jsonl`：openidea 大仓库的 30 道中文抽查题（每题只标一个主文件，非正式基准），
+  同步到测试机 `oce-py/bench/datasets/` 后即可 `run-realmodel.sh rust openidea embed`。
+- `probe-embed-limits.py <base_url> <model> <api_key_env>`：探测 OpenAI 兼容嵌入服务的单请求条数/长度上限，以及 4/8/16 并发
+  各持续 40 秒的吞吐与 429（输入取 openidea 源码片段）。
 - `run-all.sh [impl...]`：顺序跑全部 8 组（一次一组，避免互抢 CPU）。`collect.py` 汇总表；`analyze.py <repo>` 按类别对比并列差异题。
 - `results-detail.md`：本次汇总表 + 两基准的类别对比 + 两版 Top-1 不同的题。
 - `local-llama/`：先前尝试的**本地 llama.cpp 方案**（已弃用，见文末），保留脚本供离线复现。

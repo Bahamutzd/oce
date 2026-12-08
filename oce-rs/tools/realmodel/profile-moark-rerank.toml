@@ -1,0 +1,35 @@
+# 真实模型 profile（moark 模力方舟在线服务），开 rerank（Qwen3-Reranker-0.6B）。
+# 端点/模型/维度是非密钥配置，写在这里（profile 对同名环境变量权威覆盖）；
+# 密钥只经 api_key_env 引用环境变量，由 run-realmodel.sh 从
+# /data/oce-bench/oce-secrets/moark.env 加载，本文件零密钥。
+[backend]
+db_path = "{data_dir}/oce_bench.db"
+milvus_path = "{data_dir}/oce_bench_milvus.db"
+
+[isolation]
+collection_prefix = "bench_real"
+queue_template = "oce:bench_real_{tag}"
+
+[service]
+worker_concurrency = 4
+
+[embedding]
+model = "Qwen3-Embedding-0.6B"
+endpoint = "https://api.moark.com/v1/embeddings"
+dimensions = 1024
+api_key_env = "MOARK_API_KEY"
+max_concurrency = 4
+max_batch_size = 16
+
+[rerank]
+enabled = true
+endpoint = "https://api.moark.com/v1/rerank"
+model = "Qwen3-Reranker-0.6B"
+api_key_env = "MOARK_API_KEY"
+
+[pipeline]
+default_top_k = 30
+final_select_k = 10
+rrf_k = 60
+query_decomposition_enabled = false
+intent_classification_enabled = false

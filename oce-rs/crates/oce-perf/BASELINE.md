@@ -594,3 +594,22 @@ checkpoint 方式，p50 ms / qps：
 所以尾延迟与阶段无关；CPU 时间越长的请求越容易碰上（×5 单次扫描 10–20 ms → 1 核下过半）。这台「8 核」机器持续满载时
 实际算力约 2.4 个物理核；vmstat `st` 显示 3–9% 是因为分母包含空闲时间。本文件所有绝对数值都在这种节流下测得，
 同时段交替的 A/B 不受影响。另一台无节流的机器上，同一二进制单并发 p99 5.3 ms、零慢请求。
+
+### 大仓库 openidea（2026-12-08）
+`run-scaling.sh --limits "ts:0 ts:0-1 ts:0-3 ts:0-7" --corpora openidea --conc "1 8" --iterations 2`（oce-perf 上传 8984 个文件，
+服务端准入规则过滤后 44,331 chunk），结果 `/data/oce-bench/results/scaling-openidea/summary.md`。checkpoint 方式，p50 ms / qps：
+
+| 限制 | c1 | c8 | 索引 s（files/s） |
+|---|---|---|---|
+| ts:0（1 核） | 88.4 / 14.9 | 572 / 14.3 | 203（44） |
+| ts:0-1（2 核） | 21.9 / 21.4 | 287 / 28.3 | 156（58） |
+| ts:0-3（4 核） | 15.9 / 27.4 | 124 / 49.9 | 131（69） |
+| ts:0-7（8 核） | 11.6 / 33.1 | 101 / 74.6 | 127（71） |
+
+4 核以上索引不再变快（SQLite 单写者）。`added` 方式（每请求带约 9000 个 blob 名）这一轮数据与我同时进行的接口压测重叠，不作结论；
+在空闲机器上单独复测（8 核，c1，iterations 3）：added 19.3 ms 对 checkpoint 11.8 ms，刚建完索引时 25.9 对 11.1 ms。
+
+真实 HTTP 服务 + 本地假模型（`tools/baseline/fake-index-memory.sh openidea <标签>`：建索引 → gdb 调 `malloc_trim(0)` → 重启复用索引）：
+建索引 130–146 s（CPU 110–129 s），峰值 RSS 815–822 MB，建完不回落；`malloc_trim(0)` 后约 595 MB，重启加载 6.7–6.8 s、453 MB，
+检索后 480–487 MB。对照：mimalloc 峰值 978–995 MB、检索后 590 MB（不采纳）；`MALLOC_ARENA_MAX=2` 峰值 641 MB 但建索引 CPU 227 s（不采纳）；
+`MALLOC_MMAP_THRESHOLD_=131072` 无效。

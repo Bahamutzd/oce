@@ -129,6 +129,11 @@ cargo fmt --all --check
 测试机是云主机，宿主机对每个 vCPU 有约 30% 的 CPU 配额节流（满载时 steal 约 70%），绝对吞吐偏保守、p95/p99 有 60–80 ms
 的节流尾巴；A/B 对比均为同一时段交替运行。
 
+大仓库（openidea，7432 文件 / 82 MB 文本 / 45,246 chunk）：本地假模型下建索引 130–146 s；真实模型下建索引的瓶颈在模型服务
+（硅基流动受 TPM 限额 1052 s，moark 无限流 627 s），服务进程 CPU 只用约 2 分钟；稳定内存约 450–490 MB，检索 p50 93 ms
+（关 rerank，含在线查询嵌入）。详见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.5。嵌入服务遇到 429 时，
+建索引路径会按 `Retry-After` / 指数退避耐心等待限流窗口恢复，检索路径快速失败。
+
 服务模式（PostgreSQL + Redis + 真实 Milvus 3.0）已用真实模型跑完整评测，得分与个人模式一致，见
 [`tools/milvus/README.md`](tools/milvus/README.md)。可选开关：`RETRIEVAL_QUERY_REWRITE_MODE=translate`（中文问题先译成英文
 再检索，四组得分不降、约 +1–2 分，每个中文请求多一次 LLM 调用，默认关）、`CHUNK_SCOPE_ENABLED`（嵌入文本加类/函数作用域链，
