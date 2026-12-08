@@ -30,6 +30,18 @@ fn env<T: std::str::FromStr>(k: &str, d: T) -> T {
         .unwrap_or(d)
 }
 
+/// 当前进程常驻内存（MB，读 /proc；非 Linux 返回 0）。
+fn rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|t| {
+            t.lines()
+                .find(|l| l.starts_with("VmRSS:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map_or(0, |kb| kb / 1024)
+}
+
 fn blob(n: usize) -> String {
     format!("{n:064x}")
 }
@@ -68,6 +80,8 @@ async fn main() {
     let dim: usize = env("DIM", 1024);
     let per_blob: usize = env("PER_BLOB", 8);
     let conc: usize = env("CONC", 8);
+    // 额外填充的正文字节数（模拟真实 chunk 正文大小，用来观察正文是否常驻对内存与延迟的影响）。
+    let content_bytes: usize = env("CONTENT_BYTES", 0);
     let secs: u64 = env("SECS", 8);
     let dir = match std::env::var("DIR") {
         Ok(d) => std::path::PathBuf::from(d),
@@ -88,7 +102,8 @@ async fn main() {
             .map(|i| VectorItem {
                 chunk_id: format!("{i:064x}"),
                 content_hash: format!("{:064x}", i * 7),
-                content: format!("fn item_{i}() {{ /* 一段代码内容 */ }}"),
+                content: format!("fn item_{i}() {{ /* 一段代码内容 */ }}")
+                    + &"x".repeat(content_bytes),
                 blob_name: blob(i / per_blob),
                 path: format!("src/m{}/f{i}.rs", i % 97),
                 start_line: 1,
@@ -164,12 +179,33 @@ async fn main() {
         lat.extend(t.await.expect("join"));
     }
     let qps = lat.len() as f64 / t0.elapsed().as_secs_f64();
-    let (c_p50, c_p95) = (pct(&mut lat, 0.5), pct(&mut lat, 0.95));
+    let (c_p50, c_p95, c_p99) = (pct(&mut lat, 0.5), pct(&mut lat, 0.95), pct(&mut lat, 0.99));
+    // 单请求 p99：全库检索 200 次。
+    let mut single_lat = Vec::new();
+    for i in 0..200 {
+        let t = Instant::now();
+        let h = s
+            .search("", &queries[i % queries.len()], None, 30, 0.0)
+            .await
+            .expect("search");
+        std::hint::black_box(h);
+        single_lat.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (s_p50, s_p99) = (pct(&mut single_lat, 0.5), pct(&mut single_lat, 0.99));
 
     drop(s);
+    let probe = queries.clone();
     let t = Instant::now();
     let reopened = EmbeddedVectorStore::open(&path, dim).await.expect("reopen");
     let load = t.elapsed();
+    // 重启后常驻内存（加载完立刻读，随后检索一批再读，看回读正文是否留下额外占用）。
+    let rss_after_load = rss_mb();
+    for i in 0..50 {
+        let _ = reopened
+            .search("", &probe[i % probe.len()], None, 30, 0.0)
+            .await;
+    }
+    let rss_after_search = rss_mb();
     drop(reopened);
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -183,7 +219,9 @@ async fn main() {
             "scope_1blob_p50_ms": one_p50, "scope_5pct_p50_ms": small_p50, "scope_5pct_p95_ms": small_p95,
             "batch4_ms": batch4, "seq4_ms": seq4,
             "conc": conc, "conc_qps": (qps * 100.0).round() / 100.0, "conc_p50_ms": c_p50, "conc_p95_ms": c_p95,
-            "load_ms": ms(load),
+            "load_ms": ms(load), "content_bytes": content_bytes,
+            "single_p50_ms": s_p50, "single_p99_ms": s_p99, "conc_p99_ms": c_p99,
+            "rss_after_load_mb": rss_after_load, "rss_after_search_mb": rss_after_search,
         })
     );
 }

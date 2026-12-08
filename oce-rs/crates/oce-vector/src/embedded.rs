@@ -5,7 +5,7 @@
 //! 内存布局与扫描内核见 [`crate::table`] 与 [`crate::kernel`]。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
@@ -13,10 +13,10 @@ use oce_core::ports::{PathDoc, PathSearchStore, SearchStore, VectorIndex, Vector
 use oce_core::reports::{VectorCollectionStat, VectorStoreStat};
 use oce_core::search::{PathSearchResult, SearchHit};
 use oce_core::{OceError, OceResult};
-use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{Row as _, SqlitePool};
 
-use crate::kernel::{self, dot};
+use crate::kernel::{self, RowStore as _, dot};
 use crate::scan_queue::{ScanKey, ScanQueue};
 use crate::table::{PreparedRow, RowMeta, Table};
 
@@ -32,6 +32,21 @@ static INLINE_MAX_WORK: AtomicUsize = AtomicUsize::new(2 << 20);
 fn infra(context: &str, e: impl std::fmt::Display) -> OceError {
     OceError::Infrastructure(format!("{context}: {e}"))
 }
+
+/// chunk 正文是否常驻内存。默认不常驻（检索得到 top-k 后按 chunk_id 从 SQLite 只读连接回读正文，
+/// openidea 级别的库省约 45–90MB）；`OCE_VECTOR_CONTENT_RESIDENT=on` 回到常驻（行为与未引入该开关时逐位一致）。
+fn content_resident() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("OCE_VECTOR_CONTENT_RESIDENT")
+            .is_ok_and(|v| matches!(v.as_str(), "on" | "1" | "true"))
+    })
+}
+
+/// 回读正文时每条 `IN (...)` 语句的 chunk_id 数（远低于 SQLite 绑定参数上限）。
+const CONTENT_FETCH_BATCH: usize = 500;
+/// 回读发现命中已被删除/改写时，重新扫描的最大次数；仍不一致则丢弃该命中。
+const CONTENT_MAX_RESCANS: usize = 2;
 
 // ------------------------------------------------------------------ 启动加载
 
@@ -92,7 +107,13 @@ fn load_table<M>(
     Ok(skipped)
 }
 
-fn load_state(path: &Path, dim: usize, quant: bool, f16: bool) -> rusqlite::Result<(State, usize)> {
+fn load_state(
+    path: &Path,
+    dim: usize,
+    quant: bool,
+    f16: bool,
+    resident: bool,
+) -> rusqlite::Result<(State, usize)> {
     use rusqlite::{Connection, OpenFlags};
     let mut conn = Connection::open_with_flags(
         path,
@@ -107,8 +128,14 @@ fn load_state(path: &Path, dim: usize, quant: bool, f16: bool) -> rusqlite::Resu
     };
     let mut skipped = load_table(
         &tx,
-        "SELECT chunk_id, blob_name, vector, content_hash, content, path, start_line, end_line \
-         FROM chunks ORDER BY rowid",
+        // 正文不常驻时不读 content 列（用空串占位），省掉启动时的读取与分配。
+        if resident {
+            "SELECT chunk_id, blob_name, vector, content_hash, content, path, start_line, end_line \
+             FROM chunks ORDER BY rowid"
+        } else {
+            "SELECT chunk_id, blob_name, vector, content_hash, '', path, start_line, end_line \
+             FROM chunks ORDER BY rowid"
+        },
         dim,
         quant,
         &mut state.chunks,
@@ -231,14 +258,18 @@ impl State {
     }
 }
 
-fn chunk_row(it: &VectorItem, quant: bool) -> PreparedRow<ChunkMeta> {
+fn chunk_row(it: &VectorItem, quant: bool, resident: bool) -> PreparedRow<ChunkMeta> {
     PreparedRow::new(
         Arc::from(it.chunk_id.as_str()),
         Arc::from(it.blob_name.as_str()),
         normalized(&it.dense_vector),
         ChunkMeta {
             content_hash: it.content_hash.clone(),
-            content: it.content.clone(),
+            content: if resident {
+                it.content.clone()
+            } else {
+                String::new()
+            },
             path: it.path.clone(),
             start_line: it.start_line,
             end_line: it.end_line,
@@ -281,6 +312,7 @@ fn scan_chunks(
     dim: usize,
     top_k: usize,
     vector_threshold: f64,
+    resident: bool,
 ) -> Vec<Vec<SearchHit>> {
     let t = &st.chunks;
     let rows = t.rowset(scope);
@@ -293,7 +325,12 @@ fn scan_chunks(
                     SearchHit {
                         blob_name: t.blob_name(r).to_string(),
                         path: m.path.clone(),
-                        content: m.content.clone(),
+                        // 不常驻时先放 chunk_id 作占位，由 `fill_content` 回读后换成正文。
+                        content: if resident {
+                            m.content.clone()
+                        } else {
+                            t.id(r).to_owned()
+                        },
                         score: f64::from(score),
                         content_hash: m.content_hash.clone(),
                         start_line: m.start_line,
@@ -334,6 +371,8 @@ fn scan_paths(
 #[derive(Clone)]
 pub struct EmbeddedVectorStore {
     pool: SqlitePool,
+    /// 回读正文用的只读连接池（WAL 下与写连接并发，不占用写入/加载连接）。
+    reader: SqlitePool,
     state: Arc<RwLock<State>>,
     /// 串行化写入，避免「SQLite 已写、内存次序相反」的交错。
     write_gate: Arc<tokio::sync::Mutex<()>>,
@@ -343,6 +382,8 @@ pub struct EmbeddedVectorStore {
     quant: bool,
     /// 精排副本是否存 f16（见 `kernel::f16_enabled`）。
     f16: bool,
+    /// 正文是否常驻内存（见 `content_resident`）。
+    resident: Arc<AtomicBool>,
     /// chunk 检索的扫描合并队列（并发请求共享一次库扫描）。
     scan_queue: Arc<ScanQueue>,
 }
@@ -360,12 +401,23 @@ impl EmbeddedVectorStore {
         quant: bool,
         f16: bool,
     ) -> OceResult<Self> {
-        Self::open_inner(path, dim, quant, f16).await
+        Self::open_inner(path, dim, quant, f16, content_resident()).await
+    }
+
+    /// 同时显式指定正文是否常驻（测试与基准用）。
+    pub async fn open_with_opts(
+        path: impl AsRef<Path>,
+        dim: usize,
+        quant: bool,
+        f16: bool,
+        resident: bool,
+    ) -> OceResult<Self> {
+        Self::open_inner(path, dim, quant, f16, resident).await
     }
 
     /// 显式指定是否启用 int8 粗排 + f32 精排（默认开启，环境变量 `OCE_VECTOR_QUANT=off` 可关闭）。
     pub async fn open_with(path: impl AsRef<Path>, dim: usize, quant: bool) -> OceResult<Self> {
-        Self::open_inner(path, dim, quant, kernel::f16_enabled()).await
+        Self::open_inner(path, dim, quant, kernel::f16_enabled(), content_resident()).await
     }
 
     async fn open_inner(
@@ -373,6 +425,7 @@ impl EmbeddedVectorStore {
         dim: usize,
         quant: bool,
         f16: bool,
+        resident: bool,
     ) -> OceResult<Self> {
         let path = path.as_ref().to_path_buf();
         // WAL + NORMAL：提交不再每次 fsync，批量写入明显更快；崩溃最多丢最近几次提交，
@@ -412,14 +465,27 @@ impl EmbeddedVectorStore {
                 .await
                 .map_err(|e| infra("初始化向量库表失败", e))?;
         }
+        // 只读连接池：库文件与表此时都已存在；连接按需创建，空闲时不占资源。
+        let reader = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .read_only(true)
+                    .pragma("cache_size", "-4096"),
+            )
+            .await
+            .map_err(|e| infra("打开向量库只读连接失败", e))?;
         let store = Self {
             pool,
+            reader,
             state: Arc::new(RwLock::new(State::new(dim, quant, f16))),
             write_gate: Arc::new(tokio::sync::Mutex::new(())),
             path,
             dim,
             quant,
             f16,
+            resident: Arc::new(AtomicBool::new(resident)),
             scan_queue: Arc::new(ScanQueue::new()),
         };
         store.load().await?;
@@ -431,8 +497,9 @@ impl EmbeddedVectorStore {
     /// 向量借用 SQLite 页缓冲解码进可复用的缓冲，归一化/量化也不再每行分配 `Vec`。
     async fn load(&self) -> OceResult<()> {
         let (path, dim, quant, f16) = (self.path.clone(), self.dim, self.quant, self.f16);
+        let resident = self.is_resident();
         let (state, skipped) =
-            tokio::task::spawn_blocking(move || load_state(&path, dim, quant, f16))
+            tokio::task::spawn_blocking(move || load_state(&path, dim, quant, f16, resident))
                 .await
                 .map_err(|e| infra("加载向量库任务失败", e))?
                 .map_err(|e| infra("加载向量失败", e))?;
@@ -495,6 +562,10 @@ impl EmbeddedVectorStore {
         .map_err(|e| infra("向量检索任务失败", e))?
     }
 
+    fn is_resident(&self) -> bool {
+        self.resident.load(Ordering::Relaxed)
+    }
+
     /// 多条查询同一次扫描；`search` 即 Q=1 的特例。
     async fn search_chunks(
         &self,
@@ -511,14 +582,111 @@ impl EmbeddedVectorStore {
             self.check_dim(q)?;
         }
         let qs: Vec<Vec<f32>> = queries.iter().map(|q| normalized(q)).collect();
-        let dim = self.dim;
-        let scope;
+        // blob id 一经分配不回收，解析一次即可供重扫复用。
+        let scope = {
+            let st = self
+                .state
+                .read()
+                .map_err(|_| infra("向量库状态", "锁已中毒"))?;
+            allowed.map(|names| st.chunks.resolve_blobs(names))
+        };
+        if self.is_resident() {
+            return self.scan_resolved(qs, scope, top_k, vector_threshold).await;
+        }
+        let first = self
+            .scan_resolved(qs.clone(), scope.clone(), top_k, vector_threshold)
+            .await?;
+        self.complete_content(first, qs, scope, top_k, vector_threshold)
+            .await
+    }
+
+    /// 扫描结果里的 `content` 是 chunk_id 占位：回读正文并校验 content_hash 后换上。
+    ///
+    /// 扫描与回读之间 chunk 可能被删除或改写（写入顺序是先 SQLite 后内存，所以磁盘只会领先内存）。
+    /// 选择「有限次重扫、仍不一致则丢弃该命中」：重扫得到的是写入之后的一致视图，仍能凑满 top-k，
+    /// 比直接丢命中更接近常驻模式的语义；写入长时间悬而未决时（内存还没跟上磁盘）才降级为丢弃，
+    /// 绝不返回旧正文，也绝不静默返回空正文。
+    async fn complete_content(
+        &self,
+        first: Vec<Vec<SearchHit>>,
+        qs: Vec<Vec<f32>>,
+        scope: Option<Vec<u32>>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        let mut hits = first;
+        for attempt in 0.. {
+            let last = attempt >= CONTENT_MAX_RESCANS;
+            if self.fill_content(&mut hits, last).await? {
+                return Ok(hits);
+            }
+            hits = self
+                .scan_resolved(qs.clone(), scope.clone(), top_k, vector_threshold)
+                .await?;
+        }
+        Ok(hits)
+    }
+
+    /// 按 chunk_id 批量回读正文（所有查询的候选合并成一次查询）。全部命中且 hash 一致返回 `true`；
+    /// 有缺失/不一致时：`drop_stale = false` 返回 `false` 让调用方重扫，`true` 则丢弃这些命中后返回 `true`。
+    async fn fill_content(&self, hits: &mut [Vec<SearchHit>], drop_stale: bool) -> OceResult<bool> {
+        let mut ids: Vec<String> = hits.iter().flatten().map(|h| h.content.clone()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(true);
+        }
+        let mut found: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::with_capacity(ids.len());
+        for batch in ids.chunks(CONTENT_FETCH_BATCH) {
+            let marks = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT chunk_id, content_hash, content FROM chunks WHERE chunk_id IN ({marks})"
+            );
+            let mut q = sqlx::query(&sql);
+            for id in batch {
+                q = q.bind(id.as_str());
+            }
+            let rows = q
+                .fetch_all(&self.reader)
+                .await
+                .map_err(|e| infra("回读 chunk 正文失败", e))?;
+            for r in rows {
+                found.insert(r.get(0), (r.get(1), r.get(2)));
+            }
+        }
+        // 缺失或 hash 不符的命中一律丢弃；是否因此重扫由返回值告诉调用方。
+        let mut stale = false;
+        for list in hits.iter_mut() {
+            list.retain_mut(|h| match found.get(&h.content) {
+                Some((hash, text)) if *hash == h.content_hash => {
+                    h.content = text.clone();
+                    true
+                }
+                _ => {
+                    stale = true;
+                    false
+                }
+            });
+        }
+        Ok(!stale || drop_stale)
+    }
+
+    /// 解析好 scope 后做一次扫描：小库直接在当前任务线程里算，否则进合并队列。
+    async fn scan_resolved(
+        &self,
+        qs: Vec<Vec<f32>>,
+        scope: Option<Vec<u32>>,
+        top_k: usize,
+        vector_threshold: f64,
+    ) -> OceResult<Vec<Vec<SearchHit>>> {
+        let (dim, n) = (self.dim, qs.len());
+        let resident = self.is_resident();
         {
             let st = self
                 .state
                 .read()
                 .map_err(|_| infra("向量库状态", "锁已中毒"))?;
-            scope = allowed.map(|names| st.chunks.resolve_blobs(names));
             // 小库 / 小 scope 的扫描只要几十微秒，直接在当前任务线程里算：
             // 省掉 spawn_blocking 的线程切换，也避免阻塞线程池冷启动造成的尾延迟。
             let rows = st.chunks.scope_rows(scope.as_deref());
@@ -531,6 +699,7 @@ impl EmbeddedVectorStore {
                     dim,
                     top_k,
                     vector_threshold,
+                    resident,
                 ));
             }
         }
@@ -547,7 +716,7 @@ impl EmbeddedVectorStore {
         top_k: usize,
         vector_threshold: f64,
     ) -> OceResult<Vec<Vec<SearchHit>>> {
-        let (state, dim) = (self.state.clone(), self.dim);
+        let (state, dim, resident) = (self.state.clone(), self.dim, self.is_resident());
         let key = ScanKey::new(scope, top_k, vector_threshold);
         self.scan_queue
             .submit(key, qs, move |key, qs| {
@@ -559,6 +728,7 @@ impl EmbeddedVectorStore {
                     dim,
                     key.top_k,
                     key.threshold(),
+                    resident,
                 ))
             })
             .await
@@ -567,7 +737,12 @@ impl EmbeddedVectorStore {
     /// 仅测试 / 基准用：绕过 SQLite 直接填充内存（性能冒烟需要 10 万条大向量）。
     #[doc(hidden)]
     pub fn insert_memory_only(&self, items: Vec<VectorItem>) {
-        let rows: Vec<_> = items.iter().map(|i| chunk_row(i, self.quant)).collect();
+        // 这些行不在 SQLite 里，无法回读正文：此后这个实例按常驻模式工作（只用于全新的测试/基准实例）。
+        self.resident.store(true, Ordering::Relaxed);
+        let rows: Vec<_> = items
+            .iter()
+            .map(|i| chunk_row(i, self.quant, true))
+            .collect();
         if let Ok(mut st) = self.state.write() {
             for r in rows {
                 st.chunks.upsert(r);
@@ -645,7 +820,11 @@ impl VectorIndex for EmbeddedVectorStore {
             self.check_dim(&it.dense_vector)?;
         }
         // 归一化、编码、字符串转 Arc 都在锁外完成，持锁区间只剩落盘与 memcpy。
-        let prepared: Vec<_> = items.iter().map(|i| chunk_row(i, self.quant)).collect();
+        let resident = self.is_resident();
+        let prepared: Vec<_> = items
+            .iter()
+            .map(|i| chunk_row(i, self.quant, resident))
+            .collect();
         let encoded: Vec<Vec<u8>> = items
             .iter()
             .map(|i| encode_vector(&i.dense_vector))
@@ -1099,7 +1278,7 @@ mod tests {
         for (quant, f16) in [(false, false), (true, false), (false, true), (true, true)] {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("v.db");
-            let s = EmbeddedVectorStore::open_with_f16(&db, dim, quant, f16)
+            let s = EmbeddedVectorStore::open_with_opts(&db, dim, quant, f16, true)
                 .await
                 .unwrap();
             s.upsert(&items).await.unwrap();
@@ -1113,7 +1292,7 @@ mod tests {
             .await
             .unwrap();
             drop(s);
-            let s = EmbeddedVectorStore::open_with_f16(&db, dim, quant, f16)
+            let s = EmbeddedVectorStore::open_with_opts(&db, dim, quant, f16, true)
                 .await
                 .unwrap();
             let st = s.state.read().unwrap();
@@ -1177,6 +1356,253 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn hit_key(h: &SearchHit) -> (String, String, String, u64, String, u32, u32) {
+        (
+            h.blob_name.clone(),
+            h.path.clone(),
+            h.content.clone(),
+            h.score.to_bits(),
+            h.content_hash.clone(),
+            h.start_line,
+            h.end_line,
+        )
+    }
+
+    /// 正文不常驻与常驻两种模式返回的 hits（顺序、分数、正文、行号）逐位相同：
+    /// 覆盖覆盖写/删除后的状态、scope、单查询与批量、重启重载，以及走合并队列的大表。
+    #[tokio::test]
+    async fn non_resident_content_matches_resident_bitwise() {
+        crate::kernel::set_quant_min_rows(1);
+        crate::kernel::set_min_shard_work(64);
+        let cases: Vec<(usize, usize, bool, bool)> = vec![
+            (300, 16, false, false),
+            (300, 16, true, false),
+            (300, 16, false, true),
+            (300, 16, true, true),
+            // work = 2200 * 1024 > 内联阈值：走扫描合并队列。
+            (2200, 1024, true, true),
+        ];
+        for (rows, dim, quant, f16) in cases {
+            let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let (p1, p2) = (d1.path().join("v.db"), d2.path().join("v.db"));
+            let res = EmbeddedVectorStore::open_with_opts(&p1, dim, quant, f16, true)
+                .await
+                .unwrap();
+            let non = EmbeddedVectorStore::open_with_opts(&p2, dim, quant, f16, false)
+                .await
+                .unwrap();
+            let mut rng = Rng(rows as u64 * 31 + dim as u64);
+            let items: Vec<VectorItem> = (0..rows)
+                .map(|i| item(&format!("c{i:05}"), &blob(i % 9), rng.vec(dim)))
+                .collect();
+            for s in [&res, &non] {
+                s.upsert(&items).await.unwrap();
+                // 覆盖写若干行（换正文与 blob），再删一个 blob。
+                let rewritten: Vec<VectorItem> = (0..20)
+                    .map(|i| {
+                        let mut it = item(
+                            &format!("c{:05}", i * 3),
+                            &blob(11),
+                            items[i].dense_vector.clone(),
+                        );
+                        it.content = format!("rewritten {i}");
+                        it.content_hash = format!("h2-{i}");
+                        it
+                    })
+                    .collect();
+                s.upsert(&rewritten).await.unwrap();
+                s.delete(&[blob(4)]).await.unwrap();
+            }
+            let check = |tag: &'static str, res: EmbeddedVectorStore, non: EmbeddedVectorStore| async move {
+                let queries: Vec<(String, Vec<f32>)> = {
+                    let mut r = Rng(99);
+                    (0..4).map(|i| (format!("q{i}"), r.vec(dim))).collect()
+                };
+                let scope = vec![blob(1), blob(11), blob(5)];
+                for allowed in [None, Some(scope.as_slice())] {
+                    for k in [1usize, 7, 40] {
+                        let a = res.search_batch(&queries, allowed, k, -2.0).await.unwrap();
+                        let b = non.search_batch(&queries, allowed, k, -2.0).await.unwrap();
+                        assert_eq!(a.len(), b.len());
+                        for (x, y) in a.iter().zip(&b) {
+                            let (kx, ky): (Vec<_>, Vec<_>) = (
+                                x.iter().map(hit_key).collect(),
+                                y.iter().map(hit_key).collect(),
+                            );
+                            assert_eq!(kx, ky, "{tag} rows={rows} quant={quant} f16={f16} k={k}");
+                            assert!(y.iter().all(|h| !h.content.is_empty()));
+                        }
+                        let single_a = res
+                            .search("", &queries[0].1, allowed, k, 0.0)
+                            .await
+                            .unwrap();
+                        let single_b = non
+                            .search("", &queries[0].1, allowed, k, 0.0)
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            single_a.iter().map(hit_key).collect::<Vec<_>>(),
+                            single_b.iter().map(hit_key).collect::<Vec<_>>()
+                        );
+                    }
+                }
+            };
+            check("live", res.clone(), non.clone()).await;
+            drop((res, non));
+            // 重启重载后（非常驻不读 content 列）依然一致。
+            let res = EmbeddedVectorStore::open_with_opts(&p1, dim, quant, f16, true)
+                .await
+                .unwrap();
+            let non = EmbeddedVectorStore::open_with_opts(&p2, dim, quant, f16, false)
+                .await
+                .unwrap();
+            check("reopen", res, non).await;
+        }
+    }
+
+    /// 非常驻模式的内存元数据里确实没有正文。
+    #[tokio::test]
+    async fn non_resident_keeps_no_content_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v.db");
+        let s = EmbeddedVectorStore::open_with_opts(&db, 4, false, false, false)
+            .await
+            .unwrap();
+        s.upsert(&[item("a", &blob(1), vec![1.0, 0.0, 0.0, 0.0])])
+            .await
+            .unwrap();
+        let check = |s: &EmbeddedVectorStore| {
+            let st = s.state.read().unwrap();
+            assert!(st.chunks.iter_rows().all(|(_, _, m)| m.content.is_empty()));
+            assert_eq!(st.chunks.len(), 1);
+        };
+        check(&s);
+        drop(s);
+        let s = EmbeddedVectorStore::open_with_opts(&db, 4, false, false, false)
+            .await
+            .unwrap();
+        check(&s);
+        let hits = s
+            .search("", &[1.0, 0.0, 0.0, 0.0], None, 3, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].content, "content a");
+    }
+
+    async fn scan_for_test(s: &EmbeddedVectorStore, q: &[f32], k: usize) -> Vec<Vec<SearchHit>> {
+        s.scan_resolved(vec![normalized(q)], None, k, -2.0)
+            .await
+            .unwrap()
+    }
+
+    /// 扫描之后、回读之前 chunk 被删除：不返回错误/空正文；重扫后仍凑满 top-k 且不含被删的命中。
+    #[tokio::test]
+    async fn delete_between_scan_and_readback_rescans() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 8;
+        let s =
+            EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, false, false, false)
+                .await
+                .unwrap();
+        let mut rng = Rng(5);
+        let items: Vec<VectorItem> = (0..60)
+            .map(|i| item(&format!("c{i:03}"), &blob(i % 3), rng.vec(dim)))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        let q = rng.vec(dim);
+        let stale = scan_for_test(&s, &q, 10).await;
+        let victim = stale[0][0].clone();
+        // 扫描结果里头名所在的 blob 在回读前被删除。
+        s.delete(std::slice::from_ref(&victim.blob_name))
+            .await
+            .unwrap();
+        let mut probe = stale.clone();
+        assert!(
+            !s.fill_content(&mut probe, false).await.unwrap(),
+            "应报告需要重扫"
+        );
+        let done = s
+            .complete_content(stale, vec![normalized(&q)], None, 10, -2.0)
+            .await
+            .unwrap();
+        assert_eq!(done[0].len(), 10, "重扫后仍凑满 top-k");
+        for h in &done[0] {
+            assert_ne!(h.blob_name, victim.blob_name);
+            assert!(h.content.starts_with("content c"));
+        }
+        // 与直接检索一致。
+        let direct = s.search("", &q, None, 10, -2.0).await.unwrap();
+        assert_eq!(
+            done[0].iter().map(hit_key).collect::<Vec<_>>(),
+            direct.iter().map(hit_key).collect::<Vec<_>>()
+        );
+    }
+
+    /// 扫描之后 chunk 被改写（content_hash 变了）：绝不返回旧正文，重扫后返回新正文。
+    #[tokio::test]
+    async fn rewrite_between_scan_and_readback_never_returns_old_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 4;
+        let s =
+            EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, false, false, false)
+                .await
+                .unwrap();
+        let v = vec![1.0, 0.0, 0.0, 0.0];
+        s.upsert(&[
+            item("a", &blob(1), v.clone()),
+            item("b", &blob(1), vec![0.0, 1.0, 0.0, 0.0]),
+        ])
+        .await
+        .unwrap();
+        let stale = scan_for_test(&s, &v, 2).await;
+        let mut changed = item("a", &blob(1), v.clone());
+        changed.content = "new text".into();
+        changed.content_hash = "h-new".into();
+        s.upsert(&[changed]).await.unwrap();
+        let done = s
+            .complete_content(stale, vec![normalized(&v)], None, 2, -2.0)
+            .await
+            .unwrap();
+        let a = done[0].iter().find(|h| h.content_hash == "h-new").unwrap();
+        assert_eq!(a.content, "new text");
+        assert!(done[0].iter().all(|h| h.content != "content a"));
+    }
+
+    /// 磁盘已删/改写但内存迟迟没跟上（写入悬而未决）：重扫次数用尽后丢弃该命中，
+    /// 其余命中正常返回，不出现空正文或旧正文。
+    #[tokio::test]
+    async fn persistent_divergence_drops_hit_instead_of_wrong_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let s =
+            EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), 4, false, false, false)
+                .await
+                .unwrap();
+        s.upsert(&[
+            item("a", &blob(1), vec![1.0, 0.0, 0.0, 0.0]),
+            item("b", &blob(2), vec![0.9, 0.1, 0.0, 0.0]),
+            item("c", &blob(3), vec![0.8, 0.2, 0.0, 0.0]),
+        ])
+        .await
+        .unwrap();
+        // 只动 SQLite，不动内存：a 被删除，b 被改写。
+        sqlx::query("DELETE FROM chunks WHERE chunk_id = 'a'")
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE chunks SET content_hash = 'other', content = 'changed' WHERE chunk_id = 'b'",
+        )
+        .execute(&s.pool)
+        .await
+        .unwrap();
+        let hits = s
+            .search("", &[1.0, 0.0, 0.0, 0.0], None, 3, -2.0)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "content c");
     }
 
     #[tokio::test]
@@ -1568,7 +1994,15 @@ mod tests {
     fn reference(s: &EmbeddedVectorStore, r: &Req) -> Vec<Vec<SearchHit>> {
         let st = s.state.read().unwrap();
         let scope = r.1.as_ref().map(|n| st.chunks.resolve_blobs(n));
-        scan_chunks(&st, scope.as_deref(), &[normalized(&r.0)], s.dim, r.2, r.3)
+        scan_chunks(
+            &st,
+            scope.as_deref(),
+            &[normalized(&r.0)],
+            s.dim,
+            r.2,
+            r.3,
+            s.is_resident(),
+        )
     }
 
     /// 让第一个请求成为 leader 并卡在读锁上（测试线程持有写锁），其余请求全部排进队列后再放行，
@@ -1645,7 +2079,7 @@ mod tests {
         crate::kernel::set_min_shard_work(64);
         crate::kernel::set_quant_min_rows(1);
         let dir = tempfile::tempdir().unwrap();
-        let s = EmbeddedVectorStore::open_with_f16(dir.path().join("v.db"), dim, quant, f16)
+        let s = EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, quant, f16, true)
             .await
             .unwrap();
         let mut rng = Rng(seed);
@@ -1666,7 +2100,7 @@ mod tests {
                 .collect();
             // 合并期间并发写入：新行与第 3 个查询同向，写入在放锁前完成，
             // 因此排队的整批（含已被 leader 取走、卡在读锁上的第一个）看到的是同一份写后快照。
-            let hot_item = chunk_row(&item("hot", &blob(4), reqs[2].0.clone()), quant);
+            let hot_item = chunk_row(&item("hot", &blob(4), reqs[2].0.clone()), quant, true);
             let out = run_held(&s, &reqs, &[], move |st| {
                 st.chunks.upsert(hot_item);
             })
