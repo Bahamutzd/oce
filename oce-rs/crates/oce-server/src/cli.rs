@@ -149,6 +149,8 @@ async fn serve(args: ServeArgs, verbose: u8) -> u8 {
     if let Err(err) = container.start().await {
         return fail(err);
     }
+    // Linux glibc 下建索引后定期把空闲堆内存还给系统（其它平台为空操作）；任务随进程结束。
+    let _trimmer = oce_alloc::spawn_trimmer(oce_alloc::trim_interval_from_env());
 
     println!(
         "oce serving on http://{}:{} (data dir: {})",

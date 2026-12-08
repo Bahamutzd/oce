@@ -20,6 +20,7 @@ oce-core         领域类型、OceError、全部跨层 trait（仓储/UoW/向�
    |-- oce-providers   embedder / reranker / LLM 客户端、限流与重试
    |-- oce-queue       Redis 队列 / 进程内队列
    |-- oce-metrics     监控写入与报表
+   |-- oce-alloc       分配器维护：Linux glibc 下建索引后定期 malloc_trim（工作区唯一允许 unsafe 的 crate）
    `-- oce-app         应用层：各 crate 装配（Container）、worker、热改配置
          ^
          `-- oce-server  axum 路由、鉴权、CLI（bin: oce）
@@ -75,6 +76,9 @@ docker compose up -d --build
 - `DB_URL`：`sqlite+aiosqlite:///...`、`postgresql+asyncpg://...`（也接受 `postgres://`）。
 - `MILVUS_ENDPOINT`：`http(s)://` 开头走 Milvus REST v2，否则视为本地嵌入式向量库文件路径。
 - 未设置 `DB_URL` / `MILVUS_ENDPOINT` / `WORKER_ENABLED` 时落到 `--data-dir` 下的个人模式默认值。
+
+- `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10，0 关闭）：Linux glibc 下，建索引之后按此间隔调用一次 `malloc_trim(0)`，
+  把分配器留住的空闲堆内存还给系统（大仓库建完索引可少占约 200 MB）；其它平台无效。
 
 与 Python 版行为不同之处：
 

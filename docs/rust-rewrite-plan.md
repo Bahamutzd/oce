@@ -379,8 +379,11 @@ cgroup 配额 200% / 400% 下为 2 / 4 个，因为 `available_parallelism` 会�
 - **内存**：稳定状态约 450–490 MB，主要是 5.3 万行向量常驻（f32 4 KB + int8 1 KB / 行，约 270 MB）加 chunk 正文。刚建完索引时
   RSS 约 800 MB 且不回落：glibc 把建索引过程中已经释放的约 230 MB 留在各线程 arena 里，`malloc_trim(0)`（用 gdb 手动调用验证）
   可降到约 600 MB，重启即回到 453 MB。试过但不采纳：mimalloc（峰值 +20%、稳定状态 +100 MB）、`MALLOC_ARENA_MAX=2`
-  （峰值 641 MB 但建索引 CPU 翻倍）、固定 `MALLOC_MMAP_THRESHOLD_`（无效）。`malloc_trim` 需要 unsafe FFI，而工作区设定了
-  `unsafe_code = "forbid"`，是否开这个口子待定。
+  （峰值 641 MB 但建索引 CPU 翻倍）、固定 `MALLOC_MMAP_THRESHOLD_`（无效）。最终采用 `malloc_trim`：新增 `oce-alloc` crate
+  （工作区唯一允许 unsafe 的地方，只有这一处 FFI，仅 Linux glibc 生效，其它平台空操作），建索引每批结束时打标记，后台任务每
+  `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10 秒）检查一次、有标记才在阻塞线程池里调用 `malloc_trim(0)`。同时段交替 A/B（各 2 次）：
+  建完索引 15 秒后 RSS 819–826 → **586–593 MB**（−235 MB），建索引峰值 814–822 → 734–749 MB，建索引耗时与 CPU 相差 +1% / +5%
+  （噪声范围内），重启后与检索阶段不变。
 
 **建索引遇到限流直接失败（已修复）**：首次用硅基流动跑 openidea 时，上传到约 1000 个文件就触发 TPM 上限；原重试策略对 429
 只重试 2 次（0.5 s、1 s），个人模式同步嵌入让 `/batch-upload` 直接返回 500。修复后 `RetryPolicy` 给 429 单独的重试预算：
@@ -414,8 +417,11 @@ NVIDIA API Catalog（`https://integrate.api.nvidia.com/v1`，`nvidia/nemotron-3.
 ### 9.6 后续可做
 
 - 并发请求合并成一次库扫描（多个请求共享一次内存读取）：少核、大库、高并发时扫描受内存带宽限制，这是剩下最大的检索吞吐空间。
-- 内存：精排副本改 f16（每行省 2 KB，约 -40%，但返回分数有约 1e-4 偏差）；或 chunk 正文不常驻、命中后回库读取；
-  建完索引后的分配器留存（约 230 MB）需要 `malloc_trim`，涉及是否放开 unsafe。
+- codex 只读审阅给出的 11 条速度/内存机会见 [`rust-optimization-review.md`](rust-optimization-review.md)，按收益/成本排前列的：
+  HTTP 成功路径消费 JSON `Value` 免一次字符串复制；scope 关闭时不再计算作用域链；SQLite `cache_size` 是**每连接** 64 MiB
+  （元数据库 5 连接 + 向量库 1 连接，预算最高约 384 MiB，运行期可降）；`pending_among` 的负条件查询加部分索引；
+  索引纯读取不占写锁；服务模式 worker 单 blob 处理改微批、嵌入两层 `buffered` 叠加使实际 HTTP 并发可达 `max_concurrency` 的数倍。
+- 内存：精排副本改 f16（每行省 2 KB，约 -40%，但返回分数有约 1e-4 偏差）；或 chunk 正文不常驻、命中后回库读取。
 - 建索引：4 核以上被 SQLite 单写者限制；客户端并行上传时模型服务的吞吐才能用满。
 - `added_blobs` 整仓声明的每请求开销（9000 个名字约 7–15 ms）。
 - `cross_language` 覆盖：按语言/目录做多样化选择，或拆成多个子问题。

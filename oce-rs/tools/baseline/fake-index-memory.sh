@@ -30,7 +30,7 @@ T0=$(date +%s.%N); C0=$(awk '{print $14+$15}' /proc/$SPID/stat)
 bench
 T1=$(date +%s.%N); C1=$(awk '{print $14+$15}' /proc/$SPID/stat)
 IDX=$(grep "all blobs indexed" $OUT/bench.log | head -1 | cut -d" " -f1)
-sleep 5; AFTER=$(rss $SPID)
+sleep ${SETTLE_SECS:-15}; AFTER=$(rss $SPID)  # 等过后台 malloc_trim 的一个检查周期（默认 10 秒）
 gdb -p $SPID -batch -ex "call (int) malloc_trim(0)" > $OUT/gdb.log 2>&1; sleep 1; TRIM=$(rss $SPID)
 kill $SPID; wait $SPID 2>/dev/null
 start_server "$@"; STARTUP2=$STARTUP; sleep 3; IDLE2=$(rss $SPID)

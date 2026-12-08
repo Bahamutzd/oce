@@ -1,0 +1,27 @@
+[package]
+name = "oce-alloc"
+description = "分配器维护：Linux glibc 下定期把空闲堆内存还给操作系统"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+
+# 工作区统一 `unsafe_code = "forbid"`；本 crate 是唯一例外，只有一处对 glibc `malloc_trim` 的 FFI 调用，
+# 所以这里改成 deny（仍默认禁止，只在那一行用 #[allow] 放行），其余 lint 与工作区一致。
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

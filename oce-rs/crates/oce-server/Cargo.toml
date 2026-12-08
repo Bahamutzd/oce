@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 oce-core.workspace = true
+oce-alloc.workspace = true
 oce-config.workspace = true
 oce-app.workspace = true
 axum.workspace = true

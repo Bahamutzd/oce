@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 oce-core.workspace = true
+oce-alloc.workspace = true
 oce-db.workspace = true
 oce-credentials.workspace = true
 oce-config.workspace = true

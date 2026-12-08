@@ -27,6 +27,7 @@ oce-queue = { path = "crates/oce-queue" }
 oce-metrics = { path = "crates/oce-metrics" }
 oce-config = { path = "crates/oce-config" }
 oce-app = { path = "crates/oce-app" }
+oce-alloc = { path = "crates/oce-alloc" }
 
 # 异步与 HTTP
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time", "fs", "io-util"] }
@@ -59,6 +60,8 @@ tree-sitter = "0.25"
 tree-sitter-language = "0.1"
 # 系统信息
 sysinfo = "0.33"
+# 分配器维护（仅 oce-alloc 在 Linux glibc 下调用 malloc_trim）
+libc = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

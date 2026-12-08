@@ -251,7 +251,10 @@ impl IndexingService {
             notified.as_mut().enable();
             let (guard, others) = self.in_flight.claim(&remaining);
             if !guard.names.is_empty() {
-                total += self.embed_claimed(&guard.names, mark_failures).await?;
+                let embedded = self.embed_claimed(&guard.names, mark_failures).await;
+                // 切块/嵌入/写库一批下来有大量临时分配，提醒后台任务择机把空闲堆内存还给系统。
+                oce_alloc::note_heap_churn();
+                total += embedded?;
             }
             drop(guard);
             if others.is_empty() {

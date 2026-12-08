@@ -613,3 +613,8 @@ checkpoint 方式，p50 ms / qps：
 建索引 130–146 s（CPU 110–129 s），峰值 RSS 815–822 MB，建完不回落；`malloc_trim(0)` 后约 595 MB，重启加载 6.7–6.8 s、453 MB，
 检索后 480–487 MB。对照：mimalloc 峰值 978–995 MB、检索后 590 MB（不采纳）；`MALLOC_ARENA_MAX=2` 峰值 641 MB 但建索引 CPU 227 s（不采纳）；
 `MALLOC_MMAP_THRESHOLD_=131072` 无效。
+
+### malloc_trim（oce-alloc，2026-12-08）
+`tools/baseline/fake-index-memory.sh openidea <标签>`（`SETTLE_SECS=15`），trim / 原版交替各 2 次：建完索引 15 秒后 RSS
+826/819 → 586/593 MB，建索引峰值 822/814 → 734/749 MB，建索引 117.5/110.0 → 122.9/111.2 s、CPU 95.3/94.4 → 103.7/94.5 s（噪声范围内），
+重启后 453 MB、检索 p50 13–14 ms 两版相同。`OCE_MALLOC_TRIM_INTERVAL_SECS=0` 可关闭。
