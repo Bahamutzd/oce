@@ -49,7 +49,13 @@ fn dump(root: &Path, label: &str, out: &mut String) {
         "F",
         out,
     );
-    dump_query(&conn, "SELECT key, value FROM meta ORDER BY key", 2, "M", out);
+    dump_query(
+        &conn,
+        "SELECT key, value FROM meta ORDER BY key",
+        2,
+        "M",
+        out,
+    );
     dump_query(
         &conn,
         "SELECT id, kind, payload, status, attempts, last_error, \
@@ -141,6 +147,9 @@ fn state_tables_match_golden_after_scenario() {
         // 便于更新金样本：把实际转储写到临时目录。
         let actual = std::env::temp_dir().join("state_golden_actual.txt");
         fs::write(&actual, &out).unwrap();
-        panic!("状态库转储与金样本不一致，实际内容已写入 {}", actual.display());
+        panic!(
+            "状态库转储与金样本不一致，实际内容已写入 {}",
+            actual.display()
+        );
     }
 }

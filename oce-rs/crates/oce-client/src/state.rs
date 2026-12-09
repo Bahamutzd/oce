@@ -6,6 +6,7 @@
 //! `files.content`（Python 在 reconcile 后到 sync 提交前暂存、提交时清空）。`content` 仍用于 `source='explicit'`
 //! 的编辑器暂存内容；读到 Python 写入的旧内容时照常使用。
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::Value;
 
 use crate::error::{ClientError, ClientResult};
-use crate::models::{FileRecord, FileStatus, WorkspaceSnapshot};
+use crate::models::{FileRecord, FileStatus, SourceKind, WorkspaceSnapshot};
 
 impl From<rusqlite::Error> for ClientError {
     fn from(error: rusqlite::Error) -> Self {
@@ -41,6 +42,63 @@ impl FileRow {
     pub fn is_present(&self) -> bool {
         self.status == FileStatus::Present.as_str()
     }
+}
+
+/// 全量对账用的紧凑行：只带判断「文件是否未变」「是否待提交的删除墓碑」「是否缺失」所需的字段，
+/// 不带 blob 名、内容、已提交名，`source` 用枚举（未知值原样保留）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconcileRow {
+    pub path: String,
+    pub status: FileStatus,
+    pub source: SourceKind,
+    /// `blob_name` 非 NULL 且非空串。
+    pub has_blob: bool,
+    pub size: i64,
+    pub mtime_ns: Option<i64>,
+    pub generation: i64,
+}
+
+/// 一次对账要写入的行（借用调用方的数据，不拥有字符串）。
+#[derive(Debug, Clone, Copy)]
+pub enum FileWrite<'a> {
+    /// 磁盘文件未变（来源、状态、blob、size、mtime 都与库里一致）：与整行 upsert 的最终结果相同，
+    /// 但只需更新 `generation` 并清掉暂存内容。
+    Touch(&'a str),
+    /// 完整 upsert（`committed_blob_name` / `skip_reason` 沿用旧值）。
+    Upsert(UpsertRef<'a>),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UpsertRef<'a> {
+    pub path: &'a str,
+    pub blob_name: Option<&'a str>,
+    pub status: FileStatus,
+    pub content: Option<&'a str>,
+    pub size: i64,
+    pub mtime_ns: Option<i64>,
+    pub source: &'a str,
+}
+
+impl<'a> UpsertRef<'a> {
+    pub fn from_record(record: &'a FileRecord) -> Self {
+        Self {
+            path: &record.path,
+            blob_name: record.blob_name.as_deref(),
+            status: record.status,
+            content: record.content.as_deref(),
+            size: record.size,
+            mtime_ns: record.mtime_ns,
+            source: &record.source,
+        }
+    }
+}
+
+/// `plan_sync` 需要的三份名单（均已按字节序排好、去重）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlanSets {
+    pub added_blobs: Vec<String>,
+    pub deleted_blobs: Vec<String>,
+    pub skipped_paths: Vec<String>,
 }
 
 /// `outbox_operations` 的一行（Python `pending_outbox` 返回 `sqlite3.Row`）。
@@ -97,6 +155,11 @@ const FILE_UPSERT: &str = "INSERT INTO files(path, blob_name, committed_blob_nam
      size=excluded.size, mtime_ns=excluded.mtime_ns,
      source=excluded.source, generation=excluded.generation";
 
+/// 与 `load_snapshot` 同形的整行查询列（`content` 只对 explicit 记录有意义）。
+const RECORD_COLUMNS: &str = "path, blob_name, committed_blob_name, status, \
+     CASE WHEN source = 'explicit' THEN content ELSE NULL END AS content, \
+     size, mtime_ns, source, generation, skip_reason";
+
 const META_UPSERT: &str = "INSERT INTO meta(key,value) VALUES(?,?) \
      ON CONFLICT(key) DO UPDATE SET value=excluded.value";
 
@@ -145,10 +208,9 @@ impl SQLiteStateStore {
 
     pub fn get_meta(&self, key: &str) -> ClientResult<Option<String>> {
         let conn = self.lock();
-        Ok(conn
-            .query_row("SELECT value FROM meta WHERE key = ?", [key], |row| {
-                row.get::<_, String>(0)
-            })
+        let mut stmt = conn.prepare_cached("SELECT value FROM meta WHERE key = ?")?;
+        Ok(stmt
+            .query_row([key], |row| row.get::<_, String>(0))
             .optional()?)
     }
 
@@ -170,42 +232,183 @@ impl SQLiteStateStore {
 
     pub fn load_snapshot(&self) -> ClientResult<WorkspaceSnapshot> {
         let mut files = std::collections::BTreeMap::new();
-        {
-            let conn = self.lock();
-            let mut stmt = conn.prepare(
-                "SELECT path, blob_name, committed_blob_name, status, \
-                 CASE WHEN source = 'explicit' THEN content ELSE NULL END AS content, \
-                 size, mtime_ns, source, generation, skip_reason \
-                 FROM files ORDER BY path",
-            )?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let status_text: String = row.get(3)?;
-                let status = FileStatus::parse(&status_text).ok_or_else(|| {
-                    ClientError::State(format!("{status_text:?} is not a valid FileStatus"))
-                })?;
-                let path: String = row.get(0)?;
-                files.insert(
-                    path.clone(),
-                    FileRecord {
-                        path,
-                        blob_name: row.get(1)?,
-                        status,
-                        content: row.get(4)?,
-                        size: row.get(5)?,
-                        mtime_ns: row.get(6)?,
-                        source: row.get(7)?,
-                        generation: row.get(8)?,
-                        committed_blob_name: row.get(2)?,
-                    },
-                );
-            }
+        for record in self.query_records("", &[])? {
+            files.insert(record.path.clone(), record);
         }
         Ok(WorkspaceSnapshot {
             files,
             checkpoint_id: self.get_meta("checkpoint_id")?,
             generation: self.current_generation()?,
         })
+    }
+
+    /// 按条件读取整行记录（`filter` 是 `FROM files` 之后的 `WHERE` 片段，结果按 path 排序）。
+    fn query_records(
+        &self,
+        filter: &str,
+        args: &[&dyn rusqlite::ToSql],
+    ) -> ClientResult<Vec<FileRecord>> {
+        let conn = self.lock();
+        let sql = format!("SELECT {RECORD_COLUMNS} FROM files {filter} ORDER BY path");
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(args)?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next()? {
+            let status_text: String = row.get(3)?;
+            let status = FileStatus::parse(&status_text).ok_or_else(|| {
+                ClientError::State(format!("{status_text:?} is not a valid FileStatus"))
+            })?;
+            records.push(FileRecord {
+                path: row.get(0)?,
+                blob_name: row.get(1)?,
+                status,
+                content: row.get(4)?,
+                size: row.get(5)?,
+                mtime_ns: row.get(6)?,
+                source: row.get(7)?,
+                generation: row.get(8)?,
+                committed_blob_name: row.get(2)?,
+            });
+        }
+        Ok(records)
+    }
+
+    /// 单个路径的整行记录（等价于 `load_snapshot().files.get(path)`，但只读一行）。
+    pub fn load_record(&self, path: &str) -> ClientResult<Option<FileRecord>> {
+        Ok(self.query_records("WHERE path = ?", &[&path])?.pop())
+    }
+
+    /// 暂存的 explicit 且 present 的记录（含内容），按 path 排序。
+    pub fn load_explicit_present(&self) -> ClientResult<Vec<FileRecord>> {
+        self.query_records("WHERE source = 'explicit' AND status = 'present'", &[])
+    }
+
+    /// 目录前缀 `<dir>/` 之下全部已跟踪路径及其来源（主键范围扫描，不读其它行）。
+    pub fn load_prefix_sources(&self, dir: &str) -> ClientResult<Vec<(String, SourceKind)>> {
+        let lower = format!("{dir}/");
+        // '/' 的下一个字节是 '0'：[`dir/`, `dir0`) 恰好是以 `dir/` 开头的全部字符串（SQLite 默认按字节比较）。
+        let upper = format!("{dir}0");
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare_cached("SELECT path, source FROM files WHERE path >= ?1 AND path < ?2")?;
+        let rows = stmt.query_map([&lower, &upper], |row| {
+            let source: String = row.get(1)?;
+            Ok((row.get::<_, String>(0)?, SourceKind::parse(&source)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 全量对账用的紧凑行（按 path 排序，可二分查找）。
+    pub fn load_reconcile_rows(&self) -> ClientResult<Vec<ReconcileRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, status, source, (blob_name IS NOT NULL AND blob_name != ''), \
+             size, mtime_ns, generation FROM files ORDER BY path",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let status_text: String = row.get(1)?;
+            let status = FileStatus::parse(&status_text).ok_or_else(|| {
+                ClientError::State(format!("{status_text:?} is not a valid FileStatus"))
+            })?;
+            let source: String = row.get(2)?;
+            out.push(ReconcileRow {
+                path: row.get(0)?,
+                status,
+                source: SourceKind::parse(&source),
+                has_blob: row.get::<_, i64>(3)? != 0,
+                size: row.get(4)?,
+                mtime_ns: row.get(5)?,
+                generation: row.get(6)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// present 且 blob 名非空的名字，按字节序排序（`distinct` 为真时去重）。
+    pub fn present_blob_names(&self, distinct: bool) -> ClientResult<Vec<String>> {
+        let conn = self.lock();
+        let sql = if distinct {
+            "SELECT DISTINCT blob_name FROM files WHERE status = 'present' \
+             AND blob_name IS NOT NULL AND blob_name != '' ORDER BY blob_name"
+        } else {
+            "SELECT blob_name FROM files WHERE status = 'present' \
+             AND blob_name IS NOT NULL AND blob_name != '' ORDER BY blob_name"
+        };
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// `wanted` 里每个 blob 名对应的 `(path, size)`（present 行；同名时取 path 最大者，与按 path 顺序覆盖一致）。
+    pub fn present_blob_entries(
+        &self,
+        wanted: &BTreeSet<String>,
+    ) -> ClientResult<HashMap<String, (String, i64)>> {
+        let mut found: HashMap<String, (String, i64)> = HashMap::with_capacity(wanted.len());
+        if wanted.is_empty() {
+            return Ok(found);
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT blob_name, path, size FROM files WHERE status = 'present' \
+             AND blob_name IS NOT NULL AND blob_name != '' ORDER BY path",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            if wanted.contains(&name) {
+                found.insert(name, (row.get(1)?, row.get(2)?));
+            }
+        }
+        Ok(found)
+    }
+
+    /// 同步规划需要的三份名单：当前有而已提交没有的（added）、已提交有而当前没有的（deleted）、
+    /// skipped 状态的路径。blob 名集合差由 SQL `EXCEPT` 完成（去重并按字节序排序）。
+    pub fn plan_sets(&self) -> ClientResult<PlanSets> {
+        const CURRENT: &str = "SELECT blob_name FROM files WHERE status = 'present' \
+             AND blob_name IS NOT NULL AND blob_name != ''";
+        const COMMITTED: &str = "SELECT committed_blob_name FROM files \
+             WHERE committed_blob_name IS NOT NULL AND committed_blob_name != ''";
+        let conn = self.lock();
+        let collect = |sql: &str| -> ClientResult<Vec<String>> {
+            let mut stmt = conn.prepare_cached(sql)?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        Ok(PlanSets {
+            added_blobs: collect(&format!("{CURRENT} EXCEPT {COMMITTED} ORDER BY 1"))?,
+            deleted_blobs: collect(&format!("{COMMITTED} EXCEPT {CURRENT} ORDER BY 1"))?,
+            skipped_paths: collect(
+                "SELECT path FROM files WHERE status = 'skipped' ORDER BY path",
+            )?,
+        })
+    }
+
+    /// 非 present 且已提交 blob 名属于 `deleted_blobs` 的路径（提交时要从库里清掉的删除项），按 path 排序。
+    pub fn committed_deleted_paths(
+        &self,
+        deleted_blobs: &BTreeSet<&str>,
+    ) -> ClientResult<Vec<String>> {
+        if deleted_blobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT path, committed_blob_name FROM files \
+             WHERE status != 'present' AND committed_blob_name IS NOT NULL ORDER BY path",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut paths = Vec::new();
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(1)?;
+            if deleted_blobs.contains(name.as_str()) {
+                paths.push(row.get(0)?);
+            }
+        }
+        Ok(paths)
     }
 
     pub fn load_file_rows(&self) -> ClientResult<Vec<FileRow>> {
@@ -233,11 +436,8 @@ impl SQLiteStateStore {
     /// Python `load_file_content`：`content` 为空（NULL）时返回 `None`。
     pub fn load_file_content(&self, path: &str) -> ClientResult<Option<String>> {
         let conn = self.lock();
-        let value: Option<Option<String>> = conn
-            .query_row("SELECT content FROM files WHERE path = ?", [path], |row| {
-                row.get(0)
-            })
-            .optional()?;
+        let mut stmt = conn.prepare_cached("SELECT content FROM files WHERE path = ?")?;
+        let value: Option<Option<String>> = stmt.query_row([path], |row| row.get(0)).optional()?;
         Ok(value.flatten())
     }
 
@@ -294,22 +494,48 @@ impl SQLiteStateStore {
         deleted_paths: &[String],
         generation: i64,
     ) -> ClientResult<()> {
+        self.apply_writes(
+            records
+                .iter()
+                .map(|record| FileWrite::Upsert(UpsertRef::from_record(record))),
+            deleted_paths,
+            generation,
+        )
+    }
+
+    /// `apply_file_changes` 的借用版：写入项按迭代顺序执行，事务边界、SQL 语义与最终内容都相同。
+    pub fn apply_writes<'a, S: AsRef<str>>(
+        &self,
+        writes: impl IntoIterator<Item = FileWrite<'a>>,
+        deleted_paths: &[S],
+        generation: i64,
+    ) -> ClientResult<()> {
         self.transaction(|tx| {
             {
                 let mut insert = tx.prepare_cached(FILE_UPSERT)?;
-                for record in records {
-                    insert.execute(params![
-                        record.path,
-                        record.blob_name,
-                        Option::<String>::None,
-                        record.status.as_str(),
-                        record.content,
-                        record.size,
-                        record.mtime_ns,
-                        record.source,
-                        generation,
-                        Option::<String>::None,
-                    ])?;
+                let mut touch = tx.prepare_cached(
+                    "UPDATE files SET generation = ?, content = NULL WHERE path = ?",
+                )?;
+                for write in writes {
+                    match write {
+                        FileWrite::Touch(path) => {
+                            touch.execute(params![generation, path])?;
+                        }
+                        FileWrite::Upsert(record) => {
+                            insert.execute(params![
+                                record.path,
+                                record.blob_name,
+                                Option::<String>::None,
+                                record.status.as_str(),
+                                record.content,
+                                record.size,
+                                record.mtime_ns,
+                                record.source,
+                                generation,
+                                Option::<String>::None,
+                            ])?;
+                        }
+                    }
                 }
             }
             if !deleted_paths.is_empty() {
@@ -318,7 +544,11 @@ impl SQLiteStateStore {
                      source = 'filesystem', generation = ? WHERE path = ?",
                 )?;
                 for path in deleted_paths {
-                    update.execute(params![FileStatus::Deleted.as_str(), generation, path])?;
+                    update.execute(params![
+                        FileStatus::Deleted.as_str(),
+                        generation,
+                        path.as_ref()
+                    ])?;
                 }
             }
             tx.execute(META_UPSERT, params!["generation", generation.to_string()])?;
@@ -327,7 +557,11 @@ impl SQLiteStateStore {
     }
 
     /// Python `mark_missing_paths`：磁盘上已不存在的路径标记删除（不动编辑器暂存的 explicit 记录）。
-    pub fn mark_missing_paths(&self, paths: &[String], generation: i64) -> ClientResult<()> {
+    pub fn mark_missing_paths<S: AsRef<str>>(
+        &self,
+        paths: &[S],
+        generation: i64,
+    ) -> ClientResult<()> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -337,7 +571,11 @@ impl SQLiteStateStore {
                  WHERE path = ? AND source != 'explicit'",
             )?;
             for path in paths {
-                update.execute(params![FileStatus::Deleted.as_str(), generation, path])?;
+                update.execute(params![
+                    FileStatus::Deleted.as_str(),
+                    generation,
+                    path.as_ref()
+                ])?;
             }
             Ok(())
         })
@@ -373,14 +611,16 @@ impl SQLiteStateStore {
         generation: i64,
     ) -> ClientResult<()> {
         self.transaction(|tx| {
-            tx.execute(
-                "UPDATE files SET committed_blob_name = blob_name WHERE status = 'present'",
-                [],
-            )?;
-            tx.execute(
-                "UPDATE files SET content = NULL WHERE source = 'filesystem'",
-                [],
-            )?;
+            // 只更新确实变化的行（最终值与无条件更新相同；`IS NOT` 把 NULL 当作可比较的值）。
+            tx.prepare_cached(
+                "UPDATE files SET committed_blob_name = blob_name \
+                 WHERE status = 'present' AND committed_blob_name IS NOT blob_name",
+            )?
+            .execute([])?;
+            tx.prepare_cached(
+                "UPDATE files SET content = NULL WHERE source = 'filesystem' AND content IS NOT NULL",
+            )?
+            .execute([])?;
             if !deleted_paths.is_empty() {
                 let mut delete = tx.prepare_cached("DELETE FROM files WHERE path = ?")?;
                 for path in deleted_paths {

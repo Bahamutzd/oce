@@ -29,6 +29,33 @@ impl FileStatus {
     }
 }
 
+/// `files.source` 的内部枚举：同步内部据此判断，避免为 "filesystem"/"explicit" 反复分配字符串。
+/// 公开的 [`FileRecord::source`] 仍是原样字符串；未知值（例如 Python 版留下的其它取值）原样保留在 `Other` 里。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceKind {
+    Filesystem,
+    Explicit,
+    Other(String),
+}
+
+impl SourceKind {
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "filesystem" => SourceKind::Filesystem,
+            "explicit" => SourceKind::Explicit,
+            other => SourceKind::Other(other.to_string()),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            SourceKind::Filesystem => "filesystem",
+            SourceKind::Explicit => "explicit",
+            SourceKind::Other(value) => value,
+        }
+    }
+}
+
 /// Python `BlobStatus`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlobStatus {

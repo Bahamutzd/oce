@@ -9,7 +9,7 @@
 //!
 //! `WorkspaceContext` 内部是 `Arc` 共享的核心 + 一把操作锁：监听线程与调用线程可以同时持有它，但各操作互斥执行。
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,11 +22,11 @@ use crate::filesystem::{LocalFileSource, ScannedFile};
 use crate::identity::Sha256BlobIdentity;
 use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::{
-    BlobDelta, BlobUpload, FileRecord, FileStatus, RetrievalResult, SyncResult, UploadPlan,
-    WorkspaceSnapshot,
+    BlobDelta, BlobUpload, FileRecord, FileStatus, RetrievalResult, SourceKind, SyncResult,
+    UploadPlan, WorkspaceSnapshot,
 };
 use crate::ports::BlobApi;
-use crate::state::{FileRow, SQLiteStateStore};
+use crate::state::{FileWrite, ReconcileRow, SQLiteStateStore, UpsertRef};
 use crate::util::{
     as_posix, mtime_ns, py_list_repr, py_tuple_repr, resolve_path, state_file_paths,
 };
@@ -93,6 +93,37 @@ fn is_pending_removal(record: &FileRecord, synced_generation: i64) -> bool {
     record.status == FileStatus::Deleted
         && record.source == "explicit"
         && record.generation > synced_generation
+}
+
+/// `is_pending_removal` 的紧凑行版本（全量对账用）。
+fn is_pending_removal_row(row: &ReconcileRow, synced_generation: i64) -> bool {
+    row.status == FileStatus::Deleted
+        && row.source == SourceKind::Explicit
+        && row.generation > synced_generation
+}
+
+/// 对账时读文件并哈希的 worker 数：不超过 `HASH_WORKERS_MAX`、不超过 CPU 数、不超过待读文件数；
+/// 待读文件少于 `HASH_SERIAL_BELOW` 时直接在当前线程串行做（省掉建线程的开销）。
+const HASH_WORKERS_MAX: usize = 8;
+const HASH_SERIAL_BELOW: usize = 0;
+
+fn hash_worker_count(files: usize) -> usize {
+    let max = std::env::var("OCE_X_HASH_WORKERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(HASH_WORKERS_MAX);
+    let serial_below = std::env::var("OCE_X_HASH_SERIAL_BELOW")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(HASH_SERIAL_BELOW);
+    if files < serial_below {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, max.max(1))
+        .min(files.max(1))
 }
 
 /// 同步（对账时的并行读文件与哈希）之后把空闲堆内存还给操作系统：
@@ -421,8 +452,8 @@ impl Core {
             .set_meta("generation", Some(&generation.to_string()))
     }
 
-    /// 读取并哈希一批文件（多线程）；读取失败或不合格的文件对应位置为 `None`。
-    fn hash_files(&self, files: &[ScannedFile]) -> Vec<Option<HashedFile>> {
+    /// 读取并哈希一批文件（多线程，借用扫描结果，不克隆）；读取失败或不合格的文件对应位置为 `None`。
+    fn hash_files(&self, files: &[&ScannedFile]) -> Vec<Option<HashedFile>> {
         let hash_one = |file: &ScannedFile| -> Option<HashedFile> {
             let bytes = self.file_source.read_bytes(&file.path).ok()?;
             let blob_name = self.identity.calculate_bytes(&file.relative, &bytes).ok()?;
@@ -434,13 +465,9 @@ impl Core {
                 mtime_ns: mtime_ns(&metadata),
             })
         };
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2)
-            .clamp(1, 8)
-            .min(files.len().max(1));
+        let workers = hash_worker_count(files.len());
         if workers <= 1 {
-            return files.iter().map(hash_one).collect();
+            return files.iter().map(|file| hash_one(file)).collect();
         }
         let next = AtomicUsize::new(0);
         let mut results: Vec<Option<HashedFile>> = Vec::new();
@@ -455,7 +482,7 @@ impl Core {
                             if index >= files.len() {
                                 break;
                             }
-                            local.push((index, hash_one(&files[index])));
+                            local.push((index, hash_one(files[index])));
                         }
                         local
                     })
@@ -477,105 +504,139 @@ impl Core {
         self.state.load_snapshot()
     }
 
+    /// 全量对账。内部只用紧凑行（见 `ReconcileRow`）与借用的扫描结果：
+    /// 库里的行按 path 排序，用二分查找匹配扫描到的文件；「已知路径」用与行对齐的位图表示，
+    /// 不再克隆 `ScannedFile`，也不再建立拥有路径字符串的集合。写入顺序、SQL 与最终内容与改动前相同。
     fn reconcile_inner(&self) -> ClientResult<()> {
         let generation = self.state.current_generation()? + 1;
-        let current = self.state.load_snapshot()?;
-        let explicit: BTreeMap<&String, &FileRecord> = current
-            .files
-            .iter()
-            .filter(|(_, record)| {
-                record.source == "explicit" && record.status == FileStatus::Present
-            })
-            .collect();
+        let rows = self.state.load_reconcile_rows()?;
+        let explicit = self.state.load_explicit_present()?;
         let synced = self.synced_generation()?;
         let matcher = self.matcher();
         let mut scanned = self.file_source.iter_files(&self.root, &matcher);
         scanned.retain(|file| !self.state_files.contains(&file.path));
 
-        let mut records: Vec<FileRecord> = Vec::with_capacity(scanned.len());
-        let mut known_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
-        let mut scanned_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
+        let find_row = |relative: &str| {
+            rows.binary_search_by(|row| row.path.as_str().cmp(relative))
+                .ok()
+        };
+        let find_explicit = |relative: &str| {
+            explicit
+                .binary_search_by(|record| record.path.as_str().cmp(relative))
+                .ok()
+        };
+        // 与 `rows` 对齐：该行对应的路径是否「已知」（扫描到且被保留/读回，或是未被扫描到的暂存记录）。
+        let mut known = vec![false; rows.len()];
+        let mut touched: Vec<usize> = Vec::new();
         let mut to_read: Vec<&ScannedFile> = Vec::new();
-        for file in &scanned {
-            scanned_paths.insert(file.relative.clone());
-            if current
-                .files
-                .get(&file.relative)
-                .is_some_and(|existing| is_pending_removal(existing, synced))
+        let mut to_read_row: Vec<Option<usize>> = Vec::new();
+        for (scan_index, file) in scanned.iter().enumerate() {
+            let row_index = find_row(&file.relative);
+            let row = row_index.map(|index| &rows[index]);
+            if let (Some(index), Some(row)) = (row_index, row)
+                && is_pending_removal_row(row, synced)
             {
                 // `remove_file` 之后、提交之前：磁盘上仍存在的文件不能被读回。
-                known_paths.insert(file.relative.clone());
+                known[index] = true;
                 continue;
             }
-            let unchanged = current.files.get(&file.relative).filter(|existing| {
-                existing.source == "filesystem"
-                    && existing.status == FileStatus::Present
-                    && existing.blob_name.as_deref().is_some_and(|b| !b.is_empty())
-                    && existing.mtime_ns == Some(file.mtime_ns)
-                    && existing.size == file.size as i64
+            let unchanged = row.is_some_and(|row| {
+                row.source == SourceKind::Filesystem
+                    && row.status == FileStatus::Present
+                    && row.has_blob
+                    && row.mtime_ns == Some(file.mtime_ns)
+                    && row.size == file.size as i64
             });
-            match unchanged {
-                Some(existing) => {
-                    known_paths.insert(file.relative.clone());
-                    records.push(FileRecord {
-                        path: file.relative.clone(),
-                        blob_name: existing.blob_name.clone(),
-                        status: FileStatus::Present,
-                        content: None,
-                        size: existing.size,
-                        mtime_ns: existing.mtime_ns,
-                        source: "filesystem".to_string(),
-                        generation,
-                        committed_blob_name: None,
-                    });
+            if unchanged {
+                if let Some(index) = row_index {
+                    known[index] = true;
                 }
-                None => to_read.push(file),
+                touched.push(scan_index);
+            } else {
+                to_read.push(file);
+                to_read_row.push(row_index);
             }
         }
 
-        let owned: Vec<ScannedFile> = to_read.iter().map(|file| (*file).clone()).collect();
-        let hashed = self.hash_files(&owned);
-        for (file, hashed) in owned.iter().zip(hashed) {
+        let hashed = self.hash_files(&to_read);
+        // 读回的结果：`New` 是磁盘上的新内容，`Overlay` 是保留编辑器里的暂存内容（下标指向 `explicit`）。
+        enum Outcome {
+            New {
+                read_index: usize,
+                hashed: HashedFile,
+            },
+            Overlay(usize),
+        }
+        let mut outcomes: Vec<Outcome> = Vec::with_capacity(to_read.len());
+        for (read_index, hashed) in hashed.into_iter().enumerate() {
             // 读取失败或不合格（超限、二进制、非 UTF-8）的文件视为不存在，后面会被标记删除；
             // Python 版在这里 `continue` 且保留旧记录，会让已变成二进制的文件继续按旧内容被索引。
             let Some(hashed) = hashed else { continue };
-            known_paths.insert(file.relative.clone());
-            if let Some(overlay) = explicit.get(&file.relative)
-                && overlay.blob_name.as_deref() != Some(hashed.blob_name.as_str())
+            if let Some(index) = to_read_row[read_index] {
+                known[index] = true;
+            }
+            if let Some(explicit_index) = find_explicit(&to_read[read_index].relative)
+                && explicit[explicit_index].blob_name.as_deref() != Some(hashed.blob_name.as_str())
             {
                 // 编辑器里的未保存内容与磁盘不同：保留暂存内容。
-                records.push((*overlay).clone());
+                outcomes.push(Outcome::Overlay(explicit_index));
                 continue;
             }
-            records.push(FileRecord {
-                path: file.relative.clone(),
-                blob_name: Some(hashed.blob_name),
-                status: FileStatus::Present,
-                content: None,
-                size: hashed.size,
-                mtime_ns: Some(hashed.mtime_ns),
-                source: "filesystem".to_string(),
-                generation,
-                committed_blob_name: None,
-            });
+            outcomes.push(Outcome::New { read_index, hashed });
         }
-        for (path, record) in &explicit {
-            if !scanned_paths.contains(*path) {
-                records.push((*record).clone());
-                known_paths.insert((*path).clone());
-            }
-        }
-        self.state.apply_file_changes(&records, &[], generation)?;
-        let missing_paths: Vec<String> = current
-            .files
-            .keys()
-            .filter(|path| !known_paths.contains(*path) && !explicit.contains_key(path))
-            .cloned()
+        // 未被扫描到的暂存记录也要保留。
+        let scanned_names: HashSet<&str> = if explicit.is_empty() {
+            HashSet::new()
+        } else {
+            scanned.iter().map(|file| file.relative.as_str()).collect()
+        };
+        let unscanned_explicit: Vec<usize> = (0..explicit.len())
+            .filter(|&index| !scanned_names.contains(explicit[index].path.as_str()))
+            .collect();
+
+        let writes = touched
+            .iter()
+            .map(|&scan_index| FileWrite::Touch(scanned[scan_index].relative.as_str()))
+            .chain(outcomes.iter().map(|outcome| match outcome {
+                Outcome::New { read_index, hashed } => FileWrite::Upsert(UpsertRef {
+                    path: to_read[*read_index].relative.as_str(),
+                    blob_name: Some(hashed.blob_name.as_str()),
+                    status: FileStatus::Present,
+                    content: None,
+                    size: hashed.size,
+                    mtime_ns: Some(hashed.mtime_ns),
+                    source: "filesystem",
+                }),
+                Outcome::Overlay(index) => {
+                    FileWrite::Upsert(UpsertRef::from_record(&explicit[*index]))
+                }
+            }))
+            .chain(
+                unscanned_explicit
+                    .iter()
+                    .map(|&index| FileWrite::Upsert(UpsertRef::from_record(&explicit[index]))),
+            );
+        self.state
+            .apply_writes(writes, &[] as &[&str], generation)?;
+        let missing_paths: Vec<&str> = rows
+            .iter()
+            .zip(&known)
+            .filter(|(row, known)| {
+                !**known
+                    && !(row.source == SourceKind::Explicit && row.status == FileStatus::Present)
+            })
+            .map(|(row, _)| row.path.as_str())
             .collect();
         self.state.mark_missing_paths(&missing_paths, generation)
     }
 
     fn reconcile_paths(&self, changed_paths: &[PathBuf]) -> ClientResult<WorkspaceSnapshot> {
+        self.reconcile_paths_inner(changed_paths)?;
+        self.state.load_snapshot()
+    }
+
+    /// 只对账给定的路径，不返回快照：用 `path = ?` 与主键前缀范围读取受影响的记录，不读全表。
+    fn reconcile_paths_inner(&self, changed_paths: &[PathBuf]) -> ClientResult<()> {
         let mut resolved_paths: BTreeSet<PathBuf> = BTreeSet::new();
         for path in changed_paths {
             let candidate = if path.is_absolute() {
@@ -586,7 +647,7 @@ impl Core {
             resolved_paths.insert(resolve_path(&candidate));
         }
         if resolved_paths.is_empty() {
-            return self.state.load_snapshot();
+            return Ok(());
         }
         let is_rule_file = |path: &Path| {
             path.file_name()
@@ -602,12 +663,11 @@ impl Core {
             .any(|path| is_rule_file(path) || path.is_dir())
         {
             // 规则文件或目录变更会影响整棵树，走全量 reconcile。
-            return self.reconcile();
+            return self.reconcile_inner();
         }
 
         let generation = self.state.current_generation()? + 1;
         let synced = self.synced_generation()?;
-        let current = self.state.load_snapshot()?;
         let matcher = self.matcher();
         let mut records: Vec<FileRecord> = Vec::new();
         let mut deleted: BTreeSet<String> = BTreeSet::new();
@@ -619,21 +679,19 @@ impl Core {
                 continue;
             }
             let relative = as_posix(relative_path);
-            let mut tracked: Vec<&String> = Vec::new();
-            if let Some((key, _)) = current.files.get_key_value(&relative) {
-                tracked.push(key);
+            let existing = self.state.load_record(&relative)?;
+            // 受影响的已跟踪路径：路径本身加上它作为目录时的全部子路径。
+            let mut tracked: Vec<(String, SourceKind)> = Vec::new();
+            if let Some(record) = &existing {
+                tracked.push((record.path.clone(), SourceKind::parse(&record.source)));
             }
-            let prefix = format!("{}/", relative.trim_end_matches('/'));
-            for key in current.files.range(prefix.clone()..).map(|(key, _)| key) {
-                if !key.starts_with(&prefix) {
-                    break;
-                }
-                tracked.push(key);
-            }
-            if current
-                .files
-                .get(&relative)
-                .is_some_and(|existing| is_pending_removal(existing, synced))
+            tracked.extend(
+                self.state
+                    .load_prefix_sources(relative.trim_end_matches('/'))?,
+            );
+            if existing
+                .as_ref()
+                .is_some_and(|record| is_pending_removal(record, synced))
             {
                 continue;
             }
@@ -641,8 +699,8 @@ impl Core {
                 deleted.extend(
                     tracked
                         .iter()
-                        .filter(|path| current.files[**path].source != "explicit")
-                        .map(|path| (*path).clone()),
+                        .filter(|(_, source)| *source != SourceKind::Explicit)
+                        .map(|(path, _)| path.clone()),
                 );
                 continue;
             }
@@ -659,17 +717,17 @@ impl Core {
             let (bytes, metadata) = match read_result {
                 Ok(Some(pair)) => pair,
                 Ok(None) | Err(_) => {
-                    deleted.extend(tracked.iter().map(|path| (*path).clone()));
+                    deleted.extend(tracked.iter().map(|(path, _)| path.clone()));
                     continue;
                 }
             };
             let blob_name = self.identity.calculate_bytes(&relative, &bytes)?;
-            if let Some(existing) = current.files.get(&relative)
+            if let Some(existing) = existing
                 && existing.source == "explicit"
                 && existing.status == FileStatus::Present
                 && existing.blob_name.as_deref() != Some(blob_name.as_str())
             {
-                records.push(existing.clone());
+                records.push(existing);
                 continue;
             }
             records.push(FileRecord {
@@ -687,43 +745,19 @@ impl Core {
         }
         let deleted: Vec<String> = deleted.into_iter().collect();
         self.state
-            .apply_file_changes(&records, &deleted, generation)?;
-        self.state.load_snapshot()
+            .apply_file_changes(&records, &deleted, generation)
     }
 
     fn plan_sync(&self) -> ClientResult<UploadPlan> {
-        let mut current_names: BTreeSet<String> = BTreeSet::new();
-        let mut committed_names: BTreeSet<String> = BTreeSet::new();
-        let mut skipped: Vec<String> = Vec::new();
-        for row in self.state.load_file_rows()? {
-            if row.is_present() && row.blob_name.as_deref().is_some_and(|b| !b.is_empty()) {
-                if let Some(name) = &row.blob_name {
-                    current_names.insert(name.clone());
-                }
-            } else if row.status == FileStatus::Skipped.as_str() {
-                skipped.push(row.path.clone());
-            }
-            if let Some(name) = row.committed_blob_name.as_deref()
-                && !name.is_empty()
-            {
-                committed_names.insert(name.to_string());
-            }
-        }
-        skipped.sort();
+        let sets = self.state.plan_sets()?;
         Ok(UploadPlan {
             uploads: Vec::new(),
             delta: BlobDelta {
                 checkpoint_id: self.state.get_meta("checkpoint_id")?,
-                added_blobs: current_names
-                    .difference(&committed_names)
-                    .cloned()
-                    .collect(),
-                deleted_blobs: committed_names
-                    .difference(&current_names)
-                    .cloned()
-                    .collect(),
+                added_blobs: sets.added_blobs,
+                deleted_blobs: sets.deleted_blobs,
             },
-            skipped_paths: skipped,
+            skipped_paths: sets.skipped_paths,
         })
     }
 
@@ -783,8 +817,8 @@ impl Core {
     fn sync_paths(&self, changed_paths: &[PathBuf]) -> ClientResult<SyncResult> {
         let _guard = self.lock_ops();
         let result = self
-            .reconcile_paths(changed_paths)
-            .and_then(|_| self.sync_reconciled());
+            .reconcile_paths_inner(changed_paths)
+            .and_then(|()| self.sync_reconciled());
         release_idle_heap();
         result
     }
@@ -853,25 +887,13 @@ impl Core {
         };
         uploaded.extend(names);
 
-        let deleted_set: HashSet<&str> = plan
+        let deleted_set: BTreeSet<&str> = plan
             .delta
             .deleted_blobs
             .iter()
             .map(String::as_str)
             .collect();
-        let deleted_paths: Vec<String> = self
-            .state
-            .load_file_rows()?
-            .into_iter()
-            .filter(|row| {
-                !row.is_present()
-                    && row
-                        .committed_blob_name
-                        .as_deref()
-                        .is_some_and(|name| deleted_set.contains(name))
-            })
-            .map(|row| row.path)
-            .collect();
+        let deleted_paths = self.state.committed_deleted_paths(&deleted_set)?;
         let generation = self.state.current_generation()?;
         self.state
             .commit_sync(checkpoint_id.as_str(), &deleted_paths, generation)?;
@@ -886,17 +908,12 @@ impl Core {
     /// 检查缺失 → 上传 → 等就绪 → 建/推进 checkpoint。`rebuild` 为真时对全部当前 blob 操作并新建链；
     /// 否则只处理增量，增量 checkpoint 请求得到 404 时返回 [`Pushed::ChainLost`]（由调用方改为重建）。
     fn push_blobs(&self, plan: &UploadPlan, rebuild: bool) -> ClientResult<Pushed> {
-        let rows = self.state.load_file_rows()?;
-        let mut current_records: BTreeMap<&str, &FileRow> = BTreeMap::new();
-        for row in &rows {
-            if row.is_present()
-                && let Some(name) = row.blob_name.as_deref()
-                && !name.is_empty()
-            {
-                current_records.insert(name, row);
-            }
-        }
-        let current_names: Vec<String> = current_records.keys().map(|n| n.to_string()).collect();
+        // 全量重建时才需要完整的当前名单（已排序去重）；增量只处理计划里的 added。
+        let current_names: Vec<String> = if rebuild {
+            self.state.present_blob_names(true)?
+        } else {
+            Vec::new()
+        };
         if rebuild && plan.delta.checkpoint_id.is_some() {
             // 旧链已失效：先丢掉本地 token，重建失败时下次同步也会走完整重建。
             self.state.set_meta("checkpoint_id", None)?;
@@ -915,16 +932,17 @@ impl Core {
 
         // 按 Python 的规则切批（≤max_upload_blobs 个、≤max_upload_bytes 字节），
         // 体积用状态库里的 size（文本字节数）估算，切批阶段不读文件。
+        let mut entries = self.state.present_blob_entries(&to_upload)?;
         let mut batches: Vec<Vec<UploadItem>> = Vec::new();
         let mut batch: Vec<UploadItem> = Vec::new();
         let mut batch_bytes = 0usize;
         for name in &to_upload {
-            let Some(row) = current_records.get(name.as_str()) else {
+            let Some((path, size)) = entries.remove(name.as_str()) else {
                 return Err(ClientError::BlobCompatibility(format!(
                     "missing local record for blob {name}"
                 )));
             };
-            let upload_bytes = row.path.len() + row.size.max(0) as usize;
+            let upload_bytes = path.len() + size.max(0) as usize;
             if !batch.is_empty()
                 && (batch.len() >= self.options.max_upload_blobs
                     || batch_bytes + upload_bytes > self.options.max_upload_bytes)
@@ -934,7 +952,7 @@ impl Core {
             }
             batch.push(UploadItem {
                 name: name.clone(),
-                path: row.path.clone(),
+                path,
             });
             batch_bytes += upload_bytes;
         }
@@ -970,9 +988,8 @@ impl Core {
                 }
                 Some(id) => id.to_string(),
                 None => {
-                    self.api
-                        .checkpoint(None, &current_names, &[])?
-                        .new_checkpoint_id
+                    let names = self.state.present_blob_names(true)?;
+                    self.api.checkpoint(None, &names, &[])?.new_checkpoint_id
                 }
             }
         };
@@ -1048,8 +1065,9 @@ impl Core {
                 blob_name: item.name.clone(),
             });
         }
-        let result = self.api.batch_upload(&uploads)?;
-        let expected: BTreeSet<&str> = uploads.iter().map(|u| u.blob_name.as_str()).collect();
+        // 批次所有权交给发送路径：它序列化完请求体后就释放文件原文，再去等 HTTP 响应。
+        let result = self.api.batch_upload_owned(uploads)?;
+        let expected: BTreeSet<&str> = items.iter().map(|item| item.name.as_str()).collect();
         let received: BTreeSet<&str> = result.blob_names.iter().map(String::as_str).collect();
         if received != expected {
             let received_list: Vec<&str> = received.iter().copied().collect();
@@ -1073,30 +1091,22 @@ impl Core {
         }
         let mut retried = false;
         loop {
-            let snapshot = self.state.load_snapshot()?;
-            let mut names: Vec<String> = snapshot
-                .files
-                .values()
-                .filter(|record| record.status == FileStatus::Present)
-                .filter_map(|record| record.blob_name.clone())
-                .filter(|name| !name.is_empty())
-                .collect();
-            names.sort();
-            let added: &[String] = if snapshot.checkpoint_id.is_none() {
-                &names
+            // 只读 meta：已有 checkpoint 时检索请求不带名单，完全不需要读 `files` 表。
+            let checkpoint_id = self.state.get_meta("checkpoint_id")?;
+            let names: Vec<String> = if checkpoint_id.is_none() {
+                self.state.present_blob_names(false)?
             } else {
-                &[]
+                Vec::new()
             };
+            let added: &[String] = &names;
             match self
                 .api
-                .retrieve(query, snapshot.checkpoint_id.as_deref(), added, &[])
+                .retrieve(query, checkpoint_id.as_deref(), added, &[])
             {
                 // 服务端不认这条 checkpoint（链被 GC 或数据被重置）：清掉本地 token，
                 // 整体重建后只重试一次（Python 版会一直拿着失效 token 报错）。
                 Err(error)
-                    if !retried
-                        && snapshot.checkpoint_id.is_some()
-                        && error.status_code() == Some(404) =>
+                    if !retried && checkpoint_id.is_some() && error.status_code() == Some(404) =>
                 {
                     retried = true;
                     self.state.set_meta("checkpoint_id", None)?;
