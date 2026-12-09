@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::util::strip_verbatim;
 use crate::error::{ClientError, ClientResult};
+use crate::util::strip_verbatim;
 
 /// 一个防抖窗口内合并后的变更批次。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -199,12 +199,9 @@ impl WatchHandle {
                 }
                 // 内核/notify 报告事件丢失（如 inotify 队列溢出）：只能全量重扫。
                 let rescan = event.need_rescan();
-                let relevant = event
-                    .paths
-                    .into_iter()
-                    .filter(|path| {
-                        is_relevant(path) && !filter_excluded.contains(&strip_verbatim(path.clone()))
-                    });
+                let relevant = event.paths.into_iter().filter(|path| {
+                    is_relevant(path) && !filter_excluded.contains(&strip_verbatim(path.clone()))
+                });
                 sink.push(relevant, rescan);
             },
             notify::Config::default(),
