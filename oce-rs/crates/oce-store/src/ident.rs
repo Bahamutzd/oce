@@ -88,6 +88,11 @@ const ID_WINDOW: i64 = 20_000;
 const SYNC_FLUSH: usize = 512;
 /// 默认的就绪等待上限。
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
+/// 同步锁租约（秒）：持有者每处理一批就续租，进程崩溃后最多这么久被别人接管。
+const LOCK_LEASE_SECS: i64 = 30;
+const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(60);
+/// 默认的迟到提交检查间隔。
+const GAP_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 type Hash = [u8; 32];
 
@@ -117,6 +122,13 @@ struct Inner {
     done: Notify,
     /// 最近一次同步失败的原因（成功后清空），等待者据此立即放弃等待。
     last_error: std::sync::Mutex<Option<String>>,
+    /// 等待别的进程的同步锁的上限。
+    lock_wait: Duration,
+    /// 本进程持有的同步锁令牌（`ident_sig_meta` 里 `lock` 行的值）。
+    lease: std::sync::Mutex<Option<i64>>,
+    /// 「水位以内是否出现迟到提交的行」检查的最小间隔。
+    gap_check_interval: Duration,
+    last_gap_check: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// 一个标识符「普通分组」的扫描结果。
@@ -228,6 +240,10 @@ impl SqlIdentSearchStore {
                 synced_fp: AtomicI64::new(i64::MIN),
                 done: Notify::new(),
                 last_error: std::sync::Mutex::new(None),
+                lock_wait: DEFAULT_LOCK_WAIT,
+                lease: std::sync::Mutex::new(None),
+                gap_check_interval: GAP_CHECK_INTERVAL,
+                last_gap_check: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -236,6 +252,22 @@ impl SqlIdentSearchStore {
     pub fn with_ready_wait(mut self, wait: Duration) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.ready_wait = wait;
+        }
+        self
+    }
+
+    /// 等待别的进程同步锁的上限（测试用）。需在共享前调用。
+    pub fn with_lock_wait(mut self, wait: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.lock_wait = wait;
+        }
+        self
+    }
+
+    /// 迟到提交检查的最小间隔（测试用）。需在共享前调用。
+    pub fn with_gap_check_interval(mut self, interval: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.gap_check_interval = interval;
         }
         self
     }
@@ -335,7 +367,11 @@ impl Inner {
     }
 
     async fn read_watermark(&self) -> OceResult<Option<i64>> {
-        let sql = format!("SELECT v FROM {META} WHERE k = 'watermark'");
+        self.read_meta("watermark").await
+    }
+
+    async fn read_meta(&self, key: &str) -> OceResult<Option<i64>> {
+        let sql = format!("SELECT v FROM {META} WHERE k = '{key}'");
         let row = match &self.pool {
             DbPool::Sqlite(p) => sqlx::query(&sql)
                 .fetch_optional(p)
@@ -350,9 +386,9 @@ impl Inner {
         row.transpose().map_err(infra)
     }
 
-    async fn write_watermark(&self, value: i64) -> OceResult<()> {
+    async fn write_meta(&self, key: &str, value: i64) -> OceResult<()> {
         let sql = format!(
-            "INSERT INTO {META} (k, v) VALUES ('watermark', {}) \
+            "INSERT INTO {META} (k, v) VALUES ('{key}', {}) \
              ON CONFLICT (k) DO UPDATE SET v = excluded.v",
             self.placeholder(1)
         );
@@ -361,6 +397,134 @@ impl Inner {
             DbPool::Postgres(p) => sqlx::query(&sql).bind(value).execute(p).await.map(|_| ()),
         }
         .map_err(infra)
+    }
+
+    /// 水位与已覆盖的 blob_chunks 行数一起落库：行数用来发现「水位以内的迟到提交」。
+    async fn write_state(&self, watermark: i64, rows: i64) -> OceResult<()> {
+        self.write_meta("covered_rows", rows).await?;
+        self.write_meta("watermark", watermark).await
+    }
+
+    /// `id <= upto` 的 blob_chunks 行数。PostgreSQL 的 BIGSERIAL 分配顺序不等于提交顺序：
+    /// 事务 A 先拿到 id=2 还没提交，B 的 id=3 先提交，同步读到 3 就推进水位；A 提交后 MAX 仍是 3。
+    /// 行数却会变多，借此发现并整体重建。
+    async fn count_upto(&self, upto: i64) -> OceResult<i64> {
+        let sql = format!(
+            "SELECT CAST(COUNT(*) AS BIGINT) AS n FROM blob_chunks WHERE id <= {}",
+            self.placeholder(1)
+        );
+        let value = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(&sql)
+                .bind(upto)
+                .fetch_one(p)
+                .await
+                .map(|r| r.try_get("n")),
+            DbPool::Postgres(p) => sqlx::query(&sql)
+                .bind(upto)
+                .fetch_one(p)
+                .await
+                .map(|r| r.try_get("n")),
+        };
+        value.map_err(infra)?.map_err(infra)
+    }
+
+    fn now_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+    }
+
+    /// 数据库层的同步锁（`ident_sig_meta` 里一行带租约的 `lock`）：多进程共享数据库时，
+    /// 整个同步周期（读水位、写段、写水位）必须串行，否则「按旧指纹构建的旧段」会覆盖别人刚写入的新段，
+    /// 而水位却显示已就绪。SQLite 与 PostgreSQL 用同一份 SQL（条件 upsert，原子）。
+    async fn acquire_lock(&self) -> OceResult<()> {
+        let deadline = tokio::time::Instant::now() + self.lock_wait;
+        loop {
+            let now = Self::now_secs();
+            let token = (now + LOCK_LEASE_SECS) * 1_000_000
+                + i64::from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.subsec_micros()),
+                );
+            let sql = format!(
+                "INSERT INTO {META} (k, v) VALUES ('lock', {}) \
+                 ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE {META}.v < {}",
+                self.placeholder(1),
+                self.placeholder(2)
+            );
+            let affected = match &self.pool {
+                DbPool::Sqlite(p) => sqlx::query(&sql)
+                    .bind(token)
+                    .bind(now * 1_000_000)
+                    .execute(p)
+                    .await
+                    .map(|r| r.rows_affected()),
+                DbPool::Postgres(p) => sqlx::query(&sql)
+                    .bind(token)
+                    .bind(now * 1_000_000)
+                    .execute(p)
+                    .await
+                    .map(|r| r.rows_affected()),
+            }
+            .map_err(infra)?;
+            if affected == 1 {
+                *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = Some(token);
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(oce_core::OceError::infra("签名同步锁被其它进程占用"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// 续租；租约已被别人接管（本进程太慢或停顿过久）则放弃本轮同步，避免两个同步者同时写。
+    async fn refresh_lease(&self) -> OceResult<()> {
+        let Some(token) = *self.lease.lock().unwrap_or_else(|p| p.into_inner()) else {
+            return Ok(());
+        };
+        let new_token = (Self::now_secs() + LOCK_LEASE_SECS) * 1_000_000 + (token % 1_000_000);
+        let sql = format!(
+            "UPDATE {META} SET v = {} WHERE k = 'lock' AND v = {}",
+            self.placeholder(1),
+            self.placeholder(2)
+        );
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(&sql)
+                .bind(new_token)
+                .bind(token)
+                .execute(p)
+                .await
+                .map(|r| r.rows_affected()),
+            DbPool::Postgres(p) => sqlx::query(&sql)
+                .bind(new_token)
+                .bind(token)
+                .execute(p)
+                .await
+                .map(|r| r.rows_affected()),
+        }
+        .map_err(infra)?;
+        if affected != 1 {
+            return Err(oce_core::OceError::infra(
+                "签名同步锁已被其它进程接管，放弃本轮同步",
+            ));
+        }
+        *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_token);
+        Ok(())
+    }
+
+    async fn release_lock(&self) {
+        let token = self.lease.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let Some(token) = token else { return };
+        let sql = format!(
+            "DELETE FROM {META} WHERE k = 'lock' AND v = {}",
+            self.placeholder(1)
+        );
+        let _ = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(&sql).bind(token).execute(p).await.map(|_| ()),
+            DbPool::Postgres(p) => sqlx::query(&sql).bind(token).execute(p).await.map(|_| ()),
+        };
     }
 
     fn placeholder(&self, n: usize) -> String {
@@ -405,7 +569,14 @@ impl Inner {
             }
             return Ok(0);
         }
-        let result = self.sync_once().await;
+        let result = match self.acquire_lock().await {
+            Ok(()) => {
+                let r = self.sync_once().await;
+                self.release_lock().await;
+                r
+            }
+            Err(error) => Err(error),
+        };
         match &result {
             Ok(_) => *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = None,
             Err(error) => {
@@ -430,6 +601,21 @@ impl Inner {
     async fn ensure_fresh(self: &Arc<Self>) -> Result<(), String> {
         let fp = self.fingerprint().await.map_err(|e| e.to_string())?;
         if self.synced_fp.load(Ordering::Acquire) == fp {
+            // 指纹没变也要隔一段时间核对一次行数：迟到提交的行 id 比水位小，指纹看不出来。
+            let due = {
+                let mut last = self
+                    .last_gap_check
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let due = last.is_none_or(|t| t.elapsed() >= self.gap_check_interval);
+                if due {
+                    *last = Some(std::time::Instant::now());
+                }
+                due
+            };
+            if due {
+                self.spawn_sync();
+            }
             return Ok(());
         }
         // 可能是别的进程已经补齐：水位与指纹一致就直接确认。
@@ -471,23 +657,45 @@ impl Inner {
 
     async fn sync_once(&self) -> OceResult<usize> {
         let fp = self.fingerprint().await?;
+        // 先取行数再读内容：期间才提交的行只会让下次核对偏保守（多一次重建），不会漏。
+        let rows_fp = self.count_upto(fp).await?;
         let watermark = self.read_watermark().await?;
+        let stored_rows = self.read_meta("covered_rows").await?;
         let added = match watermark {
-            Some(w) if w == fp => 0,
-            Some(w) if w < fp => {
-                let added = self.sync_incremental(w, fp).await?;
-                // 删除留下的多余签名过多时整体重建（旧索引继续可用）。
-                let (entries, live) = self.entry_counts().await?;
-                if entries > live * 2 + 1_000 {
-                    debug!(entries, live, "标识符签名多余条目过多，重建");
-                    let rebuilt = self.rebuild(fp).await?;
-                    self.synced_fp.store(fp, Ordering::Release);
-                    return Ok(added + rebuilt);
+            Some(w) if w <= fp => {
+                let rows_w = if w == fp {
+                    rows_fp
+                } else {
+                    self.count_upto(w).await?
+                };
+                if stored_rows.is_some_and(|s| rows_w > s) {
+                    // 水位以内出现了迟到提交的行：整体重建（旧索引继续可用）。
+                    debug!(
+                        rows_w,
+                        stored_rows, "水位以内出现迟到提交的行，重建标识符签名"
+                    );
+                    self.rebuild(fp, rows_fp).await?
+                } else if w == fp {
+                    if stored_rows != Some(rows_fp) {
+                        // 删除让行数变少：下调，免得之后的迟到提交被旧的大数掩盖。
+                        self.write_meta("covered_rows", rows_fp).await?;
+                    }
+                    0
+                } else {
+                    let added = self.sync_incremental(w, fp, rows_fp).await?;
+                    // 删除留下的多余签名过多时整体重建（旧索引继续可用）。
+                    let (entries, live) = self.entry_counts().await?;
+                    if entries > live * 2 + 1_000 {
+                        debug!(entries, live, "标识符签名多余条目过多，重建");
+                        let rebuilt = self.rebuild(fp, rows_fp).await?;
+                        self.synced_fp.store(fp, Ordering::Release);
+                        return Ok(added + rebuilt);
+                    }
+                    added
                 }
-                added
             }
             // 没有水位（首次）或指纹回退（行被删后 id 可能被复用）：整体重建。
-            _ => self.rebuild(fp).await?,
+            _ => self.rebuild(fp, rows_fp).await?,
         };
         self.synced_fp.store(fp, Ordering::Release);
         shrink_idle(&self.pool).await;
@@ -516,7 +724,7 @@ impl Inner {
 
     /// 新增 chunk 总是伴随 `id` 更大的 blob_chunks 行：只处理 `(from, to]` 范围内出现的 content_hash，
     /// 追加到最后一段（段满了开新段）。其中可能有已有签名的 chunk（内容去重后被新 blob 引用），重复条目无害。
-    async fn sync_incremental(&self, from: i64, to: i64) -> OceResult<usize> {
+    async fn sync_incremental(&self, from: i64, to: i64, rows: i64) -> OceResult<usize> {
         let mut builder = match self.last_segment().await? {
             Some((id, n)) if n < SEG_CHUNKS => self.load_segment(id, n).await?,
             Some((id, _)) => SegBuilder::new(id + 1),
@@ -546,7 +754,7 @@ impl Inner {
             lo = hi;
         }
         self.write_segment(&builder).await?;
-        self.write_watermark(to).await?;
+        self.write_state(to, rows).await?;
         Ok(added)
     }
 
@@ -599,6 +807,7 @@ impl Inner {
 
     /// 读正文、算签名、加入构建中的段；段满了就落库并开下一段。返回加入的 chunk 数。
     async fn add_hashes(&self, builder: &mut SegBuilder, hashes: &[String]) -> OceResult<usize> {
+        self.refresh_lease().await?;
         let contents = self.fetch_contents(hashes).await?;
         // 签名计算是 CPU 活，放阻塞线程。
         let sigs = tokio::task::spawn_blocking(move || {
@@ -621,7 +830,7 @@ impl Inner {
     }
 
     /// 整体重建：新段号接在现有最大段号之后，完成后才删除旧段，期间旧索引继续可用。
-    async fn rebuild(&self, fp: i64) -> OceResult<usize> {
+    async fn rebuild(&self, fp: i64, rows: i64) -> OceResult<usize> {
         let old_max = self.last_segment().await?.map_or(0, |(id, _)| id);
         let mut builder = SegBuilder::new(old_max + 1);
         let mut added = 0usize;
@@ -671,7 +880,7 @@ impl Inner {
                 .map_err(infra)?;
             }
         }
-        self.write_watermark(fp).await?;
+        self.write_state(fp, rows).await?;
         Ok(added)
     }
 

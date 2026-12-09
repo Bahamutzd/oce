@@ -875,3 +875,195 @@ async fn table_creation_failure_is_retried() {
     assert!(recall.index_pending.is_none(), "{:?}", recall.index_pending);
     assert_eq!(recall.hits.len(), 1);
 }
+
+async fn exec(pool: &DbPool, sqlite_sql: &str, pg_sql: &str, a: i64, b: &str) {
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(sqlite_sql)
+                .bind(a)
+                .bind(b)
+                .execute(p)
+                .await
+                .unwrap();
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(pg_sql)
+                .bind(a)
+                .bind(b)
+                .execute(p)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// PostgreSQL 的 BIGSERIAL 分配顺序不等于提交顺序：id 较小的事务晚提交，MAX(id) 不变，
+/// 水位以内多出一行。模拟：新 blob 的 blob_chunks 行 id 改成比水位小的值（MAX 不变）。
+async fn late_commit_below_watermark_is_repaired(pool: DbPool, tag: &str, needle: &str) {
+    let store = SqlIdentSearchStore::new(pool.clone()).with_gap_check_interval(Duration::ZERO);
+    let mut names = seed(
+        &pool,
+        tag,
+        0,
+        &[("a/First.java".to_owned(), "class First {}".to_owned())],
+    )
+    .await;
+    store.sync_now().await.unwrap();
+    names.extend(
+        seed(
+            &pool,
+            tag,
+            1,
+            &[(
+                "a/Late.java".to_owned(),
+                format!("class Late {{ {needle} x; }}"),
+            )],
+        )
+        .await,
+    );
+    // 把迟到行的 id 挪到水位以下（取一个唯一的、很小的负数）。
+    let low = -(i64::from(std::process::id()) * 1000 + 7);
+    exec(
+        &pool,
+        "UPDATE blob_chunks SET id = ? WHERE blob_name = ?",
+        "UPDATE blob_chunks SET id = $1 WHERE blob_name = $2",
+        low,
+        &names[1],
+    )
+    .await;
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&[needle]), &names, 5, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        recall.hits.first().map(|h| h.path.as_str()),
+        Some("a/Late.java"),
+        "{:?}",
+        recall.index_pending
+    );
+}
+
+#[tokio::test]
+async fn sqlite_late_commit_below_watermark_is_repaired() {
+    late_commit_below_watermark_is_repaired(sqlite_pool().await, "late", "QzLateMarkerSqlite")
+        .await;
+}
+
+#[tokio::test]
+async fn postgres_late_commit_below_watermark_is_repaired_when_configured() {
+    let Ok(url) = std::env::var("OCE_TEST_PG_URL") else {
+        return;
+    };
+    let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+    let pid = std::process::id();
+    late_commit_below_watermark_is_repaired(
+        pool,
+        &format!("pg-late-{pid}"),
+        &format!("QzLateMarkerPg{pid}"),
+    )
+    .await;
+}
+
+/// 数据库层同步锁：别的进程持有租约时本进程不能同时写；租约过期后可接管。
+#[tokio::test]
+async fn sync_is_serialized_by_a_database_lock() {
+    let pool = sqlite_pool().await;
+    let DbPool::Sqlite(sqlite) = &pool else {
+        return;
+    };
+    let store = SqlIdentSearchStore::new(pool.clone()).with_lock_wait(Duration::from_millis(300));
+    assert!(store.sync_now().await.is_ok()); // 建表
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // 别的进程持有未过期租约。
+    sqlx::query("INSERT OR REPLACE INTO ident_sig_meta (k, v) VALUES ('lock', ?)")
+        .bind((now + 100) * 1_000_000)
+        .execute(sqlite)
+        .await
+        .unwrap();
+    let names = seed(
+        &pool,
+        "lock",
+        0,
+        &[("a/L.java".to_owned(), "class LockMarkerQz {}".to_owned())],
+    )
+    .await;
+    assert!(store.sync_now().await.is_err());
+    let wm: Option<i64> = sqlx::query_scalar("SELECT v FROM ident_sig_meta WHERE k = 'watermark'")
+        .fetch_optional(sqlite)
+        .await
+        .unwrap();
+    // 被锁住时没有推进水位（水位仍是首次同步空库时的值，不覆盖别人的周期）。
+    let fp: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM blob_chunks")
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+    assert_ne!(wm, Some(fp));
+    // 租约过期后可接管，并在结束时释放。
+    sqlx::query("UPDATE ident_sig_meta SET v = ? WHERE k = 'lock'")
+        .bind((now - 10) * 1_000_000)
+        .execute(sqlite)
+        .await
+        .unwrap();
+    store.sync_now().await.unwrap();
+    let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ident_sig_meta WHERE k = 'lock'")
+        .fetch_one(sqlite)
+        .await
+        .unwrap();
+    assert_eq!(locks, 0);
+    let recall = store
+        .search_ident(&terms(&["LockMarkerQz"]), &names, 5, 2)
+        .await
+        .unwrap();
+    assert_eq!(recall.hits.len(), 1);
+}
+
+/// 两个「进程」（独立实例）同时同步：串行后索引完整、无重复。SQLite 与 PG（门控）共用。
+async fn concurrent_syncs_end_consistent(pool: DbPool, tag: &str, needle: &str) {
+    let files: Vec<(String, String)> = (0..300)
+        .map(|i| {
+            (
+                format!("c/F{i}.java"),
+                format!("class F{i} {{ {needle}{i} v; }}"),
+            )
+        })
+        .collect();
+    let names = seed(&pool, tag, 0, &files).await;
+    let a = SqlIdentSearchStore::new(pool.clone());
+    let b = SqlIdentSearchStore::new(pool.clone());
+    let (ra, rb) = tokio::join!(a.sync_now(), b.sync_now());
+    ra.unwrap();
+    rb.unwrap();
+    for store in [&a, &b] {
+        for i in [0usize, 150, 299] {
+            let recall = store
+                .search_ident(&terms(&[format!("{needle}{i}").as_str()]), &names, 5, 2)
+                .await
+                .unwrap();
+            assert!(recall.index_pending.is_none());
+            assert_eq!(
+                recall.hits.first().map(|h| h.path.clone()),
+                Some(format!("c/F{i}.java"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_concurrent_syncs_end_consistent() {
+    concurrent_syncs_end_consistent(sqlite_pool().await, "conc", "QzConcSqlite").await;
+}
+
+#[tokio::test]
+async fn postgres_concurrent_syncs_end_consistent_when_configured() {
+    let Ok(url) = std::env::var("OCE_TEST_PG_URL") else {
+        return;
+    };
+    let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+    let pid = std::process::id();
+    concurrent_syncs_end_consistent(pool, &format!("pg-conc-{pid}"), &format!("QzConcPg{pid}x"))
+        .await;
+}
