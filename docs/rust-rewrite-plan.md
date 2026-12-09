@@ -541,6 +541,56 @@ chunk 正文不常驻（默认开启），以及 429 方向 R1–R4、R6。4 个
 - 在无宿主机节流的机器上补跑一遍扩展性矩阵，得到不受 steal 影响的绝对值。
 - 硅基流动、moark、NVIDIA 的 API key 都曾在对话中明文出现，评测结束后建议在各自控制台轮换。
 
+### 9.10 Rust 客户端（oce-client / oce-client-mcp，2026-12-09）
+
+把 Python 客户端 [opencontextengine-client](https://github.com/oce-ai/oce-client)（参考 commit 508dfe3）改写为 `oce-rs/crates/oce-client`：
+单二进制（release：`oce-client` 6.5 MB、`oce-client-mcp` 8.6 MB），不依赖 Python。流程同服务端：两个 agent 并行改写（core / mcp，
+先由主会话定接口骨架）→ codex 审阅 6 条（P1×2、P2×4，其中 5 条 Python 版同样存在）全部修复 → codex 只读给出 9 项速度/内存机会
+（`docs/rust-client-optimization-review.md`）→ 三个 agent 按文件分组并行实施 → 集成 A/B → codex 第二轮审阅。
+
+**兼容性**（硬要求，均有测试）：命令/参数/环境变量、`--json` 输出、状态库表结构与位置（两版交替读写同一个
+`.oce-client/state.sqlite3`，`status --json` 逐字一致、切换后不重复上传）、blob 命名（与 Python 及服务端 `compute_blob_name` 一致）、
+忽略规则（与 Python 判定差分：样例树 516 条 + 随机 3840 条 + 扩展夹具 1286 条全部一致）、MCP 工具定义与返回结构（以 Python 版 stdio 实际输出为黄金样本）、
+HTTP 请求体（优化前后逐字节一致）。
+
+**修正的 Python 版缺陷**：服务端数据被重置/checkpoint 被回收后整体补传重建（Python 只新建空链，检索缺内容）；无变化同步与检索也校验 checkpoint；
+`remove` 后 `sync` 不被磁盘扫描覆盖；FIFO 等非普通文件不再让扫描永久阻塞；状态库在工作区内不再触发监听自循环；上传后等待就绪改为退避轮询
+（Python 只等 5 秒，服务模式下大仓库会误判失败）；HTTP 超时默认 300 s（Python 固定 60 s，个人模式服务端在 batch-upload 内同步嵌入）。
+
+**与 Python 版对照**（测试机，Rust oce + 确定性假模型，同一服务、检索结果 5/5 逐字一致）：
+
+| 仓库 | 指标 | Python 客户端 | Rust 客户端 |
+|---|---|---:|---:|
+| openidea（8960 文件） | MCP 首次就绪 | 85–101 s | **55 s** |
+| | MCP 静置 RSS | 86–89 MB | **19 MB** |
+| | 单次检索（含服务端） | 278–497 ms | **10–62 ms** |
+| | CLI 首次 sync（同一时段实测，优化前版本、并发 1） | 127 s / 96 MB / CPU 22 s | **104–111 s / 37 MB / CPU 4.9 s** |
+| flask（230 文件） | MCP 首次就绪 / 静置 RSS | 3.6 s / 64.8 MB | **0.8 s / 11.5 MB** |
+
+**优化轮 A/B**（openidea，改前 = 修复后的 ec45335，改后 = 集成版，同机交替 2 轮，范围为两轮结果）：
+
+| 项目 | 改前 | 改后 |
+|---|---:|---:|
+| 首次 sync 耗时（服务端为主） | 55.8–57.9 s | 55.5–58.9 s |
+| 首次 sync 峰值 RSS | 44–45 MB | **26–28 MB** |
+| 无变化 sync | 0.92–1.04 s / 26 MB | **0.58–0.72 s / 14 MB** |
+| 单文件增量 sync | 1.11–1.35 s / 26 MB | **0.69–0.75 s / 15 MB** |
+| CLI retrieve（已同步） | 0.07–0.19 s | **0.01–0.11 s** |
+| MCP 建完索引后 RSS（RssAnon） | 35–37 MB（27–28） | **18 MB（9.6）** |
+| MCP 静置线程数 | 13 | **5** |
+| MCP 连续 20 次检索后 RSS | 47–55 MB | **19 MB** |
+| MCP 150 个并发工具调用峰值（copt-mcp 实测） | 线程 165 / RSS 460 MB | 线程 12–13 / RSS 33 MB |
+
+主要改动：有效 checkpoint 的检索不读文件表、增量对账按路径/前缀范围读取、全量对账用紧凑行与位图（不克隆扫描结果）、
+`commit_sync` 只更新变化的行、SQLite 页缓存 512 KiB；上传先序列化再释放原文、小请求借用式 DTO；规则层按目录建作用域索引（只查祖先层）、
+DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216）；MCP 改 `current_thread` 运行时、并发调用按工作区排队、
+监听事件与待处理路径有界（溢出改全量重扫）；每次同步后 `malloc_trim`；进程启动时 `mallopt(M_ARENA_MAX, 2)`（`oce-alloc::limit_arenas`，
+用户设置了 `MALLOC_ARENA_MAX` 时以用户为准；服务端实测无收益，不使用）。默认上传并发定为 2：openidea 实测并发 1/2/4 = 62.0/56.3/51.8 s、
+峰值 36/47/60 MB（另一次 69.7/62.1/62.2 s），2 与 4 的耗时差在噪声范围内而内存少 13 MB。
+
+未做：indexer 与 context 共享同一份规则匹配器（收益不确定、需跨模块改动）；名单请求并发（本机无收益）；JSON 流式编码。
+复现：`oce-rs/tools/client/e2e-compare.sh`（与 Python 对照）、`bench-ab.sh`（改前/改后 A/B）。
+
 ## 10. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；
