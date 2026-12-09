@@ -16,7 +16,8 @@
 //! `OCE_READY_TIMEOUT`（3）、`OCE_LOG_LEVEL`（warning）。
 //!
 //! Rust 版为代理托管场景新增按需索引：`OCE_WORKSPACE_ROOTS`（按平台路径分隔符分隔的上级目录，对应 `--workspace-root`）
-//! 与 `OCE_MAX_WORKSPACES`（同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`）。
+//! 与 `OCE_MAX_WORKSPACES`（同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`），
+//! 以及 `OCE_ALLOW_ANY_WORKSPACE=1`（对应 `--allow-any-workspace`：任意项目根目录都可按需索引，默认关闭）。
 //!
 //! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
@@ -204,6 +205,9 @@ pub struct McpConfiguration {
     pub ondemand_roots: Vec<PathBuf>,
     /// Rust 版新增：同时保持活动的按需工作区上限（`--max-workspaces` / `OCE_MAX_WORKSPACES`，默认 8）。
     pub max_workspaces: usize,
+    /// Rust 版新增：`workspace_folder` 不在任何根下时，只要是项目根目录也按需索引
+    /// （`--allow-any-workspace` / `OCE_ALLOW_ANY_WORKSPACE=1`，默认关闭）。
+    pub allow_any_workspace: bool,
 }
 
 /// `McpConfiguration::from_environment` 的显式参数（对应 `oce-client-mcp` 的命令行参数）。
@@ -222,6 +226,7 @@ pub struct McpOverrides {
     pub http_timeout: Option<Duration>,
     pub ondemand_roots: Option<Vec<PathBuf>>,
     pub max_workspaces: Option<usize>,
+    pub allow_any_workspace: Option<bool>,
 }
 
 impl McpConfiguration {
@@ -245,7 +250,26 @@ impl McpConfiguration {
                 "max-workspaces must be at least 1".into(),
             ));
         }
-        let roots = resolve_mcp_roots(overrides.workspace_roots, !ondemand_roots.is_empty(), env)?;
+        let allow_any_workspace = match overrides.allow_any_workspace {
+            Some(value) => value,
+            None => match env("OCE_ALLOW_ANY_WORKSPACE") {
+                None => false,
+                Some(raw) => match py_strip(&raw).to_lowercase().as_str() {
+                    "" | "0" | "false" | "no" | "off" => false,
+                    "1" | "true" | "yes" | "on" => true,
+                    _ => {
+                        return Err(ClientError::Configuration(
+                            "OCE_ALLOW_ANY_WORKSPACE must be 1/0 (true/false)".into(),
+                        ));
+                    }
+                },
+            },
+        };
+        let roots = resolve_mcp_roots(
+            overrides.workspace_roots,
+            !ondemand_roots.is_empty() || allow_any_workspace,
+            env,
+        )?;
         let resolved_state_dir = resolve_path_option(
             overrides
                 .state_dir
@@ -336,6 +360,7 @@ impl McpConfiguration {
             log_level,
             ondemand_roots,
             max_workspaces,
+            allow_any_workspace,
         })
     }
 }

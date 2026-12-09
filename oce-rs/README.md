@@ -90,6 +90,13 @@ Rust 版新增的选项（CLI 全局参数与 `oce-client-mcp` 参数同名）�
     （Windows 为 `%USERPROFILE%\.oce\client-state`），不写进仓库；`--state-path` 对按需工作区不生效。
   - 同时活动（监听 + 索引线程）的按需工作区不超过 `--max-workspaces`：超出时停掉最久未使用且没有在途调用的那个
     （其状态库保留，再用时只做增量同步）；全部在用时允许暂时超出。Windows 上路径比较不区分大小写。
+- `--allow-any-workspace` / `OCE_ALLOW_ANY_WORKSPACE=1`（默认关闭）：项目不都在某个根下时，`workspace_folder` 不在任何根下也可按需索引，
+  条件是它解析后是已存在的目录；不是文件系统根、用户主目录本身或主目录的直接父目录；且目录内直接包含项目标志
+  （`.git`、`.hg`、`.svn`、`pom.xml`、`build.gradle(.kts)`、`settings.gradle`、`package.json`、`go.mod`、`Cargo.toml`、`pyproject.toml`、
+  `setup.py`、`requirements.txt`、`*.sln`、`*.csproj`、`composer.json`、`Gemfile`、`CMakeLists.txt`、`Makefile`），否则报
+  `not a project root: no .git/pom.xml/... found`。只配开关、不配 `--workspace-root` 也合法（零个固定工作区，不回退到当前目录，
+  `workspace_folder` 必填，`tools/list` 描述说明可传任意项目根目录）；也可与 `--workspace-root`、`--workspace` 同时使用
+  （根下的目录不要求项目标志）。
 - 上传后等待就绪改为退避轮询（0.25 s 起、上限 2 s，总时长不超过 HTTP 超时；Python 版只等 5 秒，服务模式下大仓库会误判失败）。
 
 修正的 Python 版缺陷：服务端数据被重置或 checkpoint 被回收后会整体补传并重建（Python 版只新建空链、检索缺内容）；

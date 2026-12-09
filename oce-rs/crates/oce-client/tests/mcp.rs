@@ -17,8 +17,9 @@ use oce_client::indexer::{
 };
 use oce_client::mcp_server::{
     BackendFactory, McpArgs, OceMcpServer, ServerOptions, TOOL_DESCRIPTION, create_server,
-    is_within_root, normcase, overrides_from_args, path_key, serve_transport, state_file_name,
-    state_path, tool_definition, tool_definition_for,
+    forbidden_workspace_reason, has_project_marker, is_within_root, normcase, overrides_from_args,
+    path_key, serve_transport, state_file_name, state_path, tool_definition, tool_definition_for,
+    tool_definition_with,
 };
 use oce_client::models::RetrievalResult;
 use oce_client::runtime::{ClientSettings, InitialSync, McpConfiguration, McpOverrides};
@@ -1679,4 +1680,290 @@ fn ondemand_request_during_stop_waits_instead_of_creating_second_instance() {
     assert_eq!(ask(&server, &a).unwrap(), "ready");
     assert_eq!(created(&a), 2);
     server.shutdown();
+}
+
+// ---------------------------------------------------------------------------------------------
+// --allow-any-workspace / OCE_ALLOW_ANY_WORKSPACE
+// ---------------------------------------------------------------------------------------------
+
+struct AnyEnv {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    users: PathBuf,
+    states: PathBuf,
+    base: PathBuf,
+}
+
+/// `<tmp>/users/me` 当主目录；`users` 与 `me` 里都放了 `.git`（仍应被拒），其余目录由各用例创建。
+fn any_env() -> AnyEnv {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = resolved(tmp.path());
+    let users = base.join("users");
+    let home = users.join("me");
+    std::fs::create_dir_all(home.join(".git")).unwrap();
+    std::fs::create_dir_all(users.join(".git")).unwrap();
+    AnyEnv {
+        states: base.join("states"),
+        _tmp: tmp,
+        home,
+        users,
+        base,
+    }
+}
+
+fn any_server(env: &AnyEnv, fixture: &Fixture, roots: Vec<PathBuf>) -> OceMcpServer {
+    let mut opts = options(Duration::from_secs(1));
+    opts.allow_any_workspace = true;
+    opts.home_dir = Some(env.home.clone());
+    opts.ondemand_state_dir = Some(env.states.clone());
+    opts.ondemand_roots = roots;
+    create_server(&settings(&env.base), opts, fixture.factory()).unwrap()
+}
+
+#[test]
+fn allow_any_workspace_accepts_project_roots_and_rejects_the_rest() {
+    let env = any_env();
+    let fixture = Fixture::default();
+    let server = any_server(&env, &fixture, vec![]);
+    // 只配开关也合法：零个静态工作区，没有 cwd 回退，workspace_folder 必填。
+    assert!(server.roots().is_empty());
+    assert!(server.allow_any_workspace());
+    let err = server.codebase_retrieval("find x", None).unwrap_err();
+    assert!(err.starts_with("workspace_folder is required"), "{err}");
+
+    let git = env.base.join("proj-git");
+    std::fs::create_dir_all(git.join(".git")).unwrap();
+    let maven = env.base.join("proj-maven");
+    std::fs::create_dir_all(&maven).unwrap();
+    std::fs::write(maven.join("pom.xml"), "<project/>").unwrap();
+    let dotnet = env.base.join("proj-net");
+    std::fs::create_dir_all(&dotnet).unwrap();
+    std::fs::write(dotnet.join("App.sln"), "").unwrap();
+    assert_eq!(ask(&server, &git).unwrap(), "ready");
+    assert_eq!(ask(&server, &maven).unwrap(), "ready");
+    assert_eq!(ask(&server, &dotnet).unwrap(), "ready");
+    assert_eq!(server.ondemand_indexers().len(), 3);
+
+    // 没有项目标志。
+    let plain = env.base.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let err = ask(&server, &plain).unwrap_err();
+    assert!(err.starts_with("not a project root: no .git/"), "{err}");
+    // 标志只看目录内直接包含，不看子目录。
+    let nested = env.base.join("plain").join("sub");
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+    assert!(ask(&server, &plain).is_err());
+    assert_eq!(ask(&server, &nested).unwrap(), "ready");
+    // 主目录本身、主目录的直接父目录（即使里面有 .git）、文件系统根。
+    for (dir, reason) in [
+        (&env.home, "the home directory"),
+        (&env.users, "the parent of the home directory"),
+        (&PathBuf::from("/"), "the filesystem root"),
+    ] {
+        if cfg!(windows) && dir == &PathBuf::from("/") {
+            continue;
+        }
+        let err = ask(&server, dir).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+    }
+    // 主目录下的项目照常可用。
+    let in_home = env.home.join("work").join("p");
+    std::fs::create_dir_all(in_home.join(".git")).unwrap();
+    assert_eq!(ask(&server, &in_home).unwrap(), "ready");
+    // 不存在的目录与文件。
+    let err = ask(&server, &env.base.join("missing")).unwrap_err();
+    assert!(err.contains("not an existing directory"), "{err}");
+    std::fs::write(env.base.join("f.txt"), "x").unwrap();
+    assert!(ask(&server, &env.base.join("f.txt")).is_err());
+    server.shutdown();
+}
+
+#[test]
+fn allow_any_workspace_coexists_with_roots_and_static_workspaces() {
+    let env = any_env();
+    let fixture = Fixture::default();
+    let root = env.base.join("work");
+    let under_root = root.join("plain-no-marker");
+    std::fs::create_dir_all(&under_root).unwrap();
+    let server = any_server(&env, &fixture, vec![root.clone()]);
+    // 根下的目录不需要项目标志；根外的需要。
+    assert_eq!(ask(&server, &under_root).unwrap(), "ready");
+    let outside = env.base.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert!(ask(&server, &outside).is_err());
+    std::fs::write(outside.join("go.mod"), "module x").unwrap();
+    assert_eq!(ask(&server, &outside).unwrap(), "ready");
+    let err = server.codebase_retrieval("find x", None).unwrap_err();
+    assert!(err.contains("allowed roots:"), "{err}");
+    assert!(err.contains("any other project root"), "{err}");
+
+    // 与静态工作区共存：静态优先。
+    let fixed = env.base.join("fixed");
+    std::fs::create_dir_all(&fixed).unwrap();
+    let mut opts = options(Duration::from_secs(1));
+    opts.allow_any_workspace = true;
+    opts.home_dir = Some(env.home.clone());
+    opts.ondemand_state_dir = Some(env.states.clone());
+    opts.workspace_roots = Some(vec![fixed.clone()]);
+    let both = create_server(&settings(&env.base), opts, fixture.factory()).unwrap();
+    assert_eq!(ask(&both, &fixed).unwrap(), "ready");
+    assert!(both.ondemand_indexers().is_empty());
+    assert!(both.codebase_retrieval("find x", None).is_err());
+    both.shutdown();
+    server.shutdown();
+
+    // 开关默认关闭：根外的项目仍被拒。
+    let off = ondemand_server(
+        &Projects {
+            _tmp: tempfile::tempdir().unwrap(),
+            work: root.clone(),
+            states: env.states.clone(),
+        },
+        &fixture,
+        &Arc::default(),
+        8,
+        vec![],
+        Duration::from_secs(1),
+    );
+    assert!(!off.allow_any_workspace());
+    assert!(ask(&off, &outside).is_err());
+    off.shutdown();
+}
+
+#[test]
+fn allow_any_workspace_schema_and_stdio_listing() {
+    let tool = serde_json::to_value(tool_definition_with(&[], true)).unwrap();
+    let schema = &tool["inputSchema"];
+    assert_eq!(
+        schema["required"],
+        json!(["information_request", "workspace_folder"])
+    );
+    let description = schema["properties"]["workspace_folder"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("必须传当前项目根目录的绝对路径"));
+    assert!(description.contains("可传任意项目根目录"), "{description}");
+    let with_roots =
+        serde_json::to_value(tool_definition_with(&[PathBuf::from("/srv/w")], true)).unwrap();
+    let text = with_roots["inputSchema"]["properties"]["workspace_folder"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("以下目录中的项目：/srv/w"), "{text}");
+    assert!(text.contains("此外可传任意项目根目录"), "{text}");
+    // 开关关闭且没有根：与黄金样本逐字相同。
+    assert_eq!(
+        serde_json::to_value(tool_definition_with(&[], false)).unwrap(),
+        serde_json::to_value(tool_definition()).unwrap()
+    );
+}
+
+#[test]
+fn allow_any_workspace_path_rules_follow_normcase() {
+    let home = Some("C:\\Users\\Me");
+    // Windows：不区分大小写与斜杠方向。
+    assert_eq!(
+        forbidden_workspace_reason("c:/users/ME/", home, true),
+        Some("the home directory")
+    );
+    assert_eq!(
+        forbidden_workspace_reason("C:\\USERS", home, true),
+        Some("the parent of the home directory")
+    );
+    assert_eq!(
+        forbidden_workspace_reason("D:\\", home, true),
+        Some("the filesystem root")
+    );
+    assert_eq!(
+        forbidden_workspace_reason("C:\\Users\\Me\\proj", home, true),
+        None
+    );
+    assert_eq!(
+        forbidden_workspace_reason("C:\\Users\\Other", home, true),
+        None
+    );
+    assert_eq!(forbidden_workspace_reason("C:\\Users2", home, true), None);
+    // Unix：区分大小写。
+    assert_eq!(
+        forbidden_workspace_reason("/home/me", Some("/home/me"), false),
+        Some("the home directory")
+    );
+    assert_eq!(
+        forbidden_workspace_reason("/home", Some("/home/me"), false),
+        Some("the parent of the home directory")
+    );
+    assert_eq!(
+        forbidden_workspace_reason("/Home/me", Some("/home/me"), false),
+        None
+    );
+    assert_eq!(
+        forbidden_workspace_reason("/", None, false),
+        Some("the filesystem root")
+    );
+    assert_eq!(forbidden_workspace_reason("/srv/p", None, false), None);
+
+    // 项目标志。
+    assert!(has_project_marker(["src", "pom.xml"], false));
+    assert!(has_project_marker([".git"], false));
+    assert!(has_project_marker(["App.sln"], false));
+    assert!(has_project_marker(["x.csproj"], false));
+    assert!(!has_project_marker([".sln", "readme.md", "src"], false));
+    assert!(!has_project_marker(["POM.XML"], false));
+    assert!(has_project_marker(["POM.XML"], true));
+    assert!(has_project_marker(["APP.SLN"], true));
+    assert!(has_project_marker(["makefile"], true));
+    assert!(!has_project_marker(["makefile"], false));
+}
+
+#[test]
+fn allow_any_workspace_configuration_parsing() {
+    let plain = config_from(
+        McpOverrides::default(),
+        &[("OCE_WORKSPACE", ".".to_string())],
+    )
+    .unwrap();
+    assert!(!plain.allow_any_workspace);
+    // 环境变量开启：零个静态工作区，不做 cwd 回退。
+    let any = config_from(
+        McpOverrides::default(),
+        &[("OCE_ALLOW_ANY_WORKSPACE", "1".to_string())],
+    )
+    .unwrap();
+    assert!(any.allow_any_workspace);
+    assert!(any.workspace_roots.is_empty());
+    assert!(any.ondemand_roots.is_empty());
+    // 参数优先于环境变量；0 / false 关闭。
+    let flag = config_from(
+        McpOverrides {
+            allow_any_workspace: Some(true),
+            ..Default::default()
+        },
+        &[("OCE_ALLOW_ANY_WORKSPACE", "0".to_string())],
+    )
+    .unwrap();
+    assert!(flag.allow_any_workspace);
+    let off = config_from(
+        McpOverrides::default(),
+        &[("OCE_ALLOW_ANY_WORKSPACE", "false".to_string())],
+    )
+    .unwrap();
+    assert!(!off.allow_any_workspace);
+    assert!(!off.workspace_roots.is_empty());
+    assert!(
+        config_from(
+            McpOverrides::default(),
+            &[("OCE_ALLOW_ANY_WORKSPACE", "maybe".to_string())]
+        )
+        .is_err()
+    );
+    // 命令行。
+    let args = McpArgs::try_parse_from(["oce-client-mcp", "--allow-any-workspace"]).unwrap();
+    assert_eq!(
+        overrides_from_args(&args).unwrap().allow_any_workspace,
+        Some(true)
+    );
+    let bare = McpArgs::try_parse_from(["oce-client-mcp"]).unwrap();
+    assert_eq!(
+        overrides_from_args(&bare).unwrap().allow_any_workspace,
+        None
+    );
 }

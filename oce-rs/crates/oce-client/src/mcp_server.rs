@@ -52,16 +52,95 @@ pub const INFORMATION_REQUEST_DESCRIPTION: &str = "A description of the informat
 pub const WORKSPACE_FOLDER_DESCRIPTION: &str = "Path to the workspace folder to search. Required when multiple workspace folders are open. Use the folder paths shown in your system prompt.";
 
 /// 配置了按需根时追加到 `workspace_folder` 描述后的说明（根列表由 `, ` 连接）。
-pub fn ondemand_description(roots: &[PathBuf]) -> String {
+pub fn ondemand_description(roots: &[PathBuf], allow_any: bool) -> String {
     let listed: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-    format!(
-        "{WORKSPACE_FOLDER_DESCRIPTION} 必须传当前项目根目录的绝对路径；本服务按需索引以下目录中的项目：{}",
-        listed.join(", ")
-    )
+    let any = format!(
+        "可传任意项目根目录（目录内直接包含 {} 等项目标志）",
+        PROJECT_MARKERS[..4].join("、")
+    );
+    let tail = match (listed.is_empty(), allow_any) {
+        (false, false) => format!("本服务按需索引以下目录中的项目：{}", listed.join(", ")),
+        (false, true) => format!(
+            "本服务按需索引以下目录中的项目：{}；此外{any}",
+            listed.join(", ")
+        ),
+        (true, _) => any,
+    };
+    format!("{WORKSPACE_FOLDER_DESCRIPTION} 必须传当前项目根目录的绝对路径；{tail}")
+}
+
+/// 项目标志：`allow_any_workspace` 时，目录内直接包含其中之一（或 `*.sln` / `*.csproj`）才视为项目根。
+pub const PROJECT_MARKERS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "package.json",
+    "go.mod",
+    "Cargo.toml",
+    "pyproject.toml",
+    "setup.py",
+    "requirements.txt",
+    "*.sln",
+    "*.csproj",
+    "composer.json",
+    "Gemfile",
+    "CMakeLists.txt",
+    "Makefile",
+];
+
+/// 目录项名字里是否有项目标志（`windows` 时不区分大小写，与文件系统一致）。
+pub fn has_project_marker<I, S>(names: I, windows: bool) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    names.into_iter().any(|name| {
+        let name = name.as_ref();
+        let name = if windows {
+            name.to_lowercase()
+        } else {
+            name.to_string()
+        };
+        PROJECT_MARKERS
+            .iter()
+            .any(|marker| match marker.strip_prefix('*') {
+                Some(suffix) => name.len() > suffix.len() && name.ends_with(suffix),
+                None if windows => name == marker.to_lowercase(),
+                None => name == *marker,
+            })
+    })
+}
+
+/// `allow_any_workspace` 下被直接拒绝的目录：文件系统根、用户主目录本身、主目录的直接父目录
+/// （按 `normcase` 语义比较；纯函数，便于在任意平台上验证 Windows 规则）。返回拒绝原因。
+pub fn forbidden_workspace_reason(
+    path: &str,
+    home: Option<&str>,
+    windows: bool,
+) -> Option<&'static str> {
+    let parts = path_components(path, windows);
+    if parts.is_empty() || (windows && parts.len() == 1) {
+        return Some("the filesystem root");
+    }
+    let home_parts = path_components(home?, windows);
+    if home_parts.is_empty() {
+        return None;
+    }
+    if parts == home_parts {
+        return Some("the home directory");
+    }
+    if parts[..] == home_parts[..home_parts.len() - 1] {
+        return Some("the parent of the home directory");
+    }
+    None
 }
 
 /// 配置了按需根时的 inputSchema：`workspace_folder` 必填，描述追加按需根说明。
-fn ondemand_input_schema(roots: &[PathBuf]) -> JsonObject {
+fn ondemand_input_schema(roots: &[PathBuf], allow_any: bool) -> JsonObject {
     json_object(json!({
         "properties": {
             "information_request": {
@@ -70,7 +149,7 @@ fn ondemand_input_schema(roots: &[PathBuf]) -> JsonObject {
                 "type": "string"
             },
             "workspace_folder": {
-                "description": ondemand_description(roots),
+                "description": ondemand_description(roots, allow_any),
                 "title": "Workspace Folder",
                 "type": "string"
             }
@@ -126,13 +205,18 @@ pub fn tool_definition() -> Tool {
 
 /// 配置了按需根（`ondemand_roots` 非空）时的工具定义；为空时与 [`tool_definition`] 逐字相同。
 pub fn tool_definition_for(ondemand_roots: &[PathBuf]) -> Tool {
-    if ondemand_roots.is_empty() {
+    tool_definition_with(ondemand_roots, false)
+}
+
+/// 同 [`tool_definition_for`]，另可开启 `allow_any_workspace`（此时 `workspace_folder` 同样必填）。
+pub fn tool_definition_with(ondemand_roots: &[PathBuf], allow_any: bool) -> Tool {
+    if ondemand_roots.is_empty() && !allow_any {
         return tool_definition();
     }
     Tool::new(
         TOOL_NAME,
         TOOL_DESCRIPTION,
-        ondemand_input_schema(ondemand_roots),
+        ondemand_input_schema(ondemand_roots, allow_any),
     )
     .with_raw_output_schema(Arc::new(output_schema()))
 }
@@ -151,6 +235,10 @@ pub struct ServerOptions {
     pub ondemand_roots: Vec<PathBuf>,
     /// Rust 版新增：同时活动的按需工作区上限。
     pub max_workspaces: usize,
+    /// Rust 版新增：`workspace_folder` 不在任何根下时，只要是项目根目录也按需索引（`--allow-any-workspace`）。
+    pub allow_any_workspace: bool,
+    /// Rust 版新增：用户主目录（`allow_any_workspace` 下拒绝它及其直接父目录）；`None` 时取 HOME / USERPROFILE。
+    pub home_dir: Option<PathBuf>,
     /// Rust 版新增：按需工作区默认状态目录（无 `state_dir` 时使用）；`None` 为 `~/.oce/client-state`。
     pub ondemand_state_dir: Option<PathBuf>,
 }
@@ -165,6 +253,8 @@ impl Default for ServerOptions {
             ready_timeout: Duration::from_secs(3),
             log_level: "warning".to_string(),
             ondemand_roots: Vec::new(),
+            allow_any_workspace: false,
+            home_dir: None,
             max_workspaces: DEFAULT_MAX_WORKSPACES,
             ondemand_state_dir: None,
         }
@@ -189,6 +279,8 @@ struct Core {
     gates: HashMap<PathBuf, Arc<Semaphore>>,
     /// 按需索引：允许的上级目录（已解析）。
     ondemand_roots: Vec<PathBuf>,
+    allow_any_workspace: bool,
+    home_dir: Option<PathBuf>,
     max_workspaces: usize,
     /// 按需工作区状态库所在目录（`--state-dir`，否则 `~/.oce/client-state`）。
     ondemand_state_dir: PathBuf,
@@ -450,7 +542,7 @@ pub fn create_server(
     let configured: Vec<PathBuf> = match options.workspace_roots {
         Some(roots) if !roots.is_empty() => roots,
         // 配了按需根且没有静态工作区：零个静态工作区，不回退到 settings.root。
-        _ if !ondemand_roots.is_empty() => Vec::new(),
+        _ if !ondemand_roots.is_empty() || options.allow_any_workspace => Vec::new(),
         _ => vec![settings.root.clone()],
     };
     let mut roots: Vec<PathBuf> = Vec::new();
@@ -466,7 +558,7 @@ pub fn create_server(
     }
     let ondemand_state_dir = match (&options.state_dir, &options.ondemand_state_dir) {
         (Some(dir), _) | (None, Some(dir)) => resolve_path(&expand_user(dir)),
-        (None, None) if ondemand_roots.is_empty() => PathBuf::new(),
+        (None, None) if ondemand_roots.is_empty() && !options.allow_any_workspace => PathBuf::new(),
         (None, None) => default_ondemand_state_dir().ok_or_else(|| {
             ClientError::Configuration(
                 "cannot determine the home directory for on-demand state files; pass --state-dir"
@@ -519,6 +611,16 @@ pub fn create_server(
             initial_sync: options.initial_sync,
             gates,
             ondemand_roots,
+            allow_any_workspace: options.allow_any_workspace,
+            home_dir: options
+                .home_dir
+                .clone()
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(PathBuf::from)
+                })
+                .map(|home| resolve_path(&expand_user(&home))),
             max_workspaces: options.max_workspaces.max(1),
             ondemand_state_dir,
             base_settings: settings.clone(),
@@ -565,6 +667,11 @@ impl OceMcpServer {
     /// 允许按需索引的上级目录（已解析）。
     pub fn ondemand_roots(&self) -> &[PathBuf] {
         &self.core.ondemand_roots
+    }
+
+    /// 是否开启了 `allow_any_workspace`。
+    pub fn allow_any_workspace(&self) -> bool {
+        self.core.allow_any_workspace
     }
 
     /// 当前活动的按需索引器（顺序不定）；供测试与诊断。
@@ -637,7 +744,7 @@ impl OceMcpServer {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        if core.ondemand_roots.is_empty() {
+        if core.ondemand_roots.is_empty() && !core.allow_any_workspace {
             return format!("allowed: {}", list(&core.roots));
         }
         let configured = if core.roots.is_empty() {
@@ -646,8 +753,17 @@ impl OceMcpServer {
             list(&core.roots)
         };
         format!(
-            "configured workspaces: {configured}; allowed roots: {}",
-            list(&core.ondemand_roots)
+            "configured workspaces: {configured}; allowed roots: {}{}",
+            if core.ondemand_roots.is_empty() {
+                "(none)".to_string()
+            } else {
+                list(&core.ondemand_roots)
+            },
+            if core.allow_any_workspace {
+                "; any project root is also allowed (--allow-any-workspace)"
+            } else {
+                ""
+            }
         )
     }
 
@@ -655,16 +771,24 @@ impl OceMcpServer {
     fn resolve_target(&self, workspace_folder: Option<&str>) -> Result<Resolved, String> {
         let core = &self.core;
         let Some(folder) = workspace_folder else {
-            if !core.ondemand_roots.is_empty() {
+            if !core.ondemand_roots.is_empty() || core.allow_any_workspace {
                 let allowed: Vec<String> = core
                     .ondemand_roots
                     .iter()
                     .map(|r| r.display().to_string())
                     .collect();
-                return Err(format!(
+                let mut message = format!(
                     "workspace_folder is required: pass the absolute path of the current project root (allowed roots: {})",
-                    allowed.join(", ")
-                ));
+                    if allowed.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        allowed.join(", ")
+                    }
+                );
+                if core.allow_any_workspace {
+                    message.push_str("; any other project root is also allowed");
+                }
+                return Err(message);
             }
             if core.indexers.len() != 1 {
                 return Err(
@@ -685,7 +809,7 @@ impl OceMcpServer {
         if let Some(root) = self.find_static(&requested) {
             return self.static_target(root);
         }
-        if !core.ondemand_roots.is_empty() && requested.is_dir() {
+        if (!core.ondemand_roots.is_empty() || core.allow_any_workspace) && requested.is_dir() {
             // `resolve_path` 已解析符号链接并归一 `..`，这里用真实路径判断是否位于某个根之下。
             let text = requested.to_string_lossy();
             let allowed = core
@@ -695,12 +819,53 @@ impl OceMcpServer {
             if allowed {
                 return self.ondemand_target(requested);
             }
+            if core.allow_any_workspace {
+                self.check_project_root(&requested)?;
+                return self.ondemand_target(requested);
+            }
+        } else if core.allow_any_workspace {
+            return Err(format!(
+                "workspace_folder is not an existing directory: {}",
+                requested.display()
+            ));
         }
         Err(format!(
             "workspace_folder is not configured: {}; {}",
             requested.display(),
             self.describe_roots()
         ))
+    }
+
+    /// `allow_any_workspace` 下的准入：不是文件系统根 / 主目录 / 主目录的直接父目录，且直接包含项目标志。
+    fn check_project_root(&self, requested: &Path) -> Result<(), String> {
+        let home = self.core.home_dir.as_ref().map(|h| h.to_string_lossy());
+        if let Some(reason) =
+            forbidden_workspace_reason(&requested.to_string_lossy(), home.as_deref(), cfg!(windows))
+        {
+            return Err(format!(
+                "workspace_folder is not allowed: {} is {reason}; pass a project root instead",
+                requested.display()
+            ));
+        }
+        let names: Vec<String> = std::fs::read_dir(requested)
+            .map_err(|err| {
+                format!(
+                    "cannot read workspace_folder {}: {err}",
+                    requested.display()
+                )
+            })?
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        if has_project_marker(&names, cfg!(windows)) {
+            Ok(())
+        } else {
+            Err(format!(
+                "not a project root: no {} found in {}",
+                PROJECT_MARKERS.join("/"),
+                requested.display()
+            ))
+        }
     }
 
     fn static_target(&self, root: &PathBuf) -> Result<Resolved, String> {
@@ -912,8 +1077,9 @@ impl ServerHandler for OceMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![tool_definition_for(
+        Ok(ListToolsResult::with_all_items(vec![tool_definition_with(
             &self.core.ondemand_roots,
+            self.core.allow_any_workspace,
         )]))
     }
 
@@ -1104,6 +1270,8 @@ pub fn run_mcp_configuration(configuration: McpConfiguration) -> ClientResult<()
         ready_timeout: configuration.ready_timeout,
         log_level: configuration.log_level.clone(),
         ondemand_roots: configuration.ondemand_roots.clone(),
+        allow_any_workspace: configuration.allow_any_workspace,
+        home_dir: None,
         max_workspaces: configuration.max_workspaces,
         ondemand_state_dir: None,
     };
@@ -1167,6 +1335,11 @@ pub struct McpArgs {
     /// absolute workspace_folder inside one of the roots. State files go to --state-dir, else ~/.oce/client-state
     #[arg(long = "workspace-root", value_name = "PATH", action = clap::ArgAction::Append)]
     pub workspace_root: Vec<PathBuf>,
+    /// (Rust 版新增) also index any project root passed as workspace_folder (a directory that directly contains .git,
+    /// pom.xml, package.json, ... ; never the filesystem root, the home directory or its parent); no cwd fallback
+    /// (OCE_ALLOW_ANY_WORKSPACE=1, default off)
+    #[arg(long = "allow-any-workspace")]
+    pub allow_any_workspace: bool,
     /// (Rust 版新增) max on-demand workspaces kept active at once; the least recently used idle one is stopped
     /// (its state file is kept) (OCE_MAX_WORKSPACES, default 8)
     #[arg(long = "max-workspaces")]
@@ -1200,6 +1373,7 @@ pub fn overrides_from_args(args: &McpArgs) -> ClientResult<McpOverrides> {
         http_timeout,
         ondemand_roots: (!args.workspace_root.is_empty()).then(|| args.workspace_root.clone()),
         max_workspaces: args.max_workspaces,
+        allow_any_workspace: args.allow_any_workspace.then_some(true),
     })
 }
 
