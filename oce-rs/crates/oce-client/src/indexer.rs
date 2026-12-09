@@ -433,7 +433,51 @@ impl WorkspaceIndexer {
         self.shared.wait_until_ready(timeout)
     }
 
+    /// 索引已完成当前全部变更（就绪屏障已达成）。
+    pub fn is_ready(&self) -> bool {
+        lock(&self.shared.state).ready()
+    }
+
+    /// 未就绪时 `retrieve` 返回的载荷：错误态带 `error`，其余为 `indexing` + 提示信息。
+    /// 供 MCP 层在排队超时时返回与 `retrieve` 完全相同的载荷。
+    pub fn unready_payload(&self, status: WaitStatus) -> RetrievalPayload {
+        let st = lock(&self.shared.state);
+        let mut payload =
+            RetrievalPayload::base(status.as_str(), self.shared.root.display().to_string());
+        if status == WaitStatus::Error {
+            payload.error = Some(
+                st.last_error
+                    .clone()
+                    .unwrap_or_else(|| "workspace synchronization failed".to_string()),
+            );
+        } else {
+            payload.message =
+                Some("Workspace indexing is still in progress; retry shortly.".to_string());
+        }
+        payload
+    }
+
+    /// 当前状态对应的未就绪等待结果（错误态且无待处理变更为 `Error`，否则 `Indexing`）。
+    pub fn unready_status(&self) -> WaitStatus {
+        let st = lock(&self.shared.state);
+        if st.state == IndexState::Error && !st.has_pending() {
+            WaitStatus::Error
+        } else {
+            WaitStatus::Indexing
+        }
+    }
+
     pub fn retrieve(&self, query: &str, timeout: Duration) -> ClientResult<RetrievalPayload> {
+        self.retrieve_until(query, Instant::now().checked_add(timeout))
+    }
+
+    /// 与 [`WorkspaceIndexer::retrieve`] 相同，但就绪等待共用调用方给定的截止时间（`None` 表示不设限）。
+    /// 截止时间已过时，已就绪的索引仍会直接检索；未就绪则立即返回 indexing/error 载荷。
+    pub fn retrieve_until(
+        &self,
+        query: &str,
+        deadline: Option<Instant>,
+    ) -> ClientResult<RetrievalPayload> {
         let shared = &self.shared;
         self.start(true)?;
         {
@@ -443,25 +487,12 @@ impl WorkspaceIndexer {
                 shared.cond.notify_all();
             }
         }
-        let deadline = Instant::now().checked_add(timeout);
         let root = shared.root.display().to_string();
         loop {
             let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            let status = shared.wait_until_ready(remaining.or(Some(timeout)))?;
+            let status = shared.wait_until_ready(remaining)?;
             if status != WaitStatus::Ready {
-                let st = lock(&shared.state);
-                let mut payload = RetrievalPayload::base(status.as_str(), root);
-                if status == WaitStatus::Error {
-                    payload.error = Some(
-                        st.last_error
-                            .clone()
-                            .unwrap_or_else(|| "workspace synchronization failed".to_string()),
-                    );
-                } else {
-                    payload.message =
-                        Some("Workspace indexing is still in progress; retry shortly.".to_string());
-                }
-                return Ok(payload);
+                return Ok(self.unready_payload(status));
             }
 
             let mut runtime = lock(&shared.runtime);

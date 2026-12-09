@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use rmcp::model::{
@@ -315,13 +315,41 @@ impl OceMcpServer {
         information_request: &str,
         workspace_folder: Option<&str>,
     ) -> Result<RetrievalPayload, String> {
+        self.codebase_retrieval_until(
+            information_request,
+            workspace_folder,
+            Instant::now().checked_add(self.core.ready_timeout),
+        )
+    }
+
+    /// 与 [`OceMcpServer::codebase_retrieval`] 相同，但就绪等待共用调用方在请求进入时建立的截止时间
+    /// （排队等并发名额的时间已计入 `ready_timeout` 预算）。
+    pub fn codebase_retrieval_until(
+        &self,
+        information_request: &str,
+        workspace_folder: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<RetrievalPayload, String> {
         if information_request.trim().is_empty() {
             return Err("information_request must not be empty".to_string());
         }
         let indexer = self.indexer_for(workspace_folder)?;
         indexer
-            .retrieve(information_request, self.core.ready_timeout)
+            .retrieve_until(information_request, deadline)
             .map_err(|err| err.to_string())
+    }
+
+    /// 排队超过 `ready_timeout` 仍没拿到并发名额、且索引未就绪时返回的载荷（与 `retrieve` 的未就绪载荷一致）；
+    /// 索引已就绪（名额只是被其它检索占用）或工作区无法解析时返回 `None`，调用方应继续等名额。
+    fn unready_payload_on_gate_timeout(
+        &self,
+        workspace_folder: Option<&str>,
+    ) -> Option<RetrievalPayload> {
+        let indexer = self.indexer_for(workspace_folder).ok()?;
+        if indexer.is_ready() {
+            return None;
+        }
+        Some(indexer.unready_payload(indexer.unready_status()))
     }
 }
 
@@ -430,23 +458,64 @@ impl ServerHandler for OceMcpServer {
             Ok(parsed) => parsed,
             Err(message) => return Ok(tool_error(format!("{prefix}{message}"))),
         };
+        if information_request.trim().is_empty() {
+            // 参数错误无需排队（也不能被排队超时的 indexing 载荷掩盖）。
+            return Ok(tool_error(format!(
+                "{prefix}information_request must not be empty"
+            )));
+        }
         let server = self.clone();
-        // 先在异步侧排队再进入 blocking 池：并发调用风暴下线程数有界，就绪等待与超时仍在拿到名额之后才开始计时。
+        // 请求进入时建立截止时间：排队等并发名额与就绪等待共用 `ready_timeout` 这一份预算。
+        let deadline = Instant::now().checked_add(server.core.ready_timeout);
+        // 先在异步侧排队再进入 blocking 池：并发调用风暴下线程数有界。
         // 调用被取消时 future 被丢弃，名额随之归还。
+        let mut early_payload = None;
         let permit = match server.gate_for(workspace_folder.as_deref()) {
-            Some(gate) => gate.acquire_owned().await.ok(),
+            Some(gate) => {
+                let waited = match deadline {
+                    Some(deadline) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        tokio::time::timeout(remaining, Arc::clone(&gate).acquire_owned())
+                            .await
+                            .ok()
+                    }
+                    None => Some(Arc::clone(&gate).acquire_owned().await),
+                };
+                match waited {
+                    Some(acquired) => acquired.ok(),
+                    None => {
+                        // 预算耗尽仍未拿到名额：索引未就绪就按 indexing 返回；已就绪则只是名额被
+                        // 其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
+                        early_payload =
+                            server.unready_payload_on_gate_timeout(workspace_folder.as_deref());
+                        if early_payload.is_some() {
+                            None
+                        } else {
+                            gate.acquire_owned().await.ok()
+                        }
+                    }
+                }
+            }
             None => None,
         };
-        let outcome = tokio::task::spawn_blocking(move || {
-            // 名额随阻塞工作结束才归还（即使调用方已取消），保证 blocking 线程数有界。
-            let _permit = permit;
-            server.codebase_retrieval(&information_request, workspace_folder.as_deref())
-        })
-        .await;
-        let payload = match outcome {
-            Ok(Ok(payload)) => payload,
-            Ok(Err(message)) => return Ok(tool_error(format!("{prefix}{message}"))),
-            Err(join_error) => return Ok(tool_error(format!("{prefix}{join_error}"))),
+        let payload = if let Some(payload) = early_payload {
+            payload
+        } else {
+            let outcome = tokio::task::spawn_blocking(move || {
+                // 名额随阻塞工作结束才归还（即使调用方已取消），保证 blocking 线程数有界。
+                let _permit = permit;
+                server.codebase_retrieval_until(
+                    &information_request,
+                    workspace_folder.as_deref(),
+                    deadline,
+                )
+            })
+            .await;
+            match outcome {
+                Ok(Ok(payload)) => payload,
+                Ok(Err(message)) => return Ok(tool_error(format!("{prefix}{message}"))),
+                Err(join_error) => return Ok(tool_error(format!("{prefix}{join_error}"))),
+            }
         };
         // FastMCP 的结果：文本为缩进 2 的 JSON（字段顺序同 Python dict 的插入顺序），并附 structuredContent。
         let text = serde_json::to_string_pretty(&payload)
