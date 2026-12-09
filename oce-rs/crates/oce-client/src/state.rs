@@ -176,6 +176,9 @@ impl SQLiteStateStore {
         let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
         // WAL 下 NORMAL 不会损坏数据库，只可能在断电时丢最后一次提交，换来更快的批量写入。
         conn.execute_batch("PRAGMA synchronous=NORMAL;")?;
+        // SQLite 页缓存默认 2000 KiB，8960 个文件的状态库（约 3.7 MB）一次全表扫描就会占满；
+        // 实测收窄到 512 KiB 对扫描/批量更新/规划查询耗时没有可测影响，每个工作区少占约 1.5 MB。
+        conn.execute_batch("PRAGMA cache_size=-512;")?;
         let store = Self {
             path,
             conn: Mutex::new(conn),

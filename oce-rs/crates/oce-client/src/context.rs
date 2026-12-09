@@ -104,25 +104,21 @@ fn is_pending_removal_row(row: &ReconcileRow, synced_generation: i64) -> bool {
 
 /// 对账时读文件并哈希的 worker 数：不超过 `HASH_WORKERS_MAX`、不超过 CPU 数、不超过待读文件数；
 /// 待读文件少于 `HASH_SERIAL_BELOW` 时直接在当前线程串行做（省掉建线程的开销）。
+///
+/// 测试机（8 核）openidea 8960 文件、全新状态库的对账耗时：1/2/4/8 个 worker 约 3.4/2.4/1.9/1.6 s，
+/// 峰值 RSS 约 15.7/18.7/20.7/22.7 MB；CPU 时间基本相同。取 8（更快，多 2 MB 瞬时内存，对账后即还给系统）。
+/// 单文件增量对账时串行与并行无可测差别，小批量走串行只是省去建线程。
 const HASH_WORKERS_MAX: usize = 8;
-const HASH_SERIAL_BELOW: usize = 0;
+const HASH_SERIAL_BELOW: usize = 4;
 
 fn hash_worker_count(files: usize) -> usize {
-    let max = std::env::var("OCE_X_HASH_WORKERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(HASH_WORKERS_MAX);
-    let serial_below = std::env::var("OCE_X_HASH_SERIAL_BELOW")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(HASH_SERIAL_BELOW);
-    if files < serial_below {
+    if files < HASH_SERIAL_BELOW {
         return 1;
     }
     std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
-        .clamp(1, max.max(1))
+        .clamp(1, HASH_WORKERS_MAX)
         .min(files.max(1))
 }
 
