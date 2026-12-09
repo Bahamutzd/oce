@@ -14,6 +14,9 @@ pub struct RetrievalAudit {
     pub scope_size: Option<usize>,
     pub hit_count: usize,
     pub total_ms: i64,
+    /// 标识符出现位置通道被触发却没能召回（索引未就绪/超时/失败）的原因；`None` 为正常。
+    /// 有值时 `formatted_retrieval` 最前面会带一行固定提示。
+    pub ident_pending: Option<String>,
     /// 各阶段耗时（毫秒），键名 intent/rewrite/dense/exact/fuse/rerank/llm_rerank/select；
     /// 同名阶段累加，保持首次出现的顺序。
     pub stages: Vec<(String, i64)>,

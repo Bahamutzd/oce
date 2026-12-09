@@ -9,6 +9,8 @@ mod blob;
 mod chain;
 mod chunk;
 mod conn;
+mod ident;
+mod ident_rank;
 mod lookup;
 mod symbol;
 mod uow;
@@ -16,9 +18,13 @@ mod uow;
 pub use blob::SqlBlobRepository;
 pub use chain::SqlChainRepository;
 pub use chunk::SqlChunkRepository;
+pub use ident::SqlIdentSearchStore;
 pub use lookup::SqlChunkLookup;
 pub use symbol::SymbolSearchStore;
 pub use uow::{SqlUnitOfWork, SqlUnitOfWorkFactory};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ident_tests;

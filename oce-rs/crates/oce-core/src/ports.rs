@@ -18,7 +18,7 @@ use crate::chain::Chain;
 use crate::chunk::{Chunk, ChunkRef, LocatedChunk};
 use crate::errors::OceResult;
 use crate::reports::VectorStoreStat;
-use crate::search::{PathSearchResult, SearchHit};
+use crate::search::{IdentRecall, IdentTerm, PathSearchResult, SearchHit};
 use crate::symbols::SymbolOccurrence;
 
 // ---------------------------------------------------------------------------
@@ -261,6 +261,25 @@ pub trait ExactSearchStore: Send + Sync {
         allowed_blob_names: Option<&[String]>,
         top_k: usize,
     ) -> OceResult<Vec<SearchHit>>;
+}
+
+/// 标识符「出现位置」召回（grep 式）：在 scope 内找出正文含这些标识符的 chunk（含引用，不只是定义）。
+///
+/// 与 [`ExactSearchStore`] 的区别：后者只查索引时写入的定义/端点符号表；本端口直接在 chunk 正文上做
+/// 大小写不敏感的子串匹配，已建好索引的仓库无需重建即可生效，也没有 scope 大小上限。
+/// 实现需要自带耗时/数量上限；后端做不到时应返回空而不是报错。
+#[async_trait]
+pub trait IdentSearchStore: Send + Sync {
+    /// `terms` 里以 `@` 开头的是注解（`@CestcIgnore`），实现据此把「处理用法」
+    /// （`@interface X`、`X.class`、`getAnnotation` …）排在只是贴了注解的业务代码前面。
+    /// 命中最多 `top_k` 条、每个文件最多 `max_per_path` 条，`score` 归一到 (0, 1]。
+    async fn search_ident(
+        &self,
+        terms: &[IdentTerm],
+        allowed_blob_names: &[String],
+        top_k: usize,
+        max_per_path: usize,
+    ) -> OceResult<IdentRecall>;
 }
 
 /// 写入向量库的一个 chunk 条目。

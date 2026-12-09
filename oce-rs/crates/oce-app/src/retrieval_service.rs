@@ -12,7 +12,7 @@ use oce_core::metrics::MetricsSink;
 use oce_core::ports::{ChunkLookup, Queue, UnitOfWorkFactory};
 use oce_core::usage::collect_usage;
 use oce_core::{OceError, OceResult};
-use oce_retrieval::format_retrieval;
+use oce_retrieval::format_retrieval_with_notice;
 use sha2::{Digest, Sha256};
 
 use crate::api::{
@@ -306,7 +306,7 @@ impl RetrievalService {
             ));
         }
         Ok(RetrieveResultInner {
-            formatted: format_retrieval(&outcome.hits),
+            formatted: format_retrieval_with_notice(&outcome.hits, outcome.audit.ident_pending.is_some()),
         })
     }
 }

@@ -13,11 +13,13 @@ use oce_config::RetrievalSettings;
 use oce_core::errors::OceResult;
 use oce_core::intent::QueryIntent;
 use oce_core::ports::{
-    ChunkLookup, Embedder, ExactSearchStore, PathSearchStore, Reranker, SearchStore,
+    ChunkLookup, Embedder, ExactSearchStore, IdentSearchStore, PathSearchStore, Reranker,
+    SearchStore,
 };
-use oce_core::search::SearchHit;
+use oce_core::search::{IdentRecall, IdentTerm, SearchHit};
 use oce_intent::{
-    HeuristicQueryPlanner, IntentResolver, RetrievalStrategy, extract_symbols, get_strategy,
+    HeuristicQueryPlanner, IntentResolver, RetrievalStrategy, extract_ident_terms, extract_symbols,
+    get_strategy,
     should_use_path_index, split_independent_clauses,
 };
 use oce_lexical::LexicalSearchStore;
@@ -42,6 +44,8 @@ pub struct RetrievalDeps {
     pub path_store: Option<Arc<dyn PathSearchStore>>,
     /// 词面（BM25）召回；缺失或 `lexical_enabled=false` 时不启用。
     pub lexical_store: Option<Arc<dyn LexicalSearchStore>>,
+    /// 标识符出现位置（grep 式）召回；缺失或 `ident_enabled=false` 时不启用。
+    pub ident_store: Option<Arc<dyn IdentSearchStore>>,
     /// 路径召回回填首个 chunk 用；缺失时路径召回只对内容命中加权。
     pub chunk_lookup: Option<Arc<dyn ChunkLookup>>,
     pub reranker: Arc<dyn Reranker>,
@@ -63,6 +67,8 @@ pub struct RetrievalPipeline {
     planner: HeuristicQueryPlanner,
     /// 精确召回与端点提升使用的标识符提取函数；默认 `oce_intent::extract_symbols`，测试可注入。
     symbol_extractor: fn(&str) -> Vec<String>,
+    /// 出现位置通道的查询词提取函数；默认 `oce_intent::extract_ident_terms`，测试可注入。
+    ident_extractor: fn(&str) -> Vec<IdentTerm>,
 }
 
 type EmbedCell = Arc<OnceCell<Arc<Vec<f32>>>>;
@@ -123,12 +129,19 @@ impl RetrievalPipeline {
             llm_rerank_enabled,
             planner,
             symbol_extractor: extract_symbols,
+            ident_extractor: extract_ident_terms,
         }
     }
 
     /// 替换标识符提取函数（测试与评测使用）。
     pub fn with_symbol_extractor(mut self, extractor: fn(&str) -> Vec<String>) -> Self {
         self.symbol_extractor = extractor;
+        self
+    }
+
+    /// 替换出现位置通道的查询词提取函数（测试使用）。
+    pub fn with_ident_extractor(mut self, extractor: fn(&str) -> Vec<IdentTerm>) -> Self {
+        self.ident_extractor = extractor;
         self
     }
 
@@ -320,20 +333,40 @@ impl RetrievalPipeline {
             let result = self.recall_lexical(&lexical_query, scope).await;
             (result, elapsed_ms(t))
         };
-        let ((dense_result, dense_ms), (exact_hits, exact_ms), (lexical_hits, lexical_ms)) =
-            futures::join!(dense, exact, lexical);
+        let ident = async {
+            let t = Instant::now();
+            let result = self.recall_ident(query, scope).await;
+            (result, elapsed_ms(t))
+        };
+        let (
+            (dense_result, dense_ms),
+            (exact_hits, exact_ms),
+            (lexical_hits, lexical_ms),
+            (ident_recall, ident_ms),
+        ) = futures::join!(dense, exact, lexical, ident);
         audit.add_stage("dense", dense_ms);
         audit.add_stage("exact", exact_ms);
         if self.lexical_active() {
             audit.add_stage("lexical", lexical_ms);
         }
+        // 只有查询含代码线索、通道真的运行过才记录阶段，无线索查询的审计与之前一致。
+        if ident_recall.is_some() {
+            audit.add_stage("ident", ident_ms);
+        }
+        let ident_recall = ident_recall.unwrap_or_default();
+        Self::note_ident_pending(&ident_recall, audit);
         let result_lists = dense_result?;
-        if result_lists.is_empty() && exact_hits.is_empty() && lexical_hits.is_empty() {
+        if result_lists.is_empty()
+            && exact_hits.is_empty()
+            && lexical_hits.is_empty()
+            && ident_recall.hits.is_empty()
+        {
             return Ok(Vec::new());
         }
 
         let t = Instant::now();
-        let fused = self.fuse_channels(result_lists, lexical_hits);
+        let reserve = ident_recall.reserve.clone();
+        let fused = self.fuse_channels(result_lists, lexical_hits, ident_recall);
         let hits = self.merge_exact_hits(exact_hits, fused, detected);
         audit.add_stage("fuse", elapsed_ms(t));
 
@@ -345,6 +378,7 @@ impl RetrievalPipeline {
             detected,
             detected,
             rerank_hint.as_deref(),
+            &reserve,
             audit,
         )
         .await
@@ -361,6 +395,7 @@ impl RetrievalPipeline {
         promote_intent: Option<QueryIntent>,
         applied_intent: Option<QueryIntent>,
         rerank_hint: Option<&str>,
+        reserve: &[String],
         audit: &mut RetrievalAudit,
     ) -> OceResult<Vec<SearchHit>> {
         let use_llm = self.use_llm_rerank(strategy);
@@ -410,9 +445,9 @@ impl RetrievalPipeline {
         let t = Instant::now();
         let floor = self.settings.confidence_floor;
         hits.retain(|h| h.score * factor(&h.path) >= floor);
-        let selected = self
-            .selector_for(strategy, applied_intent)?
-            .select(&hits, self.settings.final_select_k);
+        let selector = self.selector_for(strategy, applied_intent)?;
+        let selected = selector.select(&hits, self.settings.final_select_k);
+        let selected = self.reserve_identifiers(&selector, &hits, selected, reserve);
         audit.add_stage("select", elapsed_ms(t));
         Ok(selected)
     }
@@ -577,6 +612,109 @@ impl RetrievalPipeline {
         })
     }
 
+    /// 标识符出现位置召回：只在查询含明确代码线索时运行；超时或失败降级为空。
+    /// 返回 `None` 表示通道没有运行（关闭、无存储、无线索），此时整条检索与未引入该通道时一致。
+    async fn recall_ident(&self, query: &str, scope: &[String]) -> Option<IdentRecall> {
+        if !self.settings.ident_enabled {
+            return None;
+        }
+        let store = self.deps.ident_store.as_ref()?;
+        let terms = (self.ident_extractor)(query);
+        if terms.is_empty() {
+            return None;
+        }
+        let call = store.search_ident(
+            &terms,
+            scope,
+            self.settings.ident_top_k,
+            self.settings.ident_max_per_path,
+        );
+        let outcome = match tokio::time::timeout(
+            Duration::from_secs_f64(self.settings.ident_timeout_seconds.max(0.001)),
+            call,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                warn!("Identifier occurrence recall timed out; using other channels");
+                return Some(IdentRecall {
+                    index_pending: Some("超时".to_owned()),
+                    ..IdentRecall::default()
+                });
+            }
+        };
+        Some(outcome.unwrap_or_else(|error| {
+            warn!("Identifier occurrence recall failed; using other channels: {error}");
+            IdentRecall {
+                index_pending: Some(format!("失败: {error}")),
+                ..IdentRecall::default()
+            }
+        }))
+    }
+
+    /// 多个代码标识符时的最终选择保底：rerank 与覆盖度选择都拿原问题比较，命中数多的标识符
+    /// （如 SM4 的 4–5 个文件）会占满名额，只有一个文件的标识符（BCrypt）被挤掉。
+    /// 这里为每个没出现在结果里的保底标识符，从候选里取排名最靠前、正文含该标识符的 chunk，
+    /// 放到候选最前再走同一个选择器（每文件上限、字符预算、重叠规则都不变）；保底名额不超过总名额的一半。
+    /// `reserve` 为空（0 或 1 个标识符、低置信线索、常见词）时原样返回，与未引入保底时逐位一致。
+    fn reserve_identifiers(
+        &self,
+        selector: &CoverageSelector,
+        hits: &[SearchHit],
+        selected: Vec<SearchHit>,
+        reserve: &[String],
+    ) -> Vec<SearchHit> {
+        if reserve.len() < 2 {
+            return selected;
+        }
+        let top_k = self.settings.final_select_k;
+        let contains = |h: &SearchHit, id: &str| h.content.to_ascii_lowercase().contains(id);
+        let mut forced: Vec<usize> = Vec::new();
+        for id in reserve {
+            if forced.len() >= (top_k / 2).max(1) {
+                break;
+            }
+            if selected.iter().any(|h| contains(h, id)) {
+                continue;
+            }
+            if let Some(index) = hits
+                .iter()
+                .enumerate()
+                .position(|(i, h)| !forced.contains(&i) && contains(h, id))
+            {
+                forced.push(index);
+            }
+        }
+        if forced.is_empty() {
+            return selected;
+        }
+        let mut ordered: Vec<SearchHit> = forced.iter().map(|&i| hits[i].clone()).collect();
+        ordered.extend(
+            hits.iter()
+                .enumerate()
+                .filter(|(i, _)| !forced.contains(i))
+                .map(|(_, h)| h.clone()),
+        );
+        let mut out = selector.select(&ordered, top_k);
+        // 恢复原有排名顺序：保底项只是「入选」，不改变展示顺序规则。
+        let rank: HashMap<HitKey, usize> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, h)| (search_hit_key(h), i))
+            .collect();
+        out.sort_by_key(|h| rank.get(&search_hit_key(h)).copied().unwrap_or(usize::MAX));
+        out
+    }
+
+    /// 通道被触发却没能召回：写进审计（阶段 `ident_pending` + 原因），输出层据此加提示行。
+    fn note_ident_pending(recall: &IdentRecall, audit: &mut RetrievalAudit) {
+        if let Some(reason) = &recall.index_pending {
+            audit.ident_pending = Some(reason.clone());
+            audit.add_stage("ident_pending", 0);
+        }
+    }
+
     fn lexical_active(&self) -> bool {
         self.settings.lexical_enabled && self.deps.lexical_store.is_some()
     }
@@ -606,40 +744,49 @@ impl RetrievalPipeline {
         hits
     }
 
-    /// dense 各路 + 词面一路统一进加权 RRF；没有词面命中时与原行为完全一致。
+    /// dense 各路 + 词面一路 + 标识符出现位置一路统一进加权 RRF；后两路都没有命中时与原行为完全一致。
     fn fuse_channels(
         &self,
         mut dense_lists: Vec<Vec<SearchHit>>,
         lexical_hits: Vec<SearchHit>,
+        ident: IdentRecall,
     ) -> Vec<SearchHit> {
-        if lexical_hits.is_empty() {
+        let mut tail_weights: Vec<f64> = Vec::new();
+        if !lexical_hits.is_empty() {
+            dense_lists.push(lexical_hits);
+            tail_weights.push(self.settings.lexical_weight);
+        }
+        if !ident.hits.is_empty() {
+            dense_lists.push(ident.hits);
+            // 常见词（命中文件占比高）按选择性降权。
+            tail_weights.push(self.settings.ident_weight * ident.weight_scale.clamp(0.0, 1.0));
+        }
+        if tail_weights.is_empty() {
             return if dense_lists.is_empty() {
                 Vec::new()
             } else {
                 self.fuse(dense_lists)
             };
         }
-        let weights_tail = self.settings.lexical_weight;
-        dense_lists.push(lexical_hits);
-        self.fuse_weighted(dense_lists, Some(weights_tail))
+        self.fuse_weighted(dense_lists, &tail_weights)
     }
 
     fn fuse(&self, result_lists: Vec<Vec<SearchHit>>) -> Vec<SearchHit> {
-        self.fuse_weighted(result_lists, None)
+        self.fuse_weighted(result_lists, &[])
     }
 
     /// 加权 RRF 融合：原查询权重 1，其余子查询 `query_facet_weight`；分数归一到 [0, 1]。
-    /// `lexical_weight` 为 `Some` 时，最后一路是词面召回，用该权重；其余路按原规则。
+    /// `tail_weights` 非空时，最后 `tail_weights.len()` 路是词面/标识符召回，依次用这些权重；其余路按原规则。
     fn fuse_weighted(
         &self,
         mut result_lists: Vec<Vec<SearchHit>>,
-        lexical_weight: Option<f64>,
+        tail_weights: &[f64],
     ) -> Vec<SearchHit> {
         if result_lists.len() == 1 {
             return result_lists.swap_remove(0);
         }
         let rrf_k = f64::from(self.settings.rrf_k);
-        let dense_count = result_lists.len() - usize::from(lexical_weight.is_some());
+        let dense_count = result_lists.len().saturating_sub(tail_weights.len());
         let mut weights: Vec<f64> = std::iter::once(1.0)
             .chain(std::iter::repeat_n(
                 self.settings.query_facet_weight,
@@ -647,7 +794,7 @@ impl RetrievalPipeline {
             ))
             .take(dense_count)
             .collect();
-        weights.extend(lexical_weight);
+        weights.extend_from_slice(tail_weights);
         let max_score: f64 = weights.iter().map(|w| w / (rrf_k + 1.0)).sum();
 
         let mut scores: HashMap<HitKey, f64> = HashMap::new();
@@ -753,12 +900,16 @@ impl RetrievalPipeline {
         let path_fut = self.recall_paths(&variants, scope, cache);
         let content_fut = self.recall_dense(&queries, scope, cache);
         let lexical_fut = self.recall_lexical(query, scope);
-        let (path_scores, content_lists, lexical_hits) =
-            futures::join!(path_fut, content_fut, lexical_fut);
+        let ident_fut = self.recall_ident(query, scope);
+        let (path_scores, content_lists, lexical_hits, ident_recall) =
+            futures::join!(path_fut, content_fut, lexical_fut, ident_fut);
         audit.add_stage("dense", elapsed_ms(t));
+        let ident_recall = ident_recall.unwrap_or_default();
+        Self::note_ident_pending(&ident_recall, audit);
+        let reserve = ident_recall.reserve.clone();
 
         let content_hits = match content_lists {
-            Ok(lists) => self.fuse_channels(lists, lexical_hits),
+            Ok(lists) => self.fuse_channels(lists, lexical_hits, ident_recall),
             // 路径索引有结果时内容检索失败可降级；两边都没有就必须把错误交还调用方。
             Err(error) if !path_scores.is_empty() => {
                 warn!("Content search failed: {error}");
@@ -784,6 +935,7 @@ impl RetrievalPipeline {
             None,
             detected,
             None,
+            &reserve,
             audit,
         )
         .await

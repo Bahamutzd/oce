@@ -9,6 +9,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use oce_chunk::build_chunker;
 use oce_config::Settings;
@@ -25,7 +26,7 @@ use oce_metrics::{
 };
 use oce_providers::CredentialConfiguredEmbedder;
 use oce_queue::RedisQueue;
-use oce_store::{SqlChunkLookup, SqlUnitOfWorkFactory};
+use oce_store::{SqlChunkLookup, SqlIdentSearchStore, SqlUnitOfWorkFactory};
 use oce_vector::open_vector_backend;
 use tracing::{info, warn};
 
@@ -120,7 +121,24 @@ impl Container {
         let uow_factory: Arc<dyn UnitOfWorkFactory> =
             Arc::new(SqlUnitOfWorkFactory::new(pool.clone()));
         let chunk_lookup: Arc<dyn ChunkLookup> = Arc::new(SqlChunkLookup::new(pool.clone()));
-
+        // 标识符出现位置召回的 trigram 签名：在开始监听之前同步补齐（已索引的仓库首次全量构建，之后只比水位），
+        // 与向量加载同一阶段；失败不挡启动，查询时会明确提示索引未就绪。
+        let ident_store = Arc::new(
+            SqlIdentSearchStore::new(pool.clone()).with_ready_wait(Duration::from_secs_f64(
+                settings.retrieval.ident_ready_wait_seconds.max(0.0),
+            )),
+        );
+        if settings.retrieval.ident_enabled {
+            let started = std::time::Instant::now();
+            match ident_store.sync_now().await {
+                Ok(added) => tracing::info!(
+                    added,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "标识符签名已就绪"
+                ),
+                Err(error) => tracing::warn!("标识符签名启动同步失败: {error}"),
+            }
+        }
         let embedder = Arc::new(CredentialConfiguredEmbedder::new(
             resolver.clone(),
             settings.embedding.clone(),
@@ -137,6 +155,7 @@ impl Container {
                 embedder_override: options.embedder.clone(),
                 chunk_lookup: chunk_lookup.clone(),
                 lexical_store: Arc::new(SqlLexicalSearchStore::new(pool.clone())),
+                ident_store: ident_store.clone(),
                 backend: backend.clone(),
                 sink: sink.clone(),
                 path_index_available,

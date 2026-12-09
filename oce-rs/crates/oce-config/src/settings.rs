@@ -233,6 +233,15 @@ pub struct RetrievalSettings {
     pub lexical_enabled: bool,
     pub lexical_weight: f64,
     pub lexical_top_k: usize,
+    /// 标识符出现位置（grep 式）召回通道：开关、RRF 权重、召回条数、每文件最多 chunk 数、耗时上限（秒）。
+    /// 只在查询含明确代码线索（`@注解`、驼峰、`SM4` 这类字母数字混写等）时运行。
+    pub ident_enabled: bool,
+    pub ident_weight: f64,
+    pub ident_top_k: usize,
+    pub ident_max_per_path: usize,
+    pub ident_timeout_seconds: f64,
+    /// 查询时等待签名补齐（别的进程写入了新 chunk、首次构建中）的上限；超过则提示索引未就绪。
+    pub ident_ready_wait_seconds: f64,
     pub intent_classification_enabled: bool,
     pub intent_provider_enabled: bool,
     pub intent_provider_base_url: String,
@@ -271,6 +280,12 @@ impl Default for RetrievalSettings {
             lexical_enabled: false,
             lexical_weight: 0.3,
             lexical_top_k: 30,
+            ident_enabled: true,
+            ident_weight: 0.8,
+            ident_top_k: 12,
+            ident_max_per_path: 2,
+            ident_timeout_seconds: 3.0,
+            ident_ready_wait_seconds: 2.0,
             intent_classification_enabled: true,
             intent_provider_enabled: true,
             intent_provider_base_url: "https://api.typesafe.ai".into(),

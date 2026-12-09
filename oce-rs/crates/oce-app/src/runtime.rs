@@ -15,7 +15,7 @@ use arc_swap::ArcSwap;
 use oce_config::{Settings, apply_hot_patch, effective_snapshot};
 use oce_core::credentials::CredentialResolver;
 use oce_core::metrics::MetricsSink;
-use oce_core::ports::{ChunkLookup, Embedder, LLMClient, SearchStore};
+use oce_core::ports::{ChunkLookup, Embedder, IdentSearchStore, LLMClient, SearchStore};
 use oce_core::{OceError, OceResult};
 use oce_db::DbPool;
 use oce_intent::IntentResolver;
@@ -43,6 +43,8 @@ pub(crate) struct StackDeps {
     pub chunk_lookup: Arc<dyn ChunkLookup>,
     /// 词面召回（BM25）：由 chunk 表惰性重建的内存索引，跨热改复用。
     pub lexical_store: Arc<dyn LexicalSearchStore>,
+    /// 标识符出现位置召回：由 trigram 签名表驱动，跨热改复用（同步状态在其中）。
+    pub ident_store: Arc<dyn IdentSearchStore>,
     pub backend: VectorBackend,
     pub sink: Arc<dyn MetricsSink>,
     /// 启动时路径索引是否开启。关闭时没有任何路径向量在写，之后热开只会静默无效，必须拒绝。
@@ -173,6 +175,7 @@ pub(crate) fn build_stack(
         exact_store: Some(exact_store),
         path_store,
         lexical_store: Some(deps.lexical_store.clone()),
+        ident_store: Some(deps.ident_store.clone()),
         chunk_lookup: Some(deps.chunk_lookup.clone()),
         reranker: reranker.clone(),
         llm_reranker,
@@ -373,7 +376,7 @@ mod tests {
     use oce_core::metrics::NoopMetricsSink;
     use oce_db::connect_and_migrate;
     use oce_lexical::SqlLexicalSearchStore;
-    use oce_store::SqlChunkLookup;
+    use oce_store::{SqlChunkLookup, SqlIdentSearchStore};
     use oce_vector::open_vector_backend;
 
     use super::*;
@@ -511,7 +514,8 @@ mod tests {
                     embedder,
                     embedder_override: None,
                     chunk_lookup: Arc::new(SqlChunkLookup::new(pool.clone())),
-                    lexical_store: Arc::new(SqlLexicalSearchStore::new(pool)),
+                    lexical_store: Arc::new(SqlLexicalSearchStore::new(pool.clone())),
+                    ident_store: Arc::new(SqlIdentSearchStore::new(pool)),
                     backend,
                     sink,
                     path_index_available: true,

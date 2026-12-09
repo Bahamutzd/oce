@@ -35,3 +35,44 @@ pub struct PathSearchResult {
     pub blob_name: String,
     pub score: f64,
 }
+
+/// 标识符「出现位置」召回的查询词（见 [`crate::ports::IdentSearchStore`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentTerm {
+    /// 标识符原文；注解保留 `@` 前缀（`@CestcIgnore`）。
+    pub text: String,
+    /// 低置信线索（中文问句里首字母大写的单个库名：`Feign`、`Camunda`）：降权、不参与保底。
+    pub weak: bool,
+}
+
+impl IdentTerm {
+    pub fn strong(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            weak: false,
+        }
+    }
+
+    pub fn weak(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            weak: true,
+        }
+    }
+}
+
+/// 标识符出现位置召回的结果。
+#[derive(Debug, Clone, Default)]
+pub struct IdentRecall {
+    /// 已按相关度降序排好的命中。
+    pub hits: Vec<SearchHit>,
+    /// 按各标识符在 scope 内的选择性（命中文件占比，类似 IDF）得出的 RRF 权重折扣，(0, 1]；
+    /// 常见词（`Feign` 命中数百个文件）折扣大，稀有词为 1。没有命中时为 0。
+    pub weight_scale: f64,
+    /// 最终选择阶段要「保底」的标识符（小写、不含 `@`）：多个标识符各自选择性足够时才非空，
+    /// 其余情况为空（只有 0 或 1 个标识符、低置信线索、常见词都不保底）。
+    pub reserve: Vec<String>,
+    /// 通道被触发却没能给出召回（索引未就绪/超时/读取失败）时的原因；上层据此在输出最前面明确提示，
+    /// 并写进检索审计。`None` 表示通道正常（命中为空也是正常）。
+    pub index_pending: Option<String>,
+}

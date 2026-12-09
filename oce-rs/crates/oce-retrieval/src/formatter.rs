@@ -12,6 +12,11 @@ use oce_core::search::SearchHit;
 
 pub const HEADER: &str = "The following code sections were retrieved:";
 
+/// 标识符出现位置通道被触发却没能召回时，放在 `formatted_retrieval` 最前面的固定提示：
+/// 明确告知调用方这次结果不含标识符召回，而不是悄悄少一路。
+pub const IDENT_PENDING_NOTICE: &str =
+    "[提示] 标识符索引尚未就绪，本次结果未包含标识符召回，请稍后重试。";
+
 /// 每个 hit 独立成段（不合并同文件的多个 chunk），保留输入顺序；行号从 `start_line` 起。
 pub fn format_retrieval(hits: &[SearchHit]) -> String {
     if hits.is_empty() {
@@ -34,4 +39,14 @@ pub fn format_retrieval(hits: &[SearchHit]) -> String {
         })
         .collect();
     format!("{HEADER}\n{}", sections.join("\n\n"))
+}
+
+/// 带通道状态的输出：`ident_pending` 有值时在最前面加 [`IDENT_PENDING_NOTICE`] 一行，否则与 [`format_retrieval`] 相同。
+pub fn format_retrieval_with_notice(hits: &[SearchHit], ident_pending: bool) -> String {
+    let body = format_retrieval(hits);
+    if ident_pending {
+        format!("{IDENT_PENDING_NOTICE}\n{body}")
+    } else {
+        body
+    }
 }

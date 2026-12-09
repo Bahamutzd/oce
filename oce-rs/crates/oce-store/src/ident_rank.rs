@@ -1,0 +1,548 @@
+//! 标识符出现位置召回的纯函数部分：trigram 签名、查询分组、正文打分与选择。
+//!
+//! 不碰数据库，便于单测。签名的作用是把「扫全部正文」降为「扫每个 chunk 256 字节」：
+//! 每个 chunk 一个 2048 位的位图，记录正文（ASCII 小写化后）出现过的所有不含空白的 3 字节窗口；
+//! 查询词的 trigram 全部命中位图才可能是子串匹配（无漏判，只有少量误判，之后在正文上精确验证）。
+
+use std::collections::{HashMap, HashSet};
+
+use oce_core::search::{IdentTerm, SearchHit};
+
+pub(crate) const SIG_BYTES: usize = 256;
+const SIG_BITS: u32 = (SIG_BYTES * 8) as u32;
+const SIG_WORDS: usize = SIG_BYTES / 8;
+/// 单次查询最多参与匹配的标识符数（与查询提取上限一致，再兜一层）。
+pub(crate) const MAX_NEEDLES: usize = 8;
+/// 标识符（去掉 `@`）至少这么长才参与；更短的子串在代码里几乎处处命中。
+const MIN_NEEDLE_LEN: usize = 3;
+
+fn trigram_bit(a: u8, b: u8, c: u8) -> u32 {
+    let x = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
+    // Knuth 乘法散列取高位。
+    x.wrapping_mul(2_654_435_761) >> (32 - SIG_BITS.trailing_zeros())
+}
+
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// 遍历文本里每个不含空白的 3 字节窗口（ASCII 小写化）。查询侧与索引侧共用，保证一致。
+fn for_each_trigram(text: &str, mut f: impl FnMut(u32)) {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 {
+        return;
+    }
+    // 滑动窗口里空白字节的个数为 0 才产出。
+    let lower = |b: u8| b.to_ascii_lowercase();
+    for w in bytes.windows(3) {
+        if is_blank(w[0]) || is_blank(w[1]) || is_blank(w[2]) {
+            continue;
+        }
+        f(trigram_bit(lower(w[0]), lower(w[1]), lower(w[2])));
+    }
+}
+
+/// chunk 正文的签名。
+pub(crate) fn signature(text: &str) -> [u8; SIG_BYTES] {
+    let mut sig = [0u8; SIG_BYTES];
+    for_each_trigram(text, |bit| {
+        sig[(bit / 8) as usize] |= 1 << (bit % 8);
+    });
+    sig
+}
+
+/// 查询侧掩码：非零的 (u64 字下标, 位掩码) 列表。没有任何可用 trigram 时返回 `None`（无法预过滤）。
+pub(crate) type Mask = Vec<(usize, u64)>;
+
+pub(crate) fn mask_of(texts: &[&str]) -> Option<Mask> {
+    let mut words = [0u64; SIG_WORDS];
+    for text in texts {
+        for_each_trigram(text, |bit| {
+            words[(bit / 64) as usize] |= 1u64 << (bit % 64);
+        });
+    }
+    let mask: Mask = words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| **w != 0)
+        .map(|(i, w)| (i, *w))
+        .collect();
+    (!mask.is_empty()).then_some(mask)
+}
+
+pub(crate) fn sig_matches(sig: &[u8], mask: &Mask) -> bool {
+    mask.iter().all(|&(i, m)| {
+        let o = i * 8;
+        let word = u64::from_le_bytes([
+            sig[o],
+            sig[o + 1],
+            sig[o + 2],
+            sig[o + 3],
+            sig[o + 4],
+            sig[o + 5],
+            sig[o + 6],
+            sig[o + 7],
+        ]);
+        word & m == m
+    })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Needle {
+    /// 小写、去掉 `@` 的标识符。
+    pub bare: String,
+    pub annotation: bool,
+    /// 原写法首字母大写（类型/注解风格），才值得查 `X.class` / `instanceof X`。
+    pub type_like: bool,
+    /// 低置信线索（中文问句里的单个库名）：降权、不查处理用法、不保底。
+    pub weak: bool,
+}
+
+/// 清洗查询标识符：去重（大小写不敏感）、过短/非 ASCII 的丢弃、至多 [`MAX_NEEDLES`] 个。
+pub(crate) fn parse_needles(terms: &[IdentTerm]) -> Vec<Needle> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for term in terms {
+        let annotation = term.text.starts_with('@');
+        let bare = term.text.trim_start_matches('@').trim();
+        if bare.len() < MIN_NEEDLE_LEN || !bare.is_ascii() || bare.chars().any(char::is_whitespace)
+        {
+            continue;
+        }
+        let lower = bare.to_ascii_lowercase();
+        if !seen.insert(lower.clone()) {
+            continue;
+        }
+        out.push(Needle {
+            bare: lower,
+            annotation,
+            type_like: !term.weak && bare.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+            weak: term.weak,
+        });
+        if out.len() >= MAX_NEEDLES {
+            break;
+        }
+    }
+    out
+}
+
+/// 注解处理侧常见的反射/查询 API（小写）。
+const ANNOTATION_APIS: [&str; 6] = [
+    "getannotation",
+    "isannotationpresent",
+    "hasmethodannotation",
+    "hasannotation",
+    "findannotation",
+    "annotatedwith",
+];
+
+/// 预过滤分组：同一组内的 trigram 必须同时命中。
+pub(crate) struct Group {
+    pub ident: usize,
+    /// 「处理/定义」类分组（候选少而精），优先收集。
+    pub handler: bool,
+    pub mask: Mask,
+}
+
+pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
+    let mut groups = Vec::new();
+    for (i, n) in needles.iter().enumerate() {
+        let b = n.bare.as_str();
+        if n.annotation {
+            let interface = format!("@interface {b}");
+            let class_ref = format!("{b}.class");
+            let instance = format!("instanceof {b}");
+            for texts in [
+                vec![interface.as_str()],
+                vec![class_ref.as_str()],
+                vec![instance.as_str()],
+                vec![b, "annotation"],
+            ] {
+                if let Some(mask) = mask_of(&texts) {
+                    groups.push(Group {
+                        ident: i,
+                        handler: true,
+                        mask,
+                    });
+                }
+            }
+        } else if n.type_like {
+            let class_ref = format!("{b}.class");
+            let instance = format!("instanceof {b}");
+            for texts in [vec![class_ref.as_str()], vec![instance.as_str()]] {
+                if let Some(mask) = mask_of(&texts) {
+                    groups.push(Group {
+                        ident: i,
+                        handler: true,
+                        mask,
+                    });
+                }
+            }
+        }
+        if let Some(mask) = mask_of(&[b]) {
+            groups.push(Group {
+                ident: i,
+                handler: false,
+                mask,
+            });
+        }
+    }
+    groups
+}
+
+fn count_occurrences(haystack: &str, needle: &str) -> usize {
+    haystack.matches(needle).count()
+}
+
+const DECLARATION_WORDS: [&str; 10] = [
+    "class ",
+    "interface ",
+    "enum ",
+    "record ",
+    "struct ",
+    "trait ",
+    "fn ",
+    "def ",
+    "func ",
+    "function ",
+];
+
+/// 某个标识符在一个 chunk 里的命中特征。
+#[derive(Debug, Clone)]
+pub(crate) struct IdentFeature {
+    pub idx: usize,
+    /// 出现次数、声明行等「普通」得分，随标识符选择性折扣。
+    pub plain: f64,
+    /// 处理/定义用法（`@interface X`、`X.class`、`instanceof X`、注解 API）得分，不折扣：
+    /// 处理注解的那几个文件就是要找的东西，不管注解本身贴了多少业务代码。
+    pub handler: f64,
+}
+
+/// 在（已 ASCII 小写化的）正文上验证并提取每个标识符的命中特征；一个都没命中返回空。
+pub(crate) fn score_content(lc: &str, needles: &[Needle]) -> Vec<IdentFeature> {
+    let mut out = Vec::new();
+    for (idx, n) in needles.iter().enumerate() {
+        let b = n.bare.as_str();
+        let occ = count_occurrences(lc, b);
+        if occ == 0 {
+            continue;
+        }
+        let mut plain = occ.min(5) as f64;
+        let mut handler = 0.0;
+        if n.annotation && lc.contains(&format!("@interface {b}")) {
+            handler += 40.0;
+        }
+        if n.annotation || n.type_like {
+            let refs = count_occurrences(lc, &format!("{b}.class"));
+            if refs > 0 {
+                handler += 30.0 + 3.0 * (refs.min(5) - 1) as f64;
+            }
+            if lc.contains(&format!("instanceof {b}")) {
+                handler += 25.0;
+            }
+        }
+        if n.annotation && ANNOTATION_APIS.iter().any(|api| lc.contains(api)) {
+            handler += 20.0;
+        }
+        // 声明行：同一行既有标识符又有 class/interface/def 等关键字，视为定义处。
+        if lc
+            .lines()
+            .any(|line| line.contains(b) && DECLARATION_WORDS.iter().any(|w| line.contains(w)))
+        {
+            plain += 10.0;
+        }
+        out.push(IdentFeature { idx, plain, handler });
+    }
+    out
+}
+
+/// 标识符在 scope 内的选择性权重：命中文件占 scope 的比例越高越像「常见词」（类似 IDF），权重越低。
+/// 文件占比 ≤ 2% 或命中文件数 ≤ 10 视为稀有（权重 1）；之后按 `sqrt(2% / 占比)` 衰减，下限 0.2。
+/// 低置信线索额外乘 0.5，占比超过 20% 直接丢弃（权重 0）。
+pub(crate) fn selectivity_weight(df_files: usize, scope_files: usize, weak: bool) -> f64 {
+    if df_files == 0 {
+        return 0.0;
+    }
+    let frac = df_files as f64 / scope_files.max(1) as f64;
+    let base = if frac <= 0.02 || df_files <= 10 {
+        1.0
+    } else {
+        (0.02 / frac).sqrt().clamp(0.2, 1.0)
+    };
+    match (weak, frac > 0.2) {
+        (true, true) => 0.0,
+        (true, false) => 0.5 * base,
+        (false, _) => base,
+    }
+}
+
+/// 够稀有、可参与最终选择保底。
+pub(crate) fn is_selective(weight: f64, weak: bool) -> bool {
+    !weak && weight >= 0.9
+}
+
+/// chunk 的最终得分与命中的标识符位图（权重为 0 的标识符视为未命中）；全部无效时返回 `None`。
+pub(crate) fn chunk_score(
+    features: &[IdentFeature],
+    weights: &[f64],
+    needles: &[Needle],
+    path: &str,
+) -> Option<(u32, f64)> {
+    let name = path
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut mask = 0u32;
+    let mut score = 0.0;
+    for f in features {
+        let w = weights.get(f.idx).copied().unwrap_or(0.0);
+        if w <= 0.0 {
+            continue;
+        }
+        mask |= 1 << f.idx;
+        score += 100.0 * w + f.plain * w + f.handler;
+        // 文件名/类名包含该标识符（MinioServiceImpl、FeignConfig）：优先。
+        if name.contains(needles[f.idx].bare.as_str()) {
+            score += 60.0 * w;
+        }
+    }
+    (mask != 0).then_some((mask, score * path_prior(path)))
+}
+
+/// 路径先验：文档/测试降权（与检索管线的源码优先先验同方向，这里只用于本通道内部排序）。
+pub(crate) fn path_prior(path: &str) -> f64 {
+    let p = path.replace('\\', "/").to_ascii_lowercase();
+    let name = p.rsplit('/').next().unwrap_or("");
+    let slashed = format!("/{p}");
+    if slashed.contains("/docs/")
+        || [".md", ".rst", ".txt"].iter().any(|ext| p.ends_with(ext))
+        || name.starts_with("readme")
+    {
+        0.5
+    } else if slashed.contains("/test/")
+        || slashed.contains("/tests/")
+        || name.starts_with("test_")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+    {
+        0.6
+    } else {
+        1.0
+    }
+}
+
+pub(crate) struct Scored {
+    pub hit: SearchHit,
+    pub mask: u32,
+    pub score: f64,
+}
+
+/// 通道内选择：
+/// 1. 选择性足够的标识符先各保底取一个得分最高的命中（防止命中多的标识符吃掉全部名额）；
+/// 2. 其余名额按得分降序补满；每个文件最多 `max_per_path` 条。
+///
+/// 输出顺序：保底项（按得分降序）在前，补位项在后；`score` 重写为名次递减的 (0, 1]，
+/// 供后续 RRF 只取名次。
+pub(crate) fn select(
+    mut scored: Vec<Scored>,
+    reserved_idents: &[usize],
+    top_k: usize,
+    max_per_path: usize,
+) -> Vec<SearchHit> {
+    if scored.is_empty() || top_k == 0 {
+        return Vec::new();
+    }
+    scored.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+            .then_with(|| a.hit.start_line.cmp(&b.hit.start_line))
+            .then_with(|| a.hit.blob_name.cmp(&b.hit.blob_name))
+    });
+    let max_per_path = max_per_path.max(1);
+    let mut taken = vec![false; scored.len()];
+    let mut per_path: HashMap<&str, usize> = HashMap::new();
+    let mut reserved: Vec<usize> = Vec::new();
+    for &ident in reserved_idents {
+        if reserved.len() >= top_k {
+            break;
+        }
+        let pick = scored.iter().enumerate().find(|(idx, s)| {
+            !taken[*idx]
+                && s.mask & (1 << ident) != 0
+                && per_path.get(s.hit.path.as_str()).copied().unwrap_or(0) < max_per_path
+        });
+        if let Some((idx, s)) = pick {
+            taken[idx] = true;
+            *per_path.entry(s.hit.path.as_str()).or_insert(0) += 1;
+            reserved.push(idx);
+        }
+    }
+    reserved.sort_unstable();
+    let mut order = reserved;
+    for idx in 0..scored.len() {
+        if order.len() >= top_k {
+            break;
+        }
+        if taken[idx] {
+            continue;
+        }
+        let count = per_path.entry(scored[idx].hit.path.as_str()).or_insert(0);
+        if *count >= max_per_path {
+            continue;
+        }
+        *count += 1;
+        taken[idx] = true;
+        order.push(idx);
+    }
+    let n = order.len() as f64;
+    let mut slots: Vec<Option<Scored>> = scored.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .enumerate()
+        .filter_map(|(rank, idx)| {
+            slots[idx].take().map(|s| {
+                let mut hit = s.hit;
+                hit.score = (n - rank as f64) / n;
+                hit
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn needles(ids: &[&str]) -> Vec<Needle> {
+        parse_needles(
+            &ids.iter()
+                .map(|s| IdentTerm::strong(*s))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn total(lc: &str, n: &[Needle], path: &str) -> Option<(u32, f64)> {
+        let features = score_content(lc, n);
+        chunk_score(&features, &vec![1.0; n.len()], n, path)
+    }
+
+    #[test]
+    fn signature_never_misses_a_substring() {
+        let text = "public class JmsfBCryptServiceImpl implements Foo {\n    int x = 1;\n}";
+        let sig = signature(text);
+        for needle in ["bcrypt", "BCrypt", "ServiceImpl", "implements foo", "jmsfb"] {
+            let mask = mask_of(&[needle]).expect("mask");
+            // 含空白的 needle 只用无空白窗口，仍必须命中。
+            assert!(sig_matches(&sig, &mask), "{needle}");
+        }
+        let absent = mask_of(&["zzyyxxqq"]).expect("mask");
+        assert!(!sig_matches(&sig, &absent));
+    }
+
+    #[test]
+    fn parse_needles_filters_and_dedups() {
+        let n = needles(&["@CestcIgnore", "CestcIgnore", "ab", "SM4", "中文标识"]);
+        assert_eq!(n.len(), 2);
+        assert!(n[0].annotation && n[0].bare == "cestcignore");
+        assert!(!n[1].annotation && n[1].bare == "sm4");
+        let weak = parse_needles(&[IdentTerm::weak("Feign")]);
+        assert!(weak[0].weak && !weak[0].type_like);
+    }
+
+    #[test]
+    fn handler_usage_outscores_plain_annotation() {
+        let n = needles(&["@CestcIgnore"]);
+        let plain = "@cestcignore\n@getmapping(\"/x\")\npublic string x() {}";
+        let handler = "if (method.isannotationpresent(cestcignore.class)) { return; }";
+        let def = "public @interface cestcignore {}";
+        let p = total(plain, &n, "A.java").unwrap().1;
+        let h = total(handler, &n, "B.java").unwrap().1;
+        let d = total(def, &n, "C.java").unwrap().1;
+        assert!(h > p + 40.0, "{h} {p}");
+        assert!(d > p, "{d} {p}");
+    }
+
+    #[test]
+    fn distinct_identifiers_beat_repeats_and_filenames_win() {
+        let n = needles(&["SM4", "BCrypt"]);
+        let both = total("sm4 and bcrypt", &n, "x.java").unwrap();
+        let many = total("sm4 sm4 sm4 sm4 sm4 sm4", &n, "x.java").unwrap();
+        assert!(both.1 > many.1);
+        assert_eq!(both.0, 0b11);
+        assert_eq!(many.0, 0b01);
+        assert!(total("nothing here", &n, "x.java").is_none());
+        let named = total("bcrypt", &n, "src/JmsfBCryptServiceImpl.java").unwrap().1;
+        let other = total("bcrypt", &n, "src/Other.java").unwrap().1;
+        assert!(named > other + 50.0);
+    }
+
+    #[test]
+    fn selectivity_discounts_common_words() {
+        // 3386 个文件的 scope：
+        assert_eq!(selectivity_weight(5, 3386, false), 1.0);
+        assert_eq!(selectivity_weight(22, 3386, false), 1.0); // SM4：0.65%
+        let feign = selectivity_weight(133, 3386, false); // 3.9%
+        assert!((0.6..0.8).contains(&feign), "{feign}");
+        assert!(!is_selective(feign, false));
+        assert!(is_selective(1.0, false) && !is_selective(1.0, true));
+        // 小仓库里命中 10 个文件以内仍算稀有。
+        assert_eq!(selectivity_weight(8, 83, false), 1.0);
+        // 弱线索：减半；占比过高直接丢弃；没命中为 0。
+        assert!((selectivity_weight(5, 3386, true) - 0.5).abs() < 1e-9);
+        assert_eq!(selectivity_weight(1000, 3386, true), 0.0);
+        assert_eq!(selectivity_weight(0, 3386, false), 0.0);
+        // 权重为 0 的标识符视为未命中。
+        let n = needles(&["SM4", "BCrypt"]);
+        let features = score_content("sm4 bcrypt", &n);
+        let (mask, _) = chunk_score(&features, &[1.0, 0.0], &n, "a.java").unwrap();
+        assert_eq!(mask, 0b01);
+    }
+
+    fn scored(path: &str, start: u32, mask: u32, score: f64) -> Scored {
+        Scored {
+            hit: SearchHit {
+                blob_name: format!("b-{path}"),
+                path: path.to_owned(),
+                content: String::new(),
+                score: 0.0,
+                content_hash: format!("h-{path}-{start}"),
+                start_line: start,
+                end_line: start + 1,
+            },
+            mask,
+            score,
+        }
+    }
+
+    #[test]
+    fn select_reserves_best_hit_per_identifier_and_caps_per_path() {
+        // SM4 命中很多且得分高，BCrypt 只有一个低分命中：仍要入选。
+        let list = vec![
+            scored("a.java", 1, 0b01, 300.0),
+            scored("a.java", 10, 0b01, 290.0),
+            scored("a.java", 20, 0b01, 280.0),
+            scored("b.java", 1, 0b01, 270.0),
+            scored("c.java", 1, 0b01, 260.0),
+            scored("bcrypt.java", 1, 0b10, 105.0),
+        ];
+        let out = select(list, &[0, 1], 3, 2);
+        let paths: Vec<&str> = out.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(out.len(), 3);
+        assert!(paths.contains(&"bcrypt.java"), "{paths:?}");
+        // a.java 最多 2 条。
+        assert!(paths.iter().filter(|p| **p == "a.java").count() <= 2);
+        // 名次分数严格递减且在 (0, 1]。
+        assert!(out.windows(2).all(|w| w[0].score > w[1].score));
+        assert!(out.iter().all(|h| h.score > 0.0 && h.score <= 1.0));
+    }
+
+    #[test]
+    fn path_prior_demotes_docs_and_tests() {
+        assert_eq!(path_prior("CLAUDE.md"), 0.5);
+        assert_eq!(path_prior("src/test/java/AppTest.java"), 0.6);
+        assert_eq!(path_prior("src/main/java/App.java"), 1.0);
+    }
+}
