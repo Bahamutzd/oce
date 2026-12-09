@@ -451,7 +451,11 @@ impl Core {
     /// 读取并哈希一批文件（多线程，借用扫描结果，不克隆）；读取失败或不合格的文件对应位置为 `None`。
     fn hash_files(&self, files: &[&ScannedFile]) -> Vec<Option<HashedFile>> {
         let hash_one = |file: &ScannedFile| -> Option<HashedFile> {
-            let bytes = self.file_source.read_bytes(&file.path).ok()?;
+            // 扫描时已知大小：按它预留缓冲，省掉一次 fstat 与扩容（仍最多读 max_file_size+1 识别变大的文件）。
+            let bytes = self
+                .file_source
+                .read_bytes_hint(&file.path, file.size)
+                .ok()?;
             let blob_name = self.identity.calculate_bytes(&file.relative, &bytes).ok()?;
             // Python 读完后重新 stat，记录读取之后的 size/mtime。
             let metadata = std::fs::metadata(&file.path).ok()?;
@@ -706,7 +710,9 @@ impl Core {
                     if metadata.len() > self.file_source.max_file_size {
                         return Ok(None);
                     }
-                    let bytes = self.file_source.read_bytes(source_path)?;
+                    let bytes = self
+                        .file_source
+                        .read_bytes_hint(source_path, metadata.len())?;
                     let metadata = std::fs::metadata(source_path)?;
                     Ok(Some((bytes, metadata)))
                 });
