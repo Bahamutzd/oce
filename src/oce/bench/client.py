@@ -33,6 +33,7 @@ from oce.bench.blobs import SourceBlob
 _UPLOAD_PATH = "/batch-upload"
 _FIND_MISSING_PATH = "/find-missing"
 _BLOB_STATUS_PATH = "/agents/blob-status"
+_CHECKPOINT_PATH = "/checkpoint-blobs"
 _RETRIEVAL_PATH = "/agents/codebase-retrieval"
 _HEALTH_PATH = "/health"
 # 热改端点（Commit 3）
@@ -259,6 +260,29 @@ class BenchClient:
             list(data.get("nonindexed_blob_names", [])),
         )
 
+    async def checkpoint_blobs(self, blob_names: Sequence[str]) -> str:
+        """``/checkpoint-blobs``：把整仓 blob 名固化成 checkpoint，返回 ``new_checkpoint_id``。
+
+        真实客户端用 checkpoint 声明工作集：之后每次检索只带 checkpoint_id，不再重复发送
+        整仓 added_blobs。响应缺 ``new_checkpoint_id`` 视为服务端契约异常，抛 RuntimeError。
+        """
+        data = await self._post(
+            _CHECKPOINT_PATH,
+            {
+                "blobs": {
+                    "checkpoint_id": None,
+                    "added_blobs": list(blob_names),
+                    "deleted_blobs": [],
+                }
+            },
+        )
+        checkpoint_id = data.get("new_checkpoint_id") if isinstance(data, dict) else None
+        if not checkpoint_id:
+            raise RuntimeError(
+                f"{_CHECKPOINT_PATH} response has no new_checkpoint_id: {data!r}"
+            )
+        return str(checkpoint_id)
+
     async def wait_for_embedding(
         self,
         blob_names: Sequence[str],
@@ -310,8 +334,8 @@ class BenchClient:
     ) -> RetrievalOutcome:
         """``/agents/codebase-retrieval``：跑一个查询，返回格式化结果 + 两视角耗时。
 
-        模拟真实客户端：用 ``added_blobs``（整仓 blob_name 列表）声明检索工作集。客户端
-        wall time 在此测（含网络），服务端耗时取自响应字段。
+        模拟真实客户端：用 ``checkpoint_id``（默认）或 ``added_blobs``（整仓 blob_name
+        列表，旧行为）声明检索工作集。客户端 wall time 在此测（含网络），服务端耗时取自响应字段。
         """
         payload = {
             "information_request": query,

@@ -83,7 +83,7 @@ uv run oce bench run --base-url http://127.0.0.1:8987 --repo flask
 oce bench init    [--force]                       # 把包内模板落盘到 ~/.oce/bench/profiles/
 oce bench list                                    # 列出可用数据集与 profile（三级查找）
 oce bench serve   --profile <name> --tag <t> --port <p>   # 起隔离评测服务（阻塞）
-oce bench run     --base-url <url> --repo <ds> [--reuse-index] [--param K=V]...
+oce bench run     --base-url <url> --repo <ds> [--reuse-index] [--upload-concurrency 4] [--workset checkpoint|added] [--param K=V]...
 oce bench sweep   --base-url <url> --repo <ds> --matrix <matrix.toml>   # 一次索引扫 N 组参数
 oce bench reconfigure --base-url <url> [--show | --param K=V]...        # 裸热改 L0 参数（调试）
 oce bench compare --runs bench/runs [--baseline <run_id>] [--param <field>] [--output <f>]
@@ -309,6 +309,13 @@ oce bench serve --profile local --tag rs --port 8987 \
 
 - **增量评测**：`--reuse-index` 复用服务端已有 blob（靠 `/find-missing` 校验），适合反复调参。
 - **首次评测**：不要加 `--reuse-index`，让 harness 完整上传并等待嵌入完成。
+- **上传并发与工作集声明（2026-12 起默认值变化）**：`--upload-concurrency N`（默认 4）用有界并发
+  上传批次，批次切分与 `blob_names` 顺序与串行一致；`--workset {checkpoint,added}`（默认
+  `checkpoint`）在索引完成后调一次 `/checkpoint-blobs`，检索只发 `checkpoint_id`，`added` 则每个
+  检索请求都带整仓 `added_blobs`。此前的行为等价于 `--upload-concurrency 1 --workset added`，
+  需要复现旧口径的建索引耗时/检索时延时显式传这两个参数。两者记入 run 记录
+  （`params.upload_concurrency` / `params.workset`），`oce bench compare` 会自动标注差异；
+  旧记录缺省按 `1` / `added` 读取。`--reuse-index` 同样会建 checkpoint。检索得分不受这两个参数影响。
 - **口径变更**：2026-08-19 起改为 Top-1 + nDCG@10 双维度；更早的每题 6 分旧口径
   （Top-1 2 分 + Recall@5 2 分 + Usability 2 分）与新分数**不可直接比较**。
 - **隔离变量**：一次 sweep 只动一层参数，否则分差无法归因。

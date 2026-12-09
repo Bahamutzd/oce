@@ -42,6 +42,11 @@ from oce.bench.datasets import (
     find_dataset,
     resolve_repo_root,
 )
+from oce.bench.harness import (
+    DEFAULT_UPLOAD_CONCURRENCY,
+    DEFAULT_WORKSET,
+    WORKSET_CHOICES,
+)
 from oce.bench.profiles import (
     Profile,
     ProfileError,
@@ -496,6 +501,8 @@ def _run_sweep_blocking(
                 reuse_index=reuse_index,
                 embedding_timeout=args.embedding_timeout,
                 concurrency=args.concurrency,
+                upload_concurrency=args.upload_concurrency,
+                workset=args.workset,
                 meter=meter,
                 log=_log,
             )
@@ -622,6 +629,21 @@ def _add_common_run_args(parser: argparse.ArgumentParser) -> None:
         help="复用服务端既有索引（不重新上传/嵌入），靠 /find-missing 校验",
     )
     parser.add_argument("--concurrency", type=int, default=1, help="查询并发（默认串行）")
+    parser.add_argument(
+        "--upload-concurrency", type=int, default=DEFAULT_UPLOAD_CONCURRENCY,
+        help=(
+            "上传并发批次数（默认 %(default)s；1 = 逐批串行，即旧行为）。"
+            "批次切分与结果顺序与串行一致"
+        ),
+    )
+    parser.add_argument(
+        "--workset", choices=WORKSET_CHOICES, default=DEFAULT_WORKSET,
+        help=(
+            "检索工作集声明方式（默认 %(default)s）：checkpoint = 索引完成后调一次 "
+            "/checkpoint-blobs，检索只发 checkpoint_id；added = 每个检索请求都带整仓 "
+            "added_blobs（旧行为）。复现旧结果：--upload-concurrency 1 --workset added"
+        ),
+    )
     parser.add_argument(
         "--embedding-timeout", type=float, default=3600.0, help="等嵌入完成超时（秒）",
     )

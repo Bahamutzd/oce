@@ -117,6 +117,8 @@ def _flatten_params(record: RunRecord) -> dict[str, Any]:
         "hnsw_m": record.params.hnsw_m,
         "hnsw_ef_construction": record.params.hnsw_ef_construction,
         "pipeline": record.params.pipeline,
+        "upload_concurrency": record.params.upload_concurrency,
+        "workset": record.params.workset,
         "profile": record.profile,
     }
     for group, values in record.params.effective.items():

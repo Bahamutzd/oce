@@ -28,6 +28,8 @@ from typing import Any, Callable, Sequence
 
 from oce.bench.client import BenchClient, ConfigSnapshot
 from oce.bench.harness import (
+    DEFAULT_UPLOAD_CONCURRENCY,
+    DEFAULT_WORKSET,
     EvaluationRun,
     IndexOutcome,
     index_repository,
@@ -327,6 +329,8 @@ async def run_sweep(
     reuse_index: bool = False,
     embedding_timeout: float = 3600.0,
     concurrency: int = 1,
+    upload_concurrency: int = DEFAULT_UPLOAD_CONCURRENCY,
+    workset: str = DEFAULT_WORKSET,
     created_at_provider: Callable[[], Any] | None = None,
     meter: ResourceMeter | None = None,
     log: Callable[[str], None] | None = None,
@@ -358,6 +362,8 @@ async def run_sweep(
         context.repo_root,
         reuse_index=reuse_index,
         embedding_timeout=embedding_timeout,
+        upload_concurrency=upload_concurrency,
+        workset=workset,
         meter=meter,
         log=log,
     )
@@ -389,6 +395,9 @@ async def run_sweep(
             config = await client.get_config()
 
         params = context.snapshot(config)
+        # 客户端侧参数（上传并发/工作集声明方式）一并记入，便于与历史结果对比
+        params.upload_concurrency = index.upload_concurrency
+        params.workset = index.workset
 
         # --- 跑查询（复用索引，不重嵌入）---
         set_started = time.monotonic()
@@ -397,6 +406,7 @@ async def run_sweep(
             queries,
             scope,
             concurrency=concurrency,
+            checkpoint_id=index.checkpoint_id,
             meter=meter,
             log=log,
         )

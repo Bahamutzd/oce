@@ -65,6 +65,11 @@ class ParamSnapshot:
     # 由 effective["flags"] 派生的粗标签（base/rerank/llmrerank/llmintent）
     pipeline: str = "base"
 
+    # --- 客户端侧参数（不影响服务端，但影响建索引耗时/检索请求体大小）---
+    # 旧记录缺省值即旧行为：串行上传 + 每请求整仓 added_blobs
+    upload_concurrency: int = 1
+    workset: str = "added"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

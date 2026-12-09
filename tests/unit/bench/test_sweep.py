@@ -174,6 +174,8 @@ class SweepFakeService:
     def __init__(self) -> None:
         self.upload_calls = 0  # 断言"索引只发生一次"
         self.retrieve_calls = 0
+        self.checkpoint_calls = 0
+        self.retrieve_bodies: list[dict] = []
         self.generation = 0
         self.effective = {
             "retrieval": {"default_top_k": 50, "rrf_k": 60},
@@ -194,6 +196,10 @@ class SweepFakeService:
             names = [f"name-{b['path']}" for b in body.get("blobs", [])]
             return httpx.Response(200, json={"blob_names": names})
 
+        if path == "/checkpoint-blobs":
+            self.checkpoint_calls += 1
+            return httpx.Response(200, json={"new_checkpoint_id": "ckpt-1"})
+
         if path == "/find-missing":
             return httpx.Response(
                 200, json={"unknown_memory_names": [], "nonindexed_blob_names": []}
@@ -211,6 +217,7 @@ class SweepFakeService:
 
         if path == "/agents/codebase-retrieval":
             self.retrieve_calls += 1
+            self.retrieve_bodies.append(body)
             query = body.get("information_request", "")
             # 查询以 "where is X" 结尾；回显 X.py 让每题命中
             hit = f"{query.rsplit(' ', 1)[-1]}.py"
