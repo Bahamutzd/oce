@@ -24,5 +24,9 @@ pub mod watcher;
 
 pub use error::{ClientError, ClientResult};
 
+/// 客户端进程的 glibc malloc arena 上限（仅 Linux glibc 生效；用户设置了环境变量 `MALLOC_ARENA_MAX` 时以用户为准）。
+/// 实测 2 个 arena 时 MCP 静置匿名内存、连续检索与并发调用风暴后的 RSS 都明显下降，延迟无变化。
+pub const MALLOC_ARENA_MAX: usize = 2;
+
 /// 对应 Python `oce_client.__version__`。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
