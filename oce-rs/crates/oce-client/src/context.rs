@@ -95,6 +95,13 @@ fn is_pending_removal(record: &FileRecord, synced_generation: i64) -> bool {
         && record.generation > synced_generation
 }
 
+/// 同步（对账时的并行读文件与哈希）之后把空闲堆内存还给操作系统：
+/// glibc 不会主动归还各线程 arena 里已释放的块，长驻的 MCP 进程会因此一直背着峰值内存。
+/// 仅 Linux glibc 下生效，其它平台是空操作。
+fn release_idle_heap() {
+    oce_alloc::trim_now();
+}
+
 /// 参与对账的一个待读取文件的哈希结果。
 struct HashedFile {
     blob_name: String,
@@ -768,14 +775,20 @@ impl Core {
     }
 
     fn sync(&self) -> ClientResult<SyncResult> {
-        self.reconcile_inner()?;
-        self.sync_reconciled()
+        let result = self
+            .reconcile_inner()
+            .and_then(|()| self.sync_reconciled());
+        release_idle_heap();
+        result
     }
 
     fn sync_paths(&self, changed_paths: &[PathBuf]) -> ClientResult<SyncResult> {
         let _guard = self.lock_ops();
-        self.reconcile_paths(changed_paths)?;
-        self.sync_reconciled()
+        let result = self
+            .reconcile_paths(changed_paths)
+            .and_then(|_| self.sync_reconciled());
+        release_idle_heap();
+        result
     }
 
     fn sync_reconciled(&self) -> ClientResult<SyncResult> {

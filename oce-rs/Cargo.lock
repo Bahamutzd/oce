@@ -1726,6 +1726,7 @@ dependencies = [
  "ctrlc",
  "hex",
  "notify",
+ "oce-alloc",
  "regex",
  "rmcp",
  "rusqlite",

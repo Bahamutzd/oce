@@ -42,6 +42,8 @@ ctrlc = { version = "3", features = ["termination"] }
 # MCP server（oce-client-mcp）：官方 Rust SDK 的 stdio 传输；关闭默认特性以去掉 chrono 等用不到的依赖。
 tokio.workspace = true
 tracing.workspace = true
+# 每次同步（并行读文件/哈希会让 glibc 各线程 arena 留下大量空闲块）后把空闲堆内存还给系统，压低 MCP 长驻进程的常驻内存。
+oce-alloc.workspace = true
 tracing-subscriber.workspace = true
 rmcp = { version = "3", default-features = false, features = ["base64", "server", "transport-io"] }
 

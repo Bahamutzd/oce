@@ -878,3 +878,18 @@ fn watcher_does_not_loop_on_state_database_inside_workspace() {
     assert_eq!(first, second, "写状态库不应再触发同步");
     assert!(second <= 4, "同步次数应当有界: {second}");
 }
+
+#[test]
+fn every_sync_releases_idle_heap() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "aaa").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    let before = oce_alloc::trim_count();
+    context.sync().unwrap();
+    let after_full = oce_alloc::trim_count();
+    assert!(after_full > before, "全量同步后应整理一次堆");
+    fs::write(dir.path().join("b.py"), "bbb").unwrap();
+    context.sync_paths(&[dir.path().join("b.py")]).unwrap();
+    assert!(oce_alloc::trim_count() > after_full, "增量同步后应整理一次堆");
+}
