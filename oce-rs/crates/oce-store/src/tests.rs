@@ -103,6 +103,13 @@ async fn postgres_roundtrip_when_configured() {
         return;
     };
     let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+    // PG 库跨测试共享（`postgres_batch_write_paths_when_configured` 也用 blob 1），先清掉本测试用到的 blob，
+    // 否则「未提交不可见」的断言会被别的测试留下的同名 blob 误伤。
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    commit(&factory, async |uow| {
+        uow.blobs().delete_many(&[bname(1)]).await.unwrap();
+    })
+    .await;
     roundtrip(pool).await;
 }
 

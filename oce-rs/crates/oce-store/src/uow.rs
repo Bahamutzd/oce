@@ -45,7 +45,10 @@ impl UnitOfWorkFactory for SqlUnitOfWorkFactory {
 }
 
 impl SqlUnitOfWorkFactory {
-    fn wrap(tx: conn::Tx, checkpoint: Option<(DbPool, Arc<WalCheckpointer>)>) -> Box<dyn UnitOfWork> {
+    fn wrap(
+        tx: conn::Tx,
+        checkpoint: Option<(DbPool, Arc<WalCheckpointer>)>,
+    ) -> Box<dyn UnitOfWork> {
         let shared = Arc::new(Shared {
             tx: Mutex::new(Some(tx)),
         });
