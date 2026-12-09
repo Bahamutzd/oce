@@ -19,6 +19,8 @@ wait_http http://127.0.0.1:$FAKE/health
 export API_KEY=sk-oce-e2e EMBED_API_KEY=sk-fake RERANK_API_KEY=sk-fake LLM_API_KEY=sk-fake
 export LLM_BASE_URL=http://127.0.0.1:$FAKE/v1 RETRIEVAL_INTENT_PROVIDER_ENABLED=false
 mapfile -t E < <(cd $ROOT/oce-py && .venv/bin/python $ROOT/realmodel/bench-env.py bench/profiles/local.toml e2e $TMP/data)
+# local profile 把嵌入/重排端点写死为 127.0.0.1:8994；改指向本脚本起的假模型端口。
+E=("${E[@]//127.0.0.1:8994/127.0.0.1:$FAKE}")
 fresh_server() {
   [ -n "$SPID" ] && { kill $SPID; wait $SPID 2>/dev/null; }
   rm -rf $TMP/data; mkdir -p $TMP/data
@@ -49,7 +51,7 @@ PY
     for c in "$@"; do
       fresh_server
       /usr/bin/time -f "%e %M" -o $TMP/time $RUST_BIN_DIR/oce-client --root $W --state-path $TMP/state-$c.sqlite3 \
-        --upload-concurrency $c sync --json > $TMP/sync-$c.json 2> $TMP/sync-$c.err || { echo "并发 $c 失败"; tail -3 $TMP/sync-$c.err; continue; }
+        --upload-concurrency $c sync --json > $TMP/sync-$c.json 2> $TMP/sync-$c.err || { echo "并发 $c 失败：$(tail -1 $TMP/sync-$c.err)"; continue; }
       read wall kb < $TMP/time
       echo "并发 $c：耗时 ${wall}s，峰值 RSS $((kb/1024)) MB，上传 $(python3 -c "import json;print(len(json.load(open('$TMP/sync-$c.json'))['uploaded_blob_names']))") 个" | tee -a $OUT/summary.txt
     done
