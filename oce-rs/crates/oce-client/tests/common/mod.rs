@@ -153,11 +153,25 @@ pub struct FakeState {
     pub fail_upload_on_call: Option<usize>,
     pub upload_delay: Option<Duration>,
     pub upload_counter: usize,
+    /// 服务端被重置的次数（`FakeApi::wipe`）；非 0 时 checkpoint 令牌带上纪元，新旧令牌互不相同。
+    pub epoch: usize,
+    pub retrieve_calls: Vec<Option<String>>,
 }
 
 #[derive(Default, Clone)]
 pub struct FakeApi {
     pub state: Arc<Mutex<FakeState>>,
+}
+
+impl FakeApi {
+    /// 模拟服务端数据被重置/GC：blob 与 checkpoint 链全部丢失。
+    pub fn wipe(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.known.clear();
+        state.checkpoint_members.clear();
+        state.checkpoint_id = None;
+        state.epoch += 1;
+    }
 }
 
 impl BlobApi for FakeApi {
@@ -207,7 +221,7 @@ impl BlobApi for FakeApi {
     fn blob_status(
         &self,
         names: &[String],
-        _checkpoint_id: Option<&str>,
+        checkpoint_id: Option<&str>,
     ) -> ClientResult<BlobStatusResult> {
         let mut state = self.state.lock().unwrap();
         state.status_calls.push(names.len());
@@ -225,7 +239,8 @@ impl BlobApi for FakeApi {
         Ok(BlobStatusResult {
             unknown_blob_names: unknown,
             nonindexed_blob_names: nonindexed,
-            checkpoint_not_found: false,
+            checkpoint_not_found: checkpoint_id
+                .is_some_and(|id| state.checkpoint_id.as_deref() != Some(id)),
         })
     }
 
@@ -254,14 +269,19 @@ impl BlobApi for FakeApi {
         for name in deleted {
             state.checkpoint_members.remove(name);
         }
-        let next = if state.checkpoint_id.is_none() {
-            "chain:1"
+        let prefix = if state.epoch == 0 {
+            "chain".to_string()
         } else {
-            "chain:2"
+            format!("chain-e{}", state.epoch)
         };
-        state.checkpoint_id = Some(next.to_string());
+        let next = if state.checkpoint_id.is_none() {
+            format!("{prefix}:1")
+        } else {
+            format!("{prefix}:2")
+        };
+        state.checkpoint_id = Some(next.clone());
         Ok(CheckpointResult {
-            new_checkpoint_id: next.to_string(),
+            new_checkpoint_id: next,
         })
     }
 
@@ -272,6 +292,17 @@ impl BlobApi for FakeApi {
         _added: &[String],
         _deleted: &[String],
     ) -> ClientResult<RetrievalResult> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.retrieve_calls.push(checkpoint_id.map(str::to_string));
+            // 与真实服务端一致：不认识的 checkpoint 返回 404。
+            if checkpoint_id.is_some() && checkpoint_id != state.checkpoint_id.as_deref() {
+                return Err(ClientError::Api {
+                    status_code: 404,
+                    detail: "checkpoint chain not found (server state lost)".into(),
+                });
+            }
+        }
         Ok(RetrievalResult {
             formatted_retrieval: format!("{query}:{}", checkpoint_id.unwrap_or("None")),
             elapsed_ms: 0,

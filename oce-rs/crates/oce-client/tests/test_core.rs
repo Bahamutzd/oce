@@ -677,3 +677,93 @@ fn full_sync_against_http_mock() {
         ]
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// 服务端被重置/GC 后的恢复（Python 版同样存在：旧 checkpoint 404 后只重建链、不重传 blob；
+// 无变化时永不验证 checkpoint；检索遇到失效 checkpoint 一直报错）
+// ---------------------------------------------------------------------------------------------
+
+fn write_two_files(root: &Path) {
+    fs::write(root.join("a.py"), "aaa").unwrap();
+    fs::write(root.join("b.py"), "bbb-bbb").unwrap();
+}
+
+fn current_blob_names(context: &WorkspaceContext) -> std::collections::BTreeSet<String> {
+    context
+        .snapshot()
+        .unwrap()
+        .files
+        .values()
+        .filter_map(|record| record.blob_name.clone())
+        .collect()
+}
+
+#[test]
+fn changed_sync_after_server_reset_reuploads_all_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_files(dir.path());
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.sync().unwrap();
+    api.wipe();
+    // 服务端已丢失全部数据；本地只有一个新文件有变化，但已同步的文件也必须补传。
+    fs::write(dir.path().join("c.py"), "ccc-ccc-ccc").unwrap();
+    let result = context.sync().unwrap();
+    let names = current_blob_names(&context);
+    assert_eq!(names.len(), 3);
+    let state = api.state.lock().unwrap();
+    assert_eq!(state.known, names, "全部当前 blob 都应重新上传");
+    assert_eq!(state.checkpoint_members, names);
+    assert_eq!(result.checkpoint_id.as_deref(), Some("chain-e1:1"));
+    assert_eq!(result.uploaded_blob_names.len(), 3);
+}
+
+#[test]
+fn unchanged_sync_detects_lost_checkpoint_and_rebuilds() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_files(dir.path());
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    assert_eq!(
+        context.sync().unwrap().checkpoint_id.as_deref(),
+        Some("chain:1")
+    );
+    // 无文件变化的同步：checkpoint 仍在时不上传、不新建链。
+    let calls_before = api.state.lock().unwrap().checkpoint_calls.len();
+    let steady = context.sync().unwrap();
+    assert_eq!(steady.checkpoint_id.as_deref(), Some("chain:1"));
+    assert!(steady.uploaded_blob_names.is_empty());
+    assert_eq!(api.state.lock().unwrap().checkpoint_calls.len(), calls_before);
+
+    api.wipe();
+    let rebuilt = context.sync().unwrap();
+    assert_eq!(rebuilt.checkpoint_id.as_deref(), Some("chain-e1:1"));
+    let names = current_blob_names(&context);
+    let state = api.state.lock().unwrap();
+    assert_eq!(state.known, names);
+    assert_eq!(state.checkpoint_members, names);
+    drop(state);
+    assert_eq!(
+        context.snapshot().unwrap().checkpoint_id.as_deref(),
+        Some("chain-e1:1")
+    );
+}
+
+#[test]
+fn retrieve_with_lost_checkpoint_resyncs_and_retries_once() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_files(dir.path());
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.sync().unwrap();
+    api.wipe();
+    let result = context.retrieve("q", RetrievalScope::Workspace).unwrap();
+    assert_eq!(result.formatted_retrieval, "q:chain-e1:1");
+    let names = current_blob_names(&context);
+    assert_eq!(api.state.lock().unwrap().known, names);
+    let calls = api.state.lock().unwrap().retrieve_calls.clone();
+    assert_eq!(
+        calls,
+        vec![Some("chain:1".to_string()), Some("chain-e1:1".to_string())]
+    );
+}

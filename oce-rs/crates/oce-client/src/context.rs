@@ -92,6 +92,16 @@ struct HashedFile {
     mtime_ns: i64,
 }
 
+/// `push_blobs` 的结果。
+enum Pushed {
+    Done {
+        uploaded: Vec<String>,
+        checkpoint_id: String,
+    },
+    /// 增量 checkpoint 请求得到 404：服务端已没有这条链。
+    ChainLost { uploaded: Vec<String> },
+}
+
 /// 待上传的一个 blob（只带元数据；内容在上传该批次时才读取）。
 struct UploadItem {
     name: String,
@@ -745,7 +755,76 @@ impl Core {
         outcome
     }
 
+    /// 服务端是否已经没有这条 checkpoint 链（GC 或数据被重置）：用空名单的 blob-status 探测，
+    /// 服务端对不存在/非法的 checkpoint 只置 `checkpoint_not_found`，不报错。
+    fn checkpoint_missing(&self, checkpoint_id: &str) -> ClientResult<bool> {
+        match self.api.blob_status(&[], Some(checkpoint_id)) {
+            Ok(status) => Ok(status.checkpoint_not_found),
+            Err(error) if error.status_code() == Some(404) => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     fn upload_and_commit(&self, plan: &UploadPlan) -> ClientResult<SyncResult> {
+        // 没有 checkpoint（首次同步或被清掉）时整体重建；有 checkpoint 但本轮没有任何变化时，
+        // 也要确认服务端那条链还在，否则客户端会一直拿着失效的 token。
+        let mut rebuild = plan.delta.checkpoint_id.is_none();
+        if let Some(id) = plan.delta.checkpoint_id.as_deref()
+            && plan.delta.added_blobs.is_empty()
+            && plan.delta.deleted_blobs.is_empty()
+            && self.checkpoint_missing(id)?
+        {
+            rebuild = true;
+        }
+        let mut uploaded: BTreeSet<String> = BTreeSet::new();
+        let mut pushed = self.push_blobs(plan, rebuild)?;
+        if let Pushed::ChainLost { uploaded: names } = pushed {
+            // 增量 checkpoint 请求得到 404：服务端丢了这条链，对全部当前 blob 重新检查/上传/等就绪后重建。
+            uploaded.extend(names);
+            pushed = self.push_blobs(plan, true)?;
+        }
+        let Pushed::Done {
+            uploaded: names,
+            checkpoint_id,
+        } = pushed
+        else {
+            return Err(ClientError::State("checkpoint rebuild failed".into()));
+        };
+        uploaded.extend(names);
+
+        let deleted_set: HashSet<&str> = plan
+            .delta
+            .deleted_blobs
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let deleted_paths: Vec<String> = self
+            .state
+            .load_file_rows()?
+            .into_iter()
+            .filter(|row| {
+                !row.is_present()
+                    && row
+                        .committed_blob_name
+                        .as_deref()
+                        .is_some_and(|name| deleted_set.contains(name))
+            })
+            .map(|row| row.path)
+            .collect();
+        let generation = self.state.current_generation()?;
+        self.state
+            .commit_sync(checkpoint_id.as_str(), &deleted_paths, generation)?;
+        Ok(SyncResult {
+            uploaded_blob_names: uploaded.into_iter().collect(),
+            checkpoint_id: Some(checkpoint_id),
+            added_blobs: plan.delta.added_blobs.clone(),
+            deleted_blobs: plan.delta.deleted_blobs.clone(),
+        })
+    }
+
+    /// 检查缺失 → 上传 → 等就绪 → 建/推进 checkpoint。`rebuild` 为真时对全部当前 blob 操作并新建链；
+    /// 否则只处理增量，增量 checkpoint 请求得到 404 时返回 [`Pushed::ChainLost`]（由调用方改为重建）。
+    fn push_blobs(&self, plan: &UploadPlan, rebuild: bool) -> ClientResult<Pushed> {
         let rows = self.state.load_file_rows()?;
         let mut current_records: BTreeMap<&str, &FileRow> = BTreeMap::new();
         for row in &rows {
@@ -757,7 +836,11 @@ impl Core {
             }
         }
         let current_names: Vec<String> = current_records.keys().map(|n| n.to_string()).collect();
-        let names_to_check: &[String] = if plan.delta.checkpoint_id.is_none() {
+        if rebuild && plan.delta.checkpoint_id.is_some() {
+            // 旧链已失效：先丢掉本地 token，重建失败时下次同步也会走完整重建。
+            self.state.set_meta("checkpoint_id", None)?;
+        }
+        let names_to_check: &[String] = if rebuild {
             &current_names
         } else {
             &plan.delta.added_blobs
@@ -798,61 +881,37 @@ impl Core {
             batches.push(batch);
         }
 
-        let uploaded_names = self.upload_batches(&batches)?;
-        let uploaded: Vec<String> = uploaded_names.into_iter().collect();
+        let uploaded: Vec<String> = self.upload_batches(&batches)?.into_iter().collect();
         let to_upload_sorted: Vec<String> = to_upload.iter().cloned().collect();
         self.wait_ready(&to_upload_sorted, None)?;
 
-        let mut checkpoint_id = plan.delta.checkpoint_id.clone();
-        if !plan.delta.added_blobs.is_empty()
-            || !plan.delta.deleted_blobs.is_empty()
-            || checkpoint_id.is_none()
-        {
-            match self.api.checkpoint(
-                checkpoint_id.as_deref(),
-                &plan.delta.added_blobs,
-                &plan.delta.deleted_blobs,
-            ) {
-                Ok(result) => checkpoint_id = Some(result.new_checkpoint_id),
-                Err(error) if error.status_code() == Some(404) => {
-                    // 服务端丢了这条链：从零重建当前工作区。
-                    self.state.set_meta("checkpoint_id", None)?;
-                    let result = self.api.checkpoint(None, &current_names, &[])?;
-                    checkpoint_id = Some(result.new_checkpoint_id);
+        let checkpoint_id = if rebuild {
+            self.api.checkpoint(None, &current_names, &[])?.new_checkpoint_id
+        } else {
+            match plan.delta.checkpoint_id.as_deref() {
+                Some(id)
+                    if !plan.delta.added_blobs.is_empty()
+                        || !plan.delta.deleted_blobs.is_empty() =>
+                {
+                    match self.api.checkpoint(
+                        Some(id),
+                        &plan.delta.added_blobs,
+                        &plan.delta.deleted_blobs,
+                    ) {
+                        Ok(result) => result.new_checkpoint_id,
+                        Err(error) if error.status_code() == Some(404) => {
+                            return Ok(Pushed::ChainLost { uploaded });
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                Err(error) => return Err(error),
+                Some(id) => id.to_string(),
+                None => self.api.checkpoint(None, &current_names, &[])?.new_checkpoint_id,
             }
-        }
-        let deleted_set: HashSet<&str> = plan
-            .delta
-            .deleted_blobs
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let deleted_paths: Vec<String> = self
-            .state
-            .load_file_rows()?
-            .into_iter()
-            .filter(|row| {
-                !row.is_present()
-                    && row
-                        .committed_blob_name
-                        .as_deref()
-                        .is_some_and(|name| deleted_set.contains(name))
-            })
-            .map(|row| row.path)
-            .collect();
-        let generation = self.state.current_generation()?;
-        self.state.commit_sync(
-            checkpoint_id.as_deref().unwrap_or(""),
-            &deleted_paths,
-            generation,
-        )?;
-        Ok(SyncResult {
-            uploaded_blob_names: uploaded,
+        };
+        Ok(Pushed::Done {
+            uploaded,
             checkpoint_id,
-            added_blobs: plan.delta.added_blobs.clone(),
-            deleted_blobs: plan.delta.deleted_blobs.clone(),
         })
     }
 
@@ -945,21 +1004,39 @@ impl Core {
         if synced.is_none() || synced != generation {
             self.sync()?;
         }
-        let snapshot = self.state.load_snapshot()?;
-        let mut names: Vec<String> = snapshot
-            .files
-            .values()
-            .filter(|record| record.status == FileStatus::Present)
-            .filter_map(|record| record.blob_name.clone())
-            .filter(|name| !name.is_empty())
-            .collect();
-        names.sort();
-        let added: &[String] = if snapshot.checkpoint_id.is_none() {
-            &names
-        } else {
-            &[]
-        };
-        self.api
-            .retrieve(query, snapshot.checkpoint_id.as_deref(), added, &[])
+        let mut retried = false;
+        loop {
+            let snapshot = self.state.load_snapshot()?;
+            let mut names: Vec<String> = snapshot
+                .files
+                .values()
+                .filter(|record| record.status == FileStatus::Present)
+                .filter_map(|record| record.blob_name.clone())
+                .filter(|name| !name.is_empty())
+                .collect();
+            names.sort();
+            let added: &[String] = if snapshot.checkpoint_id.is_none() {
+                &names
+            } else {
+                &[]
+            };
+            match self
+                .api
+                .retrieve(query, snapshot.checkpoint_id.as_deref(), added, &[])
+            {
+                // 服务端不认这条 checkpoint（链被 GC 或数据被重置）：清掉本地 token，
+                // 整体重建后只重试一次（Python 版会一直拿着失效 token 报错）。
+                Err(error)
+                    if !retried
+                        && snapshot.checkpoint_id.is_some()
+                        && error.status_code() == Some(404) =>
+                {
+                    retried = true;
+                    self.state.set_meta("checkpoint_id", None)?;
+                    self.sync()?;
+                }
+                other => return other,
+            }
+        }
     }
 }
