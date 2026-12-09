@@ -215,6 +215,9 @@ const RESOLVE_CACHE_MIN_NAMES: usize = 256;
 /// 单表缓存里名字总数上界；每个名字约 68 字节（长度前缀 + 64 字节摘要）加 4 字节结果，
 /// 上界下单表缓存不到 3 MB。
 const RESOLVE_CACHE_MAX_NAMES: usize = 32_768;
+/// 只缓存每个名字都不超过此字节数的名单（blob 名是 64 位 hex）：请求不限制字符串长度，
+/// 超长名字会让缓存按字节数无界增长；超出时绕过缓存，结果不变。
+const RESOLVE_CACHE_MAX_NAME_BYTES: usize = 64;
 
 /// 一份已解析的名单：保存名单原文（长度前缀 + 字节）用于逐字节确认命中，而不是只信哈希，
 /// 因此没有碰撞风险；`interned` 是解析当时已分配的 blob id 数。
@@ -431,7 +434,10 @@ impl<M> Table<M> {
 
     /// 把 blob 名一次性解析成 blob id（未知名字直接忽略，重复名字无妨）。
     pub(crate) fn resolve_blobs(&self, names: &[String]) -> Vec<u32> {
-        if names.len() < RESOLVE_CACHE_MIN_NAMES || names.len() > RESOLVE_CACHE_MAX_NAMES / 2 {
+        if names.len() < RESOLVE_CACHE_MIN_NAMES
+            || names.len() > RESOLVE_CACHE_MAX_NAMES / 2
+            || names.iter().any(|n| n.len() > RESOLVE_CACHE_MAX_NAME_BYTES)
+        {
             return self.resolve_blobs_uncached(names);
         }
         let interned = self.blob_names.len();
@@ -669,6 +675,22 @@ mod tests {
         t.remove_blobs(&["blob0001".to_string()]);
         assert_eq!(t.resolve_blobs(&names), after);
         assert_eq!(t.resolve_blobs(&names), t.resolve_blobs_uncached(&names));
+    }
+
+    #[test]
+    fn resolve_blobs_cache_skips_overlong_names() {
+        let dim = 4;
+        let mut t = Table::<()>::new(dim, false, false);
+        for i in 0..300 {
+            t.upsert(row(i, &format!("b{i:04}"), unit(i as u32, dim), false));
+        }
+        let mut names: Vec<String> = (0..300).map(|i| format!("b{i:04}")).collect();
+        names.push("z".repeat(RESOLVE_CACHE_MAX_NAME_BYTES + 1));
+        assert_eq!(t.resolve_blobs(&names).len(), 300);
+        assert!(t.resolve_cache.lock().unwrap().is_empty());
+        names.pop();
+        assert_eq!(t.resolve_blobs(&names).len(), 300);
+        assert_eq!(t.resolve_cache.lock().unwrap().len(), 1);
     }
 
     #[test]

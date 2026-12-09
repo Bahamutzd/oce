@@ -38,6 +38,9 @@ const ADDED_CACHE_ENTRIES: usize = 4;
 /// 名单缓存里原始名单 + 排序去重名单合计的名字数上界；超过则不缓存，内存约
 /// `2 * 上界 * (64 + 24 + 分配开销)`，即不到 20 MB。
 const ADDED_CACHE_MAX_NAMES: usize = 65_536;
+/// 只缓存每个名字都不超过此字节数的名单（blob 名是 64 位 hex）：请求不限制字符串长度，
+/// 不设上限的话超长名字会被复制并长期常驻；超出时绕过缓存，走原路径，结果不变。
+const ADDED_CACHE_MAX_NAME_BYTES: usize = 64;
 
 /// 一份 `added_blobs` 原始名单及其排序去重结果。命中靠逐项比较原始名单（不依赖哈希），
 /// 所以不存在碰撞导致返回错误范围的可能；名单只是名字的纯函数，不依赖存储状态，无需失效。
@@ -63,7 +66,9 @@ impl AddedScopeCache {
     }
 
     fn insert(&self, added: &[String], sorted: Arc<[String]>) {
-        if added.len() > ADDED_CACHE_MAX_NAMES / 2 {
+        if added.len() > ADDED_CACHE_MAX_NAMES / 2
+            || added.iter().any(|n| n.len() > ADDED_CACHE_MAX_NAME_BYTES)
+        {
             return;
         }
         let entry = Arc::new(AddedScope {
@@ -503,5 +508,19 @@ mod tests {
         cache.insert(&huge, merge_scope(&[], &huge, &[]).into());
         assert_eq!(cache.entries.lock().unwrap().len(), ADDED_CACHE_ENTRIES);
         assert!(cache.get(&huge).is_none());
+    }
+
+    #[test]
+    fn added_scope_cache_skips_overlong_names() {
+        let cache = AddedScopeCache::default();
+        let mut list = v(&["a", "b"]);
+        list.push("x".repeat(ADDED_CACHE_MAX_NAME_BYTES + 1));
+        cache.insert(&list, merge_scope(&[], &list, &[]).into());
+        assert!(cache.entries.lock().unwrap().is_empty());
+        assert!(cache.get(&list).is_none());
+        // 恰好 64 字节仍可缓存。
+        let ok = vec!["y".repeat(ADDED_CACHE_MAX_NAME_BYTES)];
+        cache.insert(&ok, merge_scope(&[], &ok, &[]).into());
+        assert!(cache.get(&ok).is_some());
     }
 }
