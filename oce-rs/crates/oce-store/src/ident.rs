@@ -147,18 +147,31 @@ struct ScanOut {
 }
 
 impl ScanOut {
-    /// 去重后的全部候选（先处理/定义分组，再各标识符）。
+    /// 去重后的全部候选：先处理/定义分组，再把各标识符的普通分组**轮流交错**。
+    /// 交错是为了让后面的全局定位上限（`LOCATE_MAX`）按组均分：按组依次拼接会让前几个标识符
+    /// （尤其是短标识符）的范围外命中吃光上限，后面的标识符完全失去定位机会。
     fn union(&self) -> Vec<Hash> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for h in self
-            .handler
-            .iter()
-            .flatten()
-            .chain(self.base.iter().flatten().flat_map(|b| b.hashes.iter()))
-        {
+        for h in self.handler.iter().flatten() {
             if seen.insert(*h) {
                 out.push(*h);
+            }
+        }
+        let longest = self
+            .base
+            .iter()
+            .flatten()
+            .map(|b| b.hashes.len())
+            .max()
+            .unwrap_or(0);
+        for k in 0..longest {
+            for b in self.base.iter().flatten() {
+                if let Some(h) = b.hashes.get(k) {
+                    if seen.insert(*h) {
+                        out.push(*h);
+                    }
+                }
             }
         }
         out
@@ -1478,5 +1491,39 @@ impl IdentSearchStore for SqlIdentSearchStore {
                 Ok(pending(format!("读取失败: {error}")))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod union_tests {
+    use super::*;
+
+    fn h(n: u32) -> Hash {
+        let mut out = [0u8; 32];
+        out[..4].copy_from_slice(&n.to_le_bytes());
+        out
+    }
+
+    /// 前三个短标识符各有 8000 个候选，第四个只有 1 个：全局定位上限 20000 截断后，第四个的候选仍在。
+    #[test]
+    fn union_interleaves_so_a_global_cap_keeps_every_identifier() {
+        let list = |range: std::ops::Range<u32>| BaseList {
+            total: range.len(),
+            limit: 1_500,
+            hashes: range.map(h).collect(),
+        };
+        let scan = ScanOut {
+            handler: Vec::new(),
+            base: vec![
+                Some(list(0..8_000)),
+                Some(list(10_000..18_000)),
+                Some(list(20_000..28_000)),
+                Some(list(30_000..30_001)),
+            ],
+        };
+        let union = scan.union();
+        assert_eq!(union.len(), 24_001);
+        let kept: HashSet<Hash> = union.into_iter().take(LOCATE_MAX).collect();
+        assert!(kept.contains(&h(30_000)), "第四个标识符的唯一候选被截掉了");
     }
 }
