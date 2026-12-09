@@ -16,7 +16,7 @@ use oce_core::ports::{
     ChunkLookup, Embedder, ExactSearchStore, IdentSearchStore, PathSearchStore, Reranker,
     SearchStore,
 };
-use oce_core::search::{IdentRecall, IdentTerm, SearchHit};
+use oce_core::search::{IdentRecall, IdentTerm, ReserveGroup, SearchHit};
 use oce_intent::{
     HeuristicQueryPlanner, IntentResolver, RetrievalStrategy, extract_ident_terms, extract_symbols,
     get_strategy, should_use_path_index, split_independent_clauses,
@@ -374,7 +374,7 @@ impl RetrievalPipeline {
         }
 
         let t = Instant::now();
-        let reserve = ident_recall.reserved_hits.clone();
+        let reserve = ident_recall.reserved.clone();
         let fused = self.fuse_channels(result_lists, lexical_hits, ident_recall);
         let hits = self.merge_exact_hits(exact_hits, fused, detected);
         audit.add_stage("fuse", elapsed_ms(t));
@@ -404,7 +404,7 @@ impl RetrievalPipeline {
         promote_intent: Option<QueryIntent>,
         applied_intent: Option<QueryIntent>,
         rerank_hint: Option<&str>,
-        reserve: &[SearchHit],
+        reserve: &[ReserveGroup],
         audit: &mut RetrievalAudit,
     ) -> OceResult<Vec<SearchHit>> {
         let use_llm = self.use_llm_rerank(strategy);
@@ -708,19 +708,43 @@ impl RetrievalPipeline {
         selector: &CoverageSelector,
         hits: &[SearchHit],
         selected: Vec<SearchHit>,
-        reserved: &[SearchHit],
+        reserved: &[ReserveGroup],
     ) -> Vec<SearchHit> {
-        if reserved.is_empty() {
+        if reserved.iter().all(|g| g.hits.is_empty()) {
             return selected;
         }
         let top_k = self.settings.final_select_k;
-        let have: HashSet<HitKey> = selected.iter().map(search_hit_key).collect();
-        let forced: Vec<SearchHit> = reserved
-            .iter()
-            .filter(|h| !have.contains(&search_hit_key(h)))
-            .take((top_k / 2).max(1))
-            .cloned()
-            .collect();
+        let cap = (top_k / 2).max(1);
+        let mut present: HashSet<HitKey> = selected.iter().map(search_hit_key).collect();
+        let mut forced: Vec<SearchHit> = Vec::new();
+        // 按标识符轮流分配：每轮每组至多补入一个；已入选的候选计数后跳过，继续往后找缺的。
+        let mut cursor = vec![0usize; reserved.len()];
+        let mut count = vec![0usize; reserved.len()];
+        let mut progressed = true;
+        while progressed && forced.len() < cap {
+            progressed = false;
+            for (gi, g) in reserved.iter().enumerate() {
+                if forced.len() >= cap {
+                    break;
+                }
+                while count[gi] < g.target && cursor[gi] < g.hits.len() {
+                    let h = &g.hits[cursor[gi]];
+                    cursor[gi] += 1;
+                    let key = search_hit_key(h);
+                    if present.contains(&key) {
+                        if g.top_n {
+                            count[gi] += 1;
+                        }
+                        continue;
+                    }
+                    present.insert(key);
+                    forced.push(h.clone());
+                    count[gi] += 1;
+                    progressed = true;
+                    break;
+                }
+            }
+        }
         if forced.is_empty() {
             return selected;
         }
@@ -948,7 +972,7 @@ impl RetrievalPipeline {
         audit.add_stage("dense", elapsed_ms(t));
         let ident_recall = ident_recall.unwrap_or_default();
         Self::note_ident_pending(&ident_recall, audit);
-        let reserve = ident_recall.reserved_hits.clone();
+        let reserve = ident_recall.reserved.clone();
 
         let content_hits = match content_lists {
             Ok(lists) => self.fuse_channels(lists, lexical_hits, ident_recall),

@@ -13,7 +13,7 @@ use oce_core::ports::{
     ChatMessage, ChunkLookup, Embedder, ExactSearchStore, IdentSearchStore, LLMClient,
     NoopReranker, PathSearchStore, Reranker, SearchStore,
 };
-use oce_core::search::{IdentRecall, IdentTerm, PathSearchResult, SearchHit};
+use oce_core::search::{IdentRecall, IdentTerm, PathSearchResult, ReserveGroup, SearchHit};
 use oce_retrieval::selector::CoverageSelector;
 use oce_retrieval::{
     IDENT_PENDING_NOTICE, LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline,
@@ -1311,15 +1311,22 @@ fn sm4_bcrypt_fixture(reserved: &str) -> (Harness, Arc<FakeIdent>, Vec<String>) 
     );
     let mut blobs: Vec<String> = dense.iter().map(|h| h.blob_name.clone()).collect();
     blobs.push(bcrypt.blob_name.clone());
-    let reserved_hits = match reserved {
-        "bcrypt" => vec![bcrypt.clone()],
-        "dense0" => vec![dense[0].clone()],
+    let group = |hits: Vec<SearchHit>| {
+        vec![ReserveGroup {
+            hits,
+            target: 1,
+            top_n: false,
+        }]
+    };
+    let reserved_groups = match reserved {
+        "bcrypt" => group(vec![bcrypt.clone()]),
+        "dense0" => group(vec![dense[0].clone()]),
         _ => Vec::new(),
     };
     let ident = FakeIdent::new(IdentRecall {
         hits: vec![bcrypt],
         weight_scale: 1.0,
-        reserved_hits,
+        reserved: reserved_groups,
         ..Default::default()
     });
     let mut h = deps_with(
@@ -1609,7 +1616,15 @@ async fn single_strong_identifier_reserves_handler_chunks_missing_from_rerank() 
         let ident = FakeIdent::new(IdentRecall {
             hits: vec![processor.clone(), global.clone()],
             weight_scale: 1.0,
-            reserved_hits: reserved,
+            reserved: if reserved.is_empty() {
+                Vec::new()
+            } else {
+                vec![ReserveGroup {
+                    hits: reserved,
+                    target: 2,
+                    top_n: true,
+                }]
+            },
             ..Default::default()
         });
         let mut h = deps_with(
@@ -1647,4 +1662,68 @@ async fn single_strong_identifier_reserves_handler_chunks_missing_from_rerank() 
         "{got:?}"
     );
     assert_eq!(after.hits.len(), before.hits.len());
+}
+
+#[tokio::test]
+async fn top_n_reserve_skips_selected_and_fills_the_missing_handler() {
+    // 处理文件 A(定义)、B、C：A、B 已在 rerank 幸存者/最终选择里，C 被 Controller 压下去 -> 补入 C。
+    let a = text_hit("anno/CestcIgnore.java", "@interface CestcIgnore", 0.9);
+    let b = text_hit("proc/CheckAnnaProcessor.java", "x(CestcIgnore.class)", 0.8);
+    let c = text_hit("cfg/GlobalConfigure.java", "y(CestcIgnore.class)", 0.3);
+    let controllers: Vec<SearchHit> = (0..12)
+        .map(|i| {
+            text_hit(
+                &format!("web/Ctl{i}.java"),
+                "@CestcIgnore",
+                0.7 - 0.01 * i as f64,
+            )
+        })
+        .collect();
+    let mut dense = controllers.clone();
+    dense.push(a.clone());
+    dense.push(b.clone());
+    let mut blobs: Vec<String> = dense.iter().map(|h| h.blob_name.clone()).collect();
+    blobs.push(c.blob_name.clone());
+    let run = |groups: Vec<ReserveGroup>| {
+        let ident = FakeIdent::new(IdentRecall {
+            hits: vec![a.clone(), b.clone(), c.clone()],
+            weight_scale: 1.0,
+            reserved: groups,
+            ..Default::default()
+        });
+        let mut h = deps_with(
+            FakeStore {
+                default: dense.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        h.deps.ident_store = Some(ident);
+        let blobs = blobs.clone();
+        async move {
+            RetrievalPipeline::new(h.deps, settings(), true)
+                .with_symbol_extractor(no_symbols)
+                .with_ident_extractor(|_| vec![IdentTerm::strong("@CestcIgnore")])
+                .search("q", &blobs)
+                .await
+                .unwrap()
+        }
+    };
+    let before = run(Vec::new()).await;
+    assert!(!paths(&before.hits).contains(&"cfg/GlobalConfigure.java"));
+    let after = run(vec![ReserveGroup {
+        hits: vec![a.clone(), b.clone(), c.clone()],
+        target: 3,
+        top_n: true,
+    }])
+    .await;
+    let got = paths(&after.hits);
+    for p in [
+        "anno/CestcIgnore.java",
+        "proc/CheckAnnaProcessor.java",
+        "cfg/GlobalConfigure.java",
+    ] {
+        assert!(got.contains(&p), "{p} 不在 {got:?}");
+    }
 }

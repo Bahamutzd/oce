@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oce_core::search::{IdentTerm, SearchHit};
+use oce_core::search::{IdentTerm, ReserveGroup, SearchHit};
 
 pub(crate) const SIG_BYTES: usize = 512;
 /// 签名位数 = 按位切片后的列数。
@@ -403,27 +403,35 @@ fn sort_scored(scored: &mut [Scored]) {
 /// 取前 `per_ident` 个含它的 chunk；同一文件只取 1 个；多标识符按轮次交错（先每个标识符的第 1 个，再第 2 个）。
 pub(crate) fn reserve_picks(
     scored: &mut [Scored],
-    selective: &[(usize, bool)],
-    per_ident: usize,
-) -> Vec<SearchHit> {
+    selective: &[(usize, bool, usize)],
+) -> Vec<ReserveGroup> {
+    /// 每组最多给管线这么多候选（要跳过已入选的，需要多备几个）。
+    const CANDIDATES: usize = 6;
     sort_scored(scored);
-    let mut used_paths: HashSet<&str> = HashSet::new();
-    let mut out: Vec<SearchHit> = Vec::new();
-    for _round in 0..per_ident {
-        for &(ident, handler_only) in selective {
+    selective
+        .iter()
+        .map(|&(ident, handler_only, target)| {
             // handler_only：该标识符到处都是（贴注解的业务代码），只从「定义/处理用法」chunk 里取。
-            let pick = scored.iter().find(|s| {
-                s.mask & (1 << ident) != 0
+            let mut used_paths: HashSet<&str> = HashSet::new();
+            let mut hits = Vec::new();
+            for s in scored.iter() {
+                if hits.len() >= CANDIDATES {
+                    break;
+                }
+                if s.mask & (1 << ident) != 0
                     && (!handler_only || s.handler_mask & (1 << ident) != 0)
-                    && !used_paths.contains(s.hit.path.as_str())
-            });
-            if let Some(s) = pick {
-                used_paths.insert(s.hit.path.as_str());
-                out.push(s.hit.clone());
+                    && used_paths.insert(s.hit.path.as_str())
+                {
+                    hits.push(s.hit.clone());
+                }
             }
-        }
-    }
-    out
+            ReserveGroup {
+                hits,
+                target,
+                top_n: handler_only,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn select(

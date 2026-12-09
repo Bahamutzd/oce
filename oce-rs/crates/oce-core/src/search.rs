@@ -71,11 +71,21 @@ pub struct IdentRecall {
     pub weight_scale: f64,
     /// 参与保底的标识符（小写、不含 `@`）：强且选择性足够的；低置信线索、常见词不保底。
     pub reserve: Vec<String>,
-    /// 最终选择阶段要「保底」入选的 chunk（已带正文）：来自本通道自己的排序（定义/处理用法优先），
-    /// 对每个强且选择性足够的标识符取前 1–2 个（同一文件只取 1 个），多标识符按标识符轮流排列。
-    /// 不依赖 rerank 的幸存者——它们常被与完整问题比对得分低而截掉。
-    pub reserved_hits: Vec<SearchHit>,
+    /// 最终选择阶段的保底候选，每个强且选择性足够的标识符一组（已带正文）：来自本通道自己的排序
+    /// （定义/处理用法优先），不依赖 rerank 的幸存者——它们常被与完整问题比对得分低而截掉。
+    pub reserved: Vec<ReserveGroup>,
     /// 通道被触发却没能给出召回（索引未就绪/超时/读取失败）时的原因；上层据此在输出最前面明确提示，
     /// 并写进检索审计。`None` 表示通道正常（命中为空也是正常）。
     pub index_pending: Option<String>,
+}
+
+/// 一个标识符的保底候选。
+#[derive(Debug, Clone, Default)]
+pub struct ReserveGroup {
+    /// 按通道排序的候选（定义/处理用法优先，同一文件只取一个）。
+    pub hits: Vec<SearchHit>,
+    /// `top_n = true`：定义/处理用法集合很小的标识符，目标是排名前 `target` 个**都**出现在最终结果里
+    /// （已入选的计数、跳过，缺的补入）。`false`：普通稀有标识符，补入 `target` 个**尚未入选**的候选。
+    pub target: usize,
+    pub top_n: bool,
 }

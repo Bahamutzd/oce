@@ -59,6 +59,9 @@ const COL_STRIDE: i64 = SIG_BITS_N as i64;
 const HANDLER_GROUP_CAP: usize = 300;
 /// 每个普通分组最多收集的候选 chunk。
 const BASE_GROUP_CAP: usize = 250;
+/// 强注解标识符（`@X`）的普通分组验证上限：处理类可能排在候选很靠后的位置，
+/// 签名命中数不超过它就全部验证，避免处理用法 chunk 落在未验证部分。
+const STRONG_CAP: usize = 1_000;
 /// 普通分组签名命中数超过这个值就算「常见词」：只取前 [`COMMON_CAP`] 个候选做验证
 /// （它权重低、本来就不参与保底，处理用法由「处理/定义」分组单独找），避免常见词把验证成本拉满。
 const COMMON_THRESHOLD: usize = 300;
@@ -66,7 +69,7 @@ const COMMON_CAP: usize = 150;
 /// 进入正文验证的 chunk 上限（scope 内、去重后）。
 /// 短标识符（只有一个 trigram，如 `SM4`）的签名误判率高，候选里真命中占比低：多验证一些，免得漏掉。
 const SHORT_CAP: usize = 1_500;
-const MAX_VERIFY: usize = 1_800;
+const MAX_VERIFY: usize = 2_500;
 /// 映射到 blob 出现位置时每批 content_hash 数。
 const LOCATE_BATCH: usize = 1_000;
 /// 读正文每批 content_hash 数。
@@ -649,6 +652,7 @@ impl Inner {
         &self,
         groups: &[Group],
         needle_count: usize,
+        shallow: &[bool],
     ) -> OceResult<(Vec<Hash>, Vec<usize>, Vec<usize>)> {
         let segs: Vec<(i64, usize)> = {
             let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id");
@@ -722,6 +726,8 @@ impl Inner {
                     HANDLER_GROUP_CAP
                 } else if g.short {
                     SHORT_CAP
+                } else if !shallow[g.ident] {
+                    STRONG_CAP
                 } else {
                     BASE_GROUP_CAP
                 }
@@ -830,11 +836,13 @@ impl Inner {
                     .position(|g| !g.handler && g.ident == ident)
                     .map(|gi| {
                         base_totals[ident] = totals[gi];
-                        let limit = if totals[gi] > COMMON_THRESHOLD && !groups[gi].short {
-                            COMMON_CAP
-                        } else {
-                            usize::MAX
-                        };
+                        let limit =
+                            if totals[gi] > COMMON_THRESHOLD && !groups[gi].short && shallow[ident]
+                            {
+                                COMMON_CAP
+                            } else {
+                                usize::MAX
+                            };
                         base_taken[ident] = found[gi].len().min(limit);
                         (&found[gi], limit)
                     })
@@ -964,7 +972,16 @@ impl Inner {
         if groups.is_empty() {
             return Ok(IdentRecall::default());
         }
-        let (candidates, base_totals, base_taken) = self.scan(&groups, needles.len()).await?;
+        let (candidates, base_totals, base_taken) = self
+            .scan(
+                &groups,
+                needles.len(),
+                &needles
+                    .iter()
+                    .map(|n| n.weak || !n.annotation)
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
         if candidates.is_empty() {
             return Ok(IdentRecall::default());
         }
@@ -1014,22 +1031,32 @@ impl Inner {
         // - 总命中够稀有：任何含它的 chunk 都可以作为保底；
         // - 总命中很多（贴注解的业务代码），但「定义/处理用法」只在很少的文件里（<= 10 个或 <= 1% scope）：
         //   也保底，且只取那些定义/处理用法 chunk，只贴了 `@X` 的业务代码永远不作为保底候选。
-        let selective: Vec<(usize, bool)> = needles
+        let only_one = {
+            let strong_selective = needles
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| !n.weak && is_selective(weights[*i], false))
+                .count();
+            strong_selective <= 1
+        };
+        let selective: Vec<(usize, bool, usize)> = needles
             .iter()
             .enumerate()
             .filter(|(_, n)| !n.weak)
             .filter_map(|(i, _)| {
                 if is_selective(weights[i], false) {
-                    return Some((i, false));
+                    // 普通稀有标识符：补入未入选的 1–2 个（只有它一个时 2 个）。
+                    return Some((i, false, if only_one { 2 } else { 1 }));
                 }
                 let hf = handler_files[i].len();
                 let rare_handler = hf > 0
                     && weights[i] > 0.0
                     && (hf <= 10 || (hf as f64) <= scope.len() as f64 * 0.01);
-                rare_handler.then_some((i, true))
+                // 处理用法集合小：排名前 min(3, hf) 个定义/处理文件都要出现在最终结果里。
+                rare_handler.then_some((i, true, hf.min(3)))
             })
             .collect();
-        let selective_idents: Vec<usize> = selective.iter().map(|(i, _)| *i).collect();
+        let selective_idents: Vec<usize> = selective.iter().map(|(i, _, _)| *i).collect();
 
         let mut scored: Vec<Scored> = Vec::new();
         for (hash, features) in &verified {
@@ -1057,19 +1084,22 @@ impl Inner {
             }
         }
         // 保底候选先于 select 取（select 会消耗 scored）：来自本通道自己的排序，不依赖 rerank 幸存者。
-        let mut reserved_hits = reserve_picks(&mut scored, &selective, 2);
+        let mut reserved = reserve_picks(&mut scored, &selective);
         let mut hits = select(scored, &selective_idents, top_k, max_per_path);
         let wanted: Vec<String> = {
             let mut seen = HashSet::new();
             hits.iter()
-                .chain(reserved_hits.iter())
+                .chain(reserved.iter().flat_map(|g| g.hits.iter()))
                 .filter(|h| seen.insert(h.content_hash.as_str()))
                 .map(|h| h.content_hash.clone())
                 .collect()
         };
         let texts: HashMap<String, String> =
             self.fetch_contents(&wanted).await?.into_iter().collect();
-        for hit in hits.iter_mut().chain(reserved_hits.iter_mut()) {
+        for hit in hits
+            .iter_mut()
+            .chain(reserved.iter_mut().flat_map(|g| g.hits.iter_mut()))
+        {
             if let Some(content) = texts.get(&hit.content_hash) {
                 hit.content = content.clone();
             }
@@ -1101,14 +1131,17 @@ impl Inner {
                 .collect::<Vec<_>>(),
             hits = hits.len(),
             top5 = ?hits.iter().take(5).map(|h| h.path.as_str()).collect::<Vec<_>>(),
-            reserve_candidates = ?reserved_hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            reserve_candidates = ?reserved
+                .iter()
+                .map(|g| (g.top_n, g.target, g.hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>()))
+                .collect::<Vec<_>>(),
             "标识符出现位置召回"
         );
         Ok(IdentRecall {
             hits,
             weight_scale,
             reserve,
-            reserved_hits,
+            reserved,
             index_pending: None,
         })
     }

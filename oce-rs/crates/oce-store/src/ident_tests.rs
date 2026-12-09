@@ -189,13 +189,20 @@ async fn annotation_handlers_first(pool: DbPool, tag: &str, ann: &str) {
     );
     // 注解贴在 80/84 个文件上（常见），但定义/处理用法只有 3 个文件：保底只取这些，贴注解的 Controller 永远不是保底候选。
     let reserved: Vec<&str> = recall
-        .reserved_hits
+        .reserved
         .iter()
+        .flat_map(|g| g.hits.iter())
         .map(|h| h.path.as_str())
         .collect();
-    assert_eq!(reserved.len(), 2, "{reserved:?}");
+    assert_eq!(reserved.len(), 3, "{reserved:?}");
     assert!(reserved.iter().all(|p| top3.contains(p)), "{reserved:?}");
-    assert!(recall.reserved_hits.iter().all(|h| !h.content.is_empty()));
+    assert!(
+        recall
+            .reserved
+            .iter()
+            .flat_map(|g| g.hits.iter())
+            .all(|h| !h.content.is_empty())
+    );
     // 每个文件最多 2 个 chunk（这里每文件 1 个 chunk，路径不重复）。
     assert_eq!(ranked.iter().collect::<BTreeSet<_>>().len(), ranked.len());
     // 文档排在业务代码之后（路径先验）。
@@ -259,8 +266,9 @@ async fn multiple_selective_identifiers_are_reserved_and_common_words_are_not() 
     assert_eq!(recall.reserve, ["bcrypt"]);
     assert!(
         recall
-            .reserved_hits
+            .reserved
             .iter()
+            .flat_map(|g| g.hits.iter())
             .any(|h| h.path == "src/JmsfBCryptServiceImpl.java" && !h.content.is_empty())
     );
     let only_feign = store
@@ -603,22 +611,29 @@ async fn single_strong_identifier_gets_reserved_handler_chunks() {
         .await
         .unwrap();
     let reserved: Vec<&str> = recall
-        .reserved_hits
+        .reserved
         .iter()
+        .flat_map(|g| g.hits.iter())
         .map(|h| h.path.as_str())
         .collect();
     assert_eq!(
-        reserved.iter().copied().collect::<BTreeSet<_>>(),
+        reserved[..2].iter().copied().collect::<BTreeSet<_>>(),
         BTreeSet::from(["cfg/GlobalConfigure.java", "proc/Checker.java"]),
         "{reserved:?}"
     );
-    assert!(recall.reserved_hits.iter().all(|h| !h.content.is_empty()));
+    assert!(
+        recall
+            .reserved
+            .iter()
+            .flat_map(|g| g.hits.iter())
+            .all(|h| !h.content.is_empty())
+    );
     // 弱线索不保底。
     let weak = store
         .search_ident(&[IdentTerm::weak("QzIgn")], &names, 5, 2)
         .await
         .unwrap();
-    assert!(weak.reserved_hits.is_empty());
+    assert!(weak.reserved.is_empty());
 }
 
 /// 签名不得有假阴性：`SM4` 出现在各种形态里（类名、驼峰变量、字符串字面量、全大写/小写）都要与暴力子串匹配一致；
@@ -690,11 +705,12 @@ async fn reserve_only_from_handler_usage_when_identifier_is_everywhere() {
         .await
         .unwrap();
     let reserved: Vec<&str> = recall
-        .reserved_hits
+        .reserved
         .iter()
+        .flat_map(|g| g.hits.iter())
         .map(|h| h.path.as_str())
         .collect();
-    assert_eq!(reserved.len(), 2, "{reserved:?}");
+    assert_eq!(reserved.len(), 3, "{reserved:?}");
     assert!(
         reserved.iter().all(|p| !p.starts_with("src/")),
         "贴注解的业务代码不能作为保底: {reserved:?}"
@@ -704,5 +720,34 @@ async fn reserve_only_from_handler_usage_when_identifier_is_everywhere() {
         .search_ident(&[IdentTerm::weak("QzAll")], &names, 10, 2)
         .await
         .unwrap();
-    assert!(weak.reserved_hits.is_empty());
+    assert!(weak.reserved.is_empty());
+}
+
+/// 强标识符的验证上限足够高：处理类即使排在签名候选的很靠后位置（>300），也能被验证并作为保底。
+#[tokio::test]
+async fn handler_chunk_deep_in_candidates_is_still_verified() {
+    let pool = sqlite_pool().await;
+    // 600 个只贴 @QzDeep 的文件（签名候选 600 个，处理类混在其中，位置不定），另有 1500 个无关文件。
+    let mut files: Vec<(String, String)> = (0..2100)
+        .map(|i| (format!("src/F{i}.java"), format!("class F{i} {{}}")))
+        .collect();
+    for (i, file) in files.iter_mut().enumerate().take(600) {
+        file.1 = format!("@QzDeep\nclass C{i} {{}}");
+    }
+    files[599] = ("cfg/GlobalConfigure.java".into(), "x(QzDeep.class);".into());
+    let names = seed(&pool, "deep", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["@QzDeep"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let reserved: Vec<&str> = recall
+        .reserved
+        .iter()
+        .flat_map(|g| g.hits.iter())
+        .map(|h| h.path.as_str())
+        .collect();
+    assert_eq!(reserved, ["cfg/GlobalConfigure.java"]);
+    assert!(recall.reserved[0].top_n);
 }
