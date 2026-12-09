@@ -200,14 +200,18 @@ async def test_unknown_workset_rejected(many_files_repo):
 
 
 class _BlockingClient:
-    """第 0 批立即抛错，其余批阻塞到被取消；记录取消情况。"""
+    """含 f0.py 的那一批立即抛错，其余批阻塞到被取消；记录取消情况。
+
+    按「整批是否含 f0.py」判断，而不是看批首：`iter_source_blobs()` 直接用 `os.walk()` 的目录项顺序，
+    文件系统不保证创建顺序，f0.py 可能落在任一批的任意位置。
+    """
 
     def __init__(self) -> None:
         self.cancelled = 0
         self.started = asyncio.Event()
 
     async def upload_batch(self, batch):
-        if batch[0].path == "f0.py":
+        if any(blob.path == "f0.py" for blob in batch):
             await asyncio.sleep(0)
             raise RuntimeError("upload failed")
         try:
