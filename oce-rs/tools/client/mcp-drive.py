@@ -24,6 +24,21 @@ def rss_mb(pid: int) -> float:
     return 0.0
 
 
+def proc_stats(pid: int) -> dict:
+    """VmRSS / RssAnon（MB）与线程数。"""
+    out = {"rss_mb": 0.0, "anon_mb": 0.0, "threads": 0}
+    with open(f"/proc/{pid}/status") as f:
+        for line in f:
+            key, _, value = line.partition(":")
+            if key == "VmRSS":
+                out["rss_mb"] = round(int(value.split()[0]) / 1024, 1)
+            elif key == "RssAnon":
+                out["anon_mb"] = round(int(value.split()[0]) / 1024, 1)
+            elif key == "Threads":
+                out["threads"] = int(value.split()[0])
+    return out
+
+
 def tree_rss_mb(pid: int) -> float:
     """进程及其子进程的 RSS 之和（uv/python 启动器可能多一层进程）。"""
     total = rss_mb(pid)
@@ -82,6 +97,8 @@ def main() -> int:
     parser.add_argument("--queries", required=True)
     parser.add_argument("--ready-timeout", type=float, default=1800)
     parser.add_argument("--settle", type=float, default=5.0)
+    parser.add_argument("--samples", default="", help="建完索引后额外采样的时间点（秒，逗号分隔），如 10,60")
+    parser.add_argument("--repeat", type=int, default=1, help="每个查询重复检索的次数（用于连续检索后的内存）")
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     cmd = args.cmd[1:] if args.cmd and args.cmd[0] == "--" else args.cmd
@@ -102,13 +119,20 @@ def main() -> int:
         time.sleep(1.0)
     ready_s = round(time.monotonic() - t0, 1)
     peak_after_index = tree_rss_mb(s.proc.pid)
+    samples = {"after_index": proc_stats(s.proc.pid)}
+    t_ready = time.monotonic()
+    for point in [float(x) for x in args.samples.split(",") if x.strip()]:
+        time.sleep(max(0.0, t_ready + point - time.monotonic()))
+        samples[f"idle_{int(point)}s"] = proc_stats(s.proc.pid)
     results = {}
     lat = []
-    for q in queries:
-        q0 = time.monotonic()
-        p = s.call(q)
-        lat.append(round((time.monotonic() - q0) * 1000))
-        results[q] = p.get("formatted_retrieval") if p.get("status") == "ready" else p
+    for _ in range(max(1, args.repeat)):
+        for q in queries:
+            q0 = time.monotonic()
+            p = s.call(q)
+            lat.append(round((time.monotonic() - q0) * 1000))
+            results[q] = p.get("formatted_retrieval") if p.get("status") == "ready" else p
+    samples["after_queries"] = proc_stats(s.proc.pid)
     time.sleep(args.settle)
     idle_rss = tree_rss_mb(s.proc.pid)
     assert s.proc.stdin is not None
@@ -119,7 +143,7 @@ def main() -> int:
         s.proc.kill()
     json.dump({"status": status, "ready_seconds": ready_s, "startup_rss_mb": startup_rss,
                "rss_after_index_mb": peak_after_index, "idle_rss_mb": idle_rss,
-               "query_ms": lat, "results": results, "first_payload": {k: v for k, v in payload.items() if k != "formatted_retrieval"}},
+               "query_ms": lat, "samples": samples, "results": results, "first_payload": {k: v for k, v in payload.items() if k != "formatted_retrieval"}},
               sys.stdout, ensure_ascii=False)
     return 0 if status == "ready" else 1
 
