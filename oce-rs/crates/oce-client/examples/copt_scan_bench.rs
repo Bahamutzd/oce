@@ -75,7 +75,7 @@ fn main() {
         let mut acc = 0u8;
         let mut failed = 0;
         for file in &files {
-            match source.read_bytes(&file.path) {
+            match source.read_bytes_hint(&file.path, file.size) {
                 Ok(data) => {
                     bytes += data.len() as u64;
                     let d = Sha256BlobIdentity
