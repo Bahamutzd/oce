@@ -363,6 +363,11 @@ impl ClientRuntime {
         }
     }
 
+    /// 已创建的上下文（不会为了取它而打开状态库）。
+    pub fn context_if_open(&mut self) -> Option<&mut WorkspaceContext> {
+        self.context.as_mut()
+    }
+
     pub fn close(&mut self) {
         if let Some(mut context) = self.context.take() {
             context.close();

@@ -31,6 +31,9 @@ pub trait IndexerRuntime: Send {
     fn sync_paths(&mut self, paths: &HashSet<PathBuf>) -> ClientResult<()>;
     /// Python `context.retrieve(query)`。
     fn retrieve(&mut self, query: &str) -> ClientResult<RetrievalResult>;
+    /// 规则文件（`.gitignore`/`.oceignore`）已变更：作废运行时内部缓存的忽略规则，
+    /// 下一次全量同步按新规则扫描（默认什么都不做，供不缓存规则的替身使用）。
+    fn invalidate_matcher(&mut self) {}
     /// Python `runtime.close()`。
     fn close(&mut self);
 }
@@ -49,6 +52,13 @@ impl IndexerRuntime for ClientRuntime {
 
     fn retrieve(&mut self, query: &str) -> ClientResult<RetrievalResult> {
         self.context()?.retrieve(query, RetrievalScope::Workspace)
+    }
+
+    fn invalidate_matcher(&mut self) {
+        // 上下文还没创建时没有缓存可作废（首次创建会按最新规则构造）。
+        if let Some(context) = self.context_if_open() {
+            context.refresh_matcher();
+        }
     }
 
     fn close(&mut self) {
@@ -200,6 +210,8 @@ struct State {
     initialized: bool,
     recovery_required: bool,
     full_pending: bool,
+    /// 规则文件变更后尚未作废运行时的忽略规则缓存。
+    rules_changed: bool,
     pending_paths: HashSet<PathBuf>,
     requested_generation: u64,
     synced_generation: u64,
@@ -217,6 +229,7 @@ impl State {
             initialized: false,
             recovery_required: false,
             full_pending: false,
+            rules_changed: false,
             pending_paths: HashSet::new(),
             requested_generation: 0,
             synced_generation: 0,
@@ -503,10 +516,11 @@ impl Shared {
             return;
         }
         st.requested_generation += 1;
-        if !st.initialized
-            || st.recovery_required
-            || relevant.iter().any(|p| is_rule_file(p.file_name()))
-        {
+        let rules_changed = relevant.iter().any(|p| is_rule_file(p.file_name()));
+        if rules_changed {
+            st.rules_changed = true;
+        }
+        if !st.initialized || st.recovery_required || rules_changed {
             st.full_pending = true;
         } else {
             st.pending_paths.extend(relevant);
@@ -516,7 +530,7 @@ impl Shared {
         self.cond.notify_all();
     }
 
-    fn next_batch(&self) -> Option<(bool, HashSet<PathBuf>, u64)> {
+    fn next_batch(&self) -> Option<(bool, bool, HashSet<PathBuf>, u64)> {
         let mut st = lock(&self.state);
         loop {
             if st.stop {
@@ -528,17 +542,22 @@ impl Shared {
             st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         let full = st.full_pending;
+        let rules_changed = std::mem::take(&mut st.rules_changed);
         let paths = std::mem::take(&mut st.pending_paths);
         let generation = st.requested_generation;
         st.full_pending = false;
         st.state = IndexState::Indexing;
-        Some((full, paths, generation))
+        Some((full, rules_changed, paths, generation))
     }
 
     fn run(&self) {
-        while let Some((full, paths, generation)) = self.next_batch() {
+        while let Some((full, rules_changed, paths, generation)) = self.next_batch() {
             let outcome = {
                 let mut runtime = lock(&self.runtime);
+                if rules_changed {
+                    // 规则文件变了：运行时内部的忽略规则缓存也要作废，否则全量扫描仍按旧规则判定。
+                    runtime.invalidate_matcher();
+                }
                 // 运行时 panic 也按失败处理，否则工作线程退出后状态永远停在 indexing。
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if full {
