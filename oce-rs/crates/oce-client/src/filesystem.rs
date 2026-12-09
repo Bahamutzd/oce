@@ -82,12 +82,13 @@ impl LocalFileSource {
                     format!("{base}/{name}")
                 };
                 let path = entry.path();
-                let metadata = if file_type.is_symlink() {
+                // 符号链接要按目标分类（目录/文件/悬空），必须 stat；其余条目的类型来自 readdir，无需 stat。
+                let link_metadata = if file_type.is_symlink() {
                     fs::metadata(&path).ok()
                 } else {
                     None
                 };
-                let is_dir = match &metadata {
+                let is_dir = match &link_metadata {
                     Some(meta) => meta.is_dir(),
                     None => file_type.is_dir(),
                 };
@@ -98,19 +99,27 @@ impl LocalFileSource {
                     }
                     continue;
                 }
-                let metadata = match metadata {
-                    Some(meta) => meta,
-                    None => match entry.metadata() {
-                        Ok(meta) => meta,
-                        Err(_) => continue,
-                    },
-                };
                 // 只接受普通文件（含指向普通文件的符号链接，与 Python `Path.is_file()` 一致）：
                 // FIFO、套接字、设备文件会在 `File::open`/读取处永久阻塞或读出无尽数据。
-                if !metadata.is_file()
-                    || matcher.ignores(&relative, false)
-                    || metadata.len() > self.max_file_size
-                {
+                // 普通文件（非符号链接）先判忽略再取 metadata：被忽略的文件不再多一次 stat。
+                let metadata = match link_metadata {
+                    Some(meta) => {
+                        if !meta.is_file() || matcher.ignores(&relative, false) {
+                            continue;
+                        }
+                        meta
+                    }
+                    None => {
+                        if !file_type.is_file() || matcher.ignores(&relative, false) {
+                            continue;
+                        }
+                        match entry.metadata() {
+                            Ok(meta) => meta,
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                if !metadata.is_file() || metadata.len() > self.max_file_size {
                     continue;
                 }
                 files.push(ScannedFile {
@@ -142,24 +151,39 @@ impl LocalFileSource {
 
     /// Python `read`：读文件并做准入检查，返回 UTF-8 文本。
     pub fn read(&self, path: &Path) -> ClientResult<String> {
-        let data = self.read_bytes(path)?;
-        String::from_utf8(data).map_err(|_| {
-            ClientError::FileAdmission(format!("file is not valid UTF-8: {}", path.display()))
-        })
+        self.read_text(path, None)
     }
 
     /// 读文件并做准入检查（大小、NUL、UTF-8），返回已确认是合法 UTF-8 的字节；
     /// 调用方需要哈希时用它可以省掉一次转换。
     pub fn read_bytes(&self, path: &Path) -> ClientResult<Vec<u8>> {
+        self.read_text(path, None).map(String::into_bytes)
+    }
+
+    /// 同 [`read_bytes`](Self::read_bytes)，但用扫描时已知的文件大小预留缓冲，省掉一次 `fstat` 与扩容。
+    /// `size_hint` 只影响容量；读取仍最多读 `max_file_size + 1` 字节，以识别扫描后变大的文件。
+    pub fn read_bytes_hint(&self, path: &Path, size_hint: u64) -> ClientResult<Vec<u8>> {
+        self.read_text(path, Some(size_hint)).map(String::into_bytes)
+    }
+
+    /// 准入检查只做一次 UTF-8 验证：验证后直接得到 `String`，`read` 与 `read_bytes` 都不再重复验证。
+    fn read_text(&self, path: &Path, size_hint: Option<u64>) -> ClientResult<String> {
         if let Some(log) = &self.read_log
             && let Ok(mut guard) = log.lock()
         {
             guard.push(path.to_path_buf());
         }
-        let file = fs::File::open(path)?;
-        let mut data = Vec::new();
+        let mut file = fs::File::open(path)?;
+        let limit = self.max_file_size.saturating_add(1);
+        let known = match size_hint {
+            Some(size) => size,
+            None => file.metadata().map(|meta| meta.len()).unwrap_or(0),
+        };
+        // 多留一个字节：读满 `known` 后下一次读取直接返回 0（EOF），不需要额外的探测读与扩容。
+        let capacity = known.saturating_add(1).min(limit) as usize;
+        let mut data = Vec::with_capacity(capacity);
         // 多读一个字节用来识别超限，不会把超大文件整个读进内存。
-        file.take(self.max_file_size + 1).read_to_end(&mut data)?;
+        (&mut file).take(limit).read_to_end(&mut data)?;
         if data.len() as u64 > self.max_file_size {
             return Err(ClientError::FileAdmission(format!(
                 "file exceeds {} bytes: {}",
@@ -173,13 +197,9 @@ impl LocalFileSource {
                 path.display()
             )));
         }
-        if std::str::from_utf8(&data).is_err() {
-            return Err(ClientError::FileAdmission(format!(
-                "file is not valid UTF-8: {}",
-                path.display()
-            )));
-        }
-        Ok(data)
+        String::from_utf8(data).map_err(|_| {
+            ClientError::FileAdmission(format!("file is not valid UTF-8: {}", path.display()))
+        })
     }
 }
 
@@ -266,5 +286,39 @@ mod tests {
             .map(|file| file.relative)
             .collect();
         assert_eq!(names, vec!["link.txt", "real.txt"]);
+    }
+
+    /// 容量提示只影响预留：提示偏小、偏大、为 0 时读到的内容与上限判定都不变。
+    #[test]
+    fn read_bytes_hint_is_only_a_capacity_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = LocalFileSource::with_max_file_size(16);
+        let ok = dir.path().join("ok.txt");
+        fs::write(&ok, "你好 world").unwrap();
+        let want = source.read_bytes(&ok).unwrap();
+        for hint in [0, 1, 3, 12, 16, 1 << 40] {
+            assert_eq!(source.read_bytes_hint(&ok, hint).unwrap(), want, "hint={hint}");
+        }
+        // 扫描后文件变大：提示是旧大小，仍按 max+1 截断并报超限。
+        let grown = dir.path().join("grown.txt");
+        fs::write(&grown, "x".repeat(100)).unwrap();
+        let err = source.read_bytes_hint(&grown, 4).unwrap_err();
+        assert!(err.to_string().contains("file exceeds 16 bytes"));
+        // 恰好等于上限可以读，多一个字节不行。
+        let exact = dir.path().join("exact.txt");
+        fs::write(&exact, "y".repeat(16)).unwrap();
+        assert_eq!(source.read_bytes_hint(&exact, 16).unwrap().len(), 16);
+        fs::write(&exact, "y".repeat(17)).unwrap();
+        assert!(source.read_bytes_hint(&exact, 16).is_err());
+        // 校验顺序不变：NUL 先于 UTF-8。
+        let bad = dir.path().join("bad.bin");
+        fs::write(&bad, [0xff, 0x00]).unwrap();
+        assert!(
+            source
+                .read_bytes_hint(&bad, 2)
+                .unwrap_err()
+                .to_string()
+                .starts_with("binary file is not supported")
+        );
     }
 }
