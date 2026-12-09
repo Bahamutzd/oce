@@ -52,7 +52,7 @@ fn sync_add_modify_delete_and_restore() {
 #[test]
 fn incremental_sync_does_not_reread_unchanged_files() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     let first_path = root.join("first.py");
     let second_path = root.join("second.py");
     fs::write(&first_path, "one").unwrap();
@@ -429,7 +429,7 @@ fn admission_failures_remove_previously_indexed_file() {
 #[test]
 fn reconcile_paths_handles_deleted_directory_and_rule_files() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::create_dir_all(root.join("pkg")).unwrap();
     fs::write(root.join("pkg/a.py"), "a").unwrap();
     fs::write(root.join("keep.py"), "k").unwrap();
@@ -451,7 +451,7 @@ fn reconcile_paths_handles_deleted_directory_and_rule_files() {
 fn state_store_is_shared_with_python_layout() {
     // 旧版（Python）把磁盘文件内容暂存在 files.content 里：Rust 版读到时照常使用，并在提交后清空。
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::write(root.join("a.py"), "disk text").unwrap();
     let api = FakeApi::default();
     {
@@ -816,7 +816,7 @@ fn explicit_remove_survives_reconcile_until_synced() {
 #[test]
 fn state_files_inside_workspace_are_never_scanned() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::write(root.join("a.py"), "aaa").unwrap();
     let state_path = root.join("state").join("state.sqlite3");
     let log: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
@@ -854,7 +854,7 @@ fn outbox_count(state_path: &Path) -> i64 {
 #[test]
 fn watcher_does_not_loop_on_state_database_inside_workspace() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::write(root.join("a.py"), "aaa").unwrap();
     let state_path = root.join("state").join("state.sqlite3");
     let options = ContextOptions {
@@ -908,7 +908,7 @@ fn rescan_signal_works_when_gitignore_is_symlink_outside_workspace() {
     // 它是指向工作区外的符号链接时，路径解析后会被当成普通的工作区外路径而丢弃。
     let outer = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::write(outer.path().join("shared.ignore"), "*.log\n").unwrap();
     std::os::unix::fs::symlink(outer.path().join("shared.ignore"), root.join(".gitignore"))
         .unwrap();

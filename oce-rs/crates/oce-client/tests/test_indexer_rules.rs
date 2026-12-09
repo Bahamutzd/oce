@@ -99,7 +99,7 @@ fn wait_ready(indexer: &WorkspaceIndexer) {
 fn rule_file_change_applies_new_rules_to_full_sync() {
     let server = mock_server();
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::write(root.join(".gitignore"), "b.py\n").unwrap();
     fs::write(root.join("a.py"), "aaa").unwrap();
     fs::write(root.join("b.py"), "bbb").unwrap();

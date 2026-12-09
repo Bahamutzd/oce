@@ -379,7 +379,9 @@ impl Core {
     /// Python `_normalize_path`：绝对路径必须在工作区内；相对路径折叠 `.`/重复斜杠，不允许 `..` 越界。
     fn normalize_path(&self, path: &str) -> ClientResult<String> {
         let candidate = Path::new(path);
-        let mut normalized = if candidate.is_absolute() {
+        // Windows 上 `/x`、`\x` 有根但无盘符，`is_absolute()` 为假；按绝对路径处理（解析到当前盘符），
+        // 否则会被当成工作区相对路径静默接受。Unix 上 has_root 与 is_absolute 等价。
+        let mut normalized = if candidate.is_absolute() || candidate.has_root() {
             let resolved = resolve_path(candidate);
             match resolved.strip_prefix(&self.root) {
                 Ok(relative) => as_posix(relative),

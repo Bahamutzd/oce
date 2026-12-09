@@ -888,7 +888,8 @@ async fn stdio_initialize_list_tools_and_call_match_python_golden() {
     failure(
         12,
         &format!(
-            "Error executing tool codebase-retrieval: workspace_folder is not configured: /nonexistent; allowed: {root}"
+            "Error executing tool codebase-retrieval: workspace_folder is not configured: {}; allowed: {root}",
+            oce_client::util::resolve_path(std::path::Path::new("/nonexistent")).display()
         ),
     );
     failure(

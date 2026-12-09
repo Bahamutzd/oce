@@ -145,7 +145,7 @@ fn responses_keep_python_style_lenient_parsing() {
 #[test]
 fn retrieve_with_valid_checkpoint_does_not_read_files_table() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::write(root.join("a.py"), "a").unwrap();
     fs::write(root.join("b.py"), "bb").unwrap();
     let api = FakeApi::default();

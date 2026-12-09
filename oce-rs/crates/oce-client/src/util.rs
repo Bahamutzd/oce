@@ -268,7 +268,7 @@ pub fn resolve_path(path: &Path) -> PathBuf {
 }
 
 /// Windows 的 `\\?\` 前缀会让路径比较与展示都变奇怪，规范化后去掉。
-fn strip_verbatim(path: PathBuf) -> PathBuf {
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.to_string_lossy();

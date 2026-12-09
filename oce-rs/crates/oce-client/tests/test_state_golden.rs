@@ -69,7 +69,7 @@ fn dump(root: &Path, label: &str, out: &mut String) {
 #[test]
 fn state_tables_match_golden_after_scenario() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     fs::create_dir_all(root.join("sub")).unwrap();
     fs::create_dir_all(root.join("pkg")).unwrap();
     fs::write(root.join("a.py"), "a-one").unwrap();

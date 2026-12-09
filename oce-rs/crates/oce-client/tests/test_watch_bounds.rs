@@ -110,7 +110,7 @@ fn ready(indexer: &WorkspaceIndexer) {
 #[test]
 fn pending_paths_are_bounded_and_overflow_forces_full_resync() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     let counters = Arc::new(Counters::default());
     let indexer = indexer(&root, &counters);
     indexer.start(true).unwrap();
@@ -147,7 +147,7 @@ fn pending_paths_are_bounded_and_overflow_forces_full_resync() {
 #[test]
 fn watcher_rescan_marker_triggers_full_sync_and_rules_invalidation() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     let counters = Arc::new(Counters::default());
     let indexer = indexer(&root, &counters);
     indexer.start(true).unwrap();
@@ -167,7 +167,7 @@ fn watcher_rescan_marker_triggers_full_sync_and_rules_invalidation() {
 #[test]
 fn full_pending_keeps_no_redundant_paths_but_advances_generation() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     let counters = Arc::new(Counters::default());
     // 首次同步被卡住：尚未初始化，所有事件都并入下一次全量重扫。
     *counters.held.lock().unwrap() = true;
@@ -195,7 +195,7 @@ fn full_pending_keeps_no_redundant_paths_but_advances_generation() {
 fn rescan_marker_survives_gitignore_symlink_outside_root() {
     let outer = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap();
+    let root = oce_client::util::resolve_path(dir.path());
     std::fs::write(outer.path().join("shared.ignore"), "*.log\n").unwrap();
     std::os::unix::fs::symlink(outer.path().join("shared.ignore"), root.join(".gitignore"))
         .unwrap();

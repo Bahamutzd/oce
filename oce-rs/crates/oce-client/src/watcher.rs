@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::util::strip_verbatim;
 use crate::error::{ClientError, ClientResult};
 
 /// 一个防抖窗口内合并后的变更批次。
@@ -183,7 +184,9 @@ impl WatchHandle {
     ) -> ClientResult<Self> {
         let pending = Arc::new(PendingEvents::new(max_pending));
         let sink = Arc::clone(&pending);
-        let filter_excluded = excluded;
+        // Windows 上调用方传入的根若经 canonicalize 会带 `\\?\` 前缀，事件路径随之带前缀；排除名单则来自
+        // `resolve_path`（已去前缀）。两边统一去前缀后再精确比较，否则状态库排除失效、同步自触发循环。
+        let filter_excluded: Vec<PathBuf> = excluded.into_iter().map(strip_verbatim).collect();
         let mut watcher = RecommendedWatcher::new(
             move |result: notify::Result<notify::Event>| {
                 // 回调只做廉价过滤并按路径合并进有界集合：不阻塞（锁只在极短的临界区内持有）、不排无界队列。
@@ -199,7 +202,9 @@ impl WatchHandle {
                 let relevant = event
                     .paths
                     .into_iter()
-                    .filter(|path| is_relevant(path) && !filter_excluded.contains(path));
+                    .filter(|path| {
+                        is_relevant(path) && !filter_excluded.contains(&strip_verbatim(path.clone()))
+                    });
                 sink.push(relevant, rescan);
             },
             notify::Config::default(),
@@ -351,7 +356,7 @@ mod tests {
     #[test]
     fn real_watcher_overflow_delivers_rescan_marker() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::util::resolve_path(dir.path());
         let seen: Arc<Mutex<Vec<ChangeBatch>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let mut handle = WatchHandle::with_limit(
@@ -393,7 +398,7 @@ mod tests {
     #[test]
     fn excluded_paths_do_not_trigger_callback() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::util::resolve_path(dir.path());
         let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         let sink = Arc::clone(&seen);
         let mut handle = WatchHandle::with_excluded(
@@ -431,7 +436,7 @@ mod tests {
     #[test]
     fn reports_batched_changes_and_stops() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
+        let root = crate::util::resolve_path(dir.path());
         let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
         let sink = Arc::clone(&seen);
         let mut handle = WatchHandle::new(
