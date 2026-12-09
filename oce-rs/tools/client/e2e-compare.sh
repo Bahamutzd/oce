@@ -50,6 +50,8 @@ PY
   sync)
     for c in "$@"; do
       fresh_server
+      # 每次都用全新的状态库：同一并发数重复运行时不能复用上一轮的状态（否则几乎不上传）。
+      rm -f $TMP/state-$c.sqlite3 $TMP/state-$c.sqlite3-wal $TMP/state-$c.sqlite3-shm
       /usr/bin/time -f "%e %M" -o $TMP/time $RUST_BIN_DIR/oce-client --root $W --state-path $TMP/state-$c.sqlite3 \
         --upload-concurrency $c sync --json > $TMP/sync-$c.json 2> $TMP/sync-$c.err || { echo "并发 $c 失败：$(tail -1 $TMP/sync-$c.err)"; continue; }
       read wall kb < $TMP/time
