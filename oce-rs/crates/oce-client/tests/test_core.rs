@@ -1,0 +1,679 @@
+//! 移植自 Python `tests/test_core.py`，并补充 Rust 版新增能力（并发上传、就绪退避等）的测试。
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{FakeApi, MockServer};
+use oce_client::context::{ContextOptions, RetrievalScope, WorkspaceContext};
+use oce_client::error::ClientError;
+use oce_client::filesystem::LocalFileSource;
+use oce_client::http::OceHttpClient;
+use oce_client::models::{BlobUpload, FileStatus};
+use oce_client::ports::BlobApi;
+use serde_json::json;
+
+fn options() -> ContextOptions {
+    ContextOptions {
+        // 等价于 Python 测试里的 ready_poll_attempts=1：只轮询一次。
+        ready_timeout: Duration::ZERO,
+        ..ContextOptions::default()
+    }
+}
+
+fn open(root: &Path, api: &FakeApi, options: ContextOptions) -> WorkspaceContext {
+    WorkspaceContext::open(root, Box::new(api.clone()), options).unwrap()
+}
+
+#[test]
+fn sync_add_modify_delete_and_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::write(dir.path().join("src/main.py"), "one").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    let first = context.sync().unwrap();
+    assert_eq!(first.checkpoint_id.as_deref(), Some("chain:1"));
+    let old_name = first.added_blobs[0].clone();
+    // 改成长度不同的内容：同尺寸改写可能落在同一 mtime 粒度内，会被「未改动」快速路径跳过
+    // （该路径按 (size, mtime_ns) 判定），与本次要验证的变更检测无关，故刻意避开。
+    fs::write(dir.path().join("src/main.py"), "two-two").unwrap();
+    let second = context.sync().unwrap();
+    assert!(second.deleted_blobs.contains(&old_name));
+    assert_eq!(second.added_blobs.len(), 1);
+    fs::remove_file(dir.path().join("src/main.py")).unwrap();
+    let third = context.sync().unwrap();
+    assert!(third.deleted_blobs.contains(&second.added_blobs[0]));
+}
+
+#[test]
+fn incremental_sync_does_not_reread_unchanged_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let first_path = root.join("first.py");
+    let second_path = root.join("second.py");
+    fs::write(&first_path, "one").unwrap();
+    fs::write(&second_path, "two").unwrap();
+    let log: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let api = FakeApi::default();
+    let mut opts = options();
+    opts.file_source = LocalFileSource::new().with_read_log(Arc::clone(&log));
+    {
+        let mut context = open(&root, &api, opts.clone());
+        context.sync().unwrap();
+        // 对账读 2 个文件；上传阶段按需再读一次（Rust 版不把内容暂存进状态库）。
+        let after_first = log.lock().unwrap().len();
+        assert!(after_first >= 2);
+        assert!(
+            context
+                .snapshot()
+                .unwrap()
+                .files
+                .values()
+                .all(|record| record.content.is_none())
+        );
+
+        context.sync().unwrap();
+        assert_eq!(log.lock().unwrap().len(), after_first);
+
+        fs::write(&first_path, "one changed").unwrap();
+        let before = log.lock().unwrap().len();
+        let second_reads = |log: &Arc<Mutex<Vec<PathBuf>>>| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|p| **p == second_path)
+                .count()
+        };
+        let second_before = second_reads(&log);
+        context.sync_paths(&[PathBuf::from("first.py")]).unwrap();
+        assert_eq!(log.lock().unwrap()[before], first_path);
+        assert_eq!(second_reads(&log), second_before);
+    }
+
+    // 重启后（状态库已持久化）不应该再读任何文件。
+    log.lock().unwrap().clear();
+    let mut restarted = open(&root, &api, opts);
+    restarted.sync().unwrap();
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn upload_failure_does_not_advance_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "x").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    api.state.lock().unwrap().fail_upload = true;
+    assert!(context.sync().is_err());
+    assert!(context.snapshot().unwrap().checkpoint_id.is_none());
+    let pending = context.state().pending_outbox().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].status, "failed");
+    assert_eq!(pending[0].last_error.as_deref(), Some("upload failed"));
+}
+
+#[test]
+fn service_hash_mismatch_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "x").unwrap();
+    let api = FakeApi::default();
+    api.state.lock().unwrap().bogus_upload_result = true;
+    let mut context = open(dir.path(), &api, options());
+    let error = context.sync().unwrap_err();
+    assert!(
+        matches!(error, ClientError::BlobCompatibility(_)),
+        "{error}"
+    );
+    assert!(error.to_string().starts_with("batch-upload returned ['000"));
+}
+
+#[test]
+fn explicit_overlay_survives_disk_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "disk").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.observe_file("a.py", "unsaved").unwrap();
+    context.reconcile().unwrap();
+    let record = context.snapshot().unwrap().files["a.py"].clone();
+    assert_eq!(record.source, "explicit");
+    assert_eq!(record.content.as_deref(), Some("unsaved"));
+    context.remove_file("a.py").unwrap();
+    assert_eq!(
+        context.snapshot().unwrap().files["a.py"].status,
+        FileStatus::Deleted
+    );
+}
+
+#[test]
+fn explicit_content_is_uploaded_instead_of_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "disk").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.observe_file("a.py", "unsaved").unwrap();
+    context.sync().unwrap();
+    let state = api.state.lock().unwrap();
+    assert_eq!(state.upload_calls.len(), 1);
+    assert_eq!(state.upload_calls[0][0].content, "unsaved");
+}
+
+#[test]
+fn observe_validates_paths_and_content() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(".gitignore"), "*.log\n").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    let message = |result: Result<(), ClientError>| result.unwrap_err().to_string();
+    assert_eq!(
+        message(context.observe_file("app.log", "x")),
+        "path is ignored: app.log"
+    );
+    assert_eq!(
+        message(context.observe_file("../x.py", "x")),
+        "invalid workspace-relative path: ../x.py"
+    );
+    assert!(
+        message(context.observe_file("/definitely/elsewhere.py", "x"))
+            .starts_with("path is outside workspace")
+    );
+    assert_eq!(
+        message(context.observe_file("a.py", "a\0b")),
+        "binary content is not supported"
+    );
+    assert_eq!(
+        message(context.observe_file("a.py", &"x".repeat(1_048_577))),
+        "file exceeds 1048576 bytes"
+    );
+    // ./ 前缀与重复斜杠会被规整。
+    context.observe_file("./src//a.py", "x").unwrap();
+    assert!(context.snapshot().unwrap().files.contains_key("src/a.py"));
+}
+
+#[test]
+fn checkpoint_chain_loss_rebuilds_from_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "x").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.sync().unwrap();
+    // 服务端丢了链：下一次增量 checkpoint 返回 404，客户端应从零重建当前工作区。
+    {
+        let mut state = api.state.lock().unwrap();
+        state.checkpoint_id = None;
+    }
+    fs::write(dir.path().join("b.py"), "y").unwrap();
+    let result = context.sync().unwrap();
+    assert_eq!(result.checkpoint_id.as_deref(), Some("chain:1"));
+    let state = api.state.lock().unwrap();
+    let last = state.checkpoint_calls.last().unwrap();
+    assert_eq!(last.0, None);
+    assert_eq!(last.1.len(), 2);
+}
+
+#[test]
+fn retrieve_syncs_first_and_uses_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "x").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    let result = context.retrieve("q", RetrievalScope::Workspace).unwrap();
+    assert_eq!(result.formatted_retrieval, "q:chain:1");
+    // 已同步后不再重复同步。
+    let calls_before = api.state.lock().unwrap().checkpoint_calls.len();
+    context.retrieve("q", RetrievalScope::WorkingSet).unwrap();
+    assert_eq!(
+        api.state.lock().unwrap().checkpoint_calls.len(),
+        calls_before
+    );
+}
+
+#[test]
+fn upload_batches_respect_count_and_byte_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..7 {
+        fs::write(dir.path().join(format!("f{index}.py")), "x".repeat(10)).unwrap();
+    }
+    let api = FakeApi::default();
+    let mut opts = options();
+    opts.max_upload_blobs = 3;
+    opts.upload_concurrency = 1;
+    let mut context = open(dir.path(), &api, opts.clone());
+    context.sync().unwrap();
+    let sizes: Vec<usize> = api
+        .state
+        .lock()
+        .unwrap()
+        .upload_calls
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(sizes, vec![3, 3, 1]);
+
+    // 按字节切：每个 blob = 路径(5) + 内容(10) = 15 字节，上限 40 → 每批最多 2 个。
+    let dir2 = tempfile::tempdir().unwrap();
+    for index in 0..5 {
+        fs::write(dir2.path().join(format!("f{index}.p")), "x".repeat(10)).unwrap();
+    }
+    let api2 = FakeApi::default();
+    let mut opts2 = options();
+    opts2.max_upload_bytes = 40;
+    opts2.upload_concurrency = 1;
+    let mut context2 = open(dir2.path(), &api2, opts2);
+    context2.sync().unwrap();
+    let sizes: Vec<usize> = api2
+        .state
+        .lock()
+        .unwrap()
+        .upload_calls
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(sizes, vec![2, 2, 1]);
+}
+
+#[test]
+fn concurrent_upload_uploads_everything_in_parallel() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..24 {
+        fs::write(
+            dir.path().join(format!("f{index:02}.py")),
+            format!("v{index}"),
+        )
+        .unwrap();
+    }
+    let api = FakeApi::default();
+    api.state.lock().unwrap().upload_delay = Some(Duration::from_millis(60));
+    let mut opts = options();
+    opts.max_upload_blobs = 2;
+    opts.upload_concurrency = 4;
+    let mut context = open(dir.path(), &api, opts);
+    let result = context.sync().unwrap();
+    assert_eq!(result.uploaded_blob_names.len(), 24);
+    let state = api.state.lock().unwrap();
+    assert_eq!(state.upload_calls.len(), 12);
+    assert!(
+        state.batch_max_in_flight > 1,
+        "并发度应大于 1，实际 {}",
+        state.batch_max_in_flight
+    );
+    assert!(state.batch_max_in_flight <= 4);
+}
+
+#[test]
+fn failed_batch_stops_new_batches_and_marks_outbox_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..30 {
+        fs::write(
+            dir.path().join(format!("f{index:02}.py")),
+            format!("v{index}"),
+        )
+        .unwrap();
+    }
+    let api = FakeApi::default();
+    {
+        let mut state = api.state.lock().unwrap();
+        state.fail_upload_on_call = Some(1);
+        state.upload_delay = Some(Duration::from_millis(40));
+    }
+    let mut opts = options();
+    opts.max_upload_blobs = 1;
+    opts.upload_concurrency = 3;
+    let mut context = open(dir.path(), &api, opts);
+    let error = context.sync().unwrap_err();
+    assert_eq!(error.to_string(), "upload failed");
+    let state = api.state.lock().unwrap();
+    // 30 个批次里失败之后只应有少量在途批次完成，绝不会把剩下的都发出去。
+    assert!(
+        state.upload_counter < 10,
+        "已发批次数 {}",
+        state.upload_counter
+    );
+    drop(state);
+    assert!(context.snapshot().unwrap().checkpoint_id.is_none());
+    assert_eq!(
+        context.state().pending_outbox().unwrap()[0].status,
+        "failed"
+    );
+    // 重试可以完成（已上传的批次不会重复上传）。
+    {
+        let mut state = api.state.lock().unwrap();
+        state.fail_upload_on_call = None;
+        state.upload_delay = None;
+    }
+    let result = context.sync().unwrap();
+    assert_eq!(result.checkpoint_id.as_deref(), Some("chain:1"));
+    assert!(
+        context
+            .state()
+            .pending_outbox()
+            .unwrap()
+            .iter()
+            .all(|r| r.status == "superseded")
+    );
+}
+
+#[test]
+fn wait_ready_polls_with_backoff_until_indexed() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "x").unwrap();
+    let api = FakeApi::default();
+    api.state.lock().unwrap().nonindexed_polls = 3;
+    let mut opts = options();
+    opts.ready_timeout = Duration::from_secs(10);
+    opts.ready_poll_initial = Duration::from_millis(5);
+    opts.ready_poll_max = Duration::from_millis(20);
+    let mut context = open(dir.path(), &api, opts);
+    context.sync().unwrap();
+    assert_eq!(api.state.lock().unwrap().status_calls.len(), 4);
+}
+
+#[test]
+fn wait_ready_times_out_with_python_message() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.py"), "x").unwrap();
+    let api = FakeApi::default();
+    api.state.lock().unwrap().nonindexed_polls = usize::MAX;
+    let mut opts = options();
+    opts.ready_timeout = Duration::from_millis(60);
+    opts.ready_poll_initial = Duration::from_millis(5);
+    opts.ready_poll_max = Duration::from_millis(10);
+    let mut context = open(dir.path(), &api, opts);
+    let error = context.sync().unwrap_err();
+    assert!(matches!(error, ClientError::Timeout(_)));
+    assert!(
+        error
+            .to_string()
+            .starts_with("blobs did not become ready: ['")
+    );
+    assert!(context.snapshot().unwrap().checkpoint_id.is_none());
+}
+
+#[test]
+fn blob_status_is_queried_in_chunks_of_max_find_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    for index in 0..25 {
+        fs::write(
+            dir.path().join(format!("f{index:02}.py")),
+            format!("v{index}"),
+        )
+        .unwrap();
+    }
+    let api = FakeApi::default();
+    let mut opts = options();
+    opts.max_find_missing = 10;
+    let mut context = open(dir.path(), &api, opts);
+    context.sync().unwrap();
+    assert_eq!(api.state.lock().unwrap().status_calls, vec![10, 10, 5]);
+}
+
+#[test]
+fn admission_failures_remove_previously_indexed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.py");
+    fs::write(&path, "text").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.sync().unwrap();
+    // 文件变成二进制：不应继续按旧内容被索引。
+    fs::write(&path, b"bi\0nary").unwrap();
+    let result = context.sync().unwrap();
+    assert_eq!(result.deleted_blobs.len(), 1);
+    assert!(result.added_blobs.is_empty());
+}
+
+#[test]
+fn reconcile_paths_handles_deleted_directory_and_rule_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::write(root.join("pkg/a.py"), "a").unwrap();
+    fs::write(root.join("keep.py"), "k").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(&root, &api, options());
+    context.sync().unwrap();
+    fs::remove_dir_all(root.join("pkg")).unwrap();
+    let snapshot = context.reconcile_paths(&[root.join("pkg")]).unwrap();
+    assert_eq!(snapshot.files["pkg/a.py"].status, FileStatus::Deleted);
+    assert_eq!(snapshot.files["keep.py"].status, FileStatus::Present);
+
+    // 新写入的 .gitignore 改写规则后，被忽略的已索引文件会被标记删除。
+    fs::write(root.join(".gitignore"), "keep.py\n").unwrap();
+    let snapshot = context.reconcile_paths(&[root.join(".gitignore")]).unwrap();
+    assert_eq!(snapshot.files["keep.py"].status, FileStatus::Deleted);
+}
+
+#[test]
+fn state_store_is_shared_with_python_layout() {
+    // 旧版（Python）把磁盘文件内容暂存在 files.content 里：Rust 版读到时照常使用，并在提交后清空。
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.py"), "disk text").unwrap();
+    let api = FakeApi::default();
+    {
+        let mut context = open(&root, &api, options());
+        context.sync().unwrap();
+    }
+    let db = root.join(".oce-client/state.sqlite3");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(tables, vec!["files", "meta", "outbox_operations"]);
+    let keys: Vec<String> = conn
+        .prepare("SELECT key FROM meta ORDER BY key")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        keys,
+        vec!["checkpoint_id", "generation", "synced_generation"]
+    );
+    let status: String = conn
+        .query_row("SELECT status FROM outbox_operations", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "complete");
+    drop(conn);
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP 适配器（对应 Python test_http_adapter_uses_oce_payloads，外加错误文本与解析）
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn http_adapter_uses_oce_payloads() {
+    let server = MockServer::start(|request| {
+        if request.path == "/batch-upload" {
+            (200, json!({"blob_names": ["a".repeat(64)]}).to_string())
+        } else {
+            (
+                200,
+                json!({"unknown_memory_names": [], "nonindexed_blob_names": []}).to_string(),
+            )
+        }
+    });
+    let api = OceHttpClient::new(&server.url, "secret", Duration::from_secs(10));
+    let result = api
+        .batch_upload(&[BlobUpload {
+            path: "a.py".into(),
+            content: "x".into(),
+            blob_name: "a".repeat(64),
+        }])
+        .unwrap();
+    assert_eq!(result.blob_names, vec!["a".repeat(64)]);
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].path, "/batch-upload");
+    let body: serde_json::Value = serde_json::from_str(&recorded[0].body).unwrap();
+    assert_eq!(body, json!({"blobs": [{"path": "a.py", "content": "x"}]}));
+    assert_eq!(recorded[0].headers["authorization"], "Bearer secret");
+    assert!(recorded[0].headers["user-agent"].starts_with("oce-client/"));
+    assert_eq!(recorded[0].headers["content-type"], "application/json");
+}
+
+#[test]
+fn http_adapter_request_bodies_and_responses() {
+    let server = MockServer::start(|request| {
+        match request.path.as_str() {
+        "/find-missing" => (
+            200,
+            json!({"unknown_memory_names": ["u1"], "nonindexed_blob_names": ["n1"]}).to_string(),
+        ),
+        "/agents/blob-status" => (
+            200,
+            json!({"unknown_blob_names": [], "nonindexed_blob_names": ["n2"], "checkpoint_not_found": true})
+                .to_string(),
+        ),
+        "/checkpoint-blobs" => (200, json!({"new_checkpoint_id": "cp-9"}).to_string()),
+        "/agents/codebase-retrieval" => {
+            (200, json!({"formatted_retrieval": "结果 ✓"}).to_string())
+        }
+        _ => (404, json!({"detail": "nope"}).to_string()),
+    }
+    });
+    let api = OceHttpClient::new(&format!("{}/", server.url), "k", Duration::from_secs(10));
+    let missing = api.find_missing(&["a".into(), "b".into()]).unwrap();
+    assert_eq!(missing.unknown_blob_names, vec!["u1"]);
+    assert_eq!(missing.nonindexed_blob_names, vec!["n1"]);
+    let status = api.blob_status(&["a".into()], None).unwrap();
+    assert!(status.checkpoint_not_found);
+    assert_eq!(status.nonindexed_blob_names, vec!["n2"]);
+    let checkpoint = api
+        .checkpoint(Some("cp-1"), &["x".into()], &["y".into()])
+        .unwrap();
+    assert_eq!(checkpoint.new_checkpoint_id, "cp-9");
+    let retrieved = api.retrieve("how?", None, &["z".into()], &[]).unwrap();
+    assert_eq!(retrieved.formatted_retrieval, "结果 ✓");
+
+    let bodies: Vec<serde_json::Value> = server
+        .recorded()
+        .iter()
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(bodies[0], json!({"mem_object_names": ["a", "b"]}));
+    assert_eq!(
+        bodies[1],
+        json!({"blobs": {"checkpoint_id": "", "added_blobs": ["a"], "deleted_blobs": []}})
+    );
+    assert_eq!(
+        bodies[2],
+        json!({"blobs": {"checkpoint_id": "cp-1", "added_blobs": ["x"], "deleted_blobs": ["y"]}})
+    );
+    assert_eq!(
+        bodies[3],
+        json!({
+            "information_request": "how?",
+            "blobs": {"checkpoint_id": "", "added_blobs": ["z"], "deleted_blobs": []},
+            "chat_history": [],
+        })
+    );
+}
+
+#[test]
+fn http_adapter_error_texts_match_python() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/find-missing" => (401, json!({"detail": "bad key"}).to_string()),
+        "/batch-upload" => (
+            422,
+            json!({"detail": [{"loc": ["body"], "msg": "x"}]}).to_string(),
+        ),
+        "/checkpoint-blobs" => (500, "plain text failure".to_string()),
+        "/agents/blob-status" => (400, json!({"other": 1}).to_string()),
+        _ => (200, "[1, 2]".to_string()),
+    });
+    let api = OceHttpClient::new(&server.url, "k", Duration::from_secs(10));
+    let error = api.find_missing(&[]).unwrap_err();
+    assert_eq!(error.to_string(), "OCE API request failed (401): bad key");
+    assert_eq!(error.status_code(), Some(401));
+    let error = api.batch_upload(&[]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "OCE API request failed (422): [{'loc': ['body'], 'msg': 'x'}]"
+    );
+    let error = api.checkpoint(None, &[], &[]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "OCE API request failed (500): plain text failure"
+    );
+    let error = api.blob_status(&[], None).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "OCE API request failed (400): {\"other\":1}"
+    );
+    let error = api.retrieve("q", None, &[], &[]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "OCE API request failed (200): response must be a JSON object"
+    );
+}
+
+#[test]
+fn http_adapter_reports_transport_errors() {
+    // 端口未监听：返回 Transport 错误而不是 panic。
+    let api = OceHttpClient::new("http://127.0.0.1:1", "k", Duration::from_secs(2));
+    let error = api.find_missing(&[]).unwrap_err();
+    assert!(matches!(error, ClientError::Transport(_)), "{error}");
+}
+
+#[test]
+fn full_sync_against_http_mock() {
+    let server = MockServer::start(|request| match request.path.as_str() {
+        "/find-missing" => {
+            let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            (
+                200,
+                json!({"unknown_memory_names": body["mem_object_names"], "nonindexed_blob_names": []})
+                    .to_string(),
+            )
+        }
+        "/batch-upload" => {
+            let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+            let names: Vec<String> = body["blobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    oce_client::identity::Sha256BlobIdentity
+                        .calculate(b["path"].as_str().unwrap(), b["content"].as_str().unwrap())
+                        .unwrap()
+                })
+                .collect();
+            (200, json!({"blob_names": names}).to_string())
+        }
+        "/agents/blob-status" => (
+            200,
+            json!({"unknown_blob_names": [], "nonindexed_blob_names": []}).to_string(),
+        ),
+        "/checkpoint-blobs" => (200, json!({"new_checkpoint_id": "cp-1"}).to_string()),
+        _ => (404, "{}".to_string()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("中文.py"), "你好\r\n").unwrap();
+    fs::write(dir.path().join("empty.txt"), "").unwrap();
+    let api = OceHttpClient::new(&server.url, "k", Duration::from_secs(10));
+    let mut context =
+        WorkspaceContext::open(dir.path(), Box::new(api), ContextOptions::default()).unwrap();
+    let result = context.sync().unwrap();
+    assert_eq!(result.checkpoint_id.as_deref(), Some("cp-1"));
+    assert_eq!(result.uploaded_blob_names.len(), 2);
+    let paths: Vec<String> = server.recorded().iter().map(|r| r.path.clone()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/find-missing",
+            "/batch-upload",
+            "/agents/blob-status",
+            "/checkpoint-blobs"
+        ]
+    );
+}
