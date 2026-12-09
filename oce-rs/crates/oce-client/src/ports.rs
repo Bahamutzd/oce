@@ -12,6 +12,12 @@ pub trait BlobApi: Send + Sync {
 
     fn batch_upload(&self, blobs: &[BlobUpload]) -> ClientResult<UploadResult>;
 
+    /// 拥有批次所有权的上传入口：实现可在序列化请求体之后立刻释放文件原文，再等待响应。
+    /// 默认实现退化为借用版（测试替身无需改动）。
+    fn batch_upload_owned(&self, blobs: Vec<BlobUpload>) -> ClientResult<UploadResult> {
+        self.batch_upload(&blobs)
+    }
+
     fn blob_status(
         &self,
         blob_names: &[String],

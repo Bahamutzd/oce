@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::defaults::{DEFAULT_API_KEY, DEFAULT_API_URL};
 use crate::error::{ClientError, ClientResult};
@@ -32,6 +32,37 @@ struct BlobBody<'a> {
 #[derive(Serialize)]
 struct BatchUploadBody<'a> {
     blobs: Vec<BlobBody<'a>>,
+}
+
+/// find-missing 请求体（字段按字典序排列，与 `json!` 在默认特性下输出的键顺序一致）。
+#[derive(Serialize)]
+struct FindMissingBody<'a> {
+    mem_object_names: &'a [String],
+}
+
+/// `blobs` 子对象：`checkpoint_id` 缺省为空串。
+#[derive(Serialize)]
+struct BlobsPayload<'a> {
+    added_blobs: &'a [String],
+    checkpoint_id: &'a str,
+    deleted_blobs: &'a [String],
+}
+
+#[derive(Serialize)]
+struct BlobStatusBody<'a> {
+    blobs: BlobsPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct CheckpointBody<'a> {
+    blobs: BlobsPayload<'a>,
+}
+
+#[derive(Serialize)]
+struct RetrieveBody<'a> {
+    blobs: BlobsPayload<'a>,
+    chat_history: [(); 0],
+    information_request: &'a str,
 }
 
 /// Python `OceHttpClient`：ACE 兼容端点的同步适配器。
@@ -108,45 +139,35 @@ impl OceHttpClient {
         }
     }
 
-    fn post(&self, endpoint: &str, payload: &Value) -> ClientResult<Value> {
+    /// 借用式请求体直接序列化（不经 `Value`，不复制名单里的字符串）。
+    fn post<T: Serialize>(&self, endpoint: &str, payload: &T) -> ClientResult<Value> {
         let body = serde_json::to_string(payload)
             .map_err(|error| ClientError::Value(format!("cannot encode request: {error}")))?;
         self.post_text(endpoint, body)
     }
 
     /// Python `_blobs_payload`。
-    fn blobs_payload(checkpoint_id: Option<&str>, added: &[String], deleted: &[String]) -> Value {
-        json!({
-            "checkpoint_id": checkpoint_id.unwrap_or(""),
-            "added_blobs": added,
-            "deleted_blobs": deleted,
-        })
+    fn blobs_payload<'a>(
+        checkpoint_id: Option<&'a str>,
+        added: &'a [String],
+        deleted: &'a [String],
+    ) -> BlobsPayload<'a> {
+        BlobsPayload {
+            added_blobs: added,
+            checkpoint_id: checkpoint_id.unwrap_or(""),
+            deleted_blobs: deleted,
+        }
     }
-}
 
-fn string_list(data: &Value, key: &str) -> Vec<String> {
-    match data.get(key) {
-        Some(Value::Array(items)) => items
+    /// 序列化 batch-upload 请求体：缓冲按「路径 + 内容字节数」加每个 blob 的固定开销预留容量，减少扩容。
+    fn encode_batch(blobs: &[BlobUpload]) -> ClientResult<String> {
+        let payload: usize = blobs
             .iter()
-            .map(|item| match item {
-                Value::String(text) => text.clone(),
-                other => py_value_str(other),
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-impl BlobApi for OceHttpClient {
-    fn find_missing(&self, blob_names: &[String]) -> ClientResult<MissingResult> {
-        let data = self.post("find-missing", &json!({"mem_object_names": blob_names}))?;
-        Ok(MissingResult {
-            unknown_blob_names: string_list(&data, "unknown_memory_names"),
-            nonindexed_blob_names: string_list(&data, "nonindexed_blob_names"),
-        })
-    }
-
-    fn batch_upload(&self, blobs: &[BlobUpload]) -> ClientResult<UploadResult> {
+            .map(|blob| blob.path.len() + blob.content.len())
+            .sum();
+        // 每个 blob 的 `{"path":"","content":""},` 约 28 字节；转义（引号、反斜杠、控制字符）
+        // 通常只增加一小部分，这里再留 1/16 余量。
+        let capacity = payload + payload / 16 + blobs.len() * 32 + 16;
         let body = BatchUploadBody {
             blobs: blobs
                 .iter()
@@ -156,12 +177,68 @@ impl BlobApi for OceHttpClient {
                 })
                 .collect(),
         };
-        let text = serde_json::to_string(&body)
+        let mut buffer = Vec::with_capacity(capacity);
+        serde_json::to_writer(&mut buffer, &body)
             .map_err(|error| ClientError::Value(format!("cannot encode request: {error}")))?;
-        let data = self.post_text("batch-upload", text)?;
+        // serde_json 只写出合法 UTF-8。
+        String::from_utf8(buffer)
+            .map_err(|error| ClientError::Value(format!("cannot encode request: {error}")))
+    }
+
+    fn finish_upload(&self, body: String) -> ClientResult<UploadResult> {
+        let mut data = self.post_text("batch-upload", body)?;
         Ok(UploadResult {
-            blob_names: string_list(&data, "blob_names"),
+            blob_names: string_list(&mut data, "blob_names"),
         })
+    }
+}
+
+/// 把响应里的字符串列表移出 `Value`（字符串不再复制；非字符串元素按 Python `str()` 转文本）。
+fn string_list(data: &mut Value, key: &str) -> Vec<String> {
+    match data.get_mut(key) {
+        Some(Value::Array(items)) => std::mem::take(items)
+            .into_iter()
+            .map(|item| match item {
+                Value::String(text) => text,
+                other => py_value_str(&other),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 把响应里的某个字段移出并按 Python `str()` 转文本（字符串直接移动，不复制）。
+fn take_text(data: &mut Value, key: &str) -> Option<String> {
+    data.get_mut(key).map(|value| match value {
+        Value::String(text) => std::mem::take(text),
+        other => py_value_str(other),
+    })
+}
+
+impl BlobApi for OceHttpClient {
+    fn find_missing(&self, blob_names: &[String]) -> ClientResult<MissingResult> {
+        let mut data = self.post(
+            "find-missing",
+            &FindMissingBody {
+                mem_object_names: blob_names,
+            },
+        )?;
+        Ok(MissingResult {
+            unknown_blob_names: string_list(&mut data, "unknown_memory_names"),
+            nonindexed_blob_names: string_list(&mut data, "nonindexed_blob_names"),
+        })
+    }
+
+    fn batch_upload(&self, blobs: &[BlobUpload]) -> ClientResult<UploadResult> {
+        let text = Self::encode_batch(blobs)?;
+        self.finish_upload(text)
+    }
+
+    fn batch_upload_owned(&self, blobs: Vec<BlobUpload>) -> ClientResult<UploadResult> {
+        let text = Self::encode_batch(&blobs)?;
+        // 请求体已经编码完成：先释放文件原文，再等待 HTTP（服务端同步嵌入时可能很久）。
+        drop(blobs);
+        self.finish_upload(text)
     }
 
     fn blob_status(
@@ -169,13 +246,15 @@ impl BlobApi for OceHttpClient {
         blob_names: &[String],
         checkpoint_id: Option<&str>,
     ) -> ClientResult<BlobStatusResult> {
-        let data = self.post(
+        let mut data = self.post(
             "agents/blob-status",
-            &json!({"blobs": Self::blobs_payload(checkpoint_id, blob_names, &[])}),
+            &BlobStatusBody {
+                blobs: Self::blobs_payload(checkpoint_id, blob_names, &[]),
+            },
         )?;
         Ok(BlobStatusResult {
-            unknown_blob_names: string_list(&data, "unknown_blob_names"),
-            nonindexed_blob_names: string_list(&data, "nonindexed_blob_names"),
+            unknown_blob_names: string_list(&mut data, "unknown_blob_names"),
+            nonindexed_blob_names: string_list(&mut data, "nonindexed_blob_names"),
             checkpoint_not_found: data.get("checkpoint_not_found").is_some_and(python_truthy),
         })
     }
@@ -186,14 +265,14 @@ impl BlobApi for OceHttpClient {
         added_blobs: &[String],
         deleted_blobs: &[String],
     ) -> ClientResult<CheckpointResult> {
-        let data = self.post(
+        let mut data = self.post(
             "checkpoint-blobs",
-            &json!({"blobs": Self::blobs_payload(checkpoint_id, added_blobs, deleted_blobs)}),
+            &CheckpointBody {
+                blobs: Self::blobs_payload(checkpoint_id, added_blobs, deleted_blobs),
+            },
         )?;
-        match data.get("new_checkpoint_id") {
-            Some(value) => Ok(CheckpointResult {
-                new_checkpoint_id: py_value_str(value),
-            }),
+        match take_text(&mut data, "new_checkpoint_id") {
+            Some(new_checkpoint_id) => Ok(CheckpointResult { new_checkpoint_id }),
             None => Err(ClientError::Value(
                 "'new_checkpoint_id' missing from checkpoint-blobs response".to_string(),
             )),
@@ -208,19 +287,16 @@ impl BlobApi for OceHttpClient {
         deleted_blobs: &[String],
     ) -> ClientResult<RetrievalResult> {
         let started = Instant::now();
-        let data = self.post(
+        let mut data = self.post(
             "agents/codebase-retrieval",
-            &json!({
-                "information_request": query,
-                "blobs": Self::blobs_payload(checkpoint_id, added_blobs, deleted_blobs),
-                "chat_history": [],
-            }),
+            &RetrieveBody {
+                blobs: Self::blobs_payload(checkpoint_id, added_blobs, deleted_blobs),
+                chat_history: [],
+                information_request: query,
+            },
         )?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
-        let formatted = match data.get("formatted_retrieval") {
-            Some(value) => py_value_str(value),
-            None => String::new(),
-        };
+        let formatted = take_text(&mut data, "formatted_retrieval").unwrap_or_default();
         Ok(RetrievalResult {
             formatted_retrieval: formatted,
             elapsed_ms,
