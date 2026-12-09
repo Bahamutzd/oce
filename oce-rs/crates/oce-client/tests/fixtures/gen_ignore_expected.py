@@ -28,6 +28,7 @@ extra = [
     ".oce-client", "src/.git", "a//b", "sub/deep/generated/", "a/", "",
 ]
 paths.update(extra)
+paths.update(spec.get("extra_paths", []))
 result = []
 for path in sorted(paths):
     for is_dir in (False, True):

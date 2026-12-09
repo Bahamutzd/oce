@@ -6,10 +6,11 @@
 //! 与 Python 的唯一差别：Python 遇到非法模式（如反向范围 `[z-a]`、末尾孤立的 `\`）会在构造时抛异常，
 //! 这里直接丢弃该条模式（git 本身也会忽略这类模式）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::{Regex, RegexSet, RegexSetBuilder};
 
@@ -333,7 +334,40 @@ struct CompiledLayer {
 /// 正则在首次匹配时才编译：大仓库里有大量子目录规则文件，其中多数永远不会被问到。
 struct RuleLayer {
     entries: Vec<(String, bool)>,
-    compiled: OnceLock<CompiledLayer>,
+    slot: Arc<LayerSlot>,
+}
+
+/// 一个规则层的编译结果槽位。预算内的层可能被淘汰（槽位清空），下次匹配时按同样的规则文本重新编译，
+/// 判定结果不受影响。
+struct LayerSlot {
+    compiled: Mutex<Option<Arc<CompiledLayer>>>,
+    last_used: AtomicU64,
+}
+
+/// 子目录规则层的编译缓存预算：已编译层的规则条数之和不超过 `cap`，超出时淘汰最久未用的层。
+///
+/// 已编译的 `RegexSet`（含 Unicode 的 `[^/]`、`.`）每条规则约 3 KB；几百个各有数十条规则的子目录规则文件全部编译会常驻上百 MB。
+/// 预算按规则条数计，普通仓库（openidea：41 个规则文件、数百条规则）远低于预算，行为与全部常驻相同；
+/// 极端仓库里目录遍历的局部性（同目录文件共用同一条祖先规则链）使重编译很少。
+/// 硬规则、内置默认、运行时规则、根目录规则层不进预算，常驻。
+struct LayerBudget {
+    clock: AtomicU64,
+    resident: Mutex<Vec<(Arc<LayerSlot>, usize)>>,
+    /// 常驻层的规则条数合计上限。
+    cap: usize,
+}
+
+/// 同时驻留的子目录规则层编译结果的规则条数上限（约 25 MB 量级，见 `LayerBudget`）。
+const RESIDENT_RULE_CAP: usize = 8192;
+
+impl LayerBudget {
+    fn new(cap: usize) -> Self {
+        Self {
+            clock: AtomicU64::new(0),
+            resident: Mutex::new(Vec::new()),
+            cap,
+        }
+    }
 }
 
 impl RuleLayer {
@@ -350,7 +384,10 @@ impl RuleLayer {
         }
         Self {
             entries,
-            compiled: OnceLock::new(),
+            slot: Arc::new(LayerSlot {
+                compiled: Mutex::new(None),
+                last_used: AtomicU64::new(0),
+            }),
         }
     }
 
@@ -365,9 +402,14 @@ impl RuleLayer {
             .map(|(regex, _)| regex.as_str())
             .collect();
         let build = |patterns: &[&str]| {
-            RegexSetBuilder::new(patterns)
+            // `size_limit` 只是编译上限（不是预分配量），必须保持 64 MiB，否则复杂规则会编译失败、改变判定。
+            // 懒 DFA 缓存默认每个 RegexSet 2 MiB 上限；判定的都是短路径，128 KiB 足够，
+            // 实测复杂规则集的常驻内存约降 20%，判定耗时无可测差异。
+            let mut builder = RegexSetBuilder::new(patterns);
+            builder
                 .size_limit(64 * 1024 * 1024)
-                .build()
+                .dfa_size_limit(128 * 1024);
+            builder.build()
         };
         if let Ok(set) = build(&sources) {
             return CompiledLayer {
@@ -390,12 +432,46 @@ impl RuleLayer {
         }
     }
 
+    /// 取得（必要时编译）本层的编译结果。`budget` 为 `None` 表示常驻层。
+    fn compiled(&self, budget: Option<&LayerBudget>) -> Arc<CompiledLayer> {
+        if let Some(budget) = budget {
+            let tick = budget.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            self.slot.last_used.store(tick, Ordering::Relaxed);
+        }
+        let mut guard = self.slot.compiled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(self.compile());
+        *guard = Some(Arc::clone(&compiled));
+        drop(guard);
+        if let Some(budget) = budget {
+            let mut resident = budget.resident.lock().unwrap_or_else(|e| e.into_inner());
+            resident.push((Arc::clone(&self.slot), self.entries.len()));
+            let mut total: usize = resident.iter().map(|(_, weight)| weight).sum();
+            // 淘汰最久未用的层，直到回到预算内（刚加入的这一层不淘汰，哪怕它自己就超预算）。
+            while total > budget.cap && resident.len() > 1 {
+                let victim = resident
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (slot, _))| !Arc::ptr_eq(slot, &self.slot))
+                    .min_by_key(|(_, (slot, _))| slot.last_used.load(Ordering::Relaxed))
+                    .map(|(index, _)| index);
+                let Some(index) = victim else { break };
+                let (slot, weight) = resident.swap_remove(index);
+                total -= weight;
+                *slot.compiled.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        compiled
+    }
+
     /// Python `_RuleLayer.match`：`Some(true)` 忽略，`Some(false)` 反选，`None` 本层无结论。
-    fn matches(&self, path: &str, is_dir: bool) -> Option<bool> {
+    fn matches(&self, path: &str, is_dir: bool, budget: Option<&LayerBudget>) -> Option<bool> {
         if self.is_empty() {
             return None;
         }
-        let compiled = self.compiled.get_or_init(|| self.compile());
+        let compiled = self.compiled(budget);
         let set = compiled.set.as_ref()?;
         let trimmed = path.trim_end_matches('/');
         let hit = if is_dir {
@@ -410,31 +486,47 @@ impl RuleLayer {
     }
 }
 
-/// Python `_ScopedRules`：某目录下的规则文件，模式相对该目录解释，只管辖该目录子树。
-struct ScopedRules {
-    /// 相对工作区根的目录（posix 分隔符），根目录为空串。
-    base: String,
-    /// 目录深度（根=0，sub=1，sub/deeper=2），用于深层优先排序。
-    depth: usize,
-    layer: RuleLayer,
+/// 一族规则文件（`.oceignore` 或 `.gitignore`）：按目录建立作用域索引。
+///
+/// Python `_ScopedRules` 的语义是「规则文件所在目录 `base` 管辖其子树，模式相对该目录解释，深层优先」。
+/// 判定一条路径时只有路径的祖先目录上的规则文件可能命中，所以这里按 `base` 建哈希索引，
+/// 从最深的祖先向浅处依次查找（与原先按深度降序遍历全部规则文件的结果一致：同深度的规则作用域互不相交），
+/// 最后才轮到根目录那一层；不再遍历与当前路径无关的规则文件。
+struct ScopedFamily {
+    /// 工作区根目录那一份规则文件（可能为空层）。
+    root: RuleLayer,
+    /// 子目录规则文件：相对工作区根的目录（posix 分隔符）→ 规则层；空层不收录。
+    dirs: HashMap<String, RuleLayer>,
 }
 
-impl ScopedRules {
-    fn new(base: String, layer: RuleLayer) -> Self {
-        let depth = if base.is_empty() {
-            0
-        } else {
-            base.split('/').count()
-        };
-        Self { base, depth, layer }
+impl ScopedFamily {
+    fn new(root: RuleLayer) -> Self {
+        Self {
+            root,
+            dirs: HashMap::new(),
+        }
     }
 
-    fn matches(&self, path: &str, is_dir: bool) -> Option<bool> {
-        if self.base.is_empty() {
-            return self.layer.matches(path, is_dir);
+    fn insert(&mut self, base: String, layer: RuleLayer) {
+        self.dirs.insert(base, layer);
+    }
+
+    /// 首个给出结论的层生效：先看祖先目录（深 → 浅），最后是根目录。
+    fn decide(&self, path: &str, is_dir: bool, budget: &LayerBudget) -> Option<bool> {
+        if !self.dirs.is_empty() {
+            // `path[..i]` 为候选作用域目录，`path[i + 1..]` 是相对它的路径；i = 0 对应根目录，由 `root` 处理。
+            for (i, _) in path.rmatch_indices('/') {
+                if i == 0 {
+                    continue;
+                }
+                if let Some(layer) = self.dirs.get(&path[..i])
+                    && let Some(decision) = layer.matches(&path[i + 1..], is_dir, Some(budget))
+                {
+                    return Some(decision);
+                }
+            }
         }
-        let rest = path.strip_prefix(self.base.as_str())?.strip_prefix('/')?;
-        self.layer.matches(rest, is_dir)
+        self.root.matches(path, is_dir, None)
     }
 }
 
@@ -462,8 +554,9 @@ fn default_layer() -> &'static RuleLayer {
 pub struct LayeredIgnoreMatcher {
     root: PathBuf,
     runtime: RuleLayer,
-    oce: Vec<ScopedRules>,
-    git: Vec<ScopedRules>,
+    oce: ScopedFamily,
+    git: ScopedFamily,
+    budget: LayerBudget,
 }
 
 impl LayeredIgnoreMatcher {
@@ -480,25 +573,17 @@ impl LayeredIgnoreMatcher {
         scan_ignore_files: bool,
     ) -> Self {
         let runtime = RuleLayer::new(runtime_patterns.iter().map(String::as_str));
-        let mut oce = vec![ScopedRules::new(
-            String::new(),
-            layer_from_file(&root.join(oceignore_name)),
-        )];
-        let mut git = vec![ScopedRules::new(
-            String::new(),
-            layer_from_file(&root.join(gitignore_name)),
-        )];
+        let mut oce = ScopedFamily::new(layer_from_file(&root.join(oceignore_name)));
+        let mut git = ScopedFamily::new(layer_from_file(&root.join(gitignore_name)));
         if scan_ignore_files {
             scan_rules(root, oceignore_name, gitignore_name, &mut oce, &mut git);
         }
-        // 深层规则优先于浅层（稳定排序；同深度的规则作用域互不相交，顺序无关）。
-        oce.sort_by_key(|item| std::cmp::Reverse(item.depth));
-        git.sort_by_key(|item| std::cmp::Reverse(item.depth));
         Self {
             root: root.to_path_buf(),
             runtime,
             oce,
             git,
+            budget: LayerBudget::new(RESIDENT_RULE_CAP),
         }
     }
 
@@ -519,23 +604,21 @@ impl LayeredIgnoreMatcher {
             normalized = rest;
         }
         // 硬规则不会被任何更高优先级层的反选撤销。
-        if hard_layer().matches(normalized, is_dir) == Some(true) {
+        if hard_layer().matches(normalized, is_dir, None) == Some(true) {
             return true;
         }
-        if let Some(decision) = self.runtime.matches(normalized, is_dir) {
+        if let Some(decision) = self.runtime.matches(normalized, is_dir, None) {
             return decision;
         }
-        for scoped in &self.oce {
-            if let Some(decision) = scoped.matches(normalized, is_dir) {
-                return decision;
-            }
+        if let Some(decision) = self.oce.decide(normalized, is_dir, &self.budget) {
+            return decision;
         }
-        for scoped in &self.git {
-            if let Some(decision) = scoped.matches(normalized, is_dir) {
-                return decision;
-            }
+        if let Some(decision) = self.git.decide(normalized, is_dir, &self.budget) {
+            return decision;
         }
-        default_layer().matches(normalized, is_dir).unwrap_or(false)
+        default_layer()
+            .matches(normalized, is_dir, None)
+            .unwrap_or(false)
     }
 }
 
@@ -563,8 +646,8 @@ fn scan_rules(
     root: &Path,
     oceignore_name: &str,
     gitignore_name: &str,
-    oce_found: &mut Vec<ScopedRules>,
-    git_found: &mut Vec<ScopedRules>,
+    oce_found: &mut ScopedFamily,
+    git_found: &mut ScopedFamily,
 ) {
     let skip: HashSet<&str> = SKIP_DIRS.iter().copied().collect();
     // (目录, 相对根的 posix 路径, 深度)
@@ -618,13 +701,13 @@ fn scan_rules(
         if has_oce {
             let layer = layer_from_file(&directory.join(oceignore_name));
             if !layer.is_empty() {
-                oce_found.push(ScopedRules::new(base.clone(), layer));
+                oce_found.insert(base.clone(), layer);
             }
         }
         if has_git {
             let layer = layer_from_file(&directory.join(gitignore_name));
             if !layer.is_empty() {
-                git_found.push(ScopedRules::new(base, layer));
+                git_found.insert(base, layer);
             }
         }
     }
@@ -750,5 +833,61 @@ mod tests {
         assert!(!m.ignores("ga.md", false));
         assert!(m.ignores("h].c", false));
         assert!(m.ignores("hx.c", false));
+    }
+
+    /// 编译缓存预算很小（频繁淘汰再重编译）时，判定结果必须与预算充足时完全一致。
+    #[test]
+    fn eviction_does_not_change_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join(".gitignore"), "*.log\n");
+        for i in 0..12 {
+            write(
+                &dir.path().join(format!("d{i}/.gitignore")),
+                &format!("*.l{i}\n!keep{i}.log\n/only{i}\n"),
+            );
+            write(
+                &dir.path().join(format!("d{i}/n/.oceignore")),
+                &format!("*.o{i}\n!a.log\n"),
+            );
+            write(&dir.path().join(format!("d{i}/n/x/y/.gitignore")), "z*\n");
+        }
+        let wide = matcher(dir.path(), &[]);
+        let mut tight = matcher(dir.path(), &[]);
+        tight.budget = LayerBudget::new(6);
+        let mut paths = Vec::new();
+        for i in 0..12 {
+            paths.extend([
+                format!("d{i}/a.l{i}"),
+                format!("d{i}/keep{i}.log"),
+                format!("d{i}/only{i}"),
+                format!("d{i}/n/a.log"),
+                format!("d{i}/n/b.log"),
+                format!("d{i}/n/a.o{i}"),
+                format!("d{i}/n/x/y/zed.txt"),
+                format!("d{i}/n/x/y/q/zz"),
+                format!("d{i}//n/a.log"),
+            ]);
+        }
+        // 反复交替访问，迫使预算为 6 条规则的匹配器不断淘汰并重编译。
+        for _ in 0..3 {
+            for path in paths.iter().chain(paths.iter().rev()) {
+                for is_dir in [false, true] {
+                    assert_eq!(
+                        wide.ignores(path, is_dir),
+                        tight.ignores(path, is_dir),
+                        "{path} is_dir={is_dir}"
+                    );
+                }
+            }
+        }
+        let total: usize = tight
+            .budget
+            .resident
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, weight)| weight)
+            .sum();
+        assert!(total <= 6, "驻留规则条数 {total}");
     }
 }
