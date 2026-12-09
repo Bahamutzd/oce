@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -207,6 +207,107 @@ struct OnDemand {
     tick: u64,
     /// 已 `shutdown`：不再创建新的按需索引器。
     closed: bool,
+    /// 已移出表、正在退出的按需工作区：旧同步线程真正结束前保留记录，期间不得为同一工作区新建实例。
+    stopping: HashMap<String, Arc<StopSignal>>,
+}
+
+/// 「旧实例已完全退出」的信号。
+struct StopSignal {
+    done: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl StopSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn is_done(&self) -> bool {
+        self.done.load(Ordering::SeqCst)
+    }
+
+    fn finish(&self) {
+        self.done.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    /// 异步等待到退出完成或截止时间；返回是否已完成。
+    async fn wait_until(&self, deadline: Option<Instant>) -> bool {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_done() {
+                return true;
+            }
+            match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero()
+                        || tokio::time::timeout(remaining, notified).await.is_err()
+                    {
+                        return self.is_done();
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    /// 阻塞等待（同步入口用）。
+    fn wait_blocking(&self, deadline: Option<Instant>) -> bool {
+        while !self.is_done() {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+/// 因超出活动上限被移出表、等待停止的按需索引器。
+struct Victim {
+    key: String,
+    indexer: Arc<WorkspaceIndexer>,
+    signal: Arc<StopSignal>,
+}
+
+impl Core {
+    /// 停止被淘汰的索引器：等同步线程真正结束、关闭运行时后，才从「正在退出」表里移除并发出信号。
+    fn finish_stop(&self, victim: Victim) {
+        victim.indexer.stop_and_wait();
+        lock(&self.ondemand).stopping.remove(&victim.key);
+        victim.signal.finish();
+    }
+}
+
+/// 在独立线程里停止被淘汰的索引器（停止要等监听与同步线程退出，不能阻塞运行时）。
+fn spawn_stops(core: &Arc<Core>, victims: Vec<Victim>) {
+    for victim in victims {
+        let core = Arc::clone(core);
+        let signal = Arc::clone(&victim.signal);
+        let spawned = std::thread::Builder::new()
+            .name("oce-evict".to_string())
+            .spawn(move || core.finish_stop(victim));
+        if spawned.is_err() {
+            // 线程创建失败：旧实例留在「正在退出」表里会永久挡住该工作区，这里放弃等待并解除。
+            signal.finish();
+        }
+    }
+}
+
+/// 工作区解析结果。
+enum Resolved {
+    Ready(Target),
+    /// 该工作区的旧实例仍在退出：等 `signal` 后重新解析。
+    Stopping {
+        signal: Arc<StopSignal>,
+        root: PathBuf,
+    },
 }
 
 struct OnDemandEntry {
@@ -233,7 +334,7 @@ struct Target {
     /// 按需工作区的在途计数（静态工作区为 `None`）。
     guard: Option<InflightGuard>,
     /// 因超出活动上限被移出表、等待停止的按需索引器。
-    evicted: Vec<Arc<WorkspaceIndexer>>,
+    evicted: Vec<Victim>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -515,7 +616,7 @@ impl OceMcpServer {
     }
 
     /// 解析工具调用的目标工作区；按需工作区在此取或创建，并登记在途调用。
-    fn resolve_target(&self, workspace_folder: Option<&str>) -> Result<Target, String> {
+    fn resolve_target(&self, workspace_folder: Option<&str>) -> Result<Resolved, String> {
         let core = &self.core;
         let Some(folder) = workspace_folder else {
             if !core.ondemand_roots.is_empty() {
@@ -566,20 +667,20 @@ impl OceMcpServer {
         ))
     }
 
-    fn static_target(&self, root: &PathBuf) -> Result<Target, String> {
+    fn static_target(&self, root: &PathBuf) -> Result<Resolved, String> {
         let core = &self.core;
         match (core.indexers.get(root), core.gates.get(root)) {
-            (Some(indexer), Some(gate)) => Ok(Target {
+            (Some(indexer), Some(gate)) => Ok(Resolved::Ready(Target {
                 indexer: Arc::clone(indexer),
                 gate: Arc::clone(gate),
                 guard: None,
                 evicted: Vec::new(),
-            }),
+            })),
             _ => Err("at least one workspace is required".to_string()),
         }
     }
 
-    fn ondemand_target(&self, requested: PathBuf) -> Result<Target, String> {
+    fn ondemand_target(&self, requested: PathBuf) -> Result<Resolved, String> {
         let core = &self.core;
         let key = path_key(&requested.to_string_lossy(), cfg!(windows));
         let mut table = lock(&core.ondemand);
@@ -591,11 +692,18 @@ impl OceMcpServer {
         if let Some(entry) = table.entries.get_mut(&key) {
             entry.last_used = tick;
             entry.inflight.fetch_add(1, Ordering::SeqCst);
-            return Ok(Target {
+            return Ok(Resolved::Ready(Target {
                 indexer: Arc::clone(&entry.indexer),
                 gate: Arc::clone(&entry.gate),
                 guard: Some(InflightGuard(Arc::clone(&entry.inflight))),
                 evicted: Vec::new(),
+            }));
+        }
+        // 旧实例还在退出：同一工作区任意时刻至多一个同步实例，等它结束后再新建。
+        if let Some(signal) = table.stopping.get(&key) {
+            return Ok(Resolved::Stopping {
+                signal: Arc::clone(signal),
+                root: requested,
             });
         }
         let mut settings = core.base_settings.clone();
@@ -625,15 +733,21 @@ impl OceMcpServer {
                 .map(|(k, _)| k.clone());
             let Some(victim) = victim else { break };
             if let Some(entry) = table.entries.remove(&victim) {
-                evicted.push(entry.indexer);
+                let signal = StopSignal::new();
+                table.stopping.insert(victim.clone(), Arc::clone(&signal));
+                evicted.push(Victim {
+                    key: victim,
+                    indexer: entry.indexer,
+                    signal,
+                });
             }
         }
-        Ok(Target {
+        Ok(Resolved::Ready(Target {
             indexer,
             gate,
             guard: Some(InflightGuard(inflight)),
             evicted,
-        })
+        }))
     }
 
     /// Python `codebase_retrieval` 的同步版本（阻塞，调用方应放进 `spawn_blocking`）。
@@ -661,10 +775,20 @@ impl OceMcpServer {
         if information_request.trim().is_empty() {
             return Err("information_request must not be empty".to_string());
         }
-        let target = self.resolve_target(workspace_folder)?;
+        let target = loop {
+            match self.resolve_target(workspace_folder)? {
+                Resolved::Ready(target) => break target,
+                Resolved::Stopping { signal, root } => {
+                    // 预算内等旧实例退出；预算用完返回与未就绪时一致的 indexing 载荷。
+                    if !signal.wait_blocking(deadline) {
+                        return Ok(RetrievalPayload::indexing(root.display().to_string()));
+                    }
+                }
+            }
+        };
         // 同步入口本身就在阻塞线程里：直接停掉被淘汰的索引器。
-        for victim in &target.evicted {
-            victim.stop();
+        for victim in target.evicted {
+            self.core.finish_stop(victim);
         }
         let result = target
             .indexer
@@ -791,9 +915,19 @@ impl ServerHandler for OceMcpServer {
         let server = self.clone();
         // 请求进入时建立截止时间：排队等并发名额与就绪等待共用 `ready_timeout` 这一份预算。
         let deadline = Instant::now().checked_add(server.core.ready_timeout);
-        let target = match server.resolve_target(workspace_folder.as_deref()) {
-            Ok(target) => target,
-            Err(message) => return Ok(tool_error(format!("{prefix}{message}"))),
+        let target = loop {
+            match server.resolve_target(workspace_folder.as_deref()) {
+                Ok(Resolved::Ready(target)) => break target,
+                Ok(Resolved::Stopping { signal, root }) => {
+                    // 旧实例仍在退出：在 ready_timeout 预算内等它结束再新建；用完则返回 indexing。
+                    if !signal.wait_until(deadline).await {
+                        return structured_result(&RetrievalPayload::indexing(
+                            root.display().to_string(),
+                        ));
+                    }
+                }
+                Err(message) => return Ok(tool_error(format!("{prefix}{message}"))),
+            }
         };
         let Target {
             indexer,
@@ -801,14 +935,7 @@ impl ServerHandler for OceMcpServer {
             guard,
             evicted,
         } = target;
-        if !evicted.is_empty() {
-            // 停止要等监听与工作线程退出：放进阻塞线程，不阻塞运行时。
-            tokio::task::spawn_blocking(move || {
-                for victim in evicted {
-                    victim.stop();
-                }
-            });
-        }
+        spawn_stops(&server.core, evicted);
         // 先在异步侧排队再进入 blocking 池：并发调用风暴下线程数有界。
         // 调用被取消时 future 被丢弃，名额随之归还。
         let mut early_payload = None;
@@ -855,15 +982,19 @@ impl ServerHandler for OceMcpServer {
                 Err(join_error) => return Ok(tool_error(format!("{prefix}{join_error}"))),
             }
         };
-        // FastMCP 的结果：文本为缩进 2 的 JSON（字段顺序同 Python dict 的插入顺序），并附 structuredContent。
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
-        let structured = serde_json::to_value(&payload)
-            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
-        let mut result = CallToolResult::structured(structured);
-        result.content = vec![ContentBlock::text(text)];
-        Ok(result.into())
+        structured_result(&payload)
     }
+}
+
+/// FastMCP 的结果：文本为缩进 2 的 JSON（字段顺序同 Python dict 的插入顺序），并附 structuredContent。
+fn structured_result(payload: &RetrievalPayload) -> Result<CallToolResponse, McpError> {
+    let text = serde_json::to_string_pretty(payload)
+        .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+    let structured = serde_json::to_value(payload)
+        .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+    let mut result = CallToolResult::structured(structured);
+    result.content = vec![ContentBlock::text(text)];
+    Ok(result.into())
 }
 
 /// 在给定传输上运行 server 直到对端关闭或收到终止信号，并负责 lifespan（启动索引、退出时停止全部索引器）。

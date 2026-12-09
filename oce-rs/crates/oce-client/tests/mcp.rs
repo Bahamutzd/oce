@@ -1624,3 +1624,54 @@ fn cli_arguments_map_ondemand_options() {
     assert!(bare.ondemand_roots.is_none());
     assert!(bare.max_workspaces.is_none());
 }
+
+#[test]
+fn ondemand_request_during_stop_waits_instead_of_creating_second_instance() {
+    let p = projects(&["a", "b"]);
+    let gate = Gate::default();
+    let fixture = Fixture {
+        gate: Some(gate.clone()),
+        ..Fixture::default()
+    };
+    let seen: SeenStates = Arc::default();
+    let server = Arc::new(ondemand_server(
+        &p,
+        &fixture,
+        &seen,
+        1,
+        vec![],
+        Duration::from_millis(200),
+    ));
+    let (a, b) = (p.work.join("a"), p.work.join("b"));
+    let created = |dir: &Path| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(root, _)| *root == resolved(dir))
+            .count()
+    };
+    // a 的初始同步卡在闸门里：调用因 ready_timeout 返回 indexing，后台同步仍在跑。
+    assert_eq!(ask(&server, &a).unwrap(), "indexing");
+    // 访问 b 会把 a 淘汰出表；停止要等 a 的同步线程真正结束（卡在闸门里），所以放到另一个线程。
+    let evictor = {
+        let server = Arc::clone(&server);
+        let b = b.clone();
+        std::thread::spawn(move || ask(&server, &b))
+    };
+    loop {
+        let active = server.ondemand_indexers();
+        if !active.is_empty() && active.iter().all(|i| i.root() != resolved(&a)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // a 还在退出：再次访问 a 不得新建实例，预算用完返回 indexing。
+    assert_eq!(ask(&server, &a).unwrap(), "indexing");
+    assert_eq!(created(&a), 1);
+    // 旧同步结束后才允许新建。
+    gate.set();
+    evictor.join().unwrap().unwrap();
+    assert_eq!(ask(&server, &a).unwrap(), "ready");
+    assert_eq!(created(&a), 2);
+    server.shutdown();
+}

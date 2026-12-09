@@ -183,6 +183,14 @@ pub struct RetrievalPayload {
 }
 
 impl RetrievalPayload {
+    /// 工作区暂时无法服务（例如旧实例仍在退出）时的 indexing 载荷，与未就绪时 `retrieve` 的载荷一致。
+    pub fn indexing(workspace_folder: String) -> Self {
+        let mut payload = Self::base(WaitStatus::Indexing.as_str(), workspace_folder);
+        payload.message =
+            Some("Workspace indexing is still in progress; retry shortly.".to_string());
+        payload
+    }
+
     fn base(status: &str, workspace_folder: String) -> Self {
         Self {
             status: status.to_string(),
@@ -382,6 +390,16 @@ impl WorkspaceIndexer {
     }
 
     pub fn stop(&self) {
+        self.stop_with(Some(Duration::from_secs(5)));
+    }
+
+    /// 与 [`WorkspaceIndexer::stop`] 相同，但一直等到同步线程真正结束（不以 5 秒超时当作结束）才返回，
+    /// 并在返回前关闭运行时。按需索引器被淘汰时用它，保证同一工作区的旧实例完全退出后才允许新建实例。
+    pub fn stop_and_wait(&self) {
+        self.stop_with(None);
+    }
+
+    fn stop_with(&self, wait: Option<Duration>) {
         let shared = &self.shared;
         let (watch, worker) = {
             let mut st = lock(&shared.state);
@@ -401,9 +419,9 @@ impl WorkspaceIndexer {
         if let Some(worker) = worker {
             // std 的 JoinHandle 没有带超时的 join：轮询 is_finished，最多等 5 秒；
             // 超时说明工作线程还卡在同步里，此时不能关闭运行时（它被工作线程占用）。
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = wait.map(|w| Instant::now() + w);
             while !worker.is_finished() {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));
