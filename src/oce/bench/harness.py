@@ -229,7 +229,7 @@ async def _upload_concurrently(
                 emit(f"batch={number + 1} blobs={sum(len(r[0]) for r in results.values())}")
             del batch
         while pending:
-            await drain(asyncio.ALL_COMPLETED)
+            await drain(asyncio.FIRST_COMPLETED)  # 尾批也逐个处理，首次失败立即取消其余
     except BaseException:
         for task in pending:
             task.cancel()

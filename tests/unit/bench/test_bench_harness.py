@@ -197,3 +197,40 @@ async def test_checkpoint_failure_gives_clear_error(many_files_repo, reuse):
 async def test_unknown_workset_rejected(many_files_repo):
     with pytest.raises(ValueError, match="workset"):
         await _index(FakeServer(), many_files_repo, workset="bogus")
+
+
+class _BlockingClient:
+    """第 0 批立即抛错，其余批阻塞到被取消；记录取消情况。"""
+
+    def __init__(self) -> None:
+        self.cancelled = 0
+        self.started = asyncio.Event()
+
+    async def upload_batch(self, batch):
+        if batch[0].path == "f0.py":
+            await asyncio.sleep(0)
+            raise RuntimeError("upload failed")
+        try:
+            await asyncio.sleep(3600)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        return [], []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency,files", [(4, 6), (4, 12), (8, 5)])
+async def test_failure_cancels_blocked_uploads_promptly(many_files_repo, concurrency, files):
+    """批次数少于并发数 / 失败恰在尾批阶段：失败必须及时抛出并取消阻塞批。"""
+    for i in range(files, 40):
+        (many_files_repo / f"f{i}.py").unlink()
+    client = _BlockingClient()
+    with pytest.raises(RuntimeError, match="upload failed"):
+        await asyncio.wait_for(
+            index_repository(
+                client, many_files_repo, reuse_index=False, embedding_timeout=5.0,
+                upload_concurrency=concurrency, workset="added",
+            ),
+            timeout=5,
+        )
+    assert client.cancelled >= 1
