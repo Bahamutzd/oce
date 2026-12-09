@@ -16,8 +16,8 @@ use oce_client::identity::Sha256BlobIdentity;
 use oce_client::indexer::{
     IndexerBackend, IndexerRuntime, WaitStatus, WatchControl, WatchFactory, WorkspaceIndexer,
 };
-use oce_client::watcher::ChangeCallback;
 use oce_client::runtime::{ClientRuntime, ClientSettings};
+use oce_client::watcher::ChangeCallback;
 use serde_json::{Value, json};
 
 struct NoWatch;

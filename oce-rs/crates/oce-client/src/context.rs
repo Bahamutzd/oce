@@ -775,9 +775,7 @@ impl Core {
     }
 
     fn sync(&self) -> ClientResult<SyncResult> {
-        let result = self
-            .reconcile_inner()
-            .and_then(|()| self.sync_reconciled());
+        let result = self.reconcile_inner().and_then(|()| self.sync_reconciled());
         release_idle_heap();
         result
     }
@@ -949,7 +947,9 @@ impl Core {
         self.wait_ready(&to_upload_sorted, None)?;
 
         let checkpoint_id = if rebuild {
-            self.api.checkpoint(None, &current_names, &[])?.new_checkpoint_id
+            self.api
+                .checkpoint(None, &current_names, &[])?
+                .new_checkpoint_id
         } else {
             match plan.delta.checkpoint_id.as_deref() {
                 Some(id)
@@ -969,7 +969,11 @@ impl Core {
                     }
                 }
                 Some(id) => id.to_string(),
-                None => self.api.checkpoint(None, &current_names, &[])?.new_checkpoint_id,
+                None => {
+                    self.api
+                        .checkpoint(None, &current_names, &[])?
+                        .new_checkpoint_id
+                }
             }
         };
         Ok(Pushed::Done {

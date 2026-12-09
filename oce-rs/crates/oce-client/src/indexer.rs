@@ -20,8 +20,8 @@ use crate::error::{ClientError, ClientResult};
 use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::RetrievalResult;
 use crate::runtime::{ClientRuntime, ClientSettings};
-use crate::watcher::{ChangeCallback, WatchHandle};
 use crate::util::state_file_paths;
+use crate::watcher::{ChangeCallback, WatchHandle};
 
 /// 索引器对运行时的全部需求（Python 版对 `ClientRuntime.context()` 的三种调用）。
 /// 实现者自行决定何时懒加载上下文；`ClientRuntime` 的实现见下。

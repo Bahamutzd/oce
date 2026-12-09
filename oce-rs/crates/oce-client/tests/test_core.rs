@@ -733,7 +733,10 @@ fn unchanged_sync_detects_lost_checkpoint_and_rebuilds() {
     let steady = context.sync().unwrap();
     assert_eq!(steady.checkpoint_id.as_deref(), Some("chain:1"));
     assert!(steady.uploaded_blob_names.is_empty());
-    assert_eq!(api.state.lock().unwrap().checkpoint_calls.len(), calls_before);
+    assert_eq!(
+        api.state.lock().unwrap().checkpoint_calls.len(),
+        calls_before
+    );
 
     api.wipe();
     let rebuilt = context.sync().unwrap();
@@ -832,7 +835,8 @@ fn state_files_inside_workspace_are_never_scanned() {
         .unwrap();
     let read: Vec<PathBuf> = log.lock().unwrap().clone();
     assert!(
-        read.iter().all(|path| !path.starts_with(root.join("state"))),
+        read.iter()
+            .all(|path| !path.starts_with(root.join("state"))),
         "状态库及其辅助文件不应被读取: {read:?}"
     );
     let files = context.snapshot().unwrap().files;
@@ -891,5 +895,8 @@ fn every_sync_releases_idle_heap() {
     assert!(after_full > before, "全量同步后应整理一次堆");
     fs::write(dir.path().join("b.py"), "bbb").unwrap();
     context.sync_paths(&[dir.path().join("b.py")]).unwrap();
-    assert!(oce_alloc::trim_count() > after_full, "增量同步后应整理一次堆");
+    assert!(
+        oce_alloc::trim_count() > after_full,
+        "增量同步后应整理一次堆"
+    );
 }
