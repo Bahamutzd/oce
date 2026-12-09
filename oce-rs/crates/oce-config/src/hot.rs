@@ -52,7 +52,7 @@ pub const HOT_FLAG_FIELDS: &[(&str, &str, &str)] = &[
 pub const HOT_MILVUS_FIELDS: &[&str] = &["hnsw_ef_search"];
 
 /// endpoint/model/api_key 属凭据范畴（走 /admin/credentials），不在此。
-pub const HOT_RERANK_FIELDS: &[&str] = &["top_n", "min_score"];
+pub const HOT_RERANK_FIELDS: &[&str] = &["top_n", "min_score", "min_keep"];
 
 /// 热改请求非法：未知字段或越界。
 #[derive(Debug, Clone, Error)]
@@ -262,6 +262,7 @@ pub fn effective_snapshot(settings: &Settings) -> Value {
         "rerank": {
             "min_score": settings.rerank.min_score,
             "top_n": settings.rerank.top_n,
+            "min_keep": settings.rerank.min_keep,
         },
     })
 }

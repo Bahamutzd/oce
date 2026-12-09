@@ -1454,3 +1454,93 @@ async fn pending_index_is_audited_and_announced() {
     // 没有 pending 时输出与 format_retrieval 完全相同。
     assert_eq!(format_retrieval_with_notice(&out.hits, false), format_retrieval(&out.hits));
 }
+
+// ---------------------------------------------------------------------------
+// RERANK_MIN_KEEP：rerank 幸存者过少时用融合顺序补足
+// ---------------------------------------------------------------------------
+
+fn eight_hits() -> Vec<SearchHit> {
+    (1..=8)
+        .map(|i| hit(&format!("f{i}.rs"), 1, 2, 1.0 - 0.1 * f64::from(i)))
+        .collect()
+}
+
+async fn run_with_min_keep(reranker: Arc<dyn Reranker>, min_keep: usize) -> Vec<SearchHit> {
+    let mut h = deps_with(
+        FakeStore {
+            default: eight_hits(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = reranker;
+    let blobs: Vec<String> = (1..=8).map(|i| format!("blob:f{i}.rs")).collect();
+    RetrievalPipeline::new(h.deps, settings(), false)
+        .with_rerank_min_keep(min_keep)
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap()
+        .hits
+}
+
+#[tokio::test]
+async fn min_keep_fills_up_after_survivors_without_touching_them() {
+    // 只有 f3、f6 通过 min_score（分数改写为 0.9）：补足到 5 个，补足项按融合顺序排在幸存者之后。
+    let only = || -> Arc<dyn Reranker> {
+        Arc::new(MinScoreReranker {
+            top_n: 10,
+            rejected: vec!["f1.rs", "f2.rs", "f4.rs", "f5.rs", "f7.rs", "f8.rs"],
+        })
+    };
+    let base = run_with_min_keep(only(), 0).await;
+    assert_eq!(paths(&base), vec!["f3.rs", "f6.rs"]);
+
+    let filled = run_with_min_keep(only(), 5).await;
+    assert_eq!(
+        paths(&filled),
+        vec!["f3.rs", "f6.rs", "f1.rs", "f2.rs", "f4.rs"]
+    );
+    // 幸存者的顺序与分数不变；补足项分数不超过最后一个幸存者。
+    assert_eq!(&filled[..2], &base[..]);
+    assert!(filled[2..].iter().all(|h| h.score <= filled[1].score));
+}
+
+#[tokio::test]
+async fn min_keep_is_noop_when_enough_survive_or_zero() {
+    let many = || -> Arc<dyn Reranker> {
+        Arc::new(MinScoreReranker {
+            top_n: 10,
+            rejected: vec!["f1.rs", "f2.rs"],
+        })
+    };
+    // 幸存者 6 个 >= 5：与 min_keep=0 逐位一致。
+    assert_eq!(
+        run_with_min_keep(many(), 5).await,
+        run_with_min_keep(many(), 0).await
+    );
+    // 幸存者 1 个：min_keep=0 与旧行为一致（只剩 1 个），min_keep=5 补足到 5 个。
+    let one = || -> Arc<dyn Reranker> {
+        Arc::new(MinScoreReranker {
+            top_n: 1,
+            rejected: vec![],
+        })
+    };
+    assert_eq!(run_with_min_keep(one(), 0).await.len(), 1);
+    assert_eq!(run_with_min_keep(one(), 5).await.len(), 5);
+}
+
+#[tokio::test]
+async fn min_keep_keeps_existing_fallback_when_all_rejected() {
+    let none = || -> Arc<dyn Reranker> {
+        Arc::new(MinScoreReranker {
+            top_n: 10,
+            rejected: vec![
+                "f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs", "f6.rs", "f7.rs", "f8.rs",
+            ],
+        })
+    };
+    let base = run_with_min_keep(none(), 0).await;
+    assert_eq!(base.len(), 8);
+    assert_eq!(run_with_min_keep(none(), 5).await, base);
+}

@@ -127,6 +127,8 @@ pub struct RerankSettings {
     pub model: String,
     pub top_n: usize,
     pub min_score: f64,
+    /// rerank 后至少保留的候选数：`min_score`/`top_n` 把结果砍得更少时，用 rerank 前融合顺序补足；0 = 不补足。
+    pub min_keep: usize,
     pub timeout_seconds: f64,
     /// Qwen3-Reranker 等指令感知模型的任务指令（请求体 `instruction` 字段）；空 = 不发送。
     pub instruct: Option<String>,
@@ -141,6 +143,7 @@ impl Default for RerankSettings {
             model: "jina-reranker-v3.5".into(),
             top_n: 10,
             min_score: 0.05,
+            min_keep: 5,
             timeout_seconds: 60.0,
             instruct: None,
         }

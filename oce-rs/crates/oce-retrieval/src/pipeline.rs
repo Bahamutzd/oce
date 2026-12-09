@@ -69,6 +69,8 @@ pub struct RetrievalPipeline {
     symbol_extractor: fn(&str) -> Vec<String>,
     /// 出现位置通道的查询词提取函数；默认 `oce_intent::extract_ident_terms`，测试可注入。
     ident_extractor: fn(&str) -> Vec<IdentTerm>,
+    /// API rerank 后至少保留的候选数（`RERANK_MIN_KEEP`）；0 = 不补足，与此前行为一致。
+    rerank_min_keep: usize,
 }
 
 type EmbedCell = Arc<OnceCell<Arc<Vec<f32>>>>;
@@ -130,12 +132,20 @@ impl RetrievalPipeline {
             planner,
             symbol_extractor: extract_symbols,
             ident_extractor: extract_ident_terms,
+            rerank_min_keep: 0,
         }
     }
 
     /// 替换标识符提取函数（测试与评测使用）。
     pub fn with_symbol_extractor(mut self, extractor: fn(&str) -> Vec<String>) -> Self {
         self.symbol_extractor = extractor;
+        self
+    }
+
+    /// rerank 的 `min_score` 阈值可能把候选砍得只剩一两个：幸存者少于 `min_keep` 时，
+    /// 用 rerank 前融合顺序里未入选的候选补足（排在幸存者之后，不改变幸存者顺序与分数）。
+    pub fn with_rerank_min_keep(mut self, min_keep: usize) -> Self {
+        self.rerank_min_keep = min_keep;
         self
     }
 
@@ -424,12 +434,15 @@ impl RetrievalPipeline {
             };
         // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
         if reranked.is_empty() && tail.is_empty() {
-            reranked = fused_order;
+            reranked = fused_order.clone();
         }
         audit.add_stage("rerank", elapsed_ms(t));
 
+        let filled = self.fill_to_min_keep(&fused_order, &reranked, &tail);
         let mut hits = apply_source_priority(reranked, factor);
         hits.extend(apply_source_priority(tail, factor));
+        // 补足项排在所有幸存者之后，不参与源码优先重排。
+        hits.extend(filled);
 
         if use_llm {
             if let Some(llm) = &self.deps.llm_reranker {
@@ -450,6 +463,38 @@ impl RetrievalPipeline {
         let selected = self.reserve_identifiers(&selector, &hits, selected, reserve);
         audit.add_stage("select", elapsed_ms(t));
         Ok(selected)
+    }
+
+    /// 幸存者（含未评分的 tail）不足 `rerank_min_keep` 时，按 rerank 前的融合顺序补足。
+    /// 补足项分数封顶到最后一个幸存者的分数，保持最终列表分数不增；`min_keep=0` 或已足够时返回空。
+    fn fill_to_min_keep(
+        &self,
+        fused_order: &[SearchHit],
+        reranked: &[SearchHit],
+        tail: &[SearchHit],
+    ) -> Vec<SearchHit> {
+        let have = reranked.len() + tail.len();
+        if self.rerank_min_keep == 0 || have >= self.rerank_min_keep || have == 0 {
+            return Vec::new();
+        }
+        let floor = reranked
+            .last()
+            .or(tail.last())
+            .map_or(f64::INFINITY, |h| h.score);
+        let kept: HashSet<HitKey> = reranked
+            .iter()
+            .chain(tail)
+            .map(search_hit_key)
+            .collect();
+        fused_order
+            .iter()
+            .filter(|h| !kept.contains(&search_hit_key(h)))
+            .take(self.rerank_min_keep - have)
+            .map(|h| SearchHit {
+                score: h.score.min(floor),
+                ..h.clone()
+            })
+            .collect()
     }
 
     /// 对 API rerank 没覆盖到的候选继续 rerank，直到返回空（剩余的都被 min_score 淘汰）。

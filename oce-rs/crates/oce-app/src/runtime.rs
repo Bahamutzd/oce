@@ -183,7 +183,8 @@ pub(crate) fn build_stack(
         intent_resolver,
     };
     Ok(RetrievalStack {
-        pipeline: RetrievalPipeline::new(pipeline_deps, retrieval.clone(), llm.rerank_enabled),
+        pipeline: RetrievalPipeline::new(pipeline_deps, retrieval.clone(), llm.rerank_enabled)
+            .with_rerank_min_keep(settings.rerank.min_keep),
         reranker,
         search,
         llm_clients,
