@@ -70,6 +70,10 @@ const COMMON_CAP: usize = 150;
 /// 短标识符（只有一个 trigram，如 `SM4`）的签名误判率高，候选里真命中占比低：多验证一些，免得漏掉。
 const SHORT_CAP: usize = 1_500;
 const MAX_VERIFY: usize = 2_500;
+/// 一次查询最多映射多少个候选到 blob（含范围外的），给总耗时设上界。
+const LOCATE_MAX: usize = 20_000;
+/// 范围内候选不足时的加深倍数。
+const SCOPE_DEPTH: usize = 6;
 /// 映射到 blob 出现位置时每批 content_hash 数。
 const LOCATE_BATCH: usize = 1_000;
 /// 读正文每批 content_hash 数。
@@ -113,6 +117,101 @@ struct Inner {
     done: Notify,
     /// 最近一次同步失败的原因（成功后清空），等待者据此立即放弃等待。
     last_error: std::sync::Mutex<Option<String>>,
+}
+
+/// 一个标识符「普通分组」的扫描结果。
+struct BaseList {
+    /// 签名命中的候选（最多收集 `limit * depth` 个，含范围外的）。
+    hashes: Vec<Hash>,
+    /// 签名命中总数（全库，含少量误判）。
+    total: usize,
+    /// 按 scope 过滤之后最多验证多少个。
+    limit: usize,
+}
+
+struct ScanOut {
+    handler: Vec<Vec<Hash>>,
+    base: Vec<Option<BaseList>>,
+}
+
+impl ScanOut {
+    /// 去重后的全部候选（先处理/定义分组，再各标识符）。
+    fn union(&self) -> Vec<Hash> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for h in self
+            .handler
+            .iter()
+            .flatten()
+            .chain(self.base.iter().flatten().flat_map(|b| b.hashes.iter()))
+        {
+            if seen.insert(*h) {
+                out.push(*h);
+            }
+        }
+        out
+    }
+
+    /// 按 scope 过滤后截断并排序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错。
+    /// 返回 (候选, 每个标识符在 scope 内估计的命中总数, 每个标识符实际取的候选数, 是否因范围外命中占位而不足)。
+    fn order(&self, in_scope: &HashSet<Hash>) -> (Vec<Hash>, Vec<usize>, Vec<usize>, bool) {
+        let mut seen: HashSet<Hash> = HashSet::new();
+        let mut ordered: Vec<Hash> = Vec::new();
+        for list in &self.handler {
+            for h in list
+                .iter()
+                .filter(|h| in_scope.contains(*h))
+                .take(HANDLER_GROUP_CAP)
+            {
+                if seen.insert(*h) {
+                    ordered.push(*h);
+                }
+            }
+        }
+        let mut est_total = vec![0usize; self.base.len()];
+        let mut taken = vec![0usize; self.base.len()];
+        let mut shortfall = false;
+        let filtered: Vec<Vec<Hash>> = self
+            .base
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let Some(b) = b else { return Vec::new() };
+                let kept: Vec<Hash> = b
+                    .hashes
+                    .iter()
+                    .filter(|h| in_scope.contains(*h))
+                    .copied()
+                    .collect();
+                let truncated = b.hashes.len() < b.total;
+                est_total[i] = if truncated && !b.hashes.is_empty() {
+                    kept.len() * b.total / b.hashes.len()
+                } else {
+                    kept.len()
+                };
+                taken[i] = kept.len().min(b.limit);
+                if truncated && kept.len() < b.limit {
+                    shortfall = true;
+                }
+                kept
+            })
+            .collect();
+        let longest = filtered.iter().map(Vec::len).max().unwrap_or(0);
+        for k in 0..longest {
+            for (i, list) in filtered.iter().enumerate() {
+                let limit = self.base[i].as_ref().map_or(0, |b| b.limit);
+                if k >= limit {
+                    continue;
+                }
+                if let Some(h) = list.get(k) {
+                    if seen.insert(*h) {
+                        ordered.push(*h);
+                    }
+                }
+            }
+        }
+        (ordered, est_total, taken, shortfall)
+    }
 }
 
 /// 一次出现位置：(blob_name, path, start_line, end_line)。
@@ -653,7 +752,8 @@ impl Inner {
         groups: &[Group],
         needle_count: usize,
         shallow: &[bool],
-    ) -> OceResult<(Vec<Hash>, Vec<usize>, Vec<usize>)> {
+        depth: usize,
+    ) -> OceResult<ScanOut> {
         let segs: Vec<(i64, usize)> = {
             let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id");
             macro_rules! all {
@@ -722,7 +822,7 @@ impl Inner {
         let caps: Vec<usize> = groups
             .iter()
             .map(|g| {
-                if g.handler {
+                let base = if g.handler {
                     HANDLER_GROUP_CAP
                 } else if g.short {
                     SHORT_CAP
@@ -730,7 +830,10 @@ impl Inner {
                     STRONG_CAP
                 } else {
                     BASE_GROUP_CAP
-                }
+                };
+                // 收集时多收一些（depth 倍）：库里有多个仓库/历史版本时，范围外的命中会占掉前面的名额，
+                // 候选要等 `locate` 按 scope 过滤之后才截断到 `base`。
+                base * depth
             })
             .collect();
         let mut found: Vec<Vec<(usize, usize)>> = vec![Vec::new(); groups.len()];
@@ -813,57 +916,32 @@ impl Inner {
             Hash::try_from(blob.get(pos * 32..(pos + 1) * 32)?).ok()
         };
 
-        let mut seen: HashSet<Hash> = HashSet::new();
-        let mut ordered: Vec<Hash> = Vec::new();
+        let mut out = ScanOut {
+            handler: Vec::new(),
+            base: (0..needle_count).map(|_| None).collect(),
+        };
         for (gi, group) in groups.iter().enumerate() {
+            let hashes: Vec<Hash> = found[gi]
+                .iter()
+                .filter_map(|(si, pos)| hash_at(*si, *pos))
+                .collect();
             if group.handler {
-                for (si, pos) in &found[gi] {
-                    if let Some(h) = hash_at(*si, *pos) {
-                        if seen.insert(h) {
-                            ordered.push(h);
-                        }
-                    }
-                }
+                out.handler.push(hashes);
+            } else {
+                let limit = if totals[gi] > COMMON_THRESHOLD && !group.short && shallow[group.ident]
+                {
+                    COMMON_CAP
+                } else {
+                    caps[gi] / depth
+                };
+                out.base[group.ident] = Some(BaseList {
+                    hashes,
+                    total: totals[gi],
+                    limit,
+                });
             }
         }
-        // 普通分组按标识符轮流取，位置 k 取每个标识符的第 k 个候选。
-        let mut base_totals = vec![0usize; needle_count];
-        let mut base_taken = vec![0usize; needle_count];
-        let base: Vec<(&Vec<(usize, usize)>, usize)> = (0..needle_count)
-            .filter_map(|ident| {
-                groups
-                    .iter()
-                    .position(|g| !g.handler && g.ident == ident)
-                    .map(|gi| {
-                        base_totals[ident] = totals[gi];
-                        let limit =
-                            if totals[gi] > COMMON_THRESHOLD && !groups[gi].short && shallow[ident]
-                            {
-                                COMMON_CAP
-                            } else {
-                                usize::MAX
-                            };
-                        base_taken[ident] = found[gi].len().min(limit);
-                        (&found[gi], limit)
-                    })
-            })
-            .collect();
-        let longest = base.iter().map(|(v, _)| v.len()).max().unwrap_or(0);
-        for k in 0..longest {
-            for (list, limit) in &base {
-                if k >= *limit {
-                    continue;
-                }
-                if let Some((si, pos)) = list.get(k) {
-                    if let Some(h) = hash_at(*si, *pos) {
-                        if seen.insert(h) {
-                            ordered.push(h);
-                        }
-                    }
-                }
-            }
-        }
-        Ok((ordered, base_totals, base_taken))
+        Ok(out)
     }
 
     async fn locate(
@@ -871,14 +949,15 @@ impl Inner {
         candidates: &[Hash],
         scope: &HashSet<&str>,
     ) -> OceResult<(Vec<String>, HashMap<String, Vec<Occurrence>>)> {
-        let hex_list: Vec<String> = candidates.iter().map(hex::encode).collect();
+        let hex_list: Vec<String> = candidates
+            .iter()
+            .take(LOCATE_MAX)
+            .map(hex::encode)
+            .collect();
         let mut order: Vec<String> = Vec::new();
         let mut occurrences: HashMap<String, Vec<Occurrence>> = HashMap::new();
         with_pool_conn!(&self.pool, conn, {
             for group in batches(&hex_list, LOCATE_BATCH) {
-                if order.len() >= MAX_VERIFY {
-                    break;
-                }
                 let rows: Vec<(String, String, String, i64, i64)> = on!(&mut conn, |c, Db| {
                     let mut qb = QueryBuilder::<Db>::new(
                         "SELECT bc.content_hash AS content_hash, bc.blob_name AS blob_name, b.path AS path, \
@@ -929,7 +1008,6 @@ impl Inner {
             .map(|(i, h)| (h.as_str(), i))
             .collect();
         order.sort_by_key(|h| rank.get(h.as_str()).copied().unwrap_or(usize::MAX));
-        order.truncate(MAX_VERIFY);
         Ok((order, occurrences))
     }
 
@@ -972,21 +1050,29 @@ impl Inner {
         if groups.is_empty() {
             return Ok(IdentRecall::default());
         }
-        let (candidates, base_totals, base_taken) = self
-            .scan(
-                &groups,
-                needles.len(),
-                &needles
-                    .iter()
-                    .map(|n| n.weak || !n.annotation)
-                    .collect::<Vec<_>>(),
-            )
-            .await?;
-        if candidates.is_empty() {
-            return Ok(IdentRecall::default());
-        }
+        let shallow: Vec<bool> = needles.iter().map(|n| n.weak || !n.annotation).collect();
         let scope_set: HashSet<&str> = scope.iter().map(String::as_str).collect();
-        let (order, occurrences) = self.locate(&candidates, &scope_set).await?;
+        // 候选要按 scope 过滤之后才能截断：库里有多个仓库/历史版本时，范围外的命中会占掉前面的名额。
+        // 先按默认深度收集；若有标识符因此在范围内凑不够，再加深一次（总量仍有上限）。
+        let mut depth = 1usize;
+        let (mut order, mut occurrences, base_totals, base_taken) = loop {
+            let scan = self.scan(&groups, needles.len(), &shallow, depth).await?;
+            let union = scan.union();
+            if union.is_empty() {
+                return Ok(IdentRecall::default());
+            }
+            let (_, occurrences) = self.locate(&union, &scope_set).await?;
+            let in_scope: HashSet<Hash> = occurrences.keys().filter_map(|h| hash_of(h)).collect();
+            let (ordered, est_total, taken, shortfall) = scan.order(&in_scope);
+            if shortfall && depth < SCOPE_DEPTH {
+                depth = SCOPE_DEPTH;
+                continue;
+            }
+            let order: Vec<String> = ordered.iter().map(hex::encode).collect();
+            break (order, occurrences, est_total, taken);
+        };
+        order.truncate(MAX_VERIFY);
+        occurrences.retain(|h, _| order.contains(h));
         let contents = self.fetch_contents(&order).await?;
 
         // 先验证并提取特征，同时统计每个标识符命中的文件数（选择性）；得分要等选择性算出来才能定。

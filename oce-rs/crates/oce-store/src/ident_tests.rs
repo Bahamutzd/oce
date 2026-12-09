@@ -806,3 +806,27 @@ async fn reserve_prefers_filename_match_and_never_plain_annotation_usage() {
         .collect();
     assert_eq!(paths, ["cfg/Handler.java"]);
 }
+
+/// 库里有多个仓库/历史版本：范围外的命中不能占掉候选名额，当前 scope 内的命中必须全部召回。
+#[tokio::test]
+async fn out_of_scope_matches_do_not_exhaust_candidate_quota() {
+    let pool = sqlite_pool().await;
+    let files: Vec<(String, String)> = (0..940)
+        .map(|i| {
+            (
+                format!("repo/F{i}.java"),
+                format!("class F{i} {{ int qzFooBar{i}; QzFooBarMarker m; }}"),
+            )
+        })
+        .collect();
+    let names = seed(&pool, "scopeq", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    // 当前 checkpoint 只含最后 40 个文件。
+    let scope: Vec<String> = names[900..].to_vec();
+    let recall = store
+        .search_ident(&terms(&["QzFooBarMarker"]), &scope, 100, 100)
+        .await
+        .unwrap();
+    assert_eq!(recall.hits.len(), 40, "{}", recall.hits.len());
+}
