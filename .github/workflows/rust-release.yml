@@ -81,27 +81,35 @@ jobs:
         run: cargo test --workspace --locked --target ${{ matrix.target }}
 
       - name: cargo build --release
-        run: cargo build --release --locked --bin oce --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin oce --bin oce-client --bin oce-client-mcp --target ${{ matrix.target }}
 
       - name: 打包与校验和
         env:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          ext=""; [[ "${{ matrix.target }}" == *windows* ]] && ext=".exe"
+          rel="target/${{ matrix.target }}/release"
+          # 服务端与客户端分开打包：只用客户端（MCP）的机器不必下载服务端。
           name="oce-rs-${VERSION}-${{ matrix.target }}"
-          exe="oce"; [[ "${{ matrix.target }}" == *windows* ]] && exe="oce.exe"
-          mkdir -p "dist/${name}"
-          cp "target/${{ matrix.target }}/release/${exe}" "dist/${name}/"
+          client="oce-client-${VERSION}-${{ matrix.target }}"
+          mkdir -p "dist/${name}" "dist/${client}"
+          cp "${rel}/oce${ext}" "dist/${name}/"
+          cp "${rel}/oce-client${ext}" "${rel}/oce-client-mcp${ext}" "dist/${client}/"
           cp README.md ../LICENSE "dist/${name}/" 2>/dev/null || true
+          cp ../LICENSE "dist/${client}/" 2>/dev/null || true
           # 冒烟：确认二进制自报版本与 tag 一致。
-          [[ "$("dist/${name}/${exe}" --version)" == *"${VERSION}"* ]]
+          [[ "$("dist/${name}/oce${ext}" --version)" == *"${VERSION}"* ]]
+          [[ "$("dist/${client}/oce-client${ext}" --version)" == *"${VERSION}"* ]]
           cd dist
-          if [[ "${{ matrix.archive }}" == zip ]]; then
-            7z a -tzip "${name}.zip" "${name}" > /dev/null
-            sha256sum "${name}.zip" > "${name}.zip.sha256"
-          else
-            tar -czf "${name}.tar.gz" "${name}"
-            shasum -a 256 "${name}.tar.gz" > "${name}.tar.gz.sha256"
-          fi
+          for pkg in "${name}" "${client}"; do
+            if [[ "${{ matrix.archive }}" == zip ]]; then
+              7z a -tzip "${pkg}.zip" "${pkg}" > /dev/null
+              sha256sum "${pkg}.zip" > "${pkg}.zip.sha256"
+            else
+              tar -czf "${pkg}.tar.gz" "${pkg}"
+              shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         with:

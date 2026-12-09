@@ -88,6 +88,24 @@ jobs:
           path: oce-rs/test-output.log
           retention-days: 7
 
+      # 客户端（oce-client / oce-client-mcp）在其它机器上直接下载使用，不必安装 Python；
+      # 每次 CI 都产出该平台的二进制，无需等发版。
+      - name: Build client binaries
+        run: |
+          cargo build --release --locked -p oce-client
+          exe=""; [[ "$RUNNER_OS" == Windows ]] && exe=".exe"
+          mkdir -p client-dist
+          cp "target/release/oce-client${exe}" "target/release/oce-client-mcp${exe}" client-dist/
+          client-dist/oce-client${exe} --version
+
+      - name: Upload client binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: oce-client-${{ matrix.os }}
+          path: oce-rs/client-dist/*
+          if-no-files-found: error
+          retention-days: 14
+
   build:
     name: release binary (linux x86_64)
     needs: check
@@ -103,16 +121,20 @@ jobs:
           key: release
 
       - name: cargo build --release
-        run: cargo build --release --locked --bin oce --bin oce-fake-model
+        run: cargo build --release --locked --bin oce --bin oce-fake-model --bin oce-client --bin oce-client-mcp
 
       # upload-artifact 不保留文件权限，裸二进制下载后会变成 0644；打成 tar 保住可执行位。
       # 冒烟在解包后的副本上跑，验证的正是测试机拿到的产物。
       - name: Package
         run: |
           tar -C target/release -czf oce-linux-x86_64.tar.gz oce oce-fake-model
-          mkdir -p /tmp/smoke && tar -C /tmp/smoke -xzf oce-linux-x86_64.tar.gz
+          tar -C target/release -czf oce-client-linux-x86_64.tar.gz oce-client oce-client-mcp
+          mkdir -p /tmp/smoke && tar -C /tmp/smoke -xzf oce-linux-x86_64.tar.gz && tar -C /tmp/smoke -xzf oce-client-linux-x86_64.tar.gz
           /tmp/smoke/oce --version
           /tmp/smoke/oce-fake-model --help > /dev/null
+          /tmp/smoke/oce-client --version
+          # 记录二进制要求的最高 glibc 版本（决定能在多老的 Linux 上运行）。
+          for b in oce oce-client; do echo "$b: $(objdump -T /tmp/smoke/$b | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"; done
 
       # 测试机按 run id 下载该产物做集成/性能测试，以 CI 产物为准而非本地编译。
       - name: Upload binary
@@ -120,6 +142,14 @@ jobs:
         with:
           name: oce-linux-x86_64
           path: oce-rs/oce-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload client binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: oce-client-linux-x86_64
+          path: oce-rs/oce-client-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 14
 
