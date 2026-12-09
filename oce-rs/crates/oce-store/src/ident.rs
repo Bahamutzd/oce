@@ -1,12 +1,16 @@
 //! 标识符「出现位置」召回（grep 式）：在 chunk 正文上做大小写不敏感的子串匹配，含引用。
 //!
 //! 为什么不直接 `LIKE '%X%'`：openidea（4.5 万 chunk / 82 MB 正文）上单个标识符的 SQLite `LIKE` 扫描
-//! 约 100 ms 以上，多标识符线性叠加，PostgreSQL `ILIKE` 更慢；部署的 2 核服务器上单个标识符 100–180 ms。
+//! 约 400–700 ms，多标识符线性叠加，PostgreSQL `ILIKE` 更慢；部署的 2 核服务器上单个标识符 100–180 ms。
 //! 为什么不做内存倒排：openidea 的「标识符→chunk」整词倒排粗估 30 MB 以上，超出常驻内存预算（≤ 5 MB）。
-//! 这里用一张**派生的 trigram 签名表** `ident_sig_shards`（每个 chunk 256 字节位图，按 128 个 chunk 打包成一行）：
-//! 1. 查询时顺序扫签名（openidea 约 11 MB，每页 16 行流式读取，常驻内存几乎不增加），
-//!    用查询词的 trigram 掩码预过滤，得到少量候选 content_hash；
-//! 2. 候选经 `blob_chunks` 映射到 scope 内的出现位置；
+//!
+//! 这里用一份**派生的按位切片（bit-sliced）trigram 签名**：每个 chunk 一个 4096 位签名（正文 ASCII 小写化后
+//! 所有不含空白的 3 字节窗口各置一位），按 4096 个 chunk 一段，把「每个 chunk 的 4096 位」转置成
+//! 「每一位一列、每列 4096 位（512 字节）」存进 `ident_sig_cols`。查询词的 trigram 只对应几列，
+//! 把这几列按位与起来就是候选 chunk，读取量只有 `查询位数 × 段数 × 512 B`（openidea 约 11 段，几十 KB），
+//! 而不是整张签名表（openidea 约 23 MB）。流程：
+//! 1. 读查询需要的列 -> 按位与得到候选（无漏判，只有少量误判）；
+//! 2. 候选 content_hash 经 `blob_chunks` 映射到 scope 内的出现位置；
 //! 3. 只读回候选 chunk 的正文，在 Rust 里精确验证并打分（同时识别注解「处理用法」）。
 //!
 //! 生命周期（跨进程一致）：签名表和一行水位（`ident_sig_meta.watermark` = 已覆盖的 `MAX(blob_chunks.id)`）
@@ -15,13 +19,13 @@
 //! - 每次需要本通道的查询：先取廉价指纹 `MAX(blob_chunks.id)` 与水位比较；有新增就同步增量补齐（有等待上限），
 //!   别的进程（上传/worker/其它副本）写入的新 chunk 因此一定能被看到；
 //! - 删除（GC）只留下无害的多余签名（候选验证时读不到正文、scope 过滤也会挡掉），多余过多或水位回退时
-//!   在后台整体重建：新签名写入新 shard_id，完成后才删旧的，重建期间继续使用旧索引；
+//!   在后台整体重建：新签名写入新的段号，完成后才删旧的，重建期间继续使用旧索引；
 //! - 未就绪（首次构建中、增量超过等待上限、表不可用）：结果里带 `index_pending`，上层在输出最前面明确提示，
 //!   **不会**悄悄退回别的路径。
 //!
 //! 签名表是纯派生数据：不进迁移（`CREATE TABLE IF NOT EXISTS`）、不碰写入路径。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -30,39 +34,48 @@ use async_trait::async_trait;
 use oce_core::OceResult;
 use oce_core::ports::IdentSearchStore;
 use oce_core::search::{IdentRecall, IdentTerm, SearchHit};
-use oce_db::DbPool;
+use oce_db::{DbPool, MAX_BIND_PARAMS};
 use sqlx::{QueryBuilder, Row};
 use tokio::sync::{Notify, OnceCell};
 use tracing::{debug, warn};
 
 use crate::conn::{IN_BATCH, batches, on, with_pool_conn};
 use crate::ident_rank::{
-    Group, IdentFeature, Needle, SIG_BYTES, Scored, build_groups, chunk_score, is_selective,
-    parse_needles, score_content, select, selectivity_weight, sig_matches, signature,
+    Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored, build_groups, chunk_score,
+    is_selective, parse_needles, score_content, select, selectivity_weight, signature,
 };
 
-const TABLE: &str = "ident_sig_shards";
+const SEGS: &str = "ident_sig_segs";
+const COLS: &str = "ident_sig_cols";
 const META: &str = "ident_sig_meta";
-/// 每行打包的 chunk 数：行数少（openidea 约 350 行）才能避开 sqlx 逐行的固定开销。
-const SHARD_CAP: usize = 128;
-/// 每页读取的签名行数（约 16 × 32 KB）。
-const SCAN_PAGE: i64 = 16;
+/// 每段 chunk 数；一列 = 一位签名在这一段里 4096 个 chunk 上的取值（512 字节）。
+const SEG_CHUNKS: usize = 4096;
+const COL_WORDS: usize = SEG_CHUNKS / 64;
+const COL_BYTES: usize = SEG_CHUNKS / 8;
+/// 列键 = 段号 × `COL_STRIDE` + 位号。
+const COL_STRIDE: i64 = SIG_BITS_N as i64;
 /// 每个「处理/定义」分组最多收集的候选 chunk。
-const HANDLER_GROUP_CAP: usize = 600;
+const HANDLER_GROUP_CAP: usize = 300;
 /// 每个普通分组最多收集的候选 chunk。
-const BASE_GROUP_CAP: usize = 3_000;
+const BASE_GROUP_CAP: usize = 250;
+/// 普通分组签名命中数超过这个值就算「常见词」：只取前 [`COMMON_CAP`] 个候选做验证
+/// （它权重低、本来就不参与保底，处理用法由「处理/定义」分组单独找），避免常见词把验证成本拉满。
+const COMMON_THRESHOLD: usize = 300;
+const COMMON_CAP: usize = 150;
 /// 进入正文验证的 chunk 上限（scope 内、去重后）。
-const MAX_VERIFY: usize = 2_500;
+const MAX_VERIFY: usize = 600;
 /// 映射到 blob 出现位置时每批 content_hash 数。
-const LOCATE_BATCH: usize = 400;
+const LOCATE_BATCH: usize = 1_000;
 /// 读正文每批 content_hash 数。
-const FETCH_BATCH: usize = 200;
+const FETCH_BATCH: usize = 500;
+/// 读列时每批列键数。
+const COL_BATCH: usize = 4_000;
 /// 同步时每次从 chunks 表读取的 content_hash 个数。
 const SYNC_PAGE: i64 = 2_000;
 /// 增量同步时每个 id 窗口覆盖的 blob_chunks id 个数。
 const ID_WINDOW: i64 = 20_000;
-/// 同步时凑够多少个缺失 chunk 就读正文、算签名、落一批。
-const SYNC_FLUSH: usize = SHARD_CAP * 2;
+/// 同步时凑够多少个缺失 chunk 就读正文、算签名。
+const SYNC_FLUSH: usize = 512;
 /// 默认的就绪等待上限。
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
 
@@ -123,7 +136,7 @@ impl SqlIdentSearchStore {
     }
 
     /// 同步补齐签名并返回新写入的签名数；服务启动（开始监听之前）与测试使用。
-    /// 失败只记日志、返回 0：后续查询会再次尝试，并在未就绪时明确提示。
+    /// 失败时返回错误：调用方只记日志，后续查询会再次尝试，并在未就绪时明确提示。
     pub async fn sync_now(&self) -> OceResult<usize> {
         if !self.ensure_table().await {
             return Ok(0);
@@ -142,8 +155,11 @@ impl SqlIdentSearchStore {
                 };
                 let statements = [
                     format!(
-                        "CREATE TABLE IF NOT EXISTS {TABLE} (shard_id BIGINT PRIMARY KEY, n BIGINT NOT NULL, \
-                         hashes {blob} NOT NULL, sigs {blob} NOT NULL)"
+                        "CREATE TABLE IF NOT EXISTS {SEGS} (seg_id BIGINT PRIMARY KEY, n BIGINT NOT NULL, \
+                         hashes {blob} NOT NULL)"
+                    ),
+                    format!(
+                        "CREATE TABLE IF NOT EXISTS {COLS} (ck BIGINT PRIMARY KEY, bits {blob} NOT NULL)"
                     ),
                     format!(
                         "CREATE TABLE IF NOT EXISTS {META} (k TEXT PRIMARY KEY, v BIGINT NOT NULL)"
@@ -162,6 +178,43 @@ impl SqlIdentSearchStore {
                 true
             })
             .await
+    }
+}
+
+/// 内存里正在构建的一段：已收的 chunk 与转置后的列位图（1 MB）。
+struct SegBuilder {
+    id: i64,
+    hashes: Vec<Hash>,
+    cols: Vec<u64>,
+}
+
+impl SegBuilder {
+    fn new(id: i64) -> Self {
+        Self {
+            id,
+            hashes: Vec::new(),
+            cols: vec![0; SIG_BITS_N * COL_WORDS],
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.hashes.len() >= SEG_CHUNKS
+    }
+
+    fn add(&mut self, hash: Hash, sig: &[u8; SIG_BYTES]) {
+        let pos = self.hashes.len();
+        let (word, bit) = (pos / 64, 1u64 << (pos % 64));
+        for (byte_index, byte) in sig.iter().enumerate() {
+            if *byte == 0 {
+                continue;
+            }
+            for k in 0..8 {
+                if byte & (1 << k) != 0 {
+                    self.cols[(byte_index * 8 + k) * COL_WORDS + word] |= bit;
+                }
+            }
+        }
+        self.hashes.push(hash);
     }
 }
 
@@ -211,13 +264,28 @@ impl Inner {
         }
     }
 
-    async fn max_shard_id(&self) -> OceResult<i64> {
-        let sql = format!("SELECT CAST(COALESCE(MAX(shard_id), 0) AS BIGINT) AS m FROM {TABLE}");
-        let value = match &self.pool {
-            DbPool::Sqlite(p) => sqlx::query(&sql).fetch_one(p).await.map(|r| r.try_get("m")),
-            DbPool::Postgres(p) => sqlx::query(&sql).fetch_one(p).await.map(|r| r.try_get("m")),
-        };
-        value.map_err(infra)?.map_err(infra)
+    /// 最后一段的 (段号, 已有 chunk 数)；没有任何段时返回 `None`。
+    async fn last_segment(&self) -> OceResult<Option<(i64, usize)>> {
+        let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id DESC LIMIT 1");
+        macro_rules! one {
+            ($pool:expr) => {{
+                let row = sqlx::query(&sql)
+                    .fetch_optional($pool)
+                    .await
+                    .map_err(infra)?;
+                match row {
+                    Some(r) => Some((
+                        r.try_get::<i64, _>("seg_id").map_err(infra)?,
+                        usize::try_from(r.try_get::<i64, _>("n").map_err(infra)?).unwrap_or(0),
+                    )),
+                    None => None,
+                }
+            }};
+        }
+        Ok(match &self.pool {
+            DbPool::Sqlite(p) => one!(p),
+            DbPool::Postgres(p) => one!(p),
+        })
     }
 
     /// 单飞执行一次同步；已有同步在跑时等它结束。返回本次写入的签名数。
@@ -302,7 +370,7 @@ impl Inner {
             Some(w) if w == fp => 0,
             Some(w) if w < fp => {
                 let added = self.sync_incremental(w, fp).await?;
-                // 删除留下的多余签名过多时整体重建（后台，旧索引继续可用）。
+                // 删除留下的多余签名过多时整体重建（旧索引继续可用）。
                 let (entries, live) = self.entry_counts().await?;
                 if entries > live * 2 + 1_000 {
                     debug!(entries, live, "标识符签名多余条目过多，重建");
@@ -321,7 +389,7 @@ impl Inner {
 
     async fn entry_counts(&self) -> OceResult<(i64, i64)> {
         let sql = format!(
-            "SELECT CAST(COALESCE((SELECT SUM(n) FROM {TABLE}), 0) AS BIGINT) AS entries, \
+            "SELECT CAST(COALESCE((SELECT SUM(n) FROM {SEGS}), 0) AS BIGINT) AS entries, \
              CAST((SELECT COUNT(*) FROM chunks) AS BIGINT) AS live"
         );
         macro_rules! counts {
@@ -339,10 +407,14 @@ impl Inner {
         })
     }
 
-    /// 新增 chunk 总是伴随 `id` 更大的 blob_chunks 行：只处理 `(from, to]` 范围内出现的 content_hash。
-    /// 其中可能有已有签名的 chunk（内容去重后被新 blob 引用），重复条目无害。
+    /// 新增 chunk 总是伴随 `id` 更大的 blob_chunks 行：只处理 `(from, to]` 范围内出现的 content_hash，
+    /// 追加到最后一段（段满了开新段）。其中可能有已有签名的 chunk（内容去重后被新 blob 引用），重复条目无害。
     async fn sync_incremental(&self, from: i64, to: i64) -> OceResult<usize> {
-        let mut next_shard = self.max_shard_id().await? + 1;
+        let mut builder = match self.last_segment().await? {
+            Some((id, n)) if n < SEG_CHUNKS => self.load_segment(id, n).await?,
+            Some((id, _)) => SegBuilder::new(id + 1),
+            None => SegBuilder::new(1),
+        };
         let mut added = 0usize;
         let mut lo = from;
         while lo < to {
@@ -362,18 +434,89 @@ impl Inner {
                 })?
             });
             for group in hashes.chunks(SYNC_FLUSH) {
-                added += self.flush(group.to_vec(), &mut next_shard).await?;
+                added += self.add_hashes(&mut builder, group).await?;
             }
             lo = hi;
         }
+        self.write_segment(&builder).await?;
         self.write_watermark(to).await?;
         Ok(added)
     }
 
-    /// 整体重建：新签名写入大于现有最大值的 shard_id，完成后才删除旧行，期间旧索引继续可用。
+    /// 读回一个未满的段（chunk 列表与全部列），继续往里追加。
+    async fn load_segment(&self, id: i64, n: usize) -> OceResult<SegBuilder> {
+        let mut builder = SegBuilder::new(id);
+        let sql = format!(
+            "SELECT hashes FROM {SEGS} WHERE seg_id = {}",
+            self.placeholder(1)
+        );
+        let blob: Vec<u8> = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query_scalar(&sql).bind(id).fetch_one(p).await,
+            DbPool::Postgres(p) => sqlx::query_scalar(&sql).bind(id).fetch_one(p).await,
+        }
+        .map_err(infra)?;
+        for h in blob.chunks_exact(32).take(n) {
+            if let Ok(h) = Hash::try_from(h) {
+                builder.hashes.push(h);
+            }
+        }
+        let base = id * COL_STRIDE;
+        let rows: Vec<(i64, Vec<u8>)> = with_pool_conn!(&self.pool, conn, {
+            on!(&mut conn, |c, Db| {
+                let mut qb =
+                    QueryBuilder::<Db>::new(format!("SELECT ck, bits FROM {COLS} WHERE ck >= "));
+                qb.push_bind(base)
+                    .push(" AND ck < ")
+                    .push_bind(base + COL_STRIDE);
+                let rows = qb.build().fetch_all(&mut *c).await?;
+                let mut parsed = Vec::with_capacity(rows.len());
+                for r in rows {
+                    parsed.push((r.try_get::<i64, _>("ck")?, r.try_get::<Vec<u8>, _>("bits")?));
+                }
+                Ok::<_, sqlx::Error>(parsed)
+            })?
+        });
+        for (ck, bits) in rows {
+            let bit = usize::try_from(ck - base).unwrap_or(usize::MAX);
+            if bit >= SIG_BITS_N || bits.len() != COL_BYTES {
+                continue;
+            }
+            for (w, chunk) in bits.chunks_exact(8).enumerate() {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(chunk);
+                builder.cols[bit * COL_WORDS + w] = u64::from_le_bytes(arr);
+            }
+        }
+        Ok(builder)
+    }
+
+    /// 读正文、算签名、加入构建中的段；段满了就落库并开下一段。返回加入的 chunk 数。
+    async fn add_hashes(&self, builder: &mut SegBuilder, hashes: &[String]) -> OceResult<usize> {
+        let contents = self.fetch_contents(hashes).await?;
+        // 签名计算是 CPU 活，放阻塞线程。
+        let sigs = tokio::task::spawn_blocking(move || {
+            contents
+                .into_iter()
+                .filter_map(|(h, text)| Some((hash_of(&h)?, signature(&text))))
+                .collect::<Vec<(Hash, [u8; SIG_BYTES])>>()
+        })
+        .await
+        .map_err(oce_core::OceError::infra)?;
+        let total = sigs.len();
+        for (hash, sig) in sigs {
+            if builder.is_full() {
+                self.write_segment(builder).await?;
+                *builder = SegBuilder::new(builder.id + 1);
+            }
+            builder.add(hash, &sig);
+        }
+        Ok(total)
+    }
+
+    /// 整体重建：新段号接在现有最大段号之后，完成后才删除旧段，期间旧索引继续可用。
     async fn rebuild(&self, fp: i64) -> OceResult<usize> {
-        let old_max = self.max_shard_id().await?;
-        let mut next_shard = old_max + 1;
+        let old_max = self.last_segment().await?.map_or(0, |(id, _)| id);
+        let mut builder = SegBuilder::new(old_max + 1);
         let mut added = 0usize;
         let mut pending: Vec<String> = Vec::new();
         let mut after = String::new();
@@ -399,83 +542,172 @@ impl Inner {
             pending.extend(page);
             while pending.len() >= SYNC_FLUSH {
                 let rest = pending.split_off(SYNC_FLUSH);
-                added += self
-                    .flush(std::mem::replace(&mut pending, rest), &mut next_shard)
-                    .await?;
+                let batch = std::mem::replace(&mut pending, rest);
+                added += self.add_hashes(&mut builder, &batch).await?;
             }
         }
         if !pending.is_empty() {
-            added += self.flush(pending, &mut next_shard).await?;
+            added += self.add_hashes(&mut builder, &pending).await?;
         }
+        self.write_segment(&builder).await?;
         if old_max > 0 {
-            let sql = format!("DELETE FROM {TABLE} WHERE shard_id <= {old_max}");
-            match &self.pool {
-                DbPool::Sqlite(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
-                DbPool::Postgres(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
+            let seg_sql = format!("DELETE FROM {SEGS} WHERE seg_id <= {old_max}");
+            let col_sql = format!(
+                "DELETE FROM {COLS} WHERE ck < {}",
+                (old_max + 1) * COL_STRIDE
+            );
+            for sql in [col_sql, seg_sql] {
+                match &self.pool {
+                    DbPool::Sqlite(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
+                    DbPool::Postgres(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
+                }
+                .map_err(infra)?;
             }
-            .map_err(infra)?;
         }
         self.write_watermark(fp).await?;
         Ok(added)
     }
 
-    /// 读取这批 chunk 的正文、计算签名、按 [`SHARD_CAP`] 打包落库；返回写入的签名数。
-    async fn flush(&self, hashes: Vec<String>, next_shard: &mut i64) -> OceResult<usize> {
-        let contents = self.fetch_contents(&hashes).await?;
-        // 签名计算是 CPU 活，放阻塞线程。
-        let sigs = tokio::task::spawn_blocking(move || {
-            contents
-                .into_iter()
-                .filter_map(|(h, text)| Some((hash_of(&h)?, signature(&text))))
-                .collect::<Vec<(Hash, [u8; SIG_BYTES])>>()
-        })
-        .await
-        .map_err(oce_core::OceError::infra)?;
-        let total = sigs.len();
-        for shard in sigs.chunks(SHARD_CAP) {
-            let mut hash_blob = Vec::with_capacity(shard.len() * 32);
-            let mut sig_blob = Vec::with_capacity(shard.len() * SIG_BYTES);
-            for (h, s) in shard {
-                hash_blob.extend_from_slice(h);
-                sig_blob.extend_from_slice(s);
-            }
-            let id = *next_shard;
-            *next_shard += 1;
-            let n = shard.len() as i64;
-            let sql = format!(
-                "INSERT INTO {TABLE} (shard_id, n, hashes, sigs) VALUES ({}, {}, {}, {}) ON CONFLICT DO NOTHING",
-                self.placeholder(1),
-                self.placeholder(2),
-                self.placeholder(3),
-                self.placeholder(4),
-            );
-            match &self.pool {
-                DbPool::Sqlite(p) => sqlx::query(&sql)
-                    .bind(id)
-                    .bind(n)
-                    .bind(hash_blob)
-                    .bind(sig_blob)
-                    .execute(p)
-                    .await
-                    .map(|_| ()),
-                DbPool::Postgres(p) => sqlx::query(&sql)
-                    .bind(id)
-                    .bind(n)
-                    .bind(hash_blob)
-                    .bind(sig_blob)
-                    .execute(p)
-                    .await
-                    .map(|_| ()),
-            }
-            .map_err(infra)?;
+    /// 把一段（chunk 列表 + 全部非零列）在一个事务里 upsert 落库。
+    async fn write_segment(&self, b: &SegBuilder) -> OceResult<()> {
+        if b.hashes.is_empty() {
+            return Ok(());
         }
-        Ok(total)
+        let mut hash_blob = Vec::with_capacity(b.hashes.len() * 32);
+        for h in &b.hashes {
+            hash_blob.extend_from_slice(h);
+        }
+        let n = b.hashes.len() as i64;
+        let base = b.id * COL_STRIDE;
+        let mut rows: Vec<(i64, Vec<u8>)> = Vec::new();
+        for bit in 0..SIG_BITS_N {
+            let words = &b.cols[bit * COL_WORDS..(bit + 1) * COL_WORDS];
+            if words.iter().all(|w| *w == 0) {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(COL_BYTES);
+            for w in words {
+                bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            rows.push((base + bit as i64, bytes));
+        }
+        let begin = match self.pool {
+            DbPool::Sqlite(_) => "BEGIN IMMEDIATE",
+            DbPool::Postgres(_) => "BEGIN",
+        };
+        let rows_per_stmt = (MAX_BIND_PARAMS / 2).min(2_000);
+        with_pool_conn!(&self.pool, conn, {
+            on!(&mut conn, |c, Db| {
+                sqlx::query(begin).execute(&mut *c).await?;
+                let result: Result<(), sqlx::Error> = async {
+                    let mut qb = QueryBuilder::<Db>::new(format!(
+                        "INSERT INTO {SEGS} (seg_id, n, hashes) VALUES ("
+                    ));
+                    qb.push_bind(b.id)
+                        .push(", ")
+                        .push_bind(n)
+                        .push(", ")
+                        .push_bind(hash_blob.as_slice())
+                        .push(") ON CONFLICT (seg_id) DO UPDATE SET n = excluded.n, hashes = excluded.hashes");
+                    qb.build().persistent(false).execute(&mut *c).await?;
+                    for group in rows.chunks(rows_per_stmt) {
+                        let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {COLS} (ck, bits) "));
+                        qb.push_values(group, |mut row, (ck, bytes)| {
+                            row.push_bind(*ck).push_bind(bytes.as_slice());
+                        });
+                        qb.push(" ON CONFLICT (ck) DO UPDATE SET bits = excluded.bits");
+                        qb.build().persistent(false).execute(&mut *c).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                match result {
+                    Ok(()) => {
+                        sqlx::query("COMMIT").execute(&mut *c).await?;
+                        Ok::<_, sqlx::Error>(())
+                    }
+                    Err(error) => {
+                        let _ = sqlx::query("ROLLBACK").execute(&mut *c).await;
+                        Err(error)
+                    }
+                }
+            })?;
+        });
+        Ok(())
     }
 
-    /// 顺序扫描签名，按分组收集候选 content_hash。返回的顺序：先「处理/定义」类分组，
-    /// 再把各标识符的普通分组轮流交错（保证每个标识符都有候选进入验证）。
-    async fn scan(&self, groups: &[Group], needle_count: usize) -> OceResult<Vec<Hash>> {
-        let mut found: Vec<Vec<Hash>> = vec![Vec::new(); groups.len()];
+    /// 读取查询需要的列、按位与得到候选，返回 (候选 content_hash, 每个标识符「普通分组」的命中总数)。
+    /// 候选顺序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错（保证每个标识符都有候选进入验证）；
+    /// 命中总数不受收集上限约束，用来估计标识符有多常见（含少量误判）。
+    async fn scan(
+        &self,
+        groups: &[Group],
+        needle_count: usize,
+    ) -> OceResult<(Vec<Hash>, Vec<usize>)> {
+        let segs: Vec<(i64, usize)> = {
+            let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id");
+            macro_rules! all {
+                ($pool:expr) => {{
+                    let rows = sqlx::query(&sql).fetch_all($pool).await.map_err(infra)?;
+                    let mut out = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        out.push((
+                            r.try_get::<i64, _>("seg_id").map_err(infra)?,
+                            usize::try_from(r.try_get::<i64, _>("n").map_err(infra)?).unwrap_or(0),
+                        ));
+                    }
+                    out
+                }};
+            }
+            match &self.pool {
+                DbPool::Sqlite(p) => all!(p),
+                DbPool::Postgres(p) => all!(p),
+            }
+        };
+        // 需要的列号并集；列键 = 段号 × COL_STRIDE + 位号。
+        let wanted_bits: BTreeSet<usize> =
+            groups.iter().flat_map(|g| g.bits.iter().copied()).collect();
+        let mut keys: Vec<i64> = Vec::with_capacity(segs.len() * wanted_bits.len());
+        for (id, _) in &segs {
+            keys.extend(wanted_bits.iter().map(|b| id * COL_STRIDE + *b as i64));
+        }
+        let mut columns: HashMap<i64, Vec<u64>> = HashMap::with_capacity(keys.len());
+        with_pool_conn!(&self.pool, conn, {
+            for group in batches(&keys, COL_BATCH) {
+                let rows: Vec<(i64, Vec<u8>)> = on!(&mut conn, |c, Db| {
+                    let mut qb = QueryBuilder::<Db>::new(format!(
+                        "SELECT ck, bits FROM {COLS} WHERE ck IN ("
+                    ));
+                    let mut sep = qb.separated(", ");
+                    for k in group {
+                        sep.push_bind(*k);
+                    }
+                    sep.push_unseparated(")");
+                    let rows = qb.build().persistent(false).fetch_all(&mut *c).await?;
+                    let mut parsed = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        parsed.push((r.try_get::<i64, _>("ck")?, r.try_get::<Vec<u8>, _>("bits")?));
+                    }
+                    Ok::<_, sqlx::Error>(parsed)
+                })?;
+                for (ck, bytes) in rows {
+                    if bytes.len() != COL_BYTES {
+                        continue;
+                    }
+                    let words = bytes
+                        .chunks_exact(8)
+                        .map(|c| {
+                            let mut a = [0u8; 8];
+                            a.copy_from_slice(c);
+                            u64::from_le_bytes(a)
+                        })
+                        .collect();
+                    columns.insert(ck, words);
+                }
+            }
+        });
+
+        // 每个分组：逐段按位与，收集候选 (段下标, 段内位置)。
         let caps: Vec<usize> = groups
             .iter()
             .map(|g| {
@@ -486,78 +718,134 @@ impl Inner {
                 }
             })
             .collect();
-        let mut after = -1i64;
-        with_pool_conn!(&self.pool, conn, {
-            loop {
-                let rows: Vec<(i64, i64, Vec<u8>, Vec<u8>)> = on!(&mut conn, |c, Db| {
-                    let mut qb = QueryBuilder::<Db>::new(format!(
-                        "SELECT shard_id, n, hashes, sigs FROM {TABLE} WHERE shard_id > "
-                    ));
-                    qb.push_bind(after)
-                        .push(" ORDER BY shard_id LIMIT ")
-                        .push_bind(SCAN_PAGE);
-                    let rows = qb.build().fetch_all(&mut *c).await?;
-                    let mut parsed = Vec::with_capacity(rows.len());
-                    for r in rows {
-                        parsed.push((
-                            r.try_get("shard_id")?,
-                            r.try_get("n")?,
-                            r.try_get("hashes")?,
-                            r.try_get("sigs")?,
-                        ));
-                    }
-                    Ok::<_, sqlx::Error>(parsed)
-                })?;
-                let Some(last) = rows.last() else { break };
-                after = last.0;
-                for (_, n, hashes, sigs) in &rows {
-                    let n = usize::try_from(*n).unwrap_or(0);
-                    if hashes.len() < n * 32 || sigs.len() < n * SIG_BYTES {
-                        continue;
-                    }
-                    for i in 0..n {
-                        let sig = &sigs[i * SIG_BYTES..(i + 1) * SIG_BYTES];
-                        for (gi, group) in groups.iter().enumerate() {
-                            if found[gi].len() < caps[gi] && sig_matches(sig, &group.mask) {
-                                if let Ok(h) = Hash::try_from(&hashes[i * 32..(i + 1) * 32]) {
-                                    found[gi].push(h);
-                                }
+        let mut found: Vec<Vec<(usize, usize)>> = vec![Vec::new(); groups.len()];
+        let mut totals: Vec<usize> = vec![0; groups.len()];
+        for (si, (id, n)) in segs.iter().enumerate() {
+            for (gi, group) in groups.iter().enumerate() {
+                let mut acc = vec![u64::MAX; COL_WORDS];
+                let mut dead = false;
+                for bit in &group.bits {
+                    match columns.get(&(id * COL_STRIDE + *bit as i64)) {
+                        Some(col) => {
+                            for (a, c) in acc.iter_mut().zip(col) {
+                                *a &= *c;
                             }
+                        }
+                        // 这一列在本段全 0：没有任何 chunk 同时含有该 trigram。
+                        None => {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                if dead {
+                    continue;
+                }
+                for (w, word) in acc.iter().enumerate() {
+                    let mut bits = *word;
+                    while bits != 0 {
+                        let pos = w * 64 + bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        if pos >= *n {
+                            break;
+                        }
+                        totals[gi] += 1;
+                        if found[gi].len() < caps[gi] {
+                            found[gi].push((si, pos));
                         }
                     }
                 }
             }
-        });
+        }
+
+        // 取候选所在段的 chunk 列表，把 (段, 位置) 换成 content_hash。
+        let needed_segs: BTreeSet<usize> = found.iter().flatten().map(|(si, _)| *si).collect();
+        let mut seg_hashes: HashMap<usize, Vec<u8>> = HashMap::new();
+        if !needed_segs.is_empty() {
+            let ids: Vec<i64> = needed_segs.iter().map(|si| segs[*si].0).collect();
+            let by_id: HashMap<i64, usize> =
+                needed_segs.iter().map(|si| (segs[*si].0, *si)).collect();
+            with_pool_conn!(&self.pool, conn, {
+                let rows: Vec<(i64, Vec<u8>)> = on!(&mut conn, |c, Db| {
+                    let mut qb = QueryBuilder::<Db>::new(format!(
+                        "SELECT seg_id, hashes FROM {SEGS} WHERE seg_id IN ("
+                    ));
+                    let mut sep = qb.separated(", ");
+                    for id in &ids {
+                        sep.push_bind(*id);
+                    }
+                    sep.push_unseparated(")");
+                    let rows = qb.build().persistent(false).fetch_all(&mut *c).await?;
+                    let mut parsed = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        parsed.push((
+                            r.try_get::<i64, _>("seg_id")?,
+                            r.try_get::<Vec<u8>, _>("hashes")?,
+                        ));
+                    }
+                    Ok::<_, sqlx::Error>(parsed)
+                })?;
+                for (id, blob) in rows {
+                    if let Some(si) = by_id.get(&id) {
+                        seg_hashes.insert(*si, blob);
+                    }
+                }
+            });
+        }
+        let hash_at = |si: usize, pos: usize| -> Option<Hash> {
+            let blob = seg_hashes.get(&si)?;
+            Hash::try_from(blob.get(pos * 32..(pos + 1) * 32)?).ok()
+        };
+
         let mut seen: HashSet<Hash> = HashSet::new();
         let mut ordered: Vec<Hash> = Vec::new();
         for (gi, group) in groups.iter().enumerate() {
             if group.handler {
-                ordered.extend(found[gi].iter().copied().filter(|h| seen.insert(*h)));
-            }
-        }
-        // 普通分组按标识符轮流取，位置 k 取每个标识符的第 k 个候选。
-        let base: Vec<&Vec<Hash>> = (0..needle_count)
-            .filter_map(|ident| {
-                groups
-                    .iter()
-                    .position(|g| !g.handler && g.ident == ident)
-                    .map(|gi| &found[gi])
-            })
-            .collect();
-        let longest = base.iter().map(|v| v.len()).max().unwrap_or(0);
-        for k in 0..longest {
-            for list in &base {
-                if let Some(h) = list.get(k) {
-                    if seen.insert(*h) {
-                        ordered.push(*h);
+                for (si, pos) in &found[gi] {
+                    if let Some(h) = hash_at(*si, *pos) {
+                        if seen.insert(h) {
+                            ordered.push(h);
+                        }
                     }
                 }
             }
         }
-        Ok(ordered)
+        // 普通分组按标识符轮流取，位置 k 取每个标识符的第 k 个候选。
+        let mut base_totals = vec![0usize; needle_count];
+        let base: Vec<(&Vec<(usize, usize)>, usize)> = (0..needle_count)
+            .filter_map(|ident| {
+                groups
+                    .iter()
+                    .position(|g| !g.handler && g.ident == ident)
+                    .map(|gi| {
+                        base_totals[ident] = totals[gi];
+                        let limit = if totals[gi] > COMMON_THRESHOLD {
+                            COMMON_CAP
+                        } else {
+                            usize::MAX
+                        };
+                        (&found[gi], limit)
+                    })
+            })
+            .collect();
+        let longest = base.iter().map(|(v, _)| v.len()).max().unwrap_or(0);
+        for k in 0..longest {
+            for (list, limit) in &base {
+                if k >= *limit {
+                    continue;
+                }
+                if let Some((si, pos)) = list.get(k) {
+                    if let Some(h) = hash_at(*si, *pos) {
+                        if seen.insert(h) {
+                            ordered.push(h);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((ordered, base_totals))
     }
 
-    /// 把候选 content_hash 映射到 scope 内的出现位置；凑够 [`MAX_VERIFY`] 个就停。
     async fn locate(
         &self,
         candidates: &[Hash],
@@ -583,7 +871,7 @@ impl Inner {
                         sep.push_bind(h.as_str());
                     }
                     sep.push_unseparated(")");
-                    let rows = qb.build().fetch_all(&mut *c).await?;
+                    let rows = qb.build().persistent(false).fetch_all(&mut *c).await?;
                     let mut parsed = Vec::with_capacity(rows.len());
                     for r in rows {
                         parsed.push((
@@ -637,7 +925,8 @@ impl Inner {
                         sep.push_bind(h.as_str());
                     }
                     sep.push_unseparated(")");
-                    let rows = qb.build().fetch_all(&mut *c).await?;
+                    // IN 列表长度不定：不进 prepared-statement 缓存，避免每条连接缓存一堆大语句。
+                    let rows = qb.build().persistent(false).fetch_all(&mut *c).await?;
                     let mut parsed = Vec::with_capacity(rows.len());
                     for r in rows {
                         parsed.push((r.try_get("content_hash")?, r.try_get("content")?));
@@ -661,7 +950,7 @@ impl Inner {
         if groups.is_empty() {
             return Ok(IdentRecall::default());
         }
-        let candidates = self.scan(&groups, needles.len()).await?;
+        let (candidates, base_totals) = self.scan(&groups, needles.len()).await?;
         if candidates.is_empty() {
             return Ok(IdentRecall::default());
         }
@@ -670,8 +959,10 @@ impl Inner {
         let contents = self.fetch_contents(&order).await?;
 
         // 先验证并提取特征，同时统计每个标识符命中的文件数（选择性）；得分要等选择性算出来才能定。
-        let mut verified: Vec<(String, String, Vec<IdentFeature>)> = Vec::new();
+        // 正文验证完就丢弃：只有最终入选的几条才会再读一次正文，避免上千条正文同时占内存。
+        let mut verified: Vec<(String, Vec<IdentFeature>)> = Vec::new();
         let mut files: Vec<HashSet<&str>> = vec![HashSet::new(); needles.len()];
+        let mut verified_chunks = vec![0usize; needles.len()];
         for (hash, content) in contents {
             let features = score_content(&content.to_ascii_lowercase(), needles);
             if features.is_empty() {
@@ -679,17 +970,26 @@ impl Inner {
             }
             if let Some(places) = occurrences.get(&hash) {
                 for f in &features {
+                    verified_chunks[f.idx] += 1;
                     for (blob, ..) in places {
                         files[f.idx].insert(blob.as_str());
                     }
                 }
             }
-            verified.push((hash, content, features));
+            verified.push((hash, features));
         }
+        // 常见词的候选被 BASE_GROUP_CAP 截断，验证样本里的文件数偏低：按「签名命中总数 / 已验证 chunk 数」
+        // 外推整个 scope 里的命中文件数（样本取自签名表顺序，近似随机）。
         let weights: Vec<f64> = needles
             .iter()
             .enumerate()
-            .map(|(i, n)| selectivity_weight(files[i].len(), scope.len(), n.weak))
+            .map(|(i, n)| {
+                let mut df = files[i].len() as f64;
+                if verified_chunks[i] > 0 && base_totals[i] > verified_chunks[i] {
+                    df *= base_totals[i] as f64 / verified_chunks[i] as f64;
+                }
+                selectivity_weight((df.round() as usize).min(scope.len()), scope.len(), n.weak)
+            })
             .collect();
         let selective: Vec<usize> = needles
             .iter()
@@ -699,8 +999,7 @@ impl Inner {
             .collect();
 
         let mut scored: Vec<Scored> = Vec::new();
-        let mut kept_content: HashMap<&str, &str> = HashMap::new();
-        for (hash, content, features) in &verified {
+        for (hash, features) in &verified {
             let Some(places) = occurrences.get(hash) else {
                 continue;
             };
@@ -722,12 +1021,20 @@ impl Inner {
                     score,
                 });
             }
-            kept_content.insert(hash.as_str(), content.as_str());
         }
         let mut hits = select(scored, &selective, top_k, max_per_path);
+        let wanted: Vec<String> = {
+            let mut seen = HashSet::new();
+            hits.iter()
+                .filter(|h| seen.insert(h.content_hash.as_str()))
+                .map(|h| h.content_hash.clone())
+                .collect()
+        };
+        let texts: HashMap<String, String> =
+            self.fetch_contents(&wanted).await?.into_iter().collect();
         for hit in &mut hits {
-            if let Some(content) = kept_content.get(hit.content_hash.as_str()) {
-                hit.content = (*content).to_owned();
+            if let Some(content) = texts.get(&hit.content_hash) {
+                hit.content = content.clone();
             }
         }
         let weight_scale = if hits.is_empty() {

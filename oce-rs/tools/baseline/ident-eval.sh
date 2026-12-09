@@ -37,6 +37,16 @@ bench() {  # $1=tag $2=out, 其余=额外参数
 }
 
 case $MODE in
+probe)
+  # ident-eval.sh probe <语料> <标签> <OCE_BIN> <问句文件> [VAR=值…]：不跑评测题，只用自定义问句测服务端耗时与 RSS。
+  TAG=$3; BIN=$4; QFILE=$5; shift 5
+  OUT=$ROOT/results/ident-$REPO-$TAG; DATA=$ROOT/work/ident-$REPO-$TAG
+  rm -rf "$OUT" "$DATA"; cp -a "$IDX" "$DATA"
+  start_all "$DATA" "$BIN" "$OUT" "$@"
+  echo "startup_seconds=$STARTUP rss_after_start_mb=$(rss $SPID)"
+  python3 $(dirname "$0")/ident-probe.py "$DATA/oce_bench.db" $PORT $SPID "$QFILE"
+  kill $SPID $FPID; wait 2>/dev/null
+  rm -rf "$DATA" ;;
 index)
   BIN=$3; OUT=$ROOT/results/ident-$REPO-index; rm -rf "$OUT" "$IDX"; mkdir -p "$OUT" "$IDX"
   start_all "$IDX" "$BIN" "$OUT"

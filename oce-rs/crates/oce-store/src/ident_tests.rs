@@ -217,13 +217,13 @@ async fn multiple_selective_identifiers_are_reserved_and_common_words_are_not() 
     let mut files: Vec<(String, String)> = (0..100)
         .map(|i| (format!("src/F{i}.java"), format!("class F{i} {{}}")))
         .collect();
-    for i in 0..6 {
-        files[i].1 = format!("class F{i} {{ void sm4_{i}() {{ SM4 sm4; SM4 sm4b; }} }}");
+    for (i, file) in files.iter_mut().enumerate().take(6) {
+        file.1 = format!("class F{i} {{ void sm4_{i}() {{ SM4 sm4; SM4 sm4b; }} }}");
     }
     files[50].1 = "class JmsfBCryptServiceImpl {}".to_owned();
     files[50].0 = "src/JmsfBCryptServiceImpl.java".to_owned();
-    for i in 60..100 {
-        files[i].1 = format!("class F{i} {{ Feign feign; }}");
+    for (i, file) in files.iter_mut().enumerate().skip(60) {
+        file.1 = format!("class F{i} {{ Feign feign; }}");
     }
     let names = seed(&pool, "sel", 0, &files).await;
     let store = SqlIdentSearchStore::new(pool);
@@ -393,4 +393,170 @@ async fn matches_brute_force_grep() {
             assert_eq!(got, expected, "needle {needle}");
         }
     }
+}
+
+/// 本进程累计 CPU 时间（毫秒，/proc/self/stat 的 utime+stime，分辨率 10 ms，需多次平均）。
+fn cpu_ms() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let after = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    let ticks = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    (ticks(11) + ticks(12)) * 10.0
+}
+
+fn rss_mb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines().find(|l| l.starts_with("VmRSS:")).and_then(|l| {
+                l.split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+        })
+        .map_or(0, |kb| kb / 1024)
+}
+
+/// 手工基准，默认忽略：
+/// `OCE_IDENT_BENCH_DB=<data-dir>/oce.db OCE_IDENT_BENCH_QUERIES='SM4,BCrypt;@Foo'
+///  cargo test -p oce-store bench_existing_db -- --ignored --nocapture`
+/// 打印首次构建耗时与常驻内存、每个查询的 p50/p95（毫秒）、命中数，以及同一批标识符的 SQL `LIKE` 全表扫描耗时对照。
+#[tokio::test]
+#[ignore]
+async fn bench_existing_db() {
+    let (Ok(db), Ok(queries)) = (
+        std::env::var("OCE_IDENT_BENCH_DB"),
+        std::env::var("OCE_IDENT_BENCH_QUERIES"),
+    ) else {
+        return;
+    };
+    let pool = oce_db::connect_and_migrate(&format!("sqlite+aiosqlite:///{db}"), 4, 0)
+        .await
+        .unwrap();
+    let DbPool::Sqlite(sqlite) = &pool else {
+        return;
+    };
+    let scope: Vec<String> = sqlx::query_scalar("SELECT blob_name FROM blobs")
+        .fetch_all(sqlite)
+        .await
+        .unwrap();
+    let rss0 = rss_mb();
+    let store = SqlIdentSearchStore::new(pool.clone());
+    let t = std::time::Instant::now();
+    let added = store.sync_now().await.unwrap();
+    println!(
+        "scope={} blobs; 启动同步 added={added} 耗时 {:?}；RSS {} MB -> {} MB",
+        scope.len(),
+        t.elapsed(),
+        rss0,
+        rss_mb()
+    );
+    // 第二次同步只比水位。
+    let t = std::time::Instant::now();
+    store.sync_now().await.unwrap();
+    println!("无变化时再次同步 {:?}", t.elapsed());
+    for group in queries.split(';') {
+        let ids: Vec<IdentTerm> = group
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(IdentTerm::strong)
+            .collect();
+        let mut times = Vec::new();
+        let mut last = None;
+        let cpu0 = cpu_ms();
+        for _ in 0..30 {
+            let t = std::time::Instant::now();
+            let recall = store.search_ident(&ids, &scope, 12, 2).await.unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1000.0);
+            last = Some(recall);
+        }
+        let cpu_per_query = (cpu_ms() - cpu0) / 30.0;
+        times.sort_by(f64::total_cmp);
+        let recall = last.unwrap();
+        // 对照：SQL LIKE 扫描（SQLite，ASCII 大小写不敏感）。
+        let mut like_ms = Vec::new();
+        for id in &ids {
+            let bare = id.text.trim_start_matches('@');
+            let t = std::time::Instant::now();
+            let n: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM chunks WHERE content LIKE '%' || ? || '%'",
+            )
+            .bind(bare)
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+            like_ms.push(format!(
+                "{bare}:{n}个/{:.0}ms",
+                t.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+        println!(
+            "[{group}] CPU {cpu_per_query:.1}ms/次 p50={:.1}ms p95={:.1}ms 命中={} 权重折扣={:.2} 保底={:?} pending={:?} | LIKE 对照 {} | 前3: {:?}",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            recall.hits.len(),
+            recall.weight_scale,
+            recall.reserve,
+            recall.index_pending,
+            like_ms.join(" "),
+            recall
+                .hits
+                .iter()
+                .take(3)
+                .map(|h| h.path.as_str())
+                .collect::<Vec<_>>(),
+        );
+    }
+    println!("RSS 结束 {} MB", rss_mb());
+}
+
+/// 段边界：首次构建不满一段（可继续追加），增量追加跨过 4096 的边界后新旧 chunk 都能命中。
+#[tokio::test]
+async fn incremental_append_crosses_segment_boundary() {
+    let pool = sqlite_pool().await;
+    let files = |range: std::ops::Range<usize>| -> Vec<(String, String)> {
+        range
+            .map(|i| {
+                (
+                    format!("gen/F{i}.rs"),
+                    format!("fn f{i}() {{ let zqxmarker{i} = {i}; }}"),
+                )
+            })
+            .collect()
+    };
+    let mut names = seed(&pool, "seg", 0, &files(0..4090)).await;
+    let store = SqlIdentSearchStore::new(pool.clone());
+    store.sync_now().await.unwrap();
+    names.extend(seed(&pool, "seg", 4090, &files(4090..4120)).await);
+    // 指纹变化 -> 查询时同步增量：第 4096 个 chunk 起落到第二段。
+    for (needle, expect) in [
+        ("zqxmarker0", "gen/F0.rs"),
+        ("zqxmarker4089", "gen/F4089.rs"),
+        ("zqxmarker4095", "gen/F4095.rs"),
+        ("zqxmarker4096", "gen/F4096.rs"),
+        ("zqxmarker4119", "gen/F4119.rs"),
+    ] {
+        let recall = store
+            .search_ident(&terms(&[needle]), &names, 5, 2)
+            .await
+            .unwrap();
+        assert!(recall.index_pending.is_none(), "{needle}");
+        assert_eq!(
+            recall.hits.first().map(|h| h.path.as_str()),
+            Some(expect),
+            "{needle}"
+        );
+    }
+    // 另一个进程（新实例）直接读到同样的索引，无需重建。
+    let other = SqlIdentSearchStore::new(pool);
+    let recall = other
+        .search_ident(&terms(&["zqxmarker4100"]), &names, 5, 2)
+        .await
+        .unwrap();
+    assert_eq!(recall.hits[0].path, "gen/F4100.rs");
 }

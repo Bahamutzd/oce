@@ -1,15 +1,17 @@
 //! 标识符出现位置召回的纯函数部分：trigram 签名、查询分组、正文打分与选择。
 //!
-//! 不碰数据库，便于单测。签名的作用是把「扫全部正文」降为「扫每个 chunk 256 字节」：
-//! 每个 chunk 一个 2048 位的位图，记录正文（ASCII 小写化后）出现过的所有不含空白的 3 字节窗口；
+//! 不碰数据库，便于单测。签名的作用是把「扫全部正文」降为「按位切片后只读查询词 trigram 对应的几列」：
+//! 每个 chunk 一个 4096 位的位图，记录正文（ASCII 小写化后）出现过的所有不含空白的 3 字节窗口；
 //! 查询词的 trigram 全部命中位图才可能是子串匹配（无漏判，只有少量误判，之后在正文上精确验证）。
 
 use std::collections::{HashMap, HashSet};
 
 use oce_core::search::{IdentTerm, SearchHit};
 
-pub(crate) const SIG_BYTES: usize = 256;
-const SIG_BITS: u32 = (SIG_BYTES * 8) as u32;
+pub(crate) const SIG_BYTES: usize = 512;
+/// 签名位数 = 按位切片后的列数。
+pub(crate) const SIG_BITS_N: usize = SIG_BYTES * 8;
+const SIG_BITS: u32 = SIG_BITS_N as u32;
 const SIG_WORDS: usize = SIG_BYTES / 8;
 /// 单次查询最多参与匹配的标识符数（与查询提取上限一致，再兜一层）。
 pub(crate) const MAX_NEEDLES: usize = 8;
@@ -70,6 +72,20 @@ pub(crate) fn mask_of(texts: &[&str]) -> Option<Mask> {
     (!mask.is_empty()).then_some(mask)
 }
 
+/// 掩码里置位的列号（0..SIG_BITS）：按位切片（bit-sliced）签名只需要读这些列。
+pub(crate) fn mask_bits(mask: &Mask) -> Vec<usize> {
+    let mut bits = Vec::new();
+    for &(word, m) in mask {
+        for k in 0..64 {
+            if m & (1u64 << k) != 0 {
+                bits.push(word * 64 + k);
+            }
+        }
+    }
+    bits
+}
+
+#[cfg(test)]
 pub(crate) fn sig_matches(sig: &[u8], mask: &Mask) -> bool {
     mask.iter().all(|&(i, m)| {
         let o = i * 8;
@@ -141,7 +157,8 @@ pub(crate) struct Group {
     pub ident: usize,
     /// 「处理/定义」类分组（候选少而精），优先收集。
     pub handler: bool,
-    pub mask: Mask,
+    /// 掩码的置位列号：按位切片签名里这一组必须同时为 1 的列。
+    pub bits: Vec<usize>,
 }
 
 pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
@@ -162,7 +179,7 @@ pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
                     groups.push(Group {
                         ident: i,
                         handler: true,
-                        mask,
+                        bits: mask_bits(&mask),
                     });
                 }
             }
@@ -174,7 +191,7 @@ pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
                     groups.push(Group {
                         ident: i,
                         handler: true,
-                        mask,
+                        bits: mask_bits(&mask),
                     });
                 }
             }
@@ -183,7 +200,7 @@ pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
             groups.push(Group {
                 ident: i,
                 handler: false,
-                mask,
+                bits: mask_bits(&mask),
             });
         }
     }
