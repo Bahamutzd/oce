@@ -767,3 +767,40 @@ fn retrieve_with_lost_checkpoint_resyncs_and_retries_once() {
         vec![Some("chain:1".to_string()), Some("chain-e1:1".to_string())]
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// remove_file 的显式删除必须保留到同步落盘为止（Python 版同样存在：墓碑记为 filesystem，对账会把仍在磁盘上的文件读回）
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn explicit_remove_survives_reconcile_until_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_files(dir.path());
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    let first = context.sync().unwrap();
+    assert_eq!(first.added_blobs.len(), 2);
+    let a_blob = context.snapshot().unwrap().files["a.py"]
+        .blob_name
+        .clone()
+        .unwrap();
+
+    context.remove_file("a.py").unwrap();
+    // 同步完成之前的任意次对账都不能把磁盘上仍存在的 a.py 读回。
+    context.reconcile().unwrap();
+    context.reconcile_paths(&[dir.path().join("a.py")]).unwrap();
+    assert_eq!(
+        context.snapshot().unwrap().files["a.py"].status,
+        FileStatus::Deleted
+    );
+    // 同步失败（checkpoint 报错）后重试，删除依然保留。
+    api.state.lock().unwrap().fail_checkpoint = true;
+    assert!(context.sync().is_err());
+    api.state.lock().unwrap().fail_checkpoint = false;
+    let second = context.sync().unwrap();
+    assert_eq!(second.deleted_blobs, vec![a_blob.clone()]);
+    assert!(second.added_blobs.is_empty());
+    let members = api.state.lock().unwrap().checkpoint_members.clone();
+    assert!(!members.contains(&a_blob));
+    assert_eq!(members.len(), 1);
+}

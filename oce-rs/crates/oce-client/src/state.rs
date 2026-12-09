@@ -344,6 +344,10 @@ impl SQLiteStateStore {
     }
 
     /// Python `mark_deleted_paths`：显式删除（含 explicit 记录）。
+    ///
+    /// 与 Python 的差别：删除墓碑的 `source` 记为 `explicit`（Python 记 `filesystem`，与「对账发现文件不见了」
+    /// 的删除无法区分，磁盘上仍存在的文件会在下一次对账被读回）。表结构不变；Python 读到这样的行时
+    /// `explicit` 集合只取 present 记录、`mark_missing_paths` 也不碰 explicit，行为兼容。
     pub fn mark_deleted_paths(&self, paths: &[String], generation: i64) -> ClientResult<()> {
         if paths.is_empty() {
             return Ok(());
@@ -351,7 +355,7 @@ impl SQLiteStateStore {
         self.transaction(|tx| {
             let mut update = tx.prepare_cached(
                 "UPDATE files SET status = ?, blob_name = NULL, content = NULL, \
-                 source = 'filesystem', generation = ? WHERE path = ?",
+                 source = 'explicit', generation = ? WHERE path = ?",
             )?;
             for path in paths {
                 update.execute(params![FileStatus::Deleted.as_str(), generation, path])?;

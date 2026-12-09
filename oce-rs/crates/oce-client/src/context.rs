@@ -85,6 +85,14 @@ impl Default for ContextOptions {
     }
 }
 
+/// `remove_file` 留下的、尚未提交的删除墓碑：状态为 deleted、`source = explicit`，
+/// 且 generation 晚于已同步的 generation（提交之后墓碑即失效，与已提交的删除行被清掉一致）。
+fn is_pending_removal(record: &FileRecord, synced_generation: i64) -> bool {
+    record.status == FileStatus::Deleted
+        && record.source == "explicit"
+        && record.generation > synced_generation
+}
+
 /// 参与对账的一个待读取文件的哈希结果。
 struct HashedFile {
     blob_name: String,
@@ -301,6 +309,15 @@ impl Core {
         built
     }
 
+    /// 已同步到的 generation（从未同步为 0）。
+    fn synced_generation(&self) -> ClientResult<i64> {
+        Ok(self
+            .state
+            .get_meta("synced_generation")?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0))
+    }
+
     fn refresh_matcher(&self) {
         *self.matcher.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -452,6 +469,7 @@ impl Core {
                 record.source == "explicit" && record.status == FileStatus::Present
             })
             .collect();
+        let synced = self.synced_generation()?;
         let matcher = self.matcher();
         let scanned = self.file_source.iter_files(&self.root, &matcher);
 
@@ -461,6 +479,15 @@ impl Core {
         let mut to_read: Vec<&ScannedFile> = Vec::new();
         for file in &scanned {
             scanned_paths.insert(file.relative.clone());
+            if current
+                .files
+                .get(&file.relative)
+                .is_some_and(|existing| is_pending_removal(existing, synced))
+            {
+                // `remove_file` 之后、提交之前：磁盘上仍存在的文件不能被读回。
+                known_paths.insert(file.relative.clone());
+                continue;
+            }
             let unchanged = current.files.get(&file.relative).filter(|existing| {
                 existing.source == "filesystem"
                     && existing.status == FileStatus::Present
@@ -560,6 +587,7 @@ impl Core {
         }
 
         let generation = self.state.current_generation()? + 1;
+        let synced = self.synced_generation()?;
         let current = self.state.load_snapshot()?;
         let matcher = self.matcher();
         let mut records: Vec<FileRecord> = Vec::new();
@@ -579,6 +607,13 @@ impl Core {
                     break;
                 }
                 tracked.push(key);
+            }
+            if current
+                .files
+                .get(&relative)
+                .is_some_and(|existing| is_pending_removal(existing, synced))
+            {
+                continue;
             }
             if !source_path.is_file() || matcher.ignores(&relative, false) {
                 deleted.extend(
