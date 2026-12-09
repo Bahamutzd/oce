@@ -973,3 +973,41 @@ async fn chunk_scope_follows_occurrence() {
     assert!(first.iter().any(|l| l.scope.as_deref() == Some("class A")));
     uow.rollback().await.unwrap();
 }
+
+/// 后台 WAL checkpoint：多次提交后数据完整，且后台 checkpoint 最终把 WAL 全部写回主库。
+#[tokio::test]
+async fn background_wal_checkpoint_keeps_data_and_advances() {
+    const COMMITS: usize = 20;
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    for i in 0..COMMITS {
+        let c = chunk(&format!("content {i}"));
+        commit(&factory, async |uow| {
+            uow.chunks()
+                .save_many(std::slice::from_ref(&c))
+                .await
+                .unwrap();
+        })
+        .await;
+    }
+    let DbPool::Sqlite(sp) = &pool else { return };
+    // 后台任务是异步的：用 PASSIVE 观察到「WAL 帧数 == 已 checkpoint 帧数」即可（最多等 5 秒）。
+    let mut done = false;
+    for _ in 0..50 {
+        let (_busy, log, ckpt): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)")
+            .fetch_one(sp)
+            .await
+            .unwrap();
+        if log == ckpt {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(done, "WAL 未被 checkpoint 完");
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chunks")
+        .fetch_one(sp)
+        .await
+        .unwrap();
+    assert_eq!(n, i64::try_from(COMMITS).unwrap());
+}

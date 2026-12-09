@@ -3,6 +3,8 @@
 //! 仓储方法的 SQL 只写一份：用 `on!` 宏把同一段函数体分别针对 SQLite / PostgreSQL 展开，
 //! 占位符差异（`?` / `$n`）由 `sqlx::QueryBuilder` 自动处理，因此这里没有手写的占位符转换。
 
+use std::sync::Arc;
+
 use oce_core::OceError;
 use oce_db::{DbPool, MAX_BIND_PARAMS};
 use sqlx::{PgConnection, Postgres, SqliteConnection, Transaction};
@@ -108,13 +110,14 @@ pub(crate) use with_pool_conn;
 /// 写事务连接的 SQLite 调优（均为连接级设置，不改变持久性：`synchronous=NORMAL` 与 WAL 保持不变）。
 /// 池在 `oce-db` 里建，这里每次开事务时补设一次（几条 PRAGMA，微秒级）：
 /// - `wal_autocheckpoint`：默认 1000 页（4MB）就在提交线程里做一次带 fsync 的 checkpoint，
-///   索引写入（symbol_occurrences 有 3 个索引）几乎每两批就触发一次，实测 `COMMIT` 占 chunk_write 的 70%；
-///   放大到 10000 页让同一页的多次改写在 checkpoint 时只落盘一次，fsync 次数降一个数量级。
+///   索引写入（symbol_occurrences 有 3 个索引）几乎每两批就触发一次，实测 `COMMIT` 占 chunk_write 的 70%。
+///   常规的 checkpoint 改由 [`WalCheckpointer`] 在提交之后另起连接做（PASSIVE，不挡写者），
+///   这里只留一个很大的兜底阈值（5 万页 ≈ 200MB）：后台 checkpoint 被长读事务挡住时 WAL 仍有上界。
 /// - `cache_size`（16MB）减少大索引的页换入换出。它是「每个写过的池连接」各自一份且不会归还（池默认 5 条连接），
 ///   原先的 64MB 乘连接数是纯 RSS 开销：openidea 实测降到 16MB 后建索引耗时不变（130s），索引期 RSS 低 20–27MB；
 ///   只读连接（含 `begin_read`）不设置，保持 SQLite 默认小缓存。`temp_store=MEMORY` 避免排序/索引临时文件。
 const SQLITE_WRITE_PRAGMAS: [&str; 3] = [
-    "PRAGMA wal_autocheckpoint = 10000",
+    "PRAGMA wal_autocheckpoint = 50000",
     "PRAGMA cache_size = -16384",
     "PRAGMA temp_store = MEMORY",
 ];
@@ -202,3 +205,46 @@ macro_rules! qb {
     }};
 }
 pub(crate) use qb;
+
+/// 后台 WAL checkpoint：把 checkpoint（写回主库文件并 fsync）移出提交路径。
+///
+/// 大库建索引时，提交线程里的自动 checkpoint 占 `COMMIT` 耗时的约 2/3（openidea 实测每次提交 ~130ms → ~50ms），
+/// 而写者一直持有写锁，等于所有写入都在等磁盘。`PASSIVE` checkpoint 不阻塞写者和读者，
+/// 所以每隔若干次提交在**另一条池连接**上异步做一次。持久性不变：`synchronous=NORMAL` 下提交本来就不 fsync WAL，
+/// 数据在 checkpoint 完成前靠 WAL 保护，崩溃恢复与原来一致。
+/// 同一时刻只跑一个 checkpoint；失败只记日志（下次提交再试，WAL 有 `wal_autocheckpoint` 兜底）。
+#[derive(Default)]
+pub(crate) struct WalCheckpointer {
+    commits: std::sync::atomic::AtomicU64,
+    running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 每多少次写提交触发一次后台 checkpoint（约 8 批 × 数 MB 脏页，A/B 中 4 与 8 相当）。
+const CHECKPOINT_EVERY_COMMITS: u64 = 8;
+
+impl WalCheckpointer {
+    /// 在一次成功的写提交之后调用；非 SQLite、单连接（内存库）池不做。
+    pub(crate) fn after_commit(&self, pool: &DbPool) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+        let DbPool::Sqlite(pool) = pool else { return };
+        // 内存库只有一条连接，后台任务会和调用方抢它。
+        if pool.options().get_max_connections() <= 1 {
+            return;
+        }
+        let n = self.commits.fetch_add(1, Relaxed) + 1;
+        if n % CHECKPOINT_EVERY_COMMITS != 0 || self.running.swap(true, AcqRel) {
+            return;
+        }
+        let pool = pool.clone();
+        let running = self.running.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
+                .execute(&pool)
+                .await
+            {
+                tracing::debug!(error = %e, "后台 WAL checkpoint 失败");
+            }
+            running.store(false, Release);
+        });
+    }
+}
