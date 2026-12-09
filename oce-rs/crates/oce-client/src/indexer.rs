@@ -1,1 +1,716 @@
-//! 对应 Python `indexer.py`（client-mcp 实现）。
+//! 对应 Python `indexer.py`：一个工作区的后台同步线程与「就绪屏障」。
+//!
+//! 与 Python 版的语义完全一致：generation 计数（`requested_generation` / `synced_generation`）、
+//! `full_pending` / `pending_paths` 两种待办、增量失败后的 `recovery_required` 恢复（下一次变更改走全量）、
+//! 规则文件（`.gitignore` / `.oceignore`）变更时作废缓存的忽略规则并全量重扫。
+//!
+//! 为了可测试，运行时、文件监听、忽略规则三者都经 trait/工厂注入（对应 Python 的 `runtime_factory`）：
+//! 生产实现见 [`IndexerBackend::real`]，测试用替身。
+
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use crate::context::RetrievalScope;
+use crate::error::{ClientError, ClientResult};
+use crate::ignore::LayeredIgnoreMatcher;
+use crate::models::RetrievalResult;
+use crate::runtime::{ClientRuntime, ClientSettings};
+use crate::watcher::{ChangeCallback, WatchHandle};
+
+/// 索引器对运行时的全部需求（Python 版对 `ClientRuntime.context()` 的三种调用）。
+/// 实现者自行决定何时懒加载上下文；`ClientRuntime` 的实现见下。
+pub trait IndexerRuntime: Send {
+    /// 全量对账后同步（Python `context.sync()`）。
+    fn sync(&mut self) -> ClientResult<()>;
+    /// 只对账变更路径（Python `context.sync_paths(paths)`）。
+    fn sync_paths(&mut self, paths: &HashSet<PathBuf>) -> ClientResult<()>;
+    /// Python `context.retrieve(query)`。
+    fn retrieve(&mut self, query: &str) -> ClientResult<RetrievalResult>;
+    /// Python `runtime.close()`。
+    fn close(&mut self);
+}
+
+impl IndexerRuntime for ClientRuntime {
+    fn sync(&mut self) -> ClientResult<()> {
+        self.context()?.sync().map(|_| ())
+    }
+
+    fn sync_paths(&mut self, paths: &HashSet<PathBuf>) -> ClientResult<()> {
+        // 排序后交给上下文，保证同一批变更的处理顺序稳定。
+        let mut changed: Vec<PathBuf> = paths.iter().cloned().collect();
+        changed.sort();
+        self.context()?.sync_paths(&changed).map(|_| ())
+    }
+
+    fn retrieve(&mut self, query: &str) -> ClientResult<RetrievalResult> {
+        self.context()?.retrieve(query, RetrievalScope::Workspace)
+    }
+
+    fn close(&mut self) {
+        ClientRuntime::close(self);
+    }
+}
+
+/// 文件监听句柄的最小控制面（`WatchHandle` 的 `stop`/`join`）。
+pub trait WatchControl: Send {
+    fn stop(&self);
+    fn join(&mut self, timeout: Option<Duration>);
+}
+
+impl WatchControl for WatchHandle {
+    fn stop(&self) {
+        WatchHandle::stop(self);
+    }
+
+    fn join(&mut self, timeout: Option<Duration>) {
+        WatchHandle::join(self, timeout);
+    }
+}
+
+/// 忽略规则判定（`LayeredIgnoreMatcher::ignores`）。
+pub trait IgnoreMatcher: Send + Sync {
+    fn ignores(&self, path: &str, is_dir: bool) -> bool;
+}
+
+impl IgnoreMatcher for LayeredIgnoreMatcher {
+    fn ignores(&self, path: &str, is_dir: bool) -> bool {
+        LayeredIgnoreMatcher::ignores(self, path, is_dir)
+    }
+}
+
+/// 创建文件监听：参数为 (工作区根, 变更回调, 防抖毫秒)。
+pub type WatchFactory =
+    Arc<dyn Fn(&Path, ChangeCallback, u64) -> ClientResult<Box<dyn WatchControl>> + Send + Sync>;
+/// 创建忽略规则判定器：参数为 (工作区根, 运行时规则)。构造要遍历目录树，索引器会缓存结果。
+pub type MatcherFactory = Arc<dyn Fn(&Path, &[String]) -> Arc<dyn IgnoreMatcher> + Send + Sync>;
+
+/// 一个索引器依赖的三个外部部件。
+pub struct IndexerBackend {
+    pub runtime: Box<dyn IndexerRuntime>,
+    pub watch_factory: WatchFactory,
+    pub matcher_factory: MatcherFactory,
+}
+
+impl IndexerBackend {
+    /// 生产实现：真实的 `ClientRuntime`、`WatchHandle` 与 `LayeredIgnoreMatcher`。
+    pub fn real(settings: &ClientSettings) -> Self {
+        Self::with_runtime(Box::new(ClientRuntime::new(settings.clone())))
+    }
+
+    /// 换掉运行时、其余用生产实现（对应 Python `runtime_factory` 注入）。
+    pub fn with_runtime(runtime: Box<dyn IndexerRuntime>) -> Self {
+        Self {
+            runtime,
+            watch_factory: Arc::new(|root, callback, debounce_ms| {
+                let handle = WatchHandle::new(root, callback, debounce_ms)?;
+                Ok(Box::new(handle) as Box<dyn WatchControl>)
+            }),
+            matcher_factory: Arc::new(|root, patterns| {
+                Arc::new(LayeredIgnoreMatcher::new(root, patterns)) as Arc<dyn IgnoreMatcher>
+            }),
+        }
+    }
+}
+
+/// 索引状态（Python `_state` 的四个字符串取值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexState {
+    Idle,
+    Indexing,
+    Ready,
+    Error,
+}
+
+impl IndexState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            IndexState::Idle => "idle",
+            IndexState::Indexing => "indexing",
+            IndexState::Ready => "ready",
+            IndexState::Error => "error",
+        }
+    }
+}
+
+/// `wait_until_ready` 的结果（Python 返回 "ready" / "indexing" / "error"）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitStatus {
+    Ready,
+    Indexing,
+    Error,
+}
+
+impl WaitStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WaitStatus::Ready => "ready",
+            WaitStatus::Indexing => "indexing",
+            WaitStatus::Error => "error",
+        }
+    }
+}
+
+/// Python `retrieve` 返回的 dict；字段顺序与 Python 的插入顺序一致（序列化文本需要稳定顺序）。
+/// `status` 为 ready 时带 `formatted_retrieval`/`elapsed_ms`，error 时带 `error`，indexing 时带 `message`。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RetrievalPayload {
+    pub status: String,
+    pub workspace_folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formatted_retrieval: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl RetrievalPayload {
+    fn base(status: &str, workspace_folder: String) -> Self {
+        Self {
+            status: status.to_string(),
+            workspace_folder,
+            formatted_retrieval: None,
+            elapsed_ms: None,
+            error: None,
+            message: None,
+        }
+    }
+}
+
+/// Python `status()` 返回的 dict。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct IndexerStatus {
+    pub status: String,
+    pub workspace_folder: String,
+    pub requested_generation: u64,
+    pub synced_generation: u64,
+    pub error: Option<String>,
+}
+
+struct State {
+    stop: bool,
+    started: bool,
+    initialized: bool,
+    recovery_required: bool,
+    full_pending: bool,
+    pending_paths: HashSet<PathBuf>,
+    requested_generation: u64,
+    synced_generation: u64,
+    state: IndexState,
+    last_error: Option<String>,
+    watch: Option<Box<dyn WatchControl>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            stop: false,
+            started: false,
+            initialized: false,
+            recovery_required: false,
+            full_pending: false,
+            pending_paths: HashSet::new(),
+            requested_generation: 0,
+            synced_generation: 0,
+            state: IndexState::Idle,
+            last_error: None,
+            watch: None,
+            worker: None,
+        }
+    }
+
+    fn request_full(&mut self) {
+        self.requested_generation += 1;
+        self.full_pending = true;
+        self.state = IndexState::Indexing;
+        self.last_error = None;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.full_pending || !self.pending_paths.is_empty()
+    }
+
+    fn ready(&self) -> bool {
+        self.initialized
+            && self.state == IndexState::Ready
+            && !self.has_pending()
+            && self.synced_generation >= self.requested_generation
+    }
+}
+
+struct Shared {
+    settings: ClientSettings,
+    debounce_ms: u64,
+    root: PathBuf,
+    /// 对应 Python `_condition`（锁 + 条件变量）。
+    state: Mutex<State>,
+    cond: Condvar,
+    /// 对应 Python `_context_lock` + `_runtime`：同步与检索互斥使用运行时。
+    /// 加锁顺序：先 runtime 后 state；持有 state 时绝不去拿 runtime，避免死锁。
+    runtime: Mutex<Box<dyn IndexerRuntime>>,
+    /// 缓存的忽略规则：构造要遍历目录树收集 .gitignore，watcher 每条事件都重建会在
+    /// 十万级目录的仓库上造成明显卡顿。
+    matcher: Mutex<Option<Arc<dyn IgnoreMatcher>>>,
+    matcher_factory: MatcherFactory,
+    watch_factory: WatchFactory,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // 持锁线程 panic 只会让状态落后，不会破坏不变量；继续使用比级联 panic 更稳。
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_rule_file(name: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        name.and_then(|n| n.to_str()),
+        Some(".gitignore" | ".oceignore")
+    )
+}
+
+/// Python `WorkspaceIndexer`：拥有一个工作区的后台同步与就绪屏障。
+pub struct WorkspaceIndexer {
+    shared: Arc<Shared>,
+}
+
+impl WorkspaceIndexer {
+    pub fn new(settings: ClientSettings, backend: IndexerBackend, debounce_ms: u64) -> Self {
+        let root = resolve_path(&settings.root);
+        Self {
+            shared: Arc::new(Shared {
+                settings,
+                debounce_ms,
+                root,
+                state: Mutex::new(State::new()),
+                cond: Condvar::new(),
+                runtime: Mutex::new(backend.runtime),
+                matcher: Mutex::new(None),
+                matcher_factory: backend.matcher_factory,
+                watch_factory: backend.watch_factory,
+            }),
+        }
+    }
+
+    pub fn settings(&self) -> &ClientSettings {
+        &self.shared.settings
+    }
+
+    /// 已解析（绝对、去符号链接）的工作区根。
+    pub fn root(&self) -> &Path {
+        &self.shared.root
+    }
+
+    pub fn start(&self, initial_sync: bool) -> ClientResult<()> {
+        let shared = &self.shared;
+        let mut st = lock(&shared.state);
+        if st.started {
+            if initial_sync
+                && !st.initialized
+                && matches!(st.state, IndexState::Idle | IndexState::Error)
+                && !st.full_pending
+            {
+                st.request_full();
+                shared.cond.notify_all();
+            }
+            return Ok(());
+        }
+        // 先建监听：失败时索引器保持未启动，调用方可重试（Python 在失败时已置 started，会留下半启动状态）。
+        let weak: Weak<Shared> = Arc::downgrade(shared);
+        let callback: ChangeCallback = Box::new(move |paths| {
+            if let Some(shared) = weak.upgrade() {
+                shared.notify_changes(paths);
+            }
+        });
+        let watch = (shared.watch_factory)(&shared.root, callback, shared.debounce_ms)?;
+        let name = shared
+            .root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let worker_shared = Arc::clone(shared);
+        let worker = std::thread::Builder::new()
+            .name(format!("oce-indexer-{name}"))
+            .spawn(move || worker_shared.run())
+            .map_err(ClientError::Io);
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(err) => {
+                watch.stop();
+                return Err(err);
+            }
+        };
+        st.started = true;
+        st.watch = Some(watch);
+        st.worker = Some(worker);
+        if initial_sync {
+            st.request_full();
+            shared.cond.notify_all();
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let shared = &self.shared;
+        let (watch, worker) = {
+            let mut st = lock(&shared.state);
+            if !st.started {
+                drop(st);
+                lock(&shared.runtime).close();
+                return;
+            }
+            st.stop = true;
+            shared.cond.notify_all();
+            (st.watch.take(), st.worker.take())
+        };
+        if let Some(mut watch) = watch {
+            watch.stop();
+            watch.join(Some(Duration::from_secs(2)));
+        }
+        if let Some(worker) = worker {
+            // std 的 JoinHandle 没有带超时的 join：轮询 is_finished，最多等 5 秒；
+            // 超时说明工作线程还卡在同步里，此时不能关闭运行时（它被工作线程占用）。
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !worker.is_finished() {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = worker.join();
+        }
+        lock(&shared.runtime).close();
+    }
+
+    pub fn request_full_sync(&self) {
+        let mut st = lock(&self.shared.state);
+        st.request_full();
+        self.shared.cond.notify_all();
+    }
+
+    /// watcher 回调入口（也可由测试直接调用）。
+    pub fn notify_changes(&self, paths: HashSet<PathBuf>) {
+        self.shared.notify_changes(paths);
+    }
+
+    pub fn wait_until_ready(&self, timeout: Option<Duration>) -> ClientResult<WaitStatus> {
+        self.shared.wait_until_ready(timeout)
+    }
+
+    pub fn retrieve(&self, query: &str, timeout: Duration) -> ClientResult<RetrievalPayload> {
+        let shared = &self.shared;
+        self.start(true)?;
+        {
+            let mut st = lock(&shared.state);
+            if st.state == IndexState::Error && !st.has_pending() {
+                st.request_full();
+                shared.cond.notify_all();
+            }
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        let root = shared.root.display().to_string();
+        loop {
+            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let status = shared.wait_until_ready(remaining.or(Some(timeout)))?;
+            if status != WaitStatus::Ready {
+                let st = lock(&shared.state);
+                let mut payload = RetrievalPayload::base(status.as_str(), root);
+                if status == WaitStatus::Error {
+                    payload.error = Some(
+                        st.last_error
+                            .clone()
+                            .unwrap_or_else(|| "workspace synchronization failed".to_string()),
+                    );
+                } else {
+                    payload.message =
+                        Some("Workspace indexing is still in progress; retry shortly.".to_string());
+                }
+                return Ok(payload);
+            }
+
+            let mut runtime = lock(&shared.runtime);
+            if !lock(&shared.state).ready() {
+                // 拿到运行时锁之前又有新变更：重新等待。
+                continue;
+            }
+            return Ok(match runtime.retrieve(query) {
+                Ok(result) => {
+                    let mut payload = RetrievalPayload::base("ready", root);
+                    payload.formatted_retrieval = Some(result.formatted_retrieval);
+                    payload.elapsed_ms = Some(result.elapsed_ms);
+                    payload
+                }
+                Err(err) => {
+                    let mut payload = RetrievalPayload::base("error", root);
+                    payload.error = Some(err.to_string());
+                    payload
+                }
+            });
+        }
+    }
+
+    pub fn status(&self) -> IndexerStatus {
+        let st = lock(&self.shared.state);
+        IndexerStatus {
+            status: st.state.as_str().to_string(),
+            workspace_folder: self.shared.root.display().to_string(),
+            requested_generation: st.requested_generation,
+            synced_generation: st.synced_generation,
+            error: st.last_error.clone(),
+        }
+    }
+}
+
+impl Shared {
+    fn ignore_matcher(&self) -> Arc<dyn IgnoreMatcher> {
+        let mut cached = lock(&self.matcher);
+        if let Some(matcher) = cached.as_ref() {
+            return Arc::clone(matcher);
+        }
+        let matcher = (self.matcher_factory)(&self.root, &self.settings.runtime_patterns);
+        *cached = Some(Arc::clone(&matcher));
+        matcher
+    }
+
+    fn notify_changes(&self, paths: HashSet<PathBuf>) {
+        let matcher = self.ignore_matcher();
+        let mut relevant: HashSet<PathBuf> = HashSet::new();
+        for path in paths {
+            let resolved = resolve_path(&path);
+            let relative = match resolved.strip_prefix(&self.root) {
+                Ok(rel) => posix_relative(rel),
+                Err(_) => continue,
+            };
+            if is_rule_file(resolved.file_name()) {
+                // 规则文件本身变了：旧规则作废，且必须全量重扫受影响范围
+                *lock(&self.matcher) = None;
+                relevant.insert(resolved);
+            } else if !matcher.ignores(&relative, resolved.is_dir()) {
+                relevant.insert(resolved);
+            }
+        }
+        if relevant.is_empty() {
+            return;
+        }
+        let mut st = lock(&self.state);
+        if st.stop {
+            return;
+        }
+        st.requested_generation += 1;
+        if !st.initialized
+            || st.recovery_required
+            || relevant.iter().any(|p| is_rule_file(p.file_name()))
+        {
+            st.full_pending = true;
+        } else {
+            st.pending_paths.extend(relevant);
+        }
+        st.state = IndexState::Indexing;
+        st.last_error = None;
+        self.cond.notify_all();
+    }
+
+    fn next_batch(&self) -> Option<(bool, HashSet<PathBuf>, u64)> {
+        let mut st = lock(&self.state);
+        loop {
+            if st.stop {
+                return None;
+            }
+            if st.has_pending() {
+                break;
+            }
+            st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        let full = st.full_pending;
+        let paths = std::mem::take(&mut st.pending_paths);
+        let generation = st.requested_generation;
+        st.full_pending = false;
+        st.state = IndexState::Indexing;
+        Some((full, paths, generation))
+    }
+
+    fn run(&self) {
+        while let Some((full, paths, generation)) = self.next_batch() {
+            let outcome = {
+                let mut runtime = lock(&self.runtime);
+                // 运行时 panic 也按失败处理，否则工作线程退出后状态永远停在 indexing。
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if full {
+                        runtime.sync()
+                    } else if !paths.is_empty() {
+                        runtime.sync_paths(&paths)
+                    } else {
+                        Ok(())
+                    }
+                }))
+                .unwrap_or_else(|_| Err(ClientError::State("workspace sync panicked".to_string())))
+            };
+            let mut st = lock(&self.state);
+            match outcome {
+                Err(err) => {
+                    st.recovery_required = true;
+                    if st.has_pending() {
+                        st.full_pending = true;
+                        st.pending_paths.clear();
+                    }
+                    st.state = IndexState::Error;
+                    st.last_error = Some(err.to_string());
+                }
+                Ok(()) => {
+                    st.initialized = true;
+                    st.recovery_required = false;
+                    st.synced_generation = st.synced_generation.max(generation);
+                    st.last_error = None;
+                    st.state = if st.has_pending() {
+                        IndexState::Indexing
+                    } else {
+                        IndexState::Ready
+                    };
+                }
+            }
+            self.cond.notify_all();
+        }
+    }
+
+    fn wait_until_ready(&self, timeout: Option<Duration>) -> ClientResult<WaitStatus> {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        let mut st = lock(&self.state);
+        if !st.started {
+            return Err(ClientError::State(
+                "workspace indexer has not been started".to_string(),
+            ));
+        }
+        if !st.initialized
+            && matches!(st.state, IndexState::Idle | IndexState::Error)
+            && !st.full_pending
+        {
+            st.request_full();
+            self.cond.notify_all();
+        }
+        while !st.ready() {
+            if st.state == IndexState::Error && !st.has_pending() {
+                return Ok(WaitStatus::Error);
+            }
+            match deadline {
+                None => {
+                    st = self.cond.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(WaitStatus::Indexing);
+                    }
+                    st = self
+                        .cond
+                        .wait_timeout(st, remaining)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            }
+        }
+        Ok(WaitStatus::Ready)
+    }
+}
+
+fn posix_relative(relative: &Path) -> String {
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// 展开开头的 `~`（Python `Path.expanduser`）。
+pub fn expand_user(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        if let Some(home) = home {
+            let rest = text[1..].trim_start_matches(['/', '\\']);
+            let home = PathBuf::from(home);
+            return if rest.is_empty() {
+                home
+            } else {
+                home.join(rest)
+            };
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Python `Path.resolve()`（非 strict）：绝对化、解析符号链接；路径不存在时解析最长的已存在前缀，
+/// 其余部分原样（词法归一）接在后面。Windows 上去掉 `\\?\` 前缀，与 Python 的输出一致。
+pub fn resolve_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    strip_verbatim(resolve_absolute(&absolute))
+}
+
+fn resolve_absolute(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    // 词法归一 `.`/`..` 后再找最长已存在前缀。
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut head = normalized.clone();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            let mut out = real;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                head = parent.to_path_buf();
+            }
+            _ => return normalized,
+        }
+    }
+}
+
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        // 只处理盘符形式（\\?\C:\...）；其它形式保持原样。
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}

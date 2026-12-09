@@ -1,1 +1,623 @@
-//! 对应 Python `mcp_server.py`（client-mcp 实现）。
+//! 对应 Python `mcp_server.py`：`oce-client-mcp` stdio MCP server（官方 Rust SDK `rmcp`）。
+//!
+//! MCP 线上格式以 Python 版（FastMCP）的实际输出为准（黄金样本固化在本文件的测试里）：
+//! - `tools/list`：一个工具 `codebase-retrieval`，inputSchema / outputSchema 与 FastMCP 生成的相同；
+//! - `tools/call` 成功：`content` 为缩进 2 的 JSON 文本，同时带 `structuredContent`，`isError: false`；
+//! - 失败（参数为空、工作区未配置、未知工具、缺参数）：`isError: true`，文本以
+//!   `Error executing tool codebase-retrieval: ` 开头（未知工具为 `Unknown tool: <name>`），不带 `structuredContent`；
+//! - 索引状态为 `indexing` / `error` 时仍是成功的调用（`status` 字段区分），与 Python 一致。
+//!
+//! 工具处理函数里的阻塞工作（等待就绪、检索）都放进 `spawn_blocking`，stdout 只留给 MCP 协议，日志只写 stderr。
+
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::transport::IntoTransport;
+use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::error::{ClientError, ClientResult};
+use crate::indexer::{
+    IndexerBackend, RetrievalPayload, WaitStatus, WorkspaceIndexer, expand_user, resolve_path,
+};
+use crate::runtime::{
+    ClientSettings, InitialSync, McpConfiguration, McpOverrides, iter_runtime_patterns,
+};
+
+/// 工具名。
+pub const TOOL_NAME: &str = "codebase-retrieval";
+
+/// Python `TOOL_DESCRIPTION` 原文。
+pub const TOOL_DESCRIPTION: &str = "This tool is Open Context Engine(oce), Open source codebase context engine. It:
+1. Takes in a natural language description of the code you are looking for;
+2. Uses a proprietary retrieval/embedding model suite that produces the highest-quality recall of relevant code snippets from across the codebase;
+3. Maintains a real-time index of the codebase, so the results are always up-to-date and reflects the current state of the codebase;
+4. Can retrieve across different programming languages;
+5. Only reflects the current state of the codebase on the disk, and has no information on version control or code history.";
+
+pub const INFORMATION_REQUEST_DESCRIPTION: &str = "A description of the information you need.";
+pub const WORKSPACE_FOLDER_DESCRIPTION: &str = "Path to the workspace folder to search. Required when multiple workspace folders are open. Use the folder paths shown in your system prompt.";
+
+/// 工具的 inputSchema，逐项对齐 FastMCP 的输出（含 `title`、`default: null`）。
+fn input_schema() -> JsonObject {
+    json_object(json!({
+        "properties": {
+            "information_request": {
+                "description": INFORMATION_REQUEST_DESCRIPTION,
+                "title": "Information Request",
+                "type": "string"
+            },
+            "workspace_folder": {
+                "default": null,
+                "description": WORKSPACE_FOLDER_DESCRIPTION,
+                "title": "Workspace Folder",
+                "type": "string"
+            }
+        },
+        "required": ["information_request"],
+        "title": "codebase_retrievalArguments",
+        "type": "object"
+    }))
+}
+
+fn output_schema() -> JsonObject {
+    json_object(json!({
+        "additionalProperties": true,
+        "title": "codebase_retrievalDictOutput",
+        "type": "object"
+    }))
+}
+
+fn json_object(value: Value) -> JsonObject {
+    match value {
+        Value::Object(map) => map,
+        _ => JsonObject::new(),
+    }
+}
+
+/// `tools/list` 里的唯一工具定义。
+pub fn tool_definition() -> Tool {
+    Tool::new(TOOL_NAME, TOOL_DESCRIPTION, input_schema())
+        .with_raw_output_schema(Arc::new(output_schema()))
+}
+
+/// Python `create_server` 的关键字参数。
+#[derive(Debug, Clone)]
+pub struct ServerOptions {
+    /// `None` 时用 `settings.root`。
+    pub workspace_roots: Option<Vec<PathBuf>>,
+    pub state_dir: Option<PathBuf>,
+    pub debounce_ms: u64,
+    pub initial_sync: InitialSync,
+    pub ready_timeout: Duration,
+    pub log_level: String,
+}
+
+impl Default for ServerOptions {
+    fn default() -> Self {
+        Self {
+            workspace_roots: None,
+            state_dir: None,
+            debounce_ms: 500,
+            initial_sync: InitialSync::Background,
+            ready_timeout: Duration::from_secs(3),
+            log_level: "warning".to_string(),
+        }
+    }
+}
+
+/// Python `runtime_factory`：为每个工作区创建索引器的运行时、监听与忽略规则部件。
+pub type BackendFactory = Arc<dyn Fn(&ClientSettings) -> IndexerBackend + Send + Sync>;
+
+/// 生产用的工厂：真实运行时、监听与忽略规则。
+pub fn real_backend_factory() -> BackendFactory {
+    Arc::new(IndexerBackend::real)
+}
+
+struct Core {
+    /// 去重后的工作区根，保持配置顺序（报错信息按此顺序列出）。
+    roots: Vec<PathBuf>,
+    indexers: HashMap<PathBuf, WorkspaceIndexer>,
+    ready_timeout: Duration,
+    initial_sync: InitialSync,
+}
+
+/// MCP server：持有所有工作区的索引器；`Clone` 只复制句柄。
+#[derive(Clone)]
+pub struct OceMcpServer {
+    core: Arc<Core>,
+}
+
+/// Python `create_server`：校验并解析工作区，为每个工作区创建（未启动的）索引器。
+pub fn create_server(
+    settings: &ClientSettings,
+    options: ServerOptions,
+    backend_factory: BackendFactory,
+) -> ClientResult<OceMcpServer> {
+    let configured: Vec<PathBuf> = match options.workspace_roots {
+        Some(roots) if !roots.is_empty() => roots,
+        _ => vec![settings.root.clone()],
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in &configured {
+        let resolved = resolve_path(&expand_user(root));
+        if !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    }
+    for root in &roots {
+        if !root.is_dir() {
+            return Err(ClientError::Configuration(format!(
+                "workspace is not a directory: {}",
+                root.display()
+            )));
+        }
+    }
+
+    let settings_root = resolve_path(&settings.root);
+    let mut indexers = HashMap::new();
+    for root in &roots {
+        let state_path = if let Some(dir) = &options.state_dir {
+            Some(state_path(dir, root))
+        } else if *root == settings_root {
+            settings.state_path.clone()
+        } else {
+            None
+        };
+        let mut root_settings = settings.clone();
+        root_settings.root = root.clone();
+        root_settings.state_path = state_path;
+        let backend = backend_factory(&root_settings);
+        indexers.insert(
+            root.clone(),
+            WorkspaceIndexer::new(root_settings, backend, options.debounce_ms),
+        );
+    }
+    Ok(OceMcpServer {
+        core: Arc::new(Core {
+            roots,
+            indexers,
+            ready_timeout: options.ready_timeout,
+            initial_sync: options.initial_sync,
+        }),
+    })
+}
+
+/// Python `_state_path`：`<state_dir>/<sha256(normcase(resolved root)) 前 16 位>.sqlite3`。
+pub fn state_path(state_dir: &Path, root: &Path) -> PathBuf {
+    let name = state_file_name(&resolve_path(root).to_string_lossy(), cfg!(windows));
+    resolve_path(&expand_user(state_dir)).join(name)
+}
+
+/// `state_path` 的文件名部分（纯函数，便于在任意平台上验证 Windows 的取值）。
+pub fn state_file_name(resolved_root: &str, windows: bool) -> String {
+    let identity = normcase(resolved_root, windows);
+    let digest = Sha256::digest(identity.as_bytes());
+    let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("{name}.sqlite3")
+}
+
+/// Python `os.path.normcase`：Windows 上转小写并把 `/` 换成 `\`，其它平台原样。
+pub fn normcase(path: &str, windows: bool) -> String {
+    if windows {
+        path.replace('/', "\\").to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+impl OceMcpServer {
+    /// 已配置的工作区根（顺序同配置）。
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.core.roots
+    }
+
+    pub fn indexers(&self) -> &HashMap<PathBuf, WorkspaceIndexer> {
+        &self.core.indexers
+    }
+
+    /// Python lifespan 的进入部分：按 `initial_sync` 启动索引；blocking 模式等到全部就绪，失败则报错。
+    pub fn startup(&self) -> ClientResult<()> {
+        let core = &self.core;
+        if core.initial_sync == InitialSync::Off {
+            return Ok(());
+        }
+        for root in &core.roots {
+            if let Some(indexer) = core.indexers.get(root) {
+                indexer.start(true)?;
+            }
+        }
+        if core.initial_sync == InitialSync::Blocking {
+            for root in &core.roots {
+                let Some(indexer) = core.indexers.get(root) else {
+                    continue;
+                };
+                if indexer.wait_until_ready(None)? == WaitStatus::Error {
+                    let detail = indexer.status().error.unwrap_or_else(|| "None".to_string());
+                    return Err(ClientError::Configuration(format!(
+                        "initial workspace synchronization failed: {detail}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Python lifespan 的退出部分：停止全部索引器。
+    pub fn shutdown(&self) {
+        for indexer in self.core.indexers.values() {
+            indexer.stop();
+        }
+    }
+
+    fn indexer_for(&self, workspace_folder: Option<&str>) -> Result<&WorkspaceIndexer, String> {
+        let core = &self.core;
+        let Some(folder) = workspace_folder else {
+            if core.indexers.len() != 1 {
+                return Err(
+                    "workspace_folder is required when multiple workspaces are configured"
+                        .to_string(),
+                );
+            }
+            return core
+                .roots
+                .first()
+                .and_then(|root| core.indexers.get(root))
+                .ok_or_else(|| "at least one workspace is required".to_string());
+        };
+        if folder.trim().is_empty() {
+            return Err("workspace_folder must not be empty".to_string());
+        }
+        let requested = resolve_path(&expand_user(Path::new(folder)));
+        core.indexers.get(&requested).ok_or_else(|| {
+            let allowed: Vec<String> = core.roots.iter().map(|r| r.display().to_string()).collect();
+            format!(
+                "workspace_folder is not configured: {}; allowed: {}",
+                requested.display(),
+                allowed.join(", ")
+            )
+        })
+    }
+
+    /// Python `codebase_retrieval` 的同步版本（阻塞，调用方应放进 `spawn_blocking`）。
+    /// `Err` 是工具调用失败的消息（不含 `Error executing tool` 前缀）。
+    pub fn codebase_retrieval(
+        &self,
+        information_request: &str,
+        workspace_folder: Option<&str>,
+    ) -> Result<RetrievalPayload, String> {
+        if information_request.trim().is_empty() {
+            return Err("information_request must not be empty".to_string());
+        }
+        let indexer = self.indexer_for(workspace_folder)?;
+        indexer
+            .retrieve(information_request, self.core.ready_timeout)
+            .map_err(|err| err.to_string())
+    }
+}
+
+fn tool_error(message: String) -> CallToolResponse {
+    CallToolResult::error(vec![ContentBlock::text(message)]).into()
+}
+
+/// 把 JSON 值渲染成 Python `repr` 风格（pydantic 的校验错误消息里用到）。
+fn py_repr(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("'{}'", s.replace('\'', "\\'")),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(py_repr).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("'{}': {}", k, py_repr(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn py_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "NoneType",
+        Value::Bool(_) => "bool",
+        Value::Number(n) if n.is_f64() => "float",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "list",
+        Value::Object(_) => "dict",
+    }
+}
+
+/// 解析 `tools/call` 参数；校验失败时给出与 pydantic 校验错误同形的消息（FastMCP 原样回给客户端）。
+fn parse_arguments(arguments: &JsonObject) -> Result<(String, Option<String>), String> {
+    let whole = Value::Object(arguments.clone());
+    let mut errors: Vec<String> = Vec::new();
+    let mut information_request = None;
+    match arguments.get("information_request") {
+        None => errors.push(format!(
+            "information_request\n  Field required [type=missing, input_value={}, input_type=dict]\n    For further information visit https://errors.pydantic.dev/2.14/v/missing",
+            py_repr(&whole)
+        )),
+        Some(Value::String(s)) => information_request = Some(s.clone()),
+        Some(other) => errors.push(string_type_error("information_request", other)),
+    }
+    let mut workspace_folder = None;
+    match arguments.get("workspace_folder") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => workspace_folder = Some(s.clone()),
+        Some(other) => errors.push(string_type_error("workspace_folder", other)),
+    }
+    match information_request {
+        Some(request) if errors.is_empty() => Ok((request, workspace_folder)),
+        _ => Err(format!(
+            "{} validation error{} for codebase_retrievalArguments\n{}",
+            errors.len(),
+            if errors.len() == 1 { "" } else { "s" },
+            errors.join("\n")
+        )),
+    }
+}
+
+fn string_type_error(field: &str, value: &Value) -> String {
+    format!(
+        "{field}\n  Input should be a valid string [type=string_type, input_value={}, input_type={}]\n    For further information visit https://errors.pydantic.dev/2.14/v/string_type",
+        py_repr(value),
+        py_type(value)
+    )
+}
+
+impl ServerHandler for OceMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            rmcp::model::Implementation::new("oce-client", crate::VERSION),
+        )
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(vec![tool_definition()]))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if request.name != TOOL_NAME {
+            return Ok(tool_error(format!("Unknown tool: {}", request.name)));
+        }
+        let prefix = format!("Error executing tool {TOOL_NAME}: ");
+        let arguments = request.arguments.unwrap_or_default();
+        let (information_request, workspace_folder) = match parse_arguments(&arguments) {
+            Ok(parsed) => parsed,
+            Err(message) => return Ok(tool_error(format!("{prefix}{message}"))),
+        };
+        let server = self.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            server.codebase_retrieval(&information_request, workspace_folder.as_deref())
+        })
+        .await;
+        let payload = match outcome {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(message)) => return Ok(tool_error(format!("{prefix}{message}"))),
+            Err(join_error) => return Ok(tool_error(format!("{prefix}{join_error}"))),
+        };
+        // FastMCP 的结果：文本为缩进 2 的 JSON（字段顺序同 Python dict 的插入顺序），并附 structuredContent。
+        let text = serde_json::to_string_pretty(&payload)
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        let structured = serde_json::to_value(&payload)
+            .map_err(|err| McpError::internal_error(err.to_string(), None))?;
+        let mut result = CallToolResult::structured(structured);
+        result.content = vec![ContentBlock::text(text)];
+        Ok(result.into())
+    }
+}
+
+/// 在给定传输上运行 server 直到对端关闭或收到终止信号，并负责 lifespan（启动索引、退出时停止全部索引器）。
+/// 生产路径用 stdio；测试用内存管道。
+pub async fn serve_transport<T, E, A>(server: OceMcpServer, transport: T) -> ClientResult<()>
+where
+    T: IntoTransport<RoleServer, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let starter = server.clone();
+    let started = tokio::task::spawn_blocking(move || starter.startup())
+        .await
+        .map_err(|err| ClientError::State(err.to_string()))?;
+    let result = match started {
+        Ok(()) => match server.clone().serve(transport).await {
+            Ok(running) => {
+                let cancel = running.cancellation_token();
+                tokio::select! {
+                    _ = running.waiting() => {}
+                    _ = termination_signal() => cancel.cancel(),
+                }
+                Ok(())
+            }
+            // 对端在 initialize 之前就关闭（例如宿主探测后立即退出）：与 Python 一样安静退出。
+            Err(err) => {
+                tracing::warn!("MCP 会话未能建立: {err}");
+                Ok(())
+            }
+        },
+        Err(err) => Err(err),
+    };
+    let stopper = server;
+    let _ = tokio::task::spawn_blocking(move || stopper.shutdown()).await;
+    result
+}
+
+async fn termination_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn init_logging(log_level: &str) {
+    let level = match log_level {
+        "debug" => tracing::Level::DEBUG,
+        "info" => tracing::Level::INFO,
+        "error" | "critical" => tracing::Level::ERROR,
+        _ => tracing::Level::WARN,
+    };
+    // 日志只写 stderr：stdout 是 MCP 协议通道。重复初始化（测试）直接忽略。
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_max_level(level)
+        .try_init();
+}
+
+/// Python `run_mcp_configuration`：按完整配置在 stdio 上运行 server。
+pub fn run_mcp_configuration(configuration: McpConfiguration) -> ClientResult<()> {
+    init_logging(&configuration.log_level);
+    let options = ServerOptions {
+        workspace_roots: Some(configuration.workspace_roots.clone()),
+        state_dir: configuration.state_dir.clone(),
+        debounce_ms: configuration.debounce_ms,
+        initial_sync: configuration.initial_sync,
+        ready_timeout: configuration.ready_timeout,
+        log_level: configuration.log_level.clone(),
+    };
+    let server = create_server(&configuration.client, options, real_backend_factory())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(ClientError::Io)?;
+    let result = runtime.block_on(serve_transport(server, rmcp::transport::stdio()));
+    // tokio 的 stdin 读取不可取消：正常 drop 运行时会等到 stdin 关闭，这里直接后台关闭。
+    runtime.shutdown_background();
+    result
+}
+
+/// `oce-client-mcp` 的命令行（对应 Python `add_mcp_arguments`；未给出的参数回落到环境变量/默认值）。
+#[derive(Debug, Parser)]
+#[command(
+    name = "oce-client-mcp",
+    about = "Run the OpenContextEngine MCP server over stdio.",
+    disable_version_flag = true
+)]
+pub struct McpArgs {
+    /// allowed workspace folder; repeat for multiple workspaces
+    #[arg(long = "workspace", value_name = "PATH", action = clap::ArgAction::Append)]
+    pub workspace: Vec<PathBuf>,
+    /// OCE API URL (default: OCE_API_URL or the local default)
+    #[arg(long = "api-url")]
+    pub api_url: Option<String>,
+    /// SQLite state file; only valid with one workspace
+    #[arg(long = "state-path")]
+    pub state_path: Option<PathBuf>,
+    /// directory for per-workspace SQLite state (OCE_STATE_DIR)
+    #[arg(long = "state-dir")]
+    pub state_dir: Option<PathBuf>,
+    /// runtime ignore pattern; repeat or comma-separate (OCE_IGNORE)
+    #[arg(long = "ignore", value_name = "PATTERN", action = clap::ArgAction::Append)]
+    pub ignore: Vec<String>,
+    /// filesystem watcher debounce interval
+    #[arg(long = "debounce-ms", allow_negative_numbers = true)]
+    pub debounce_ms: Option<i64>,
+    /// initial workspace synchronization strategy
+    #[arg(long = "initial-sync", value_parser = ["background", "blocking", "off"])]
+    pub initial_sync: Option<String>,
+    /// seconds a retrieval waits for the latest index generation
+    #[arg(long = "ready-timeout", allow_negative_numbers = true)]
+    pub ready_timeout: Option<f64>,
+    /// MCP server log level
+    #[arg(long = "log-level", value_parser = ["debug", "info", "warning", "error", "critical"])]
+    pub log_level: Option<String>,
+    /// (Rust 版新增) concurrent batch-upload requests (OCE_UPLOAD_CONCURRENCY, default 4)
+    #[arg(long = "upload-concurrency")]
+    pub upload_concurrency: Option<usize>,
+    /// (Rust 版新增) per-request HTTP timeout in seconds (OCE_HTTP_TIMEOUT, default 300)
+    #[arg(long = "http-timeout")]
+    pub http_timeout: Option<f64>,
+}
+
+/// Python `mcp_configuration_from_args` 的第一半：命令行参数 → `McpOverrides`。
+pub fn overrides_from_args(args: &McpArgs) -> ClientResult<McpOverrides> {
+    let http_timeout = match args.http_timeout {
+        None => None,
+        Some(seconds) if seconds.is_finite() && seconds > 0.0 => {
+            Some(Duration::from_secs_f64(seconds))
+        }
+        Some(_) => {
+            return Err(ClientError::Configuration(
+                "http-timeout must be a positive number of seconds".to_string(),
+            ));
+        }
+    };
+    Ok(McpOverrides {
+        workspace_roots: (!args.workspace.is_empty()).then(|| args.workspace.clone()),
+        api_url: args.api_url.clone(),
+        state_path: args.state_path.clone(),
+        state_dir: args.state_dir.clone(),
+        runtime_patterns: (!args.ignore.is_empty()).then(|| iter_runtime_patterns(&args.ignore)),
+        debounce_ms: args.debounce_ms,
+        initial_sync: args.initial_sync.clone(),
+        ready_timeout: args.ready_timeout,
+        log_level: args.log_level.clone(),
+        upload_concurrency: args.upload_concurrency,
+        http_timeout,
+    })
+}
+
+/// Python `mcp_configuration_from_args`。
+pub fn mcp_configuration_from_args(args: &McpArgs) -> ClientResult<McpConfiguration> {
+    McpConfiguration::from_environment(overrides_from_args(args)?)
+}
+
+/// Python `main`：返回进程退出码；启动失败时输出 `oce-client-mcp: <消息>` 到 stderr 并返回 1。
+pub fn main<I, T>(argv: I) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    // argparse 的用法错误退出码为 2、--help 为 0，clap 的 exit() 与之一致。
+    let args = match McpArgs::try_parse_from(argv) {
+        Ok(args) => args,
+        Err(err) => err.exit(),
+    };
+    let outcome = mcp_configuration_from_args(&args).and_then(run_mcp_configuration);
+    match outcome {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("oce-client-mcp: {err}");
+            1
+        }
+    }
+}
