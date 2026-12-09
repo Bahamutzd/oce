@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "benchmark": "ruoyi-vue-plus-retrieval-benchmark.jsonl",
+  "questions": 29,
+  "repository": {
+    "name": "ruoyi-vue-plus",
+    "remote": "https://gitee.com/dromara/RuoYi-Vue-Plus.git",
+    "commit": "835246ebeb7b70ee9b5c9b8dd20c935f736be4d2",
+    "describe": "HEAD (shallow clone, 2026-12)"
+  }
+}
