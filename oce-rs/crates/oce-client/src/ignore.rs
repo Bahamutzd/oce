@@ -179,11 +179,11 @@ fn normalize_segments(is_dir_pattern: bool, segs: &mut Vec<String>) -> Option<No
     if segs.is_empty() {
         return None;
     }
-    if let Some(last) = segs.last_mut() {
-        if last.is_empty() {
-            // 结尾斜杠：匹配目录下的全部后代，等价于 `pattern/**`。
-            *last = "**".to_string();
-        }
+    if let Some(last) = segs.last_mut()
+        && last.is_empty()
+    {
+        // 结尾斜杠：匹配目录下的全部后代，等价于 `pattern/**`。
+        *last = "**".to_string();
     }
     // 折叠连续的 `**/**`。
     let mut i = segs.len() - 1;

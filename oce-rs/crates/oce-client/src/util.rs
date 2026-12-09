@@ -183,15 +183,13 @@ fn write_json(value: &Value, out: &mut String) {
 /// Python `Path.expanduser()`：只处理开头的 `~` 与 `~/`、`~\`。
 pub fn expand_user(raw: &str) -> PathBuf {
     let tilde = raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\"));
-    if tilde {
-        if let Some(home) = home_dir() {
-            let rest = raw[1..].trim_start_matches(['/', '\\']);
-            return if rest.is_empty() {
-                home
-            } else {
-                home.join(rest)
-            };
-        }
+    if tilde && let Some(home) = home_dir() {
+        let rest = raw[1..].trim_start_matches(['/', '\\']);
+        return if rest.is_empty() {
+            home
+        } else {
+            home.join(rest)
+        };
     }
     PathBuf::from(raw)
 }

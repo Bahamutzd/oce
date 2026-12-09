@@ -146,10 +146,10 @@ impl LocalFileSource {
     /// 读文件并做准入检查（大小、NUL、UTF-8），返回已确认是合法 UTF-8 的字节；
     /// 调用方需要哈希时用它可以省掉一次转换。
     pub fn read_bytes(&self, path: &Path) -> ClientResult<Vec<u8>> {
-        if let Some(log) = &self.read_log {
-            if let Ok(mut guard) = log.lock() {
-                guard.push(path.to_path_buf());
-            }
+        if let Some(log) = &self.read_log
+            && let Ok(mut guard) = log.lock()
+        {
+            guard.push(path.to_path_buf());
         }
         let file = fs::File::open(path)?;
         let mut data = Vec::new();

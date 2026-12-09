@@ -484,12 +484,12 @@ impl Core {
             // Python 版在这里 `continue` 且保留旧记录，会让已变成二进制的文件继续按旧内容被索引。
             let Some(hashed) = hashed else { continue };
             known_paths.insert(file.relative.clone());
-            if let Some(overlay) = explicit.get(&file.relative) {
-                if overlay.blob_name.as_deref() != Some(hashed.blob_name.as_str()) {
-                    // 编辑器里的未保存内容与磁盘不同：保留暂存内容。
-                    records.push((*overlay).clone());
-                    continue;
-                }
+            if let Some(overlay) = explicit.get(&file.relative)
+                && overlay.blob_name.as_deref() != Some(hashed.blob_name.as_str())
+            {
+                // 编辑器里的未保存内容与磁盘不同：保留暂存内容。
+                records.push((*overlay).clone());
+                continue;
             }
             records.push(FileRecord {
                 path: file.relative.clone(),
@@ -597,14 +597,13 @@ impl Core {
                 }
             };
             let blob_name = self.identity.calculate_bytes(&relative, &bytes)?;
-            if let Some(existing) = current.files.get(&relative) {
-                if existing.source == "explicit"
-                    && existing.status == FileStatus::Present
-                    && existing.blob_name.as_deref() != Some(blob_name.as_str())
-                {
-                    records.push(existing.clone());
-                    continue;
-                }
+            if let Some(existing) = current.files.get(&relative)
+                && existing.source == "explicit"
+                && existing.status == FileStatus::Present
+                && existing.blob_name.as_deref() != Some(blob_name.as_str())
+            {
+                records.push(existing.clone());
+                continue;
             }
             records.push(FileRecord {
                 path: relative.clone(),
@@ -637,10 +636,10 @@ impl Core {
             } else if row.status == FileStatus::Skipped.as_str() {
                 skipped.push(row.path.clone());
             }
-            if let Some(name) = row.committed_blob_name.as_deref() {
-                if !name.is_empty() {
-                    committed_names.insert(name.to_string());
-                }
+            if let Some(name) = row.committed_blob_name.as_deref()
+                && !name.is_empty()
+            {
+                committed_names.insert(name.to_string());
             }
         }
         skipped.sort();
@@ -750,12 +749,11 @@ impl Core {
         let rows = self.state.load_file_rows()?;
         let mut current_records: BTreeMap<&str, &FileRow> = BTreeMap::new();
         for row in &rows {
-            if row.is_present() {
-                if let Some(name) = row.blob_name.as_deref() {
-                    if !name.is_empty() {
-                        current_records.insert(name, row);
-                    }
-                }
+            if row.is_present()
+                && let Some(name) = row.blob_name.as_deref()
+                && !name.is_empty()
+            {
+                current_records.insert(name, row);
             }
         }
         let current_names: Vec<String> = current_records.keys().map(|n| n.to_string()).collect();

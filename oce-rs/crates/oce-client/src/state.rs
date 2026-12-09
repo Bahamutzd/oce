@@ -103,10 +103,10 @@ const META_UPSERT: &str = "INSERT INTO meta(key,value) VALUES(?,?) \
 impl SQLiteStateStore {
     pub fn new(path: impl AsRef<Path>) -> ClientResult<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&path)?;
         conn.busy_timeout(Duration::from_secs(30))?;

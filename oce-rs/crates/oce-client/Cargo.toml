@@ -3,7 +3,8 @@ name = "oce-client"
 description = "OpenContextEngine 客户端（Rust 版）：工作区同步、检索 CLI 与 MCP server"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# rmcp 3（MCP SDK）要求 Rust 1.88；服务端各 crate 仍是 1.85。
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 

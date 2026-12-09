@@ -34,7 +34,7 @@ tests/contract    黑盒 HTTP 契约测试
 
 ## 本地构建与运行
 
-要求 Rust >= 1.85（edition 2024）。
+要求 Rust >= 1.85（edition 2024）；客户端 `oce-client` 需要 >= 1.88（MCP SDK rmcp 3 的要求）。
 
 ```bash
 cargo build --release --locked --bin oce
