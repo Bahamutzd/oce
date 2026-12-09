@@ -264,6 +264,9 @@ pub struct ServerOptions {
     pub max_workspaces: usize,
     /// Rust 版新增：`workspace_folder` 不在任何根下时，只要是项目根目录也按需索引（`--allow-any-workspace`）。
     pub allow_any_workspace: bool,
+    /// 仅供测试：模拟常驻清理线程创建失败（启动应报错）。
+    #[doc(hidden)]
+    pub simulate_reaper_spawn_failure: bool,
     /// Rust 版新增：用户主目录（`allow_any_workspace` 下拒绝它及其直接父目录）；`None` 时取 HOME / USERPROFILE。
     pub home_dir: Option<PathBuf>,
     /// Rust 版新增：按需工作区默认状态目录（无 `state_dir` 时使用）；`None` 为 `~/.oce/client-state`。
@@ -281,6 +284,7 @@ impl Default for ServerOptions {
             log_level: "warning".to_string(),
             ondemand_roots: Vec::new(),
             allow_any_workspace: false,
+            simulate_reaper_spawn_failure: false,
             home_dir: None,
             max_workspaces: DEFAULT_MAX_WORKSPACES,
             ondemand_state_dir: None,
@@ -314,9 +318,16 @@ struct Core {
     base_settings: ClientSettings,
     backend_factory: BackendFactory,
     debounce_ms: u64,
-    ondemand: Mutex<OnDemand>,
-    /// 测试用：让「创建后台停止线程」失败，验证回退路径。
-    fail_stop_spawn: AtomicBool,
+    ondemand: Arc<Mutex<OnDemand>>,
+    /// 常驻清理线程（只在启用按需索引时创建）：淘汰不再创建任何线程。
+    reaper: Option<Reaper>,
+}
+
+/// 常驻清理线程的句柄：淘汰任务经 `tx` 入队；`shutdown` 设置 `end_deadline` 后丢掉 `tx` 让它收尾退出。
+struct Reaper {
+    tx: Mutex<Option<std::sync::mpsc::Sender<Victim>>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    end_deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 /// 按需工作区表。
@@ -328,10 +339,13 @@ struct OnDemand {
     tick: u64,
     /// 已 `shutdown`：不再创建新的按需索引器。
     closed: bool,
-    /// 停止线程创建失败、等待按退避重试的淘汰任务（记录仍在 `stopping` 里挡着该工作区）。
-    pending: Vec<PendingStop>,
     /// 已移出表、正在退出的按需工作区：旧同步线程真正结束前保留记录，期间不得为同一工作区新建实例。
-    stopping: HashMap<String, Arc<StopSignal>>,
+    stopping: HashMap<String, StoppingEntry>,
+}
+
+struct StoppingEntry {
+    signal: Arc<StopSignal>,
+    indexer: Arc<WorkspaceIndexer>,
 }
 
 /// 「旧实例已完全退出」的信号。
@@ -392,16 +406,6 @@ impl StopSignal {
     }
 }
 
-/// 停止线程创建失败后留待重试的淘汰任务。
-struct PendingStop {
-    victim: Victim,
-    next_retry: Instant,
-    backoff: Duration,
-}
-
-const INITIAL_STOP_BACKOFF: Duration = Duration::from_millis(20);
-const MAX_STOP_BACKOFF: Duration = Duration::from_secs(1);
-
 /// 因超出活动上限被移出表、等待停止的按需索引器。
 struct Victim {
     key: String,
@@ -409,113 +413,81 @@ struct Victim {
     signal: Arc<StopSignal>,
 }
 
+/// 旧实例已完全退出（或放弃等待）：从「正在退出」表里移除记录并发出完成信号。
+fn finish_record(ondemand: &Mutex<OnDemand>, victim: &Victim) {
+    lock(ondemand).stopping.remove(&victim.key);
+    victim.signal.finish();
+}
+
 impl Core {
-    /// 停止被淘汰的索引器：等同步线程真正结束、关闭运行时后，才从「正在退出」表里移除并发出信号。
-    fn finish_stop(&self, victim: Victim) {
-        victim.indexer.stop_and_wait();
-        lock(&self.ondemand).stopping.remove(&victim.key);
-        victim.signal.finish();
-    }
-}
-
-/// 尝试在独立线程里停止被淘汰的索引器；线程创建失败时把受害者原样交还。
-fn try_spawn_stop(core: &Arc<Core>, victim: Victim) -> Result<(), Victim> {
-    if core.fail_stop_spawn.load(Ordering::SeqCst) {
-        return Err(victim);
-    }
-    // 闭包被 `spawn` 消耗后无法取回受害者，所以放进共享槽里，谁先拿到谁执行。
-    let slot = Arc::new(Mutex::new(Some(victim)));
-    let spawned = {
-        let core = Arc::clone(core);
-        let slot = Arc::clone(&slot);
-        std::thread::Builder::new()
-            .name("oce-evict".to_string())
-            .spawn(move || {
-                let victim = lock(&slot).take();
-                if let Some(victim) = victim {
-                    core.finish_stop(victim);
-                }
-            })
-    };
-    match spawned {
-        Ok(_) => Ok(()),
-        Err(_) => lock(&slot).take().map_or(Ok(()), Err),
-    }
-}
-
-/// 停止被淘汰的索引器（停止要等监听与同步线程退出，不能阻塞运行时，所以放在独立线程里）。
-/// 线程创建失败（达到线程数 / 虚拟内存限制）时不依赖任何还要再建线程的回退（tokio 阻塞池同样会 panic）：
-/// 处在 Tokio 上下文里就把任务留在待重试队列，之后在解析 / 在途调用释放 / 等待期间按退避重试；
-/// 没有 Tokio 上下文（纯同步调用）才在当前线程里直接停止。`stopping` 记录在停止完成前一直保留。
-fn spawn_stops(core: &Arc<Core>, victims: Vec<Victim>) {
-    for victim in victims {
-        if let Err(victim) = try_spawn_stop(core, victim) {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                lock(&core.ondemand).pending.push(PendingStop {
-                    victim,
-                    next_retry: Instant::now() + INITIAL_STOP_BACKOFF,
-                    backoff: INITIAL_STOP_BACKOFF,
-                });
-            } else {
-                core.finish_stop(victim);
+    /// 淘汰：先在调用线程里非阻塞地通知旧索引器停止，再把「等待退出 + 关闭运行时 + 清理记录」交给常驻清理线程。
+    /// 不创建线程、不阻塞调用方；`stopping` 记录在清理完成前一直挡着该工作区。
+    fn dispatch_evictions(&self, victims: Vec<Victim>) {
+        for victim in victims {
+            victim.indexer.signal_stop();
+            let leftover = match &self.reaper {
+                Some(reaper) => match lock(&reaper.tx).as_ref() {
+                    Some(tx) => tx.send(victim).err().map(|err| err.0),
+                    None => Some(victim),
+                },
+                None => Some(victim),
+            };
+            if let Some(victim) = leftover {
+                // 清理线程已结束（关闭期间）：就地收尾，不遗留记录；旧实例已收到停止通知。
+                tracing::warn!("清理线程已结束，就地收尾被淘汰的工作区 {}", victim.key);
+                let _ = victim.indexer.wait_stopped(Some(Instant::now()));
+                finish_record(&self.ondemand, &victim);
             }
         }
     }
 }
 
-/// 重试到期的待停止任务；仍失败的退避加倍后重新排队。永不 panic、不在调用线程里执行停止。
-fn retry_pending_stops(core: &Arc<Core>) {
-    let due: Vec<PendingStop> = {
-        let mut table = lock(&core.ondemand);
-        if table.pending.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut table.pending)
-            .into_iter()
-            .partition(|p| p.next_retry <= now);
-        table.pending = later;
-        due
-    };
-    for pending in due {
-        let backoff = pending.backoff;
-        if let Err(victim) = try_spawn_stop(core, pending.victim) {
-            let backoff = (backoff * 2).min(MAX_STOP_BACKOFF);
-            lock(&core.ondemand).pending.push(PendingStop {
-                victim,
-                next_retry: Instant::now() + backoff,
-                backoff,
-            });
-        }
-    }
-}
-
-/// 等旧实例退出（异步）：按小片等待，每片先重试待停止任务；返回是否在截止时间前完成。
-async fn wait_stopped(core: &Arc<Core>, signal: &StopSignal, deadline: Option<Instant>) -> bool {
+/// 清理线程主体：收下淘汰任务，轮询各旧实例是否已退出（不会被某个长同步挡住别的任务），
+/// 退出后关闭运行时、清理记录。发送端关闭后处理完队列退出；超过 `end_deadline` 就放弃等待。
+fn reaper_main(
+    rx: std::sync::mpsc::Receiver<Victim>,
+    ondemand: Arc<Mutex<OnDemand>>,
+    end_deadline: Arc<Mutex<Option<Instant>>>,
+) {
+    use std::sync::mpsc::RecvTimeoutError;
+    let mut active: Vec<Victim> = Vec::new();
+    let mut closing = false;
     loop {
-        retry_pending_stops(core);
-        let slice_end = Instant::now() + Duration::from_millis(50);
-        let end = deadline.map_or(slice_end, |d| d.min(slice_end));
-        if signal.wait_until(Some(end)).await {
-            return true;
+        if closing {
+            std::thread::sleep(Duration::from_millis(10));
+        } else {
+            let received = if active.is_empty() {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(Duration::from_millis(10))
+            };
+            match received {
+                Ok(victim) => active.push(victim),
+                Err(RecvTimeoutError::Disconnected) => closing = true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            while let Ok(victim) = rx.try_recv() {
+                active.push(victim);
+            }
         }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return false;
-        }
-    }
-}
-
-/// 同 [`wait_stopped`]，阻塞版（同步入口用）。
-fn wait_stopped_blocking(core: &Arc<Core>, signal: &StopSignal, deadline: Option<Instant>) -> bool {
-    loop {
-        retry_pending_stops(core);
-        let slice_end = Instant::now() + Duration::from_millis(50);
-        let end = deadline.map_or(slice_end, |d| d.min(slice_end));
-        if signal.wait_blocking(Some(end)) {
-            return true;
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return false;
+        active.retain(|victim| {
+            if victim.indexer.wait_stopped(Some(Instant::now())) {
+                finish_record(&ondemand, victim);
+                false
+            } else {
+                true
+            }
+        });
+        if closing {
+            if active.is_empty() {
+                break;
+            }
+            if lock(&end_deadline).is_some_and(|d| Instant::now() >= d) {
+                for victim in active.drain(..) {
+                    finish_record(&ondemand, &victim);
+                }
+                break;
+            }
         }
     }
 }
@@ -551,8 +523,7 @@ impl Drop for InflightGuard {
             let mut table = lock(&self.core.ondemand);
             evict_over_limit(&mut table, self.core.max_workspaces, None)
         };
-        spawn_stops(&self.core, victims);
-        retry_pending_stops(&self.core);
+        self.core.dispatch_evictions(victims);
     }
 }
 
@@ -573,7 +544,13 @@ fn evict_over_limit(table: &mut OnDemand, max: usize, keep: Option<&str>) -> Vec
         let Some(key) = victim else { break };
         if let Some(entry) = table.entries.remove(&key) {
             let signal = StopSignal::new();
-            table.stopping.insert(key.clone(), Arc::clone(&signal));
+            table.stopping.insert(
+                key.clone(),
+                StoppingEntry {
+                    signal: Arc::clone(&signal),
+                    indexer: Arc::clone(&entry.indexer),
+                },
+            );
             evicted.push(Victim {
                 key,
                 indexer: entry.indexer,
@@ -732,6 +709,31 @@ pub fn create_server(
             )),
         );
     }
+    // 常驻清理线程：启动时创建（失败则启动报错），之后的淘汰不再创建任何线程。
+    let ondemand: Arc<Mutex<OnDemand>> = Arc::default();
+    let reaper = if !ondemand_roots.is_empty() || options.allow_any_workspace {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let end_deadline: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let spawned = if options.simulate_reaper_spawn_failure {
+            Err(std::io::Error::other("simulated thread spawn failure"))
+        } else {
+            let ondemand = Arc::clone(&ondemand);
+            let end_deadline = Arc::clone(&end_deadline);
+            std::thread::Builder::new()
+                .name("oce-reaper".to_string())
+                .spawn(move || reaper_main(rx, ondemand, end_deadline))
+        };
+        let handle = spawned.map_err(|err| {
+            ClientError::Configuration(format!("cannot start the eviction worker thread: {err}"))
+        })?;
+        Some(Reaper {
+            tx: Mutex::new(Some(tx)),
+            handle: Mutex::new(Some(handle)),
+            end_deadline,
+        })
+    } else {
+        None
+    };
     Ok(OceMcpServer {
         core: Arc::new(Core {
             roots,
@@ -755,8 +757,8 @@ pub fn create_server(
             base_settings: settings.clone(),
             backend_factory,
             debounce_ms: options.debounce_ms,
-            ondemand: Mutex::new(OnDemand::default()),
-            fail_stop_spawn: AtomicBool::new(false),
+            ondemand,
+            reaper,
         }),
     })
 }
@@ -804,12 +806,6 @@ impl OceMcpServer {
         lock(&self.core.ondemand).stopping.len()
     }
 
-    /// 仅供测试：让之后的后台停止线程创建失败（模拟线程数 / 虚拟内存上限）。
-    #[doc(hidden)]
-    pub fn force_stop_spawn_failure(&self, on: bool) {
-        self.core.fail_stop_spawn.store(on, Ordering::SeqCst);
-    }
-
     /// 是否开启了 `allow_any_workspace`。
     pub fn allow_any_workspace(&self) -> bool {
         self.core.allow_any_workspace
@@ -853,21 +849,43 @@ impl OceMcpServer {
 
     /// Python lifespan 的退出部分：停止全部索引器。
     pub fn shutdown(&self) {
-        for indexer in self.core.indexers.values() {
-            indexer.stop();
-        }
-        let ondemand: Vec<Arc<WorkspaceIndexer>> = {
-            let mut table = lock(&self.core.ondemand);
+        let core = &self.core;
+        // 整体等待沿用 5 秒上限：先对所有索引器（含正在退出的）发停止通知，再统一等到同一个截止时间。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (ondemand, stopping): (Vec<Arc<WorkspaceIndexer>>, Vec<Arc<WorkspaceIndexer>>) = {
+            let mut table = lock(&core.ondemand);
             table.closed = true;
-            table.entries.drain().map(|(_, e)| e.indexer).collect()
+            (
+                table.entries.drain().map(|(_, e)| e.indexer).collect(),
+                table
+                    .stopping
+                    .values()
+                    .map(|e| Arc::clone(&e.indexer))
+                    .collect(),
+            )
         };
-        for indexer in ondemand {
-            indexer.stop();
+        for indexer in core.indexers.values().chain(&ondemand).chain(&stopping) {
+            indexer.signal_stop();
         }
-        // 还没能启动停止线程的淘汰任务：退出时在当前（阻塞）线程里做完。
-        let pending = std::mem::take(&mut lock(&self.core.ondemand).pending);
-        for stop in pending {
-            self.core.finish_stop(stop.victim);
+        // 清理线程：设置收尾截止时间、关闭队列，它处理完队列（或到期放弃）后退出。
+        if let Some(reaper) = &core.reaper {
+            *lock(&reaper.end_deadline) = Some(deadline);
+            lock(&reaper.tx).take();
+        }
+        for indexer in core.indexers.values().chain(&ondemand) {
+            indexer.wait_stopped(Some(deadline));
+        }
+        if let Some(reaper) = &core.reaper {
+            let handle = lock(&reaper.handle).take();
+            if let Some(handle) = handle {
+                let limit = deadline + Duration::from_millis(500);
+                while !handle.is_finished() && Instant::now() < limit {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if handle.is_finished() {
+                    let _ = handle.join();
+                }
+            }
         }
     }
 
@@ -916,7 +934,6 @@ impl OceMcpServer {
     /// 解析工具调用的目标工作区；按需工作区在此取或创建，并登记在途调用。
     fn resolve_target(&self, workspace_folder: Option<&str>) -> Result<Resolved, String> {
         let core = &self.core;
-        retry_pending_stops(core);
         let Some(folder) = workspace_folder else {
             if !core.ondemand_roots.is_empty() || core.allow_any_workspace {
                 let allowed: Vec<String> = core
@@ -1051,10 +1068,10 @@ impl OceMcpServer {
             }));
         }
         // 旧实例还在退出：同一工作区任意时刻至多一个同步实例，等它结束后再新建。
-        if let Some(signal) = table.stopping.get(&key) {
-            if !signal.is_done() {
+        if let Some(entry) = table.stopping.get(&key) {
+            if !entry.signal.is_done() {
                 return Ok(Resolved::Stopping {
-                    signal: Arc::clone(signal),
+                    signal: Arc::clone(&entry.signal),
                     root: requested,
                 });
             }
@@ -1123,9 +1140,7 @@ impl OceMcpServer {
                 Resolved::Stopping { signal, root } => {
                     // 预算内等旧实例退出；预算用完返回与未就绪时一致的 indexing 载荷。
                     // 等完一轮后又解析到「正在退出」说明没有进展，不再忙等，直接按预算耗尽处理。
-                    if !wait_stopped_blocking(&self.core, &signal, deadline)
-                        || std::mem::replace(&mut spun, true)
-                    {
+                    if !signal.wait_blocking(deadline) || std::mem::replace(&mut spun, true) {
                         return Ok(RetrievalPayload::indexing(root.display().to_string()));
                     }
                 }
@@ -1133,7 +1148,7 @@ impl OceMcpServer {
         };
         // 与异步入口一样在后台完成淘汰：旧实例的整个同步可能要很久，不能让无关工作区的请求陪着等。
         // `stopping` 记录会阻止被淘汰的工作区在旧实例退出前被重复创建。
-        spawn_stops(&self.core, target.evicted);
+        self.core.dispatch_evictions(target.evicted);
         let result = target
             .indexer
             .retrieve_until(information_request, deadline)
@@ -1267,9 +1282,7 @@ impl ServerHandler for OceMcpServer {
                 Ok(Resolved::Stopping { signal, root }) => {
                     // 旧实例仍在退出：在 ready_timeout 预算内等它结束再新建；用完则返回 indexing。
                     // 等完一轮后又解析到「正在退出」说明没有进展，不再忙等。
-                    if !wait_stopped(&server.core, &signal, deadline).await
-                        || std::mem::replace(&mut spun, true)
-                    {
+                    if !signal.wait_until(deadline).await || std::mem::replace(&mut spun, true) {
                         return structured_result(&RetrievalPayload::indexing(
                             root.display().to_string(),
                         ));
@@ -1284,7 +1297,7 @@ impl ServerHandler for OceMcpServer {
             guard,
             evicted,
         } = target;
-        spawn_stops(&server.core, evicted);
+        server.core.dispatch_evictions(evicted);
         // 先在异步侧排队再进入 blocking 池：并发调用风暴下线程数有界。
         // 调用被取消时 future 被丢弃，名额随之归还。
         let mut early_payload = None;
@@ -1429,6 +1442,7 @@ pub fn run_mcp_configuration(configuration: McpConfiguration) -> ClientResult<()
         log_level: configuration.log_level.clone(),
         ondemand_roots: configuration.ondemand_roots.clone(),
         allow_any_workspace: configuration.allow_any_workspace,
+        simulate_reaper_spawn_failure: false,
         home_dir: None,
         max_workspaces: configuration.max_workspaces,
         ondemand_state_dir: None,

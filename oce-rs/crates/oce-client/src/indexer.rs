@@ -231,6 +231,8 @@ struct State {
     last_error: Option<String>,
     watch: Option<Box<dyn WatchControl>>,
     worker: Option<JoinHandle<()>>,
+    /// 运行时已关闭（只关闭一次）。
+    runtime_closed: bool,
 }
 
 impl State {
@@ -249,6 +251,7 @@ impl State {
             last_error: None,
             watch: None,
             worker: None,
+            runtime_closed: false,
         }
     }
 
@@ -389,46 +392,65 @@ impl WorkspaceIndexer {
         Ok(())
     }
 
+    /// 停止并等待（最多 5 秒）：[`WorkspaceIndexer::signal_stop`] 之后 [`WorkspaceIndexer::wait_stopped`]。
     pub fn stop(&self) {
-        self.stop_with(Some(Duration::from_secs(5)));
+        self.signal_stop();
+        self.wait_stopped(Some(Instant::now() + Duration::from_secs(5)));
     }
 
-    /// 与 [`WorkspaceIndexer::stop`] 相同，但一直等到同步线程真正结束（不以 5 秒超时当作结束）才返回，
-    /// 并在返回前关闭运行时。按需索引器被淘汰时用它，保证同一工作区的旧实例完全退出后才允许新建实例。
-    pub fn stop_and_wait(&self) {
-        self.stop_with(None);
-    }
-
-    fn stop_with(&self, wait: Option<Duration>) {
+    /// 非阻塞地发出停止通知：置停止标志、唤醒工作线程、通知监听停止；不等待任何线程退出，可重复调用。
+    pub fn signal_stop(&self) {
         let shared = &self.shared;
-        let (watch, worker) = {
+        let watch = {
             let mut st = lock(&shared.state);
             if !st.started {
-                drop(st);
-                lock(&shared.runtime).close();
                 return;
             }
             st.stop = true;
             shared.cond.notify_all();
-            (st.watch.take(), st.worker.take())
+            st.watch.take()
         };
+        // 监听的停止通知放在状态锁之外（监听回调会取这把锁）；句柄放回去，留给 `wait_stopped` 汇合线程。
+        if let Some(watch) = watch {
+            watch.stop();
+            lock(&shared.state).watch = Some(watch);
+        }
+    }
+
+    /// 等同步线程真正结束并关闭运行时，直到 `deadline`（`None` 为不设限）；返回是否已完全退出。
+    /// 未到期就返回 `false` 时不会丢状态，之后可以再次调用继续等待；运行时只会关闭一次。
+    /// 应先调用 [`WorkspaceIndexer::signal_stop`]。
+    pub fn wait_stopped(&self, deadline: Option<Instant>) -> bool {
+        let shared = &self.shared;
+        let watch = lock(&shared.state).watch.take();
         if let Some(mut watch) = watch {
             watch.stop();
             watch.join(Some(Duration::from_secs(2)));
         }
-        if let Some(worker) = worker {
-            // std 的 JoinHandle 没有带超时的 join：轮询 is_finished，最多等 5 秒；
-            // 超时说明工作线程还卡在同步里，此时不能关闭运行时（它被工作线程占用）。
-            let deadline = wait.map(|w| Instant::now() + w);
-            while !worker.is_finished() {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return;
+        loop {
+            let finished = lock(&shared.state)
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.is_finished());
+            if finished {
+                let worker = lock(&shared.state).worker.take();
+                if let Some(worker) = worker {
+                    let _ = worker.join();
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                let mut st = lock(&shared.state);
+                if !st.runtime_closed {
+                    st.runtime_closed = true;
+                    drop(st);
+                    lock(&shared.runtime).close();
+                }
+                return true;
             }
-            let _ = worker.join();
+            // 工作线程还卡在同步里：此时不能关闭运行时（它被工作线程占用）。
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        lock(&shared.runtime).close();
     }
 
     pub fn request_full_sync(&self) {

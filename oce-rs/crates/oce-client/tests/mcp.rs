@@ -56,6 +56,8 @@ struct FakeRuntime {
     root: PathBuf,
     calls: Calls,
     sync_gate: Option<Gate>,
+    /// 卡在闸门里的最长时间。
+    gate_wait: Duration,
     /// 第一次 `sync_paths` 失败（Python `FailingOnceContext`）。
     fail_sync_paths_once: bool,
     failed: bool,
@@ -74,7 +76,7 @@ impl IndexerRuntime for FakeRuntime {
         self.log(format!("context:{}", self.root.display()));
         self.log("sync".to_string());
         if let Some(gate) = &self.sync_gate {
-            gate.wait(Duration::from_secs(5));
+            gate.wait(self.gate_wait);
         }
         match &self.fail_sync {
             Some(message) => Err(ClientError::Transport(message.clone())),
@@ -129,6 +131,8 @@ impl IgnoreMatcher for StubMatcher {
 struct Fixture {
     calls: Calls,
     gate: Option<Gate>,
+    /// 闸门最长等待；`None` 为 5 秒。
+    gate_wait: Option<Duration>,
     fail_sync_paths_once: bool,
     fail_sync: Option<String>,
     ignored: Vec<String>,
@@ -154,6 +158,7 @@ impl Fixture {
                     root: settings.root.clone(),
                     calls: Arc::clone(&fixture.calls),
                     sync_gate: fixture.gate.clone(),
+                    gate_wait: fixture.gate_wait.unwrap_or(Duration::from_secs(5)),
                     fail_sync_paths_once: fixture.fail_sync_paths_once,
                     failed: false,
                     fail_sync: fixture.fail_sync.clone(),
@@ -2051,8 +2056,53 @@ fn sync_entry_does_not_wait_for_unrelated_evicted_workspace() {
 }
 
 #[test]
-fn stop_thread_spawn_failure_still_stops_old_instance_and_clears_record() {
+fn eviction_completes_in_the_background_even_when_idle() {
     let p = projects(&["a", "b"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 1, vec![], Duration::from_secs(2));
+    ask(&server, &p.work.join("a")).unwrap();
+    ask(&server, &p.work.join("b")).unwrap();
+    // 之后没有任何请求：常驻清理线程也要把 a 停掉并清掉记录。
+    settle(&server);
+    assert_eq!(closes(&fixture, &p.work.join("a")), 1);
+    assert_eq!(server.ondemand_indexers().len(), 1);
+    server.shutdown();
+}
+
+#[test]
+fn shutdown_is_bounded_even_with_long_running_syncs() {
+    let p = projects(&["a", "b", "c"]);
+    let gate = Gate::default();
+    let fixture = Fixture {
+        gate: Some(gate.clone()),
+        gate_wait: Some(Duration::from_secs(30)),
+        ..Fixture::default()
+    };
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 1, vec![], Duration::from_millis(100));
+    // a 被淘汰后还卡在长同步里（交给清理线程），b 在表里同样卡着。
+    assert_eq!(ask(&server, &p.work.join("a")).unwrap(), "indexing");
+    assert_eq!(ask(&server, &p.work.join("b")).unwrap(), "indexing");
+    assert_eq!(server.stopping_count(), 1);
+    let started = std::time::Instant::now();
+    server.shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "shutdown 耗时 {elapsed:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "shutdown 没有等到上限 {elapsed:?}"
+    );
+    assert_eq!(server.stopping_count(), 0);
+    gate.set();
+}
+
+#[test]
+fn shutdown_concurrent_with_evictions_leaves_nothing_behind() {
+    let p = projects(&["a", "b", "c"]);
     let fixture = Fixture::default();
     let seen: SeenStates = Arc::default();
     let server = Arc::new(ondemand_server(
@@ -2063,89 +2113,43 @@ fn stop_thread_spawn_failure_still_stops_old_instance_and_clears_record() {
         vec![],
         Duration::from_millis(300),
     ));
-    let (a, b) = (p.work.join("a"), p.work.join("b"));
-    assert_eq!(ask(&server, &a).unwrap(), "ready");
-    // 之后创建后台停止线程都会失败：淘汰 a 时必须退回别的方式，真正停掉 a 并清掉记录。
-    server.force_stop_spawn_failure(true);
-    assert_eq!(ask(&server, &b).unwrap(), "ready");
-    assert_eq!(server.stopping_count(), 0);
-    assert_eq!(closes(&fixture, &a), 1);
-    // 再请求 a：不会反复解析成「正在退出」而无限重试；放到线程里并设上限，避免旧行为把测试挂死。
-    let (tx, rx) = std::sync::mpsc::channel();
-    {
-        let server = Arc::clone(&server);
-        let a = a.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(ask(&server, &a));
-        });
-    }
-    let result = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("请求 a 无限重试")
-        .unwrap();
-    assert_eq!(result, "ready");
-    server.force_stop_spawn_failure(false);
+    let workers: Vec<_> = (0..4)
+        .map(|i| {
+            let server = Arc::clone(&server);
+            let dirs: Vec<PathBuf> = ["a", "b", "c"].iter().map(|n| p.work.join(n)).collect();
+            std::thread::spawn(move || {
+                for round in 0..40 {
+                    let _ = ask(&server, &dirs[(round + i) % 3]);
+                }
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(30));
     server.shutdown();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(server.stopping_count(), 0);
+    assert!(server.ondemand_indexers().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stop_spawn_failure_inside_tokio_defers_and_retries_without_new_threads() {
-    let p = projects(&["a", "b"]);
-    let fixture = Fixture::default();
-    let seen: SeenStates = Arc::default();
-    let server = Arc::new(ondemand_server(
-        &p,
-        &fixture,
-        &seen,
-        1,
-        vec![],
-        Duration::from_millis(200),
-    ));
-    let (a, b) = (p.work.join("a"), p.work.join("b"));
-    let run = |dir: PathBuf| {
-        let server = Arc::clone(&server);
-        async move {
-            tokio::task::spawn_blocking(move || ask(&server, &dir))
-                .await
-                .unwrap()
-        }
-    };
-    let created_a = || {
-        seen.lock()
-            .unwrap()
-            .iter()
-            .filter(|(root, _)| *root == resolved(&a))
-            .count()
-    };
-    assert_eq!(run(a.clone()).await.unwrap(), "ready");
-    // 停止线程创建失败，且处在 Tokio 上下文里：不能依赖任何要再建线程的回退（阻塞池同样会 panic），
-    // 也不能在此执行长时间停止；停止任务留待之后重试。
-    server.force_stop_spawn_failure(true);
-    assert_eq!(run(b.clone()).await.unwrap(), "ready");
-    assert_eq!(server.stopping_count(), 1);
-    assert_eq!(closes(&fixture, &a), 0);
-    // 期间请求 a：在 ready_timeout 预算内返回 indexing，不忙等、不新建第二个实例。
-    let started = std::time::Instant::now();
-    assert_eq!(run(a.clone()).await.unwrap(), "indexing");
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(created_a(), 1);
-    assert_eq!(server.stopping_count(), 1);
-    // 钩子恢复后，下一次尝试能完成停止并清理记录。
-    server.force_stop_spawn_failure(false);
-    let started = std::time::Instant::now();
-    loop {
-        if run(a.clone()).await.unwrap() == "ready" {
-            break;
-        }
-        assert!(started.elapsed() < Duration::from_secs(5), "重试没有完成");
-    }
-    assert_eq!(closes(&fixture, &a), 1);
-    assert_eq!(created_a(), 2);
-    let server = Arc::clone(&server);
-    tokio::task::spawn_blocking(move || {
-        settle(&server);
-        server.shutdown();
-    })
-    .await
-    .unwrap();
+#[test]
+fn reaper_spawn_failure_is_a_startup_error() {
+    let p = projects(&["a"]);
+    let mut opts = options(Duration::from_secs(1));
+    opts.ondemand_roots = vec![p.work.clone()];
+    opts.ondemand_state_dir = Some(p.states.clone());
+    opts.simulate_reaper_spawn_failure = true;
+    let err = create_server(&settings(&p.work), opts, Fixture::default().factory())
+        .err()
+        .expect("启动应当失败");
+    assert!(
+        err.to_string()
+            .contains("cannot start the eviction worker thread"),
+        "{err}"
+    );
+    // 没有启用按需索引时不需要清理线程，不受影响。
+    let mut opts = options(Duration::from_secs(1));
+    opts.simulate_reaper_spawn_failure = true;
+    assert!(create_server(&settings(&p.work), opts, Fixture::default().factory()).is_ok());
 }
