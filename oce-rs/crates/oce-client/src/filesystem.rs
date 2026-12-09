@@ -105,7 +105,12 @@ impl LocalFileSource {
                         Err(_) => continue,
                     },
                 };
-                if matcher.ignores(&relative, false) || metadata.len() > self.max_file_size {
+                // 只接受普通文件（含指向普通文件的符号链接，与 Python `Path.is_file()` 一致）：
+                // FIFO、套接字、设备文件会在 `File::open`/读取处永久阻塞或读出无尽数据。
+                if !metadata.is_file()
+                    || matcher.ignores(&relative, false)
+                    || metadata.len() > self.max_file_size
+                {
                     continue;
                 }
                 files.push(ScannedFile {
@@ -236,5 +241,30 @@ mod tests {
             .map(|file| file.relative)
             .collect();
         assert_eq!(names, vec![".gitignore", "src/a.py"]);
+    }
+
+    /// FIFO 不是普通文件：扫描必须跳过它，否则后续读取会永久阻塞。符号链接指向普通文件仍要收录。
+    #[cfg(unix)]
+    #[test]
+    fn iter_files_skips_fifo_but_keeps_symlink_to_file() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("real.txt"), "r").unwrap();
+        std::os::unix::fs::symlink(root.join("real.txt"), root.join("link.txt")).unwrap();
+        let status = Command::new("mkfifo")
+            .arg(root.join("pipe.fifo"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // 指向 FIFO 的符号链接同样不是普通文件。
+        std::os::unix::fs::symlink(root.join("pipe.fifo"), root.join("pipe-link")).unwrap();
+        let matcher = LayeredIgnoreMatcher::new(root, &[]);
+        let names: Vec<String> = LocalFileSource::new()
+            .iter_files(root, &matcher)
+            .into_iter()
+            .map(|file| file.relative)
+            .collect();
+        assert_eq!(names, vec!["link.txt", "real.txt"]);
     }
 }
