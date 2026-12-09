@@ -251,7 +251,11 @@ pub(crate) fn score_content(lc: &str, needles: &[Needle]) -> Vec<IdentFeature> {
         {
             plain += 10.0;
         }
-        out.push(IdentFeature { idx, plain, handler });
+        out.push(IdentFeature {
+            idx,
+            plain,
+            handler,
+        });
     }
     out
 }
@@ -474,7 +478,9 @@ mod tests {
         assert_eq!(both.0, 0b11);
         assert_eq!(many.0, 0b01);
         assert!(total("nothing here", &n, "x.java").is_none());
-        let named = total("bcrypt", &n, "src/JmsfBCryptServiceImpl.java").unwrap().1;
+        let named = total("bcrypt", &n, "src/JmsfBCryptServiceImpl.java")
+            .unwrap()
+            .1;
         let other = total("bcrypt", &n, "src/Other.java").unwrap().1;
         assert!(named > other + 50.0);
     }

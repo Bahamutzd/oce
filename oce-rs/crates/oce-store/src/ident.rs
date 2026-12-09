@@ -236,7 +236,8 @@ impl Inner {
             Ok(_) => *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = None,
             Err(error) => {
                 warn!("标识符签名同步失败: {error}");
-                *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.to_string());
+                *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                    Some(error.to_string());
             }
         }
         self.syncing.store(false, Ordering::Release);

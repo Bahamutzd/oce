@@ -20,8 +20,8 @@ pub mod strategy;
 pub use classifier::{
     classify_query_intent, extract_code_identifiers, is_filename_query, should_use_path_index,
 };
-pub use oce_core::intent::{IntentPrediction, IntentProvider, IntentProviderError, QueryIntent};
 pub use ident_terms::{MAX_IDENT_TERMS, extract_ident_terms};
+pub use oce_core::intent::{IntentPrediction, IntentProvider, IntentProviderError, QueryIntent};
 pub use planner::HeuristicQueryPlanner;
 pub use resolver::{IntentDecision, IntentResolver, resolve_rules};
 pub use rules::{Rule, match_rule};

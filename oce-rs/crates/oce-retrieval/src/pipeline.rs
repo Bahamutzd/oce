@@ -19,8 +19,7 @@ use oce_core::ports::{
 use oce_core::search::{IdentRecall, IdentTerm, SearchHit};
 use oce_intent::{
     HeuristicQueryPlanner, IntentResolver, RetrievalStrategy, extract_ident_terms, extract_symbols,
-    get_strategy,
-    should_use_path_index, split_independent_clauses,
+    get_strategy, should_use_path_index, split_independent_clauses,
 };
 use oce_lexical::LexicalSearchStore;
 use tokio::sync::OnceCell;
@@ -481,11 +480,7 @@ impl RetrievalPipeline {
             .last()
             .or(tail.last())
             .map_or(f64::INFINITY, |h| h.score);
-        let kept: HashSet<HitKey> = reranked
-            .iter()
-            .chain(tail)
-            .map(search_hit_key)
-            .collect();
+        let kept: HashSet<HitKey> = reranked.iter().chain(tail).map(search_hit_key).collect();
         fused_order
             .iter()
             .filter(|h| !kept.contains(&search_hit_key(h)))

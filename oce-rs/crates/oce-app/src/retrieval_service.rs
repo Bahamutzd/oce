@@ -306,7 +306,10 @@ impl RetrievalService {
             ));
         }
         Ok(RetrieveResultInner {
-            formatted: format_retrieval_with_notice(&outcome.hits, outcome.audit.ident_pending.is_some()),
+            formatted: format_retrieval_with_notice(
+                &outcome.hits,
+                outcome.audit.ident_pending.is_some(),
+            ),
         })
     }
 }

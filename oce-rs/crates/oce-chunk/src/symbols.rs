@@ -60,10 +60,36 @@ static METHOD_PATTERN: Lazy<Option<Regex>> = Lazy::new(|| {
 });
 
 const NOT_A_RETURN_TYPE: &[&str] = &[
-    "async", "function", "get", "set", "return", "new", "await", "else", "throw", "case", "static",
-    "public", "private", "protected", "override", "virtual", "readonly", "abstract",
+    "async",
+    "function",
+    "get",
+    "set",
+    "return",
+    "new",
+    "await",
+    "else",
+    "throw",
+    "case",
+    "static",
+    "public",
+    "private",
+    "protected",
+    "override",
+    "virtual",
+    "readonly",
+    "abstract",
 ];
-const NOT_A_METHOD_NAME: &[&str] = &["if", "for", "while", "switch", "catch", "return", "synchronized", "using", "lock"];
+const NOT_A_METHOD_NAME: &[&str] = &[
+    "if",
+    "for",
+    "while",
+    "switch",
+    "catch",
+    "return",
+    "synchronized",
+    "using",
+    "lock",
+];
 
 /// 提取 chunk 内的标识符，按 `(identifier, kind)` 去重；已是 endpoint 的名字不再记 definition。
 pub fn extract_symbols(content: &str, start_line: u32, end_line: u32) -> Vec<SymbolOccurrence> {
@@ -107,8 +133,10 @@ pub fn extract_symbols(content: &str, start_line: u32, end_line: u32) -> Vec<Sym
     }
     if let Some(re) = METHOD_PATTERN.as_ref() {
         for caps in re.captures_iter(content) {
-            let (Some(ret), Some(id)) = (caps.get(1).map(|m| m.as_str()), caps.get(2).map(|m| m.as_str()))
-            else {
+            let (Some(ret), Some(id)) = (
+                caps.get(1).map(|m| m.as_str()),
+                caps.get(2).map(|m| m.as_str()),
+            ) else {
                 continue;
             };
             if NOT_A_RETURN_TYPE.contains(&ret)
@@ -184,7 +212,14 @@ mod tests {
         let src = "package a;\n@Component\npublic class JmsfBCryptServiceImpl implements PasswordService {\n    @Override\n    public String encode(String raw) {\n        return raw;\n    }\n    private static <T> List<T> toList(T t) { return null; }\n}\npublic @interface CestcIgnore {}\npublic enum Mode { A }\nrecord Point(int x, int y) {}\n";
         let s = extract_symbols(src, 1, 12);
         let defs = ids(&s, SymbolKind::Definition);
-        for expect in ["JmsfBCryptServiceImpl", "encode", "toList", "CestcIgnore", "Mode", "Point"] {
+        for expect in [
+            "JmsfBCryptServiceImpl",
+            "encode",
+            "toList",
+            "CestcIgnore",
+            "Mode",
+            "Point",
+        ] {
             assert!(defs.contains(&expect), "{expect} 不在 {defs:?}");
         }
         // return/if 之类不是方法名。
@@ -218,11 +253,20 @@ mod tests {
     fn 现有语言的输出不受新增模式影响() {
         // Rust / Python / TypeScript 的典型代码：新增模式不得多记标识符（TS 类方法用 async/public 修饰也不算）。
         let rs = "pub fn run() {}\nimpl Foo {\n    pub async fn go(&self) {}\n}\n";
-        assert_eq!(ids(&extract_symbols(rs, 1, 4), SymbolKind::Definition), vec!["run", "go"]);
+        assert_eq!(
+            ids(&extract_symbols(rs, 1, 4), SymbolKind::Definition),
+            vec!["run", "go"]
+        );
         let ts = "export class Alpha {\n  public async load(id: string) {}\n  private static make(x: number) {}\n}\n";
-        assert_eq!(ids(&extract_symbols(ts, 1, 4), SymbolKind::Definition), vec!["Alpha"]);
+        assert_eq!(
+            ids(&extract_symbols(ts, 1, 4), SymbolKind::Definition),
+            vec!["Alpha"]
+        );
         let py = "class Foo:\n    def bar(self): ...\n";
-        assert_eq!(ids(&extract_symbols(py, 1, 2), SymbolKind::Definition), vec!["Foo", "bar"]);
+        assert_eq!(
+            ids(&extract_symbols(py, 1, 2), SymbolKind::Definition),
+            vec!["Foo", "bar"]
+        );
     }
 
     #[test]

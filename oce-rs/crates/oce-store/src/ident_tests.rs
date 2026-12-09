@@ -64,13 +64,18 @@ async fn substring_scope_and_incremental(pool: DbPool, tag: &str, needle: &str) 
     let files = vec![
         (
             "svc/JmsfImpl.java".to_owned(),
-            format!("public class Jmsf{needle}ServiceImpl implements PasswordService {{\n  void hash() {{}}\n}}"),
+            format!(
+                "public class Jmsf{needle}ServiceImpl implements PasswordService {{\n  void hash() {{}}\n}}"
+            ),
         ),
         (
             "web/Login.java".to_owned(),
             format!("class Login {{ void f() {{ new Jmsf{needle}ServiceImpl().hash(); }} }}"),
         ),
-        ("web/Other.java".to_owned(), "class Other { int x; }".to_owned()),
+        (
+            "web/Other.java".to_owned(),
+            "class Other { int x; }".to_owned(),
+        ),
         (
             "out/OutOfScope.java".to_owned(),
             format!("class OutOfScope {{ {needle} y; }}"),
@@ -136,8 +141,7 @@ async fn postgres_substring_scope_and_incremental_when_configured() {
     };
     let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
     let tag = format!("pg-{}", std::process::id());
-    substring_scope_and_incremental(pool, &tag, &format!("QzBCryptPg{}", std::process::id()))
-        .await;
+    substring_scope_and_incremental(pool, &tag, &format!("QzBCryptPg{}", std::process::id())).await;
 }
 
 /// 注解「处理用法」排在只是贴了注解的业务代码前面；Controller 再多也挤不满候选池。
@@ -176,7 +180,11 @@ async fn annotation_handlers_first(pool: DbPool, tag: &str, ann: &str) {
     let top3: BTreeSet<&str> = ranked[..3].iter().copied().collect();
     assert_eq!(
         top3,
-        BTreeSet::from(["anno/Def.java", "cfg/GlobalConfigure.java", "proc/Processor.java"]),
+        BTreeSet::from([
+            "anno/Def.java",
+            "cfg/GlobalConfigure.java",
+            "proc/Processor.java"
+        ]),
         "{ranked:?}"
     );
     // 每个文件最多 2 个 chunk（这里每文件 1 个 chunk，路径不重复）。
@@ -296,7 +304,12 @@ async fn not_ready_is_reported_not_silently_empty() {
 async fn deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries() {
     let pool = sqlite_pool().await;
     let files: Vec<(String, String)> = (0..6)
-        .map(|i| (format!("f/File{i}.java"), format!("class File{i} {{ QzMarkerAlpha m; }}")))
+        .map(|i| {
+            (
+                format!("f/File{i}.java"),
+                format!("class File{i} {{ QzMarkerAlpha m; }}"),
+            )
+        })
         .collect();
     let names = seed(&pool, "del", 0, &files).await;
     let store = SqlIdentSearchStore::new(pool.clone());
@@ -332,7 +345,14 @@ async fn deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries() {
 async fn matches_brute_force_grep() {
     let pool = sqlite_pool().await;
     let words = [
-        "alphaBeta", "GammaDelta", "epsilon_zeta", "etaTheta9", "IotaKappa", "lambda", "MuNu", "xiOmicron",
+        "alphaBeta",
+        "GammaDelta",
+        "epsilon_zeta",
+        "etaTheta9",
+        "IotaKappa",
+        "lambda",
+        "MuNu",
+        "xiOmicron",
     ];
     let files: Vec<(String, String)> = (0..300)
         .map(|i| {
@@ -348,7 +368,15 @@ async fn matches_brute_force_grep() {
     let names = seed(&pool, "brute", 0, &files).await;
     let store = SqlIdentSearchStore::new(pool);
     store.sync_now().await.unwrap();
-    for needle in ["alphabeta", "GAMMADELTA", "zeta", "Theta9", "kappa", "omicron", "mu"] {
+    for needle in [
+        "alphabeta",
+        "GAMMADELTA",
+        "zeta",
+        "Theta9",
+        "kappa",
+        "omicron",
+        "mu",
+    ] {
         let recall = store
             .search_ident(&terms(&[needle]), &names, 1000, 1000)
             .await

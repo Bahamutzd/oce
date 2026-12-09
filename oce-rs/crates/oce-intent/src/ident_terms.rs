@@ -117,7 +117,9 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
             .unwrap_or_default();
         let len = value.chars().count();
         let plain = (MIN_LEN..=MAX_LEN).contains(&len)
-            && value.chars().all(|c| is_ident_char(c) || c == '.' || c == '@')
+            && value
+                .chars()
+                .all(|c| is_ident_char(c) || c == '.' || c == '@')
             && value.chars().any(|c| c.is_ascii_alphabetic())
             && !(!suffix.is_empty() && file_extensions().any(|e| e == suffix));
         if plain && !NON_SYMBOL_TERMS.contains(&value) {
@@ -148,7 +150,8 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
                 j += 1;
             }
             parts.push((seg_start, j));
-            let continues = j + 1 < chars.len() && chars[j].1 == '.' && is_ident_start(chars[j + 1].1);
+            let continues =
+                j + 1 < chars.len() && chars[j].1 == '.' && is_ident_start(chars[j + 1].1);
             if !continues {
                 break;
             }
@@ -157,7 +160,10 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
         // `@types/node`：作用域包名，不是注解。
         let followed_by_slash = chars.get(j).is_some_and(|&(_, ch)| ch == '/');
         if !followed_by_slash {
-            let words: Vec<&str> = parts.iter().map(|&(a, b)| &scan[byte_at(a)..byte_at(b)]).collect();
+            let words: Vec<&str> = parts
+                .iter()
+                .map(|&(a, b)| &scan[byte_at(a)..byte_at(b)])
+                .collect();
             if annotation {
                 // `@Xxx`：显式注解标记；`@param` 之类全小写单词不算。
                 let first = words[0];
@@ -180,14 +186,17 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
                 }
             } else {
                 let last = words[words.len() - 1].to_ascii_lowercase();
-                let file_like =
-                    file_extensions().any(|e| e == last) || DOMAIN_SUFFIXES.contains(&last.as_str());
+                let file_like = file_extensions().any(|e| e == last)
+                    || DOMAIN_SUFFIXES.contains(&last.as_str());
                 if !file_like {
-                    let shaped: Vec<&str> = words.iter().copied().filter(|w| code_shaped(w)).collect();
+                    let shaped: Vec<&str> =
+                        words.iter().copied().filter(|w| code_shaped(w)).collect();
                     if shaped.is_empty() {
                         // `os.path.join`：各段都是普通小写词，限定名整体作为字面量。
                         let whole = &scan[byte_at(word_start)..byte_at(j)];
-                        if (MIN_LEN..=MAX_LEN).contains(&whole.chars().count()) && words.iter().all(|w| w.len() >= 2) {
+                        if (MIN_LEN..=MAX_LEN).contains(&whole.chars().count())
+                            && words.iter().all(|w| w.len() >= 2)
+                        {
                             push_unique(&mut found, whole.to_owned(), false);
                         }
                     } else {
@@ -214,7 +223,13 @@ mod tests {
     fn terms(q: &str) -> Vec<String> {
         extract_ident_terms(q)
             .into_iter()
-            .map(|t| if t.weak { format!("~{}", t.text) } else { t.text })
+            .map(|t| {
+                if t.weak {
+                    format!("~{}", t.text)
+                } else {
+                    t.text
+                }
+            })
             .collect()
     }
 
@@ -250,7 +265,10 @@ mod tests {
             terms("操作审计日志是怎么通过切面记录并写入 Elasticsearch 的"),
             ["~Elasticsearch"]
         );
-        assert_eq!(terms("定时任务执行器如何根据配置动态注册 Quartz 任务"), ["~Quartz"]);
+        assert_eq!(
+            terms("定时任务执行器如何根据配置动态注册 Quartz 任务"),
+            ["~Quartz"]
+        );
         // 英文问句里的普通首字母大写单词不算；已知产品名在黑名单里。
         assert!(terms("How does Feign handle headers").is_empty());
         assert!(terms("Flask 怎么处理 URL 路由").is_empty());
@@ -276,7 +294,10 @@ mod tests {
         assert_eq!(terms("explain `session` handling"), ["session"]);
         assert_eq!(terms("`foo()` 做了什么"), ["foo"]);
         assert_eq!(terms("os.path.join 的用法"), ["os.path.join"]);
-        assert_eq!(terms("UserService.getUserById"), ["UserService", "getUserById"]);
+        assert_eq!(
+            terms("UserService.getUserById"),
+            ["UserService", "getUserById"]
+        );
     }
 
     #[test]
@@ -318,6 +339,11 @@ mod tests {
         let q = "FooBar fooBAR BazQux Alpha1 Beta2 Gamma3 Delta4 Eps5 Zeta6 Eta7 Theta8";
         let t = terms(q);
         assert_eq!(t.len(), MAX_IDENT_TERMS);
-        assert_eq!(t.iter().filter(|s| s.eq_ignore_ascii_case("foobar")).count(), 1);
+        assert_eq!(
+            t.iter()
+                .filter(|s| s.eq_ignore_ascii_case("foobar"))
+                .count(),
+            1
+        );
     }
 }

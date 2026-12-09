@@ -10,8 +10,8 @@ use oce_core::chunk::LocatedChunk;
 use oce_core::errors::{OceError, OceResult};
 use oce_core::intent::QueryIntent;
 use oce_core::ports::{
-    ChatMessage, ChunkLookup, Embedder, ExactSearchStore, IdentSearchStore, LLMClient, NoopReranker,
-    PathSearchStore, Reranker, SearchStore,
+    ChatMessage, ChunkLookup, Embedder, ExactSearchStore, IdentSearchStore, LLMClient,
+    NoopReranker, PathSearchStore, Reranker, SearchStore,
 };
 use oce_core::search::{IdentRecall, IdentTerm, PathSearchResult, SearchHit};
 use oce_retrieval::selector::CoverageSelector;
@@ -1295,9 +1295,19 @@ fn text_hit(path: &str, content: &str, score: f64) -> SearchHit {
 /// SM4 有 12 个文件的高分命中，BCrypt 只有一个文件：不保底时 BCrypt 被挤出最终结果。
 fn sm4_bcrypt_fixture(reserve: Vec<String>) -> (Harness, Arc<FakeIdent>, Vec<String>) {
     let dense: Vec<SearchHit> = (0..12)
-        .map(|i| text_hit(&format!("sm4/Sm4Impl{i}.java"), "class X { Sm4 sm4; }", 0.9 - 0.01 * i as f64))
+        .map(|i| {
+            text_hit(
+                &format!("sm4/Sm4Impl{i}.java"),
+                "class X { Sm4 sm4; }",
+                0.9 - 0.01 * i as f64,
+            )
+        })
         .collect();
-    let bcrypt = text_hit("jmsf/JmsfBCryptServiceImpl.java", "class JmsfBCryptServiceImpl {}", 0.5);
+    let bcrypt = text_hit(
+        "jmsf/JmsfBCryptServiceImpl.java",
+        "class JmsfBCryptServiceImpl {}",
+        0.5,
+    );
     let mut blobs: Vec<String> = dense.iter().map(|h| h.blob_name.clone()).collect();
     blobs.push(bcrypt.blob_name.clone());
     let ident = FakeIdent::new(IdentRecall {
@@ -1325,19 +1335,36 @@ async fn reserve_keeps_the_rare_identifier_in_final_selection() {
     let pipeline = RetrievalPipeline::new(h.deps, settings(), true)
         .with_symbol_extractor(no_symbols)
         .with_ident_extractor(sm4_bcrypt_terms);
-    let before = pipeline.search("SM4 和 BCrypt 加密实现", &blobs).await.unwrap();
-    assert!(!paths(&before.hits).iter().any(|p| p.contains("BCrypt")), "{:?}", paths(&before.hits));
+    let before = pipeline
+        .search("SM4 和 BCrypt 加密实现", &blobs)
+        .await
+        .unwrap();
+    assert!(
+        !paths(&before.hits).iter().any(|p| p.contains("BCrypt")),
+        "{:?}",
+        paths(&before.hits)
+    );
 
     // 修后：保底名单含两个标识符，BCrypt 的最高分命中入选，且保底不超过一半名额。
     let (h, _, blobs) = sm4_bcrypt_fixture(vec!["sm4".into(), "bcrypt".into()]);
     let pipeline = RetrievalPipeline::new(h.deps, settings(), true)
         .with_symbol_extractor(no_symbols)
         .with_ident_extractor(sm4_bcrypt_terms);
-    let after = pipeline.search("SM4 和 BCrypt 加密实现", &blobs).await.unwrap();
-    assert!(paths(&after.hits).iter().any(|p| p.contains("BCrypt")), "{:?}", paths(&after.hits));
+    let after = pipeline
+        .search("SM4 和 BCrypt 加密实现", &blobs)
+        .await
+        .unwrap();
+    assert!(
+        paths(&after.hits).iter().any(|p| p.contains("BCrypt")),
+        "{:?}",
+        paths(&after.hits)
+    );
     assert_eq!(after.hits.len(), before.hits.len());
     // 其余名额仍按原顺序给 SM4：展示顺序保持原有排名。
-    let sm4_paths: Vec<&str> = paths(&after.hits).into_iter().filter(|p| p.contains("sm4/")).collect();
+    let sm4_paths: Vec<&str> = paths(&after.hits)
+        .into_iter()
+        .filter(|p| p.contains("sm4/"))
+        .collect();
     let mut sorted = sm4_paths.clone();
     sorted.sort();
     assert_eq!(sm4_paths, sorted);
@@ -1452,7 +1479,10 @@ async fn pending_index_is_audited_and_announced() {
     );
     assert_eq!(IDENT_PENDING_NOTICE, text.lines().next().unwrap());
     // 没有 pending 时输出与 format_retrieval 完全相同。
-    assert_eq!(format_retrieval_with_notice(&out.hits, false), format_retrieval(&out.hits));
+    assert_eq!(
+        format_retrieval_with_notice(&out.hits, false),
+        format_retrieval(&out.hits)
+    );
 }
 
 // ---------------------------------------------------------------------------
