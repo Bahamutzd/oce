@@ -1727,3 +1727,58 @@ async fn top_n_reserve_skips_selected_and_fills_the_missing_handler() {
         assert!(got.contains(&p), "{p} 不在 {got:?}");
     }
 }
+
+#[tokio::test]
+async fn top_n_reserve_protects_counted_members_when_reselecting() {
+    // top_k=10：8 个普通 + 处理文件 A、B 已入选，目标 A、B、C；补入 C 后重选不能把已计入的 B（或 A）挤掉。
+    let a = text_hit("anno/CestcIgnore.java", "@interface CestcIgnore", 0.5);
+    let b = text_hit("proc/CheckAnnaProcessor.java", "x(CestcIgnore.class)", 0.4);
+    let c = text_hit("cfg/GlobalConfigure.java", "y(CestcIgnore.class)", 0.3);
+    let mut dense: Vec<SearchHit> = (0..8)
+        .map(|i| {
+            text_hit(
+                &format!("web/Ctl{i}.java"),
+                "@CestcIgnore",
+                0.9 - 0.01 * i as f64,
+            )
+        })
+        .collect();
+    dense.push(a.clone());
+    dense.push(b.clone());
+    let mut blobs: Vec<String> = dense.iter().map(|h| h.blob_name.clone()).collect();
+    blobs.push(c.blob_name.clone());
+    let ident = FakeIdent::new(IdentRecall {
+        hits: vec![c.clone()],
+        weight_scale: 1.0,
+        reserved: vec![ReserveGroup {
+            hits: vec![a.clone(), b.clone(), c.clone()],
+            target: 3,
+            top_n: true,
+        }],
+        ..Default::default()
+    });
+    let mut h = deps_with(
+        FakeStore {
+            default: dense,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.ident_store = Some(ident);
+    let out = RetrievalPipeline::new(h.deps, settings(), true)
+        .with_symbol_extractor(no_symbols)
+        .with_ident_extractor(|_| vec![IdentTerm::strong("@CestcIgnore")])
+        .search("q", &blobs)
+        .await
+        .unwrap();
+    let got = paths(&out.hits);
+    assert_eq!(got.len(), 10, "{got:?}");
+    for p in [
+        "anno/CestcIgnore.java",
+        "proc/CheckAnnaProcessor.java",
+        "cfg/GlobalConfigure.java",
+    ] {
+        assert!(got.contains(&p), "{p} 不在 {got:?}");
+    }
+}

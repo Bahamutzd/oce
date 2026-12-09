@@ -717,6 +717,8 @@ impl RetrievalPipeline {
         let cap = (top_k / 2).max(1);
         let mut present: HashSet<HitKey> = selected.iter().map(search_hit_key).collect();
         let mut forced: Vec<SearchHit> = Vec::new();
+        // top_n 分组里已入选、已计入目标的成员：重新选择时必须一并保护，否则补入新成员后可能被选择器挤掉。
+        let mut protected: Vec<SearchHit> = Vec::new();
         // 按标识符轮流分配：每轮每组至多补入一个；已入选的候选计数后跳过，继续往后找缺的。
         let mut cursor = vec![0usize; reserved.len()];
         let mut count = vec![0usize; reserved.len()];
@@ -734,6 +736,11 @@ impl RetrievalPipeline {
                     if present.contains(&key) {
                         if g.top_n {
                             count[gi] += 1;
+                            if let Some(sel) = selected.iter().find(|x| search_hit_key(x) == key) {
+                                if !protected.iter().any(|x| search_hit_key(x) == key) {
+                                    protected.push(sel.clone());
+                                }
+                            }
                         }
                         continue;
                     }
@@ -748,11 +755,16 @@ impl RetrievalPipeline {
         if forced.is_empty() {
             return selected;
         }
-        let forced_keys: HashSet<HitKey> = forced.iter().map(search_hit_key).collect();
+        let front_keys: HashSet<HitKey> = forced
+            .iter()
+            .chain(protected.iter())
+            .map(search_hit_key)
+            .collect();
         let mut ordered: Vec<SearchHit> = forced.clone();
+        ordered.extend(protected.iter().cloned());
         ordered.extend(
             hits.iter()
-                .filter(|h| !forced_keys.contains(&search_hit_key(h)))
+                .filter(|h| !front_keys.contains(&search_hit_key(h)))
                 .cloned(),
         );
         let mut out = selector.select(&ordered, top_k);
