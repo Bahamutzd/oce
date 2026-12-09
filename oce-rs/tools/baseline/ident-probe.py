@@ -7,7 +7,9 @@ scope = oce_bench.db 里全部 blob（相当于整仓检索）。输出每条问
 """
 import json
 import sqlite3
+import os
 import sys
+import time
 import urllib.request
 
 
@@ -24,7 +26,10 @@ def main():
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     blobs = [r[0] for r in con.execute("select blob_name from blobs")]
     queries = [l.strip() for l in open(qfile, encoding="utf-8") if l.strip()]
-    print(f"scope={len(blobs)} blobs, 查询 {len(queries)} 条 x {repeat}; RSS 开始 {rss_mb(pid)} MB")
+    # 等过后台 malloc_trim 的一个检查周期（默认 10 秒）再读 RSS，看的是真正的常驻而不是分配器暂存。
+    settle = float(os.environ.get("SETTLE_SECS", "15"))
+    time.sleep(settle)
+    print(f"scope={len(blobs)} blobs, 查询 {len(queries)} 条 x {repeat}; RSS 开始(静置 {settle:.0f}s) {rss_mb(pid)} MB")
 
     def call(q):
         body = json.dumps({"information_request": q, "blobs": {"added_blobs": blobs}}).encode()
@@ -51,6 +56,7 @@ def main():
             f"{'提示' if notice else '    '} {q[:34]!r} -> {paths[:3]}"
         )
     all_times.sort()
+    time.sleep(settle)
     print(f"总体 p50={all_times[len(all_times)//2]}ms p95={all_times[int(len(all_times)*0.95)]}ms; RSS 结束 {rss_mb(pid)} MB")
 
 

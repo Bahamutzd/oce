@@ -39,7 +39,7 @@ use sqlx::{QueryBuilder, Row};
 use tokio::sync::{Notify, OnceCell};
 use tracing::{debug, warn};
 
-use crate::conn::{IN_BATCH, batches, on, with_pool_conn};
+use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
     Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored, build_groups, chunk_score,
     is_selective, parse_needles, score_content, select, selectivity_weight, signature,
@@ -384,6 +384,7 @@ impl Inner {
             _ => self.rebuild(fp).await?,
         };
         self.synced_fp.store(fp, Ordering::Release);
+        shrink_idle(&self.pool).await;
         Ok(added)
     }
 
@@ -579,17 +580,18 @@ impl Inner {
         }
         let n = b.hashes.len() as i64;
         let base = b.id * COL_STRIDE;
-        let mut rows: Vec<(i64, Vec<u8>)> = Vec::new();
+        // 所有非零列拼进同一块缓冲区（大块分配，用完直接还给系统），行里只记偏移，避免上千个 512 字节小分配留下堆碎片。
+        let mut col_bytes: Vec<u8> = Vec::new();
+        let mut rows: Vec<(i64, usize)> = Vec::new();
         for bit in 0..SIG_BITS_N {
             let words = &b.cols[bit * COL_WORDS..(bit + 1) * COL_WORDS];
             if words.iter().all(|w| *w == 0) {
                 continue;
             }
-            let mut bytes = Vec::with_capacity(COL_BYTES);
+            rows.push((base + bit as i64, col_bytes.len()));
             for w in words {
-                bytes.extend_from_slice(&w.to_le_bytes());
+                col_bytes.extend_from_slice(&w.to_le_bytes());
             }
-            rows.push((base + bit as i64, bytes));
         }
         let begin = match self.pool {
             DbPool::Sqlite(_) => "BEGIN IMMEDIATE",
@@ -612,8 +614,9 @@ impl Inner {
                     qb.build().persistent(false).execute(&mut *c).await?;
                     for group in rows.chunks(rows_per_stmt) {
                         let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {COLS} (ck, bits) "));
-                        qb.push_values(group, |mut row, (ck, bytes)| {
-                            row.push_bind(*ck).push_bind(bytes.as_slice());
+                        qb.push_values(group, |mut row, (ck, offset)| {
+                            row.push_bind(*ck)
+                                .push_bind(&col_bytes[*offset..*offset + COL_BYTES]);
                         });
                         qb.push(" ON CONFLICT (ck) DO UPDATE SET bits = excluded.bits");
                         qb.build().persistent(false).execute(&mut *c).await?;
@@ -705,6 +708,7 @@ impl Inner {
                     columns.insert(ck, words);
                 }
             }
+            shrink(&mut conn).await;
         });
 
         // 每个分组：逐段按位与，收集候选 (段下标, 段内位置)。
@@ -790,6 +794,7 @@ impl Inner {
                         seg_hashes.insert(*si, blob);
                     }
                 }
+                shrink(&mut conn).await;
             });
         }
         let hash_at = |si: usize, pos: usize| -> Option<Hash> {
@@ -900,6 +905,7 @@ impl Inner {
                     ));
                 }
             }
+            shrink(&mut conn).await;
         });
         // 保持候选优先级顺序（批内行序不保证）。
         let rank: HashMap<&str, usize> = hex_list
@@ -935,6 +941,7 @@ impl Inner {
                 })?;
                 out.extend(rows);
             }
+            shrink(&mut conn).await;
         });
         Ok(out)
     }

@@ -56,6 +56,31 @@ macro_rules! on {
 }
 pub(crate) use on;
 
+/// SQLite：让这条连接把页缓存还给分配器（`PRAGMA shrink_memory`）；其它方言无操作。
+/// 每条池连接默认带约 2 MB 页缓存，大范围读（标识符签名、整库同步）之后不释放就是常驻内存。
+pub(crate) async fn shrink(conn: &mut Conn<'_>) {
+    if let Conn::Sqlite(c) = conn {
+        let _ = sqlx::query("PRAGMA shrink_memory").execute(&mut **c).await;
+    }
+}
+
+/// 对池里当前空闲的每条 SQLite 连接做一次 [`shrink`]（同步结束后调用）。
+pub(crate) async fn shrink_idle(pool: &DbPool) {
+    let DbPool::Sqlite(pool) = pool else { return };
+    let mut held = Vec::new();
+    for _ in 0..pool.options().get_max_connections() {
+        match pool.try_acquire() {
+            Some(conn) => held.push(conn),
+            None => break,
+        }
+    }
+    for conn in &mut held {
+        let _ = sqlx::query("PRAGMA shrink_memory")
+            .execute(&mut **conn)
+            .await;
+    }
+}
+
 /// 事务（按方言）。
 pub(crate) enum Tx {
     Sqlite(Transaction<'static, sqlx::Sqlite>),

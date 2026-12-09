@@ -18,10 +18,16 @@ pub(crate) const MAX_NEEDLES: usize = 8;
 /// 标识符（去掉 `@`）至少这么长才参与；更短的子串在代码里几乎处处命中。
 const MIN_NEEDLE_LEN: usize = 3;
 
-fn trigram_bit(a: u8, b: u8, c: u8) -> u32 {
+/// 每个 trigram 置两位（两个不同的乘法散列）：同样的位数下，查询词的 trigram 要求的位更多，
+/// 误判率比单散列低一个数量级以上（openidea：`AppState` 候选 221 -> 约 140，真命中 135）。
+fn trigram_bits(a: u8, b: u8, c: u8) -> [u32; 2] {
     let x = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-    // Knuth 乘法散列取高位。
-    x.wrapping_mul(2_654_435_761) >> (32 - SIG_BITS.trailing_zeros())
+    let shift = 32 - SIG_BITS.trailing_zeros();
+    // Knuth 乘法散列取高位；第二个散列换乘数并先做一次异或移位，避免与第一个相关。
+    [
+        x.wrapping_mul(2_654_435_761) >> shift,
+        (x ^ (x >> 7)).wrapping_mul(0x85EB_CA6B) >> shift,
+    ]
 }
 
 fn is_blank(b: u8) -> bool {
@@ -40,7 +46,9 @@ fn for_each_trigram(text: &str, mut f: impl FnMut(u32)) {
         if is_blank(w[0]) || is_blank(w[1]) || is_blank(w[2]) {
             continue;
         }
-        f(trigram_bit(lower(w[0]), lower(w[1]), lower(w[2])));
+        for bit in trigram_bits(lower(w[0]), lower(w[1]), lower(w[2])) {
+            f(bit);
+        }
     }
 }
 
