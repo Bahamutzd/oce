@@ -109,7 +109,7 @@ pub struct SqlIdentSearchStore {
 struct Inner {
     pool: DbPool,
     ready_wait: Duration,
-    table_ready: OnceCell<bool>,
+    table_ready: OnceCell<()>,
     syncing: AtomicBool,
     /// 本进程已确认覆盖到的 `MAX(blob_chunks.id)`；`i64::MIN` 表示尚未确认。
     synced_fp: AtomicI64,
@@ -249,11 +249,11 @@ impl SqlIdentSearchStore {
         self.inner.run_sync().await
     }
 
+    /// 建表；只缓存成功：短暂的 SQLITE_BUSY/连接错误不能让通道永久不可用。
     async fn ensure_table(&self) -> bool {
-        *self
-            .inner
+        self.inner
             .table_ready
-            .get_or_init(|| async {
+            .get_or_try_init(|| async {
                 let blob = match &self.inner.pool {
                     DbPool::Sqlite(_) => "BLOB",
                     DbPool::Postgres(_) => "BYTEA",
@@ -276,13 +276,14 @@ impl SqlIdentSearchStore {
                         DbPool::Postgres(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
                     };
                     if let Err(error) = result {
-                        warn!("标识符签名表不可用，出现位置召回将提示未就绪: {error}");
-                        return false;
+                        warn!("标识符签名表不可用（下次查询会重试），出现位置召回将提示未就绪: {error}");
+                        return Err(());
                     }
                 }
-                true
+                Ok(())
             })
             .await
+            .is_ok()
     }
 }
 

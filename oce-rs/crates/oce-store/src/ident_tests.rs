@@ -830,3 +830,48 @@ async fn out_of_scope_matches_do_not_exhaust_candidate_quota() {
         .unwrap();
     assert_eq!(recall.hits.len(), 40, "{}", recall.hits.len());
 }
+
+/// 首次建表失败（这里把池里所有连接临时设成只读）不能被永久缓存：问题消除后下一次查询就恢复。
+#[tokio::test]
+async fn table_creation_failure_is_retried() {
+    let pool = sqlite_pool().await;
+    let DbPool::Sqlite(sqlite) = &pool else {
+        return;
+    };
+    let names = seed(
+        &pool,
+        "retry",
+        0,
+        &[("a/Foo.java".to_owned(), "class FooBarRetry {}".to_owned())],
+    )
+    .await;
+    let set_query_only = |on: bool| async move {
+        let mut held = Vec::new();
+        for _ in 0..sqlite.options().get_max_connections() {
+            let mut conn = sqlite.acquire().await.unwrap();
+            sqlx::query(if on {
+                "PRAGMA query_only = 1"
+            } else {
+                "PRAGMA query_only = 0"
+            })
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            held.push(conn);
+        }
+    };
+    set_query_only(true).await;
+    let store = SqlIdentSearchStore::new(pool.clone());
+    let recall = store
+        .search_ident(&terms(&["FooBarRetry"]), &names, 5, 2)
+        .await
+        .unwrap();
+    assert!(recall.index_pending.is_some());
+    set_query_only(false).await;
+    let recall = store
+        .search_ident(&terms(&["FooBarRetry"]), &names, 5, 2)
+        .await
+        .unwrap();
+    assert!(recall.index_pending.is_none(), "{:?}", recall.index_pending);
+    assert_eq!(recall.hits.len(), 1);
+}
