@@ -1036,6 +1036,15 @@ fn ask(server: &OceMcpServer, folder: &Path) -> Result<String, String> {
         .map(|payload| payload.status)
 }
 
+/// 等后台淘汰（停止旧索引器）全部完成。
+fn settle(server: &OceMcpServer) {
+    let started = std::time::Instant::now();
+    while server.stopping_count() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "淘汰没有完成");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn closes(fixture: &Fixture, dir: &Path) -> usize {
     count(
         &fixture.calls,
@@ -1213,6 +1222,7 @@ fn ondemand_lru_stops_least_recently_used_idle_indexer_and_keeps_state() {
     ask(&server, &a).unwrap(); // a 比 b 新
     assert_eq!(server.ondemand_indexers().len(), 2);
     ask(&server, &c).unwrap(); // 超出上限：停掉最久未用的 b
+    settle(&server);
     assert_eq!(
         (
             closes(&fixture, &a),
@@ -1227,6 +1237,7 @@ fn ondemand_lru_stops_least_recently_used_idle_indexer_and_keeps_state() {
     let syncs_before = count(&fixture.calls, "sync");
     ask(&server, &b).unwrap();
     assert_eq!(count(&fixture.calls, "sync"), syncs_before + 1);
+    settle(&server);
     assert_eq!(
         (
             closes(&fixture, &a),
@@ -1314,6 +1325,7 @@ fn ondemand_lru_never_stops_indexers_with_calls_in_flight() {
     assert_eq!(roots, expected);
     releaser.join().unwrap();
     assert_eq!(in_flight.join().unwrap().unwrap(), "ready");
+    settle(&server);
     assert_eq!(closes(&fixture, &b), 1);
     assert_eq!(closes(&fixture, &a), 0);
     server.shutdown();
@@ -2003,4 +2015,37 @@ fn allow_any_workspace_rejects_windows_unc_and_drive_roots() {
         forbidden_workspace_reason("/srv/\\\\server\\share", None, false),
         None
     );
+}
+
+#[test]
+fn sync_entry_does_not_wait_for_unrelated_evicted_workspace() {
+    let p = projects(&["a", "b"]);
+    let gate = Gate::default();
+    let fixture = Fixture {
+        gate: Some(gate.clone()),
+        ..Fixture::default()
+    };
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 1, vec![], Duration::from_millis(200));
+    // a 的同步卡在闸门里（最长 5 秒），调用返回 indexing。
+    assert_eq!(ask(&server, &p.work.join("a")).unwrap(), "indexing");
+    // 访问 b 淘汰 a：b 不得等 a 的整个同步结束（淘汰在后台完成）。
+    let started = std::time::Instant::now();
+    assert_eq!(ask(&server, &p.work.join("b")).unwrap(), "indexing");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "b 被无关的 a 拖住了 {:?}",
+        started.elapsed()
+    );
+    // 淘汰完成前 a 的记录保留，请求 a 不会新建第二个实例。
+    let created_a = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(root, _)| *root == resolved(&p.work.join("a")))
+        .count();
+    assert_eq!(ask(&server, &p.work.join("a")).unwrap(), "indexing");
+    assert_eq!(created_a, 1);
+    gate.set();
+    server.shutdown();
 }

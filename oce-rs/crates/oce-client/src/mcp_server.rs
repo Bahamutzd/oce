@@ -696,6 +696,11 @@ impl OceMcpServer {
         &self.core.ondemand_roots
     }
 
+    /// 正在退出（已移出表、旧同步线程尚未结束）的按需工作区数量；供测试与诊断。
+    pub fn stopping_count(&self) -> usize {
+        lock(&self.core.ondemand).stopping.len()
+    }
+
     /// 是否开启了 `allow_any_workspace`。
     pub fn allow_any_workspace(&self) -> bool {
         self.core.allow_any_workspace
@@ -1003,10 +1008,9 @@ impl OceMcpServer {
                 }
             }
         };
-        // 同步入口本身就在阻塞线程里：直接停掉被淘汰的索引器。
-        for victim in target.evicted {
-            self.core.finish_stop(victim);
-        }
+        // 与异步入口一样在后台完成淘汰：旧实例的整个同步可能要很久，不能让无关工作区的请求陪着等。
+        // `stopping` 记录会阻止被淘汰的工作区在旧实例退出前被重复创建。
+        spawn_stops(&self.core, target.evicted);
         let result = target
             .indexer
             .retrieve_until(information_request, deadline)
