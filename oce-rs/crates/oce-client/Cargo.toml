@@ -1,0 +1,30 @@
+[package]
+name = "oce-client"
+description = "OpenContextEngine 客户端（Rust 版）：工作区同步、检索 CLI 与 MCP server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# 对应 Python 包 opencontextengine-client（oce_client）。命令名、环境变量、状态库结构、
+# CLI 的 JSON 输出与 MCP 工具定义都与 Python 版保持一致，两者可以互换使用。
+[lib]
+name = "oce_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "oce-client"
+path = "src/bin/oce-client.rs"
+
+[[bin]]
+name = "oce-client-mcp"
+path = "src/bin/oce-client-mcp.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
