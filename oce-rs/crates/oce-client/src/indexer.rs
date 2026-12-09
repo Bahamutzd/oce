@@ -205,6 +205,9 @@ pub struct IndexerStatus {
     pub error: Option<String>,
 }
 
+/// `pending_paths` 的上限：超出后改为全量重扫（按每条约 150 字节估算，约 3 MB）。
+pub const MAX_PENDING_PATHS: usize = 20_000;
+
 struct State {
     stop: bool,
     started: bool,
@@ -477,6 +480,11 @@ impl WorkspaceIndexer {
         }
     }
 
+    /// 当前逐路径记录的待处理路径数（有界，不超过 [`MAX_PENDING_PATHS`]；供测试与诊断）。
+    pub fn pending_path_count(&self) -> usize {
+        lock(&self.shared.state).pending_paths.len()
+    }
+
     pub fn status(&self) -> IndexerStatus {
         let st = lock(&self.shared.state);
         IndexerStatus {
@@ -534,8 +542,17 @@ impl Shared {
         }
         if !st.initialized || st.recovery_required || rules_changed {
             st.full_pending = true;
-        } else {
+            // 全量重扫会覆盖这些路径，逐路径记录没有价值（requested_generation 屏障仍照常推进）。
+            st.pending_paths.clear();
+        } else if !st.full_pending {
             st.pending_paths.extend(relevant);
+            if st.pending_paths.len() > MAX_PENDING_PATHS {
+                // 超预算：放弃逐路径记录，改为全量重扫，并按「规则可能已被合并掉的变更」作废规则视图。
+                st.pending_paths = HashSet::new();
+                st.full_pending = true;
+                st.rules_changed = true;
+                *lock(&self.matcher) = None;
+            }
         }
         st.state = IndexState::Indexing;
         st.last_error = None;

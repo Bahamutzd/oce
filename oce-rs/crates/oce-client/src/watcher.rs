@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,114 @@ fn is_relevant(path: &Path) -> bool {
     })
 }
 
+/// 一个防抖窗口内最多合并的不同路径数；超出后放弃逐路径记录，改为「需全量重扫」。
+/// 按每条约 150 字节估算，上界约 3 MB。
+pub const DEFAULT_MAX_PENDING_PATHS: usize = 20_000;
+
+/// 事件溢出（或内核报告事件丢失）时交给回调的「全量重扫」标记：工作区根下的 `.gitignore`。
+/// 规则文件路径在两个消费者里都意味着「作废忽略规则并全量对账」（`reconcile_paths` 与索引器 `notify_changes`），
+/// 因此既不改变 `ChangeCallback` 签名，也不会漏掉被合并掉的规则文件变更。
+pub fn overflow_paths(root: &Path) -> HashSet<PathBuf> {
+    HashSet::from([root.join(".gitignore")])
+}
+
+/// 防抖窗口内合并后的待处理事件（有界）。
+enum Batch {
+    Paths(HashSet<PathBuf>),
+    Rescan,
+}
+
+#[derive(Default)]
+struct PendingInner {
+    paths: HashSet<PathBuf>,
+    /// 路径数超预算或收到 rescan 标志：此后不再记录路径，flush 时整体交付「全量重扫」。
+    overflow: bool,
+    first_at: Option<Instant>,
+    last_at: Option<Instant>,
+}
+
+/// notify 回调与消费线程之间共享的有界待处理集合（取代无界 channel）。
+struct PendingEvents {
+    inner: Mutex<PendingInner>,
+    cond: Condvar,
+    max_paths: usize,
+}
+
+impl PendingEvents {
+    fn new(max_paths: usize) -> Self {
+        Self {
+            inner: Mutex::new(PendingInner::default()),
+            cond: Condvar::new(),
+            max_paths: max_paths.max(1),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PendingInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 在 notify 回调里调用：按路径合并；超过预算时清空并标记溢出（不丢事件，消费者会全量重扫）。
+    fn push(&self, paths: impl IntoIterator<Item = PathBuf>, rescan: bool) {
+        let mut inner = self.lock();
+        let mut touched = rescan;
+        if rescan {
+            inner.overflow = true;
+        }
+        for path in paths {
+            touched = true;
+            if inner.overflow {
+                // 已经要全量重扫：逐路径信息没有价值，不再保留。
+                break;
+            }
+            inner.paths.insert(path);
+            if inner.paths.len() > self.max_paths {
+                inner.overflow = true;
+            }
+        }
+        if inner.overflow {
+            inner.paths = HashSet::new();
+        }
+        if touched {
+            let now = Instant::now();
+            if inner.first_at.is_none() {
+                inner.first_at = Some(now);
+            }
+            inner.last_at = Some(now);
+            drop(inner);
+            self.cond.notify_one();
+        }
+    }
+
+    /// 等待至多 `poll`；窗口已静默 `debounce`（或连续写入超过 `max_wait`）时取走一批。
+    fn wait_batch(&self, poll: Duration, debounce: Duration, max_wait: Duration) -> Option<Batch> {
+        let mut inner = self.lock();
+        if inner.first_at.is_none() {
+            inner = self
+                .cond
+                .wait_timeout(inner, poll)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        let (first_at, last_at) = (inner.first_at?, inner.last_at?);
+        if last_at.elapsed() < debounce && first_at.elapsed() < max_wait {
+            // 窗口还没静默：短暂睡眠让出锁（回调随时可以插入），下一轮再判断。
+            let wait = debounce.saturating_sub(last_at.elapsed()).min(poll);
+            drop(
+                self.cond
+                    .wait_timeout(inner, wait)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
+            return None;
+        }
+        inner.first_at = None;
+        inner.last_at = None;
+        if std::mem::take(&mut inner.overflow) {
+            return Some(Batch::Rescan);
+        }
+        Some(Batch::Paths(std::mem::take(&mut inner.paths)))
+    }
+}
+
 /// Python `WatchHandle`。
 pub struct WatchHandle {
     stop: Arc<AtomicBool>,
@@ -53,11 +161,43 @@ impl WatchHandle {
         debounce_ms: u64,
         excluded: Vec<PathBuf>,
     ) -> ClientResult<Self> {
-        let (tx, rx) = channel();
+        Self::with_limit(
+            root,
+            callback,
+            debounce_ms,
+            excluded,
+            DEFAULT_MAX_PENDING_PATHS,
+        )
+    }
+
+    /// 与 [`WatchHandle::with_excluded`] 相同，另外指定一个防抖窗口内最多合并多少个不同路径（超出即「需全量重扫」）。
+    pub fn with_limit(
+        root: &Path,
+        callback: ChangeCallback,
+        debounce_ms: u64,
+        excluded: Vec<PathBuf>,
+        max_pending: usize,
+    ) -> ClientResult<Self> {
+        let pending = Arc::new(PendingEvents::new(max_pending));
+        let sink = Arc::clone(&pending);
+        let filter_excluded = excluded;
         let mut watcher = RecommendedWatcher::new(
-            move |result| {
-                // 接收端关闭后（监听已停止）发送失败是正常的。
-                let _ = tx.send(result);
+            move |result: notify::Result<notify::Event>| {
+                // 回调只做廉价过滤并按路径合并进有界集合：不阻塞（锁只在极短的临界区内持有）、不排无界队列。
+                // 监听过程中的瞬时错误（例如目录被删除）不终止监听。
+                let Ok(event) = result else {
+                    return;
+                };
+                if matches!(event.kind, EventKind::Access(_)) {
+                    return;
+                }
+                // 内核/notify 报告事件丢失（如 inotify 队列溢出）：只能全量重扫。
+                let rescan = event.need_rescan();
+                let relevant = event
+                    .paths
+                    .into_iter()
+                    .filter(|path| is_relevant(path) && !filter_excluded.contains(path));
+                sink.push(relevant, rescan);
             },
             notify::Config::default(),
         )
@@ -72,51 +212,28 @@ impl WatchHandle {
         let stop_flag = Arc::clone(&stop);
         let debounce = Duration::from_millis(debounce_ms);
         let max_wait = debounce * 10;
+        let rescan_paths = overflow_paths(root);
         let thread = std::thread::Builder::new()
             .name("oce-client-watcher".to_string())
             .spawn(move || {
                 // watcher 必须与线程同生命周期，否则一离开作用域就停止监听。
                 let _watcher = watcher;
-                let mut pending: HashSet<PathBuf> = HashSet::new();
-                let mut first_at = Instant::now();
-                let mut last_at = Instant::now();
                 loop {
                     if stop_flag.load(Ordering::SeqCst) {
                         return;
                     }
-                    match rx.recv_timeout(POLL_INTERVAL) {
-                        Ok(Ok(event)) => {
-                            if matches!(event.kind, EventKind::Access(_)) {
-                                continue;
-                            }
-                            let relevant: Vec<PathBuf> = event
-                                .paths
-                                .into_iter()
-                                .filter(|path| is_relevant(path) && !excluded.contains(path))
-                                .collect();
-                            if !relevant.is_empty() {
-                                if pending.is_empty() {
-                                    first_at = Instant::now();
-                                }
-                                last_at = Instant::now();
-                                pending.extend(relevant);
-                            }
-                        }
-                        // 监听过程中的瞬时错误（例如目录被删除）不终止监听。
-                        Ok(Err(_)) | Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                    if pending.is_empty() {
+                    let Some(batch) = pending.wait_batch(POLL_INTERVAL, debounce, max_wait) else {
                         continue;
+                    };
+                    if stop_flag.load(Ordering::SeqCst) {
+                        return;
                     }
-                    if last_at.elapsed() >= debounce || first_at.elapsed() >= max_wait {
-                        let batch = std::mem::take(&mut pending);
-                        if stop_flag.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        // 回调里的 panic 不应该让监听线程悄悄死掉。
-                        let _ = catch_unwind(AssertUnwindSafe(|| callback(batch)));
-                    }
+                    let paths = match batch {
+                        Batch::Paths(paths) => paths,
+                        Batch::Rescan => rescan_paths.clone(),
+                    };
+                    // 回调里的 panic 不应该让监听线程悄悄死掉。
+                    let _ = catch_unwind(AssertUnwindSafe(|| callback(paths)));
                 }
             })
             .map_err(ClientError::Io)?;
@@ -169,6 +286,105 @@ impl Drop for WatchHandle {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    fn paths(range: std::ops::Range<usize>) -> Vec<PathBuf> {
+        range
+            .map(|i| PathBuf::from(format!("/w/dir/file-{i}.rs")))
+            .collect()
+    }
+
+    fn take(pending: &PendingEvents) -> Batch {
+        pending
+            .wait_batch(
+                Duration::from_millis(1),
+                Duration::ZERO,
+                Duration::from_millis(1),
+            )
+            .expect("应当有可取走的批次")
+    }
+
+    #[test]
+    fn duplicate_event_storm_stays_merged() {
+        let pending = PendingEvents::new(1000);
+        for _ in 0..200 {
+            pending.push(paths(0..500), false);
+        }
+        assert_eq!(pending.lock().paths.len(), 500);
+        match take(&pending) {
+            Batch::Paths(set) => assert_eq!(set.len(), 500),
+            Batch::Rescan => panic!("不应溢出"),
+        }
+    }
+
+    #[test]
+    fn distinct_path_storm_overflows_without_growing() {
+        let pending = PendingEvents::new(1000);
+        for chunk in 0..100 {
+            pending.push(paths(chunk * 1000..(chunk + 1) * 1000), false);
+            assert!(pending.lock().paths.len() <= 1000);
+        }
+        // 溢出后不再保留任何路径，仍保证被唤醒并交付全量重扫。
+        assert!(pending.lock().paths.is_empty());
+        assert!(pending.lock().overflow);
+        assert!(matches!(take(&pending), Batch::Rescan));
+        // 交付后恢复正常记录。
+        pending.push(paths(0..3), false);
+        assert!(matches!(take(&pending), Batch::Paths(set) if set.len() == 3));
+    }
+
+    #[test]
+    fn rescan_flag_forces_overflow() {
+        let pending = PendingEvents::new(1000);
+        pending.push(paths(0..3), false);
+        pending.push(Vec::new(), true);
+        assert!(matches!(take(&pending), Batch::Rescan));
+    }
+
+    #[test]
+    fn overflow_paths_is_rule_file_under_root() {
+        let set = overflow_paths(Path::new("/w"));
+        assert_eq!(set, HashSet::from([PathBuf::from("/w/.gitignore")]));
+    }
+
+    #[test]
+    fn real_watcher_overflow_delivers_rescan_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let seen: Arc<Mutex<Vec<HashSet<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let mut handle = WatchHandle::with_limit(
+            &root,
+            Box::new(move |paths| sink.lock().unwrap().push(paths)),
+            50,
+            Vec::new(),
+            10,
+        )
+        .unwrap();
+        for i in 0..200 {
+            std::fs::write(root.join(format!("f{i}.txt")), "x").unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|set| set.len() == 1 && set.contains(&root.join(".gitignore")))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        handle.stop();
+        handle.join(Some(Duration::from_secs(2)));
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter()
+                .any(|set| set.contains(&root.join(".gitignore"))),
+            "{seen:?}"
+        );
+        assert!(seen.iter().all(|set| set.len() <= 10), "{seen:?}");
+    }
 
     #[test]
     fn internal_directories_are_not_relevant() {
