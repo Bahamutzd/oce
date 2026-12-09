@@ -25,6 +25,7 @@ use rmcp::transport::IntoTransport;
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
 
 use crate::error::{ClientError, ClientResult};
 use crate::indexer::{
@@ -130,7 +131,13 @@ struct Core {
     indexers: HashMap<PathBuf, WorkspaceIndexer>,
     ready_timeout: Duration,
     initial_sync: InitialSync,
+    /// 每个工作区的工具调用并发闸门：超出的调用在异步侧排队，不占用 blocking 线程。
+    gates: HashMap<PathBuf, Arc<Semaphore>>,
 }
+
+/// 同一工作区同时进入 `spawn_blocking` 的工具调用上限。检索本身在运行时锁上串行，
+/// 多开线程只会白白等锁；少量并发足以让「等就绪」与「检索」重叠。
+pub const MAX_CONCURRENT_CALLS_PER_WORKSPACE: usize = 4;
 
 /// MCP server：持有所有工作区的索引器；`Clone` 只复制句柄。
 #[derive(Clone)]
@@ -166,6 +173,7 @@ pub fn create_server(
 
     let settings_root = resolve_path(&settings.root);
     let mut indexers = HashMap::new();
+    let mut gates = HashMap::new();
     for root in &roots {
         let state_path = if let Some(dir) = &options.state_dir {
             Some(state_path(dir, root))
@@ -178,6 +186,10 @@ pub fn create_server(
         root_settings.root = root.clone();
         root_settings.state_path = state_path;
         let backend = backend_factory(&root_settings);
+        gates.insert(
+            root.clone(),
+            Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS_PER_WORKSPACE)),
+        );
         indexers.insert(
             root.clone(),
             WorkspaceIndexer::new(root_settings, backend, options.debounce_ms),
@@ -189,6 +201,7 @@ pub fn create_server(
             indexers,
             ready_timeout: options.ready_timeout,
             initial_sync: options.initial_sync,
+            gates,
         }),
     })
 }
@@ -287,6 +300,12 @@ impl OceMcpServer {
                 allowed.join(", ")
             )
         })
+    }
+
+    /// 请求对应工作区的并发闸门；工作区无法解析时返回 `None`（调用会很快以参数错误返回，无需排队）。
+    fn gate_for(&self, workspace_folder: Option<&str>) -> Option<Arc<Semaphore>> {
+        let indexer = self.indexer_for(workspace_folder).ok()?;
+        self.core.gates.get(indexer.root()).cloned()
     }
 
     /// Python `codebase_retrieval` 的同步版本（阻塞，调用方应放进 `spawn_blocking`）。
@@ -412,7 +431,15 @@ impl ServerHandler for OceMcpServer {
             Err(message) => return Ok(tool_error(format!("{prefix}{message}"))),
         };
         let server = self.clone();
+        // 先在异步侧排队再进入 blocking 池：并发调用风暴下线程数有界，就绪等待与超时仍在拿到名额之后才开始计时。
+        // 调用被取消时 future 被丢弃，名额随之归还。
+        let permit = match server.gate_for(workspace_folder.as_deref()) {
+            Some(gate) => gate.acquire_owned().await.ok(),
+            None => None,
+        };
         let outcome = tokio::task::spawn_blocking(move || {
+            // 名额随阻塞工作结束才归还（即使调用方已取消），保证 blocking 线程数有界。
+            let _permit = permit;
             server.codebase_retrieval(&information_request, workspace_folder.as_deref())
         })
         .await;
@@ -515,7 +542,9 @@ pub fn run_mcp_configuration(configuration: McpConfiguration) -> ClientResult<()
         log_level: configuration.log_level.clone(),
     };
     let server = create_server(&configuration.client, options, real_backend_factory())?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    // 单线程运行时：阻塞工作（等就绪、检索、启停）全在 spawn_blocking 池里，异步侧只做 JSON-RPC 收发与排队。
+    // 实测比多线程运行时少 8 个常驻线程，RSS 持平；工具调用并发另由每工作区的闸门限制。
+    let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(ClientError::Io)?;
