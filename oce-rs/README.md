@@ -24,8 +24,10 @@ oce-core         领域类型、OceError、全部跨层 trait（仓储/UoW/向�
    `-- oce-app         应用层：各 crate 装配（Container）、worker、热改配置
          ^
          `-- oce-server  axum 路由、鉴权、CLI（bin: oce）
+oce-client       客户端（独立，不依赖服务端 crate）：工作区同步、检索 CLI 与 MCP server（bin: oce-client、oce-client-mcp）
 tools/fake-model  确定性的 OpenAI 兼容 embeddings/rerank/chat 替身（bin: oce-fake-model）
 tools/baseline    与 Python 版的评测对比脚本
+tools/client      Python / Rust 客户端端到端对照脚本
 tests/contract    黑盒 HTTP 契约测试
 ```
 
@@ -48,6 +50,40 @@ cargo build --release --locked --bin oce
 ```
 
 `-v` / `-vv` 提高日志级别（须放在子命令之前）；`serve --env-file <path>` 加载指定 .env（最高优先级）。
+
+## 客户端（oce-client / oce-client-mcp）
+
+[Python 客户端 opencontextengine-client](https://github.com/oce-ai/oce-client) 的 Rust 改写：扫描本地工作区、
+增量上传、维护 checkpoint，并通过命令行或 MCP 工具 `codebase-retrieval` 检索代码上下文。单个二进制、无需 Python。
+
+**与 Python 版可以互换**：命令与参数、环境变量（`OCE_API_URL`、`OCE_API_KEY`、`OCE_WORKSPACE`/`OCE_WORKSPACES`、
+`OCE_STATE_PATH`/`OCE_STATE_DIR`、`OCE_IGNORE`、`OCE_DEBOUNCE_MS`、`OCE_INITIAL_SYNC`、`OCE_READY_TIMEOUT`、`OCE_LOG_LEVEL`）、
+`--json` 输出、状态库（`<workspace>/.oce-client/state.sqlite3`，两版可交替读写、不会重复上传）、忽略规则
+（内置默认 < 运行时 < `.gitignore` < `.oceignore`，各级子目录的规则文件都生效）、MCP 工具定义与返回结构都相同，
+现有 MCP 配置只需把命令换成 Rust 版。
+
+```bash
+# 获取：CI 每次构建都产出三平台二进制（artifact oce-client-*），发版时为 oce-client-<版本>-<target> 压缩包；或自行编译
+cargo build --release --locked -p oce-client
+
+export OCE_API_URL=http://127.0.0.1:8986 OCE_API_KEY=<服务端 API_KEY>
+oce-client --root <项目路径> sync --json
+oce-client --root <项目路径> retrieve --json "请求鉴权在哪里实现？"
+
+# MCP（stdio）：不带 --workspace 时索引 AI 工具启动时所在的项目目录
+claude mcp add oce -- oce-client-mcp
+```
+
+Rust 版新增的选项（CLI 全局参数与 `oce-client-mcp` 参数同名）：
+
+- `--upload-concurrency` / `OCE_UPLOAD_CONCURRENCY`（默认 2，1 = Python 版的串行上传）：同时在途的 batch-upload 请求数。
+- `--http-timeout` / `OCE_HTTP_TIMEOUT`（秒，默认 300；Python 版固定 60）：个人模式服务端在 batch-upload 请求内同步完成嵌入，
+  大批次遇到模型限流时会超过 60 秒。
+- 上传后等待就绪改为退避轮询（0.25 s 起、上限 2 s，总时长不超过 HTTP 超时；Python 版只等 5 秒，服务模式下大仓库会误判失败）。
+
+修正的 Python 版缺陷：服务端数据被重置或 checkpoint 被回收后会整体补传并重建（Python 版只新建空链、检索缺内容）；
+运行中修改 `.gitignore`/`.oceignore` 立即生效；`remove` 后 `sync` 不会被磁盘扫描覆盖；FIFO 等非普通文件不再导致扫描卡死；
+状态库放在工作区内时不会触发监听自循环。实测数据见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.10。
 
 ## 服务模式与 Docker
 
