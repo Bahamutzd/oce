@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use half::f16;
 use half::slice::HalfFloatSliceExt;
@@ -208,6 +208,58 @@ impl<M> PreparedRow<M> {
     }
 }
 
+/// 解析缓存最多保留的名单份数（客户端反复发同一份整仓名单，少量几份足够）。
+const RESOLVE_CACHE_ENTRIES: usize = 4;
+/// 低于此名字数的名单解析本来就很便宜，不进缓存（也避免小名单把整仓名单挤出去）。
+const RESOLVE_CACHE_MIN_NAMES: usize = 256;
+/// 单表缓存里名字总数上界；每个名字约 68 字节（长度前缀 + 64 字节摘要）加 4 字节结果，
+/// 上界下单表缓存不到 3 MB。
+const RESOLVE_CACHE_MAX_NAMES: usize = 32_768;
+
+/// 一份已解析的名单：保存名单原文（长度前缀 + 字节）用于逐字节确认命中，而不是只信哈希，
+/// 因此没有碰撞风险；`interned` 是解析当时已分配的 blob id 数。
+struct ResolveEntry {
+    flat: Vec<u8>,
+    count: usize,
+    interned: usize,
+    ids: Vec<u32>,
+}
+
+impl ResolveEntry {
+    fn new(names: &[String], interned: usize, ids: Vec<u32>) -> Self {
+        let mut flat = Vec::with_capacity(names.iter().map(|n| n.len() + 4).sum());
+        for n in names {
+            flat.extend_from_slice(&(n.len() as u32).to_le_bytes());
+            flat.extend_from_slice(n.as_bytes());
+        }
+        Self {
+            flat,
+            count: names.len(),
+            interned,
+            ids,
+        }
+    }
+
+    /// 名单逐项（含长度边界）与缓存原文一致。
+    fn matches(&self, names: &[String]) -> bool {
+        if names.len() != self.count {
+            return false;
+        }
+        let mut rest = self.flat.as_slice();
+        for n in names {
+            let Some((len, tail)) = rest.split_first_chunk::<4>() else {
+                return false;
+            };
+            let len = u32::from_le_bytes(*len) as usize;
+            if len != n.len() || tail.len() < len || &tail[..len] != n.as_bytes() {
+                return false;
+            }
+            rest = &tail[len..];
+        }
+        rest.is_empty()
+    }
+}
+
 pub(crate) struct Table<M> {
     vecs: VecStore,
     /// int8 粗排副本（仅启用量化时有内容）与每行缩放系数。
@@ -221,6 +273,10 @@ pub(crate) struct Table<M> {
     /// blob id → 该 blob 的全部行号。blob id 一经分配不回收（空 blob 只留一个空 Vec），
     /// 这样异步线程里先解析出的 blob id 在稍后的扫描里依然有效。
     blob_rows: Vec<Vec<u32>>,
+    /// `resolve_blobs` 的最近名单缓存。`blob_index` 只增不减、id 不回收，所以「名单 → id」在
+    /// `blob_names.len()` 不变时一定不变（未知名字被忽略，只有新分配 id 才可能让它变成已知）；
+    /// 新 blob 写入使 `blob_names.len()` 变大，旧条目自动失效。
+    resolve_cache: Mutex<Vec<Arc<ResolveEntry>>>,
 }
 
 impl<M> Table<M> {
@@ -235,6 +291,7 @@ impl<M> Table<M> {
             blob_index: FastMap::default(),
             blob_names: Vec::new(),
             blob_rows: Vec::new(),
+            resolve_cache: Mutex::new(Vec::new()),
         }
     }
 
@@ -374,6 +431,46 @@ impl<M> Table<M> {
 
     /// 把 blob 名一次性解析成 blob id（未知名字直接忽略，重复名字无妨）。
     pub(crate) fn resolve_blobs(&self, names: &[String]) -> Vec<u32> {
+        if names.len() < RESOLVE_CACHE_MIN_NAMES || names.len() > RESOLVE_CACHE_MAX_NAMES / 2 {
+            return self.resolve_blobs_uncached(names);
+        }
+        let interned = self.blob_names.len();
+        // 锁内只挑候选并克隆句柄，逐字节比对放到锁外，避免并发检索互相排队。
+        let candidates: Vec<Arc<ResolveEntry>> = self
+            .resolve_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|e| e.interned == interned && e.count == names.len())
+            .cloned()
+            .collect();
+        if let Some(hit) = candidates.into_iter().find(|e| e.matches(names)) {
+            let ids = hit.ids.clone();
+            let mut cache = self.resolve_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pos) = cache.iter().position(|e| Arc::ptr_eq(e, &hit)) {
+                cache[..=pos].rotate_right(1);
+            }
+            return ids;
+        }
+        let ids = self.resolve_blobs_uncached(names);
+        let entry = Arc::new(ResolveEntry::new(names, interned, ids.clone()));
+        let mut cache = self.resolve_cache.lock().unwrap_or_else(|p| p.into_inner());
+        // 过期条目（interned 已变）先清掉，再按最近使用顺序截断到条数与名字总数上界。
+        cache.retain(|e| e.interned == interned);
+        cache.insert(0, entry);
+        let (mut total, mut keep) = (0, 0);
+        for e in cache.iter() {
+            total += e.count;
+            if keep >= RESOLVE_CACHE_ENTRIES || (keep > 0 && total > RESOLVE_CACHE_MAX_NAMES) {
+                break;
+            }
+            keep += 1;
+        }
+        cache.truncate(keep);
+        ids
+    }
+
+    fn resolve_blobs_uncached(&self, names: &[String]) -> Vec<u32> {
         names
             .iter()
             .filter_map(|n| self.blob_index.get(n.as_str()).copied())
@@ -529,5 +626,72 @@ mod tests {
         let mut scratch = Vec::new();
         assert_eq!(t.row_into(0, &mut scratch), &v[..]);
         assert_eq!(t.vec_elem_bytes(), 4);
+    }
+
+    /// 解析缓存：命中结果与未缓存逐项一致；新 blob 写入后立即失效；名单不同（含顺序、边界）不会误命中。
+    #[test]
+    fn resolve_blobs_cache_matches_uncached_and_invalidates() {
+        let dim = 8;
+        let mut t = Table::<()>::new(dim, false, false);
+        let known: Vec<String> = (0..400).map(|i| format!("blob{i:04}")).collect();
+        for (i, b) in known.iter().enumerate() {
+            t.upsert(row(i, b, unit(i as u32, dim), false));
+        }
+        // 名单含重复与未知名字：输出必须与逐个查表一致（顺序、重复、忽略未知）。
+        let mut names: Vec<String> = known.iter().rev().cloned().collect();
+        names.push("ghost".into());
+        names.push(known[7].clone());
+        let expected = t.resolve_blobs_uncached(&names);
+        assert_eq!(t.resolve_blobs(&names), expected);
+        assert_eq!(t.resolve_blobs(&names), expected, "第二次走缓存");
+        assert_eq!(t.resolve_cache.lock().unwrap().len(), 1);
+
+        // 只改一个名字（同长度）或把边界挪一格，都必须重新解析。
+        let mut other = names.clone();
+        other[3] = known[0].clone();
+        assert_eq!(t.resolve_blobs(&other), t.resolve_blobs_uncached(&other));
+        assert_ne!(t.resolve_blobs(&other), expected);
+        let mut shifted = names.clone();
+        shifted[0].push('x');
+        shifted[1].remove(0);
+        assert_eq!(
+            t.resolve_blobs(&shifted),
+            t.resolve_blobs_uncached(&shifted)
+        );
+
+        // 此前未知的名字在新 blob 写入后变成已知：缓存不能再返回旧结果。
+        t.upsert(row(9000, "ghost", unit(9000, dim), false));
+        let after = t.resolve_blobs(&names);
+        assert_eq!(after, t.resolve_blobs_uncached(&names));
+        assert_eq!(after.len(), expected.len() + 1);
+
+        // 删除 blob 的行不回收 id：解析结果不变，行集合由 blob_rows 决定。
+        t.remove_blobs(&["blob0001".to_string()]);
+        assert_eq!(t.resolve_blobs(&names), after);
+        assert_eq!(t.resolve_blobs(&names), t.resolve_blobs_uncached(&names));
+    }
+
+    #[test]
+    fn resolve_blobs_cache_is_bounded() {
+        let dim = 4;
+        let mut t = Table::<()>::new(dim, false, false);
+        for i in 0..300 {
+            t.upsert(row(i, &format!("b{i:04}"), unit(i as u32, dim), false));
+        }
+        for k in 0..(RESOLVE_CACHE_ENTRIES + 3) {
+            let names: Vec<String> = (0..300 - k).map(|i| format!("b{i:04}")).collect();
+            assert_eq!(t.resolve_blobs(&names), t.resolve_blobs_uncached(&names));
+        }
+        assert_eq!(t.resolve_cache.lock().unwrap().len(), RESOLVE_CACHE_ENTRIES);
+        // 小名单与超大名单都不进缓存。
+        let small: Vec<String> = (0..10).map(|i| format!("b{i:04}")).collect();
+        t.resolve_blobs(&small);
+        assert!(
+            t.resolve_cache
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|e| e.count >= RESOLVE_CACHE_MIN_NAMES)
+        );
     }
 }

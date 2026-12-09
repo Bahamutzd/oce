@@ -2,7 +2,7 @@
 //! 与 `commands/checkpoint.py`、`queries/status.py`、`queries/search.py`）。
 
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -33,6 +33,58 @@ pub fn compute_blob_name(path: &str, content: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// 名单缓存最多保留的份数（客户端通常反复发同一份整仓名单，少量几份足够）。
+const ADDED_CACHE_ENTRIES: usize = 4;
+/// 名单缓存里原始名单 + 排序去重名单合计的名字数上界；超过则不缓存，内存约
+/// `2 * 上界 * (64 + 24 + 分配开销)`，即不到 20 MB。
+const ADDED_CACHE_MAX_NAMES: usize = 65_536;
+
+/// 一份 `added_blobs` 原始名单及其排序去重结果。命中靠逐项比较原始名单（不依赖哈希），
+/// 所以不存在碰撞导致返回错误范围的可能；名单只是名字的纯函数，不依赖存储状态，无需失效。
+struct AddedScope {
+    raw: Vec<String>,
+    sorted: Arc<[String]>,
+}
+
+/// 最近使用的几份整仓名单（队首最新）。
+#[derive(Default)]
+struct AddedScopeCache {
+    entries: Mutex<Vec<Arc<AddedScope>>>,
+}
+
+impl AddedScopeCache {
+    /// 命中返回共享的排序去重名单；未命中返回 `None`。
+    fn get(&self, added: &[String]) -> Option<Arc<[String]>> {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        let pos = entries.iter().position(|e| e.raw == added)?;
+        // 前移到队首，保持最近使用在前。
+        entries[..=pos].rotate_right(1);
+        Some(entries[0].sorted.clone())
+    }
+
+    fn insert(&self, added: &[String], sorted: Arc<[String]>) {
+        if added.len() > ADDED_CACHE_MAX_NAMES / 2 {
+            return;
+        }
+        let entry = Arc::new(AddedScope {
+            raw: added.to_vec(),
+            sorted,
+        });
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        entries.insert(0, entry);
+        let mut total = 0;
+        let mut keep = 0;
+        for e in entries.iter() {
+            total += e.raw.len() + e.sorted.len();
+            if keep >= ADDED_CACHE_ENTRIES || (keep > 0 && total > ADDED_CACHE_MAX_NAMES) {
+                break;
+            }
+            keep += 1;
+        }
+        entries.truncate(keep);
+    }
+}
+
 pub struct RetrievalService {
     uow_factory: Arc<dyn UnitOfWorkFactory>,
     /// 只读查询（状态、链成员）走事务外连接：SQLite 工作单元以 `BEGIN IMMEDIATE` 开启，
@@ -46,6 +98,7 @@ pub struct RetrievalService {
     /// 监控开启且 `retrieval_audit_enabled`。
     audit_enabled: bool,
     store_query_text: bool,
+    added_cache: AddedScopeCache,
 }
 
 /// `RetrievalService` 的装配依赖。
@@ -81,6 +134,7 @@ impl RetrievalService {
             sink,
             audit_enabled,
             store_query_text,
+            added_cache: AddedScopeCache::default(),
         }
     }
 
@@ -173,6 +227,15 @@ impl RetrievalService {
             if let Some(members) = members {
                 return Ok(members);
             }
+        }
+        // 只有 added（无 checkpoint、无 deleted）：同一份名单的重复请求直接复用排序去重结果。
+        if members.is_none() && deleted.is_empty() {
+            if let Some(hit) = self.added_cache.get(added) {
+                return Ok(hit);
+            }
+            let sorted: Arc<[String]> = merge_scope(&[], added, &[]).into();
+            self.added_cache.insert(added, sorted.clone());
+            return Ok(sorted);
         }
         let base: &[String] = members.as_deref().unwrap_or(&[]);
         Ok(merge_scope(base, added, deleted).into())
@@ -407,5 +470,38 @@ mod tests {
         assert_eq!(merged, v(&["a", "b", "c", "d"]));
         assert!(merge_scope(&[], &[], &[]).is_empty());
         assert_eq!(merge_scope(&[], &v(&["y", "x"]), &[]), v(&["x", "y"]));
+    }
+
+    #[test]
+    fn added_scope_cache_hits_only_identical_lists() {
+        let cache = AddedScopeCache::default();
+        let list = v(&["b", "a", "b", "c"]);
+        assert!(cache.get(&list).is_none());
+        let sorted: Arc<[String]> = merge_scope(&[], &list, &[]).into();
+        cache.insert(&list, sorted.clone());
+        let hit = cache.get(&list).expect("同一份名单应命中");
+        assert!(Arc::ptr_eq(&hit, &sorted));
+        assert_eq!(&*hit, v(&["a", "b", "c"]).as_slice());
+        // 顺序、重复、内容任何不同都不能命中。
+        assert!(cache.get(&v(&["a", "b", "b", "c"])).is_none());
+        assert!(cache.get(&v(&["b", "a", "b"])).is_none());
+        assert!(cache.get(&v(&["b", "a", "b", "d"])).is_none());
+    }
+
+    #[test]
+    fn added_scope_cache_is_bounded() {
+        let cache = AddedScopeCache::default();
+        for i in 0..(ADDED_CACHE_ENTRIES + 3) {
+            let list = vec![format!("n{i}")];
+            cache.insert(&list, merge_scope(&[], &list, &[]).into());
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), ADDED_CACHE_ENTRIES);
+        // 超大名单不缓存，也不挤掉已有条目。
+        let huge: Vec<String> = (0..=ADDED_CACHE_MAX_NAMES / 2)
+            .map(|i| i.to_string())
+            .collect();
+        cache.insert(&huge, merge_scope(&[], &huge, &[]).into());
+        assert_eq!(cache.entries.lock().unwrap().len(), ADDED_CACHE_ENTRIES);
+        assert!(cache.get(&huge).is_none());
     }
 }
