@@ -15,6 +15,9 @@
 //! MCP 另有 `OCE_WORKSPACES`、`OCE_STATE_DIR`、`OCE_DEBOUNCE_MS`（500）、`OCE_INITIAL_SYNC`（background）、
 //! `OCE_READY_TIMEOUT`（3）、`OCE_LOG_LEVEL`（warning）。
 //!
+//! Rust 版为代理托管场景新增按需索引：`OCE_WORKSPACE_ROOTS`（按平台路径分隔符分隔的上级目录，对应 `--workspace-root`）
+//! 与 `OCE_MAX_WORKSPACES`（同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`）。
+//!
 //! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
 use std::path::PathBuf;
@@ -28,6 +31,9 @@ use crate::util::{expand_user, py_splitlines, py_strip, resolve_path};
 
 /// 并发上传默认值：4 个在途请求。
 pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 2;
+
+/// 同时保持活动的按需工作区数量默认上限。
+pub const DEFAULT_MAX_WORKSPACES: usize = 8;
 
 /// Python `ClientSettings`。
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +200,10 @@ pub struct McpConfiguration {
     pub ready_timeout: Duration,
     /// "debug" / "info" / "warning" / "error" / "critical"。
     pub log_level: String,
+    /// Rust 版新增：允许按需索引的上级目录（`--workspace-root` / `OCE_WORKSPACE_ROOTS`），已解析、去重。
+    pub ondemand_roots: Vec<PathBuf>,
+    /// Rust 版新增：同时保持活动的按需工作区上限（`--max-workspaces` / `OCE_MAX_WORKSPACES`，默认 8）。
+    pub max_workspaces: usize,
 }
 
 /// `McpConfiguration::from_environment` 的显式参数（对应 `oce-client-mcp` 的命令行参数）。
@@ -210,6 +220,8 @@ pub struct McpOverrides {
     pub log_level: Option<String>,
     pub upload_concurrency: Option<usize>,
     pub http_timeout: Option<Duration>,
+    pub ondemand_roots: Option<Vec<PathBuf>>,
+    pub max_workspaces: Option<usize>,
 }
 
 impl McpConfiguration {
@@ -223,7 +235,17 @@ impl McpConfiguration {
         overrides: McpOverrides,
         env: EnvLookup<'_>,
     ) -> ClientResult<Self> {
-        let roots = resolve_mcp_roots(overrides.workspace_roots, env)?;
+        let ondemand_roots = resolve_ondemand_roots(overrides.ondemand_roots, env)?;
+        let max_workspaces = match overrides.max_workspaces {
+            Some(value) => value,
+            None => resolve_usize_option("OCE_MAX_WORKSPACES", DEFAULT_MAX_WORKSPACES, env)?,
+        };
+        if max_workspaces < 1 {
+            return Err(ClientError::Configuration(
+                "max-workspaces must be at least 1".into(),
+            ));
+        }
+        let roots = resolve_mcp_roots(overrides.workspace_roots, !ondemand_roots.is_empty(), env)?;
         let resolved_state_dir = resolve_path_option(
             overrides
                 .state_dir
@@ -233,7 +255,8 @@ impl McpConfiguration {
         );
         let client = ClientSettings::from_environment_with(
             ClientOverrides {
-                root: Some(roots[0].clone()),
+                // 零个静态工作区时（只配了按需根），`client.root` 只是个占位，取第一个按需根。
+                root: roots.first().or_else(|| ondemand_roots.first()).cloned(),
                 api_url: overrides.api_url,
                 api_key: None,
                 state_path: overrides.state_path,
@@ -311,6 +334,8 @@ impl McpConfiguration {
             initial_sync,
             ready_timeout,
             log_level,
+            ondemand_roots,
+            max_workspaces,
         })
     }
 }
@@ -411,8 +436,49 @@ fn resolve_path_option(value: Option<String>, name: &str, env: EnvLookup<'_>) ->
     Some(resolve_path(&expand_user(&raw)))
 }
 
+/// 解析 `--workspace-root` / `OCE_WORKSPACE_ROOTS`：每个根必须是已存在的目录，且不能是文件系统根；去重。
+fn resolve_ondemand_roots(
+    values: Option<Vec<PathBuf>>,
+    env: EnvLookup<'_>,
+) -> ClientResult<Vec<PathBuf>> {
+    let raw_values: Vec<String> = match values {
+        Some(values) => values
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        None => match env("OCE_WORKSPACE_ROOTS").filter(|text| !text.is_empty()) {
+            Some(configured) => std::env::split_paths(&configured)
+                .map(|path| path.to_string_lossy().into_owned())
+                .filter(|part| !py_strip(part).is_empty())
+                .collect(),
+            None => Vec::new(),
+        },
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for value in raw_values {
+        let resolved = resolve_path(&expand_user(&value));
+        if !resolved.is_dir() {
+            return Err(ClientError::Configuration(format!(
+                "workspace root is not a directory: {}",
+                resolved.display()
+            )));
+        }
+        if resolved.parent().is_none() {
+            return Err(ClientError::Configuration(format!(
+                "refusing to use the filesystem root as a workspace root: {}",
+                resolved.display()
+            )));
+        }
+        if !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    }
+    Ok(roots)
+}
+
 fn resolve_mcp_roots(
     values: Option<Vec<PathBuf>>,
+    has_ondemand_roots: bool,
     env: EnvLookup<'_>,
 ) -> ClientResult<Vec<PathBuf>> {
     let raw_values: Vec<String> = match values {
@@ -439,6 +505,10 @@ fn resolve_mcp_roots(
         }
     }
     if !roots.is_empty() {
+        return Ok(roots);
+    }
+    // 配了按需根且没有静态工作区：零个静态工作区启动，不做 cwd 回退。
+    if has_ondemand_roots {
         return Ok(roots);
     }
     // 零配置回退：MCP 宿主以项目目录为工作目录拉起本进程，未显式配置时把当前目录当作项目根。

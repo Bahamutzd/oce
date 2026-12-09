@@ -17,10 +17,11 @@ use oce_client::indexer::{
 };
 use oce_client::mcp_server::{
     BackendFactory, McpArgs, OceMcpServer, ServerOptions, TOOL_DESCRIPTION, create_server,
-    normcase, overrides_from_args, serve_transport, state_file_name, state_path, tool_definition,
+    is_within_root, normcase, overrides_from_args, path_key, serve_transport, state_file_name,
+    state_path, tool_definition, tool_definition_for,
 };
 use oce_client::models::RetrievalResult;
-use oce_client::runtime::{ClientSettings, InitialSync};
+use oce_client::runtime::{ClientSettings, InitialSync, McpConfiguration, McpOverrides};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -970,4 +971,656 @@ async fn stdio_indexing_status_is_a_successful_call() {
             .get("formatted_retrieval")
             .is_none()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 按需索引（Rust 版新增）：--workspace-root / --max-workspaces
+// ---------------------------------------------------------------------------------------------
+
+/// 记录每次创建索引器时的 (根, 状态库路径) 的工厂包装。
+fn recording_factory(fixture: &Fixture, seen: &SeenStates) -> BackendFactory {
+    let inner = fixture.factory();
+    let seen = Arc::clone(seen);
+    Arc::new(move |s: &ClientSettings| {
+        seen.lock()
+            .unwrap()
+            .push((s.root.clone(), s.state_path.clone()));
+        inner(s)
+    })
+}
+
+struct Projects {
+    _tmp: tempfile::TempDir,
+    /// 允许的根。
+    work: PathBuf,
+    states: PathBuf,
+}
+
+fn projects(names: &[&str]) -> Projects {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for name in names {
+        std::fs::create_dir_all(work.join(name)).unwrap();
+    }
+    let states = tmp.path().join("states");
+    Projects {
+        _tmp: tmp,
+        work,
+        states,
+    }
+}
+
+fn ondemand_server(
+    p: &Projects,
+    fixture: &Fixture,
+    seen: &SeenStates,
+    max: usize,
+    static_roots: Vec<PathBuf>,
+    ready_timeout: Duration,
+) -> OceMcpServer {
+    let mut opts = options(ready_timeout);
+    opts.ondemand_roots = vec![p.work.clone()];
+    opts.max_workspaces = max;
+    opts.ondemand_state_dir = Some(p.states.clone());
+    if !static_roots.is_empty() {
+        opts.workspace_roots = Some(static_roots);
+    }
+    create_server(&settings(&p.work), opts, recording_factory(fixture, seen)).unwrap()
+}
+
+fn ask(server: &OceMcpServer, folder: &Path) -> Result<String, String> {
+    server
+        .codebase_retrieval("find x", Some(folder.to_str().unwrap()))
+        .map(|payload| payload.status)
+}
+
+fn closes(fixture: &Fixture, dir: &Path) -> usize {
+    count(
+        &fixture.calls,
+        &format!("close:{}", resolved(dir).display()),
+    )
+}
+
+#[test]
+fn ondemand_creates_and_reuses_indexers_with_state_dir_names() {
+    let p = projects(&["a", "b"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 8, vec![], Duration::from_secs(2));
+    assert!(server.roots().is_empty());
+    assert!(server.indexers().is_empty());
+
+    let a = p.work.join("a");
+    assert_eq!(ask(&server, &a).unwrap(), "ready");
+    assert_eq!(ask(&server, &a).unwrap(), "ready");
+    // 同一目录的不同写法（尾部 `.`）复用同一个索引器。
+    assert_eq!(ask(&server, &a.join(".")).unwrap(), "ready");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(count(&fixture.calls, "sync"), 1);
+    assert_eq!(ask(&server, &p.work.join("b")).unwrap(), "ready");
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(server.ondemand_indexers().len(), 2);
+
+    // 状态库沿用 `state_path` 的哈希命名，放在配置的目录下。
+    let seen_now = seen.lock().unwrap().clone();
+    assert_eq!(seen_now[0].0, resolved(&a));
+    assert_eq!(seen_now[0].1, Some(state_path(&p.states, &resolved(&a))));
+
+    // 根目录本身也允许。
+    assert_eq!(ask(&server, &p.work).unwrap(), "ready");
+    server.shutdown();
+    assert_eq!(closes(&fixture, &a), 1);
+    assert_eq!(server.ondemand_indexers().len(), 0);
+}
+
+#[test]
+fn ondemand_rejects_paths_outside_roots_dotdot_and_symlinks() {
+    let p = projects(&["a"]);
+    let outside = p.work.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    // 名字以根开头但不是子目录：按组件判断，不能被前缀欺骗。
+    let sibling = p.work.parent().unwrap().join("work-evil");
+    std::fs::create_dir_all(&sibling).unwrap();
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 8, vec![], Duration::from_secs(1));
+
+    for bad in [
+        outside.clone(),
+        sibling.clone(),
+        p.work.join("a").join("..").join("..").join("outside"),
+        p.work.parent().unwrap().to_path_buf(),
+    ] {
+        let err = ask(&server, &bad).unwrap_err();
+        assert!(err.contains("workspace_folder is not configured"), "{err}");
+        assert!(err.contains("allowed roots:"), "{err}");
+        assert!(
+            err.contains(&resolved(&p.work).display().to_string()),
+            "{err}"
+        );
+    }
+    // 不存在的目录与普通文件。
+    assert!(ask(&server, &p.work.join("missing")).is_err());
+    std::fs::write(p.work.join("file.txt"), "x").unwrap();
+    assert!(ask(&server, &p.work.join("file.txt")).is_err());
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, p.work.join("evil")).unwrap();
+        let err = ask(&server, &p.work.join("evil")).unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+        // 链接下的子路径同样被拒。
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        assert!(ask(&server, &p.work.join("evil").join("sub")).is_err());
+        // 链接指向根内目录则允许，且与真实路径共用一个索引器。
+        std::os::unix::fs::symlink(p.work.join("a"), p.work.join("alias")).unwrap();
+        assert_eq!(ask(&server, &p.work.join("alias")).unwrap(), "ready");
+        assert_eq!(ask(&server, &p.work.join("a")).unwrap(), "ready");
+        assert_eq!(server.ondemand_indexers().len(), 1);
+    }
+    assert!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .all(|(root, _)| root.starts_with(resolved(&p.work)))
+    );
+    server.shutdown();
+}
+
+#[test]
+fn ondemand_requires_workspace_folder_but_legacy_behavior_is_unchanged() {
+    let p = projects(&["a"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+
+    // 只配了根：省略 workspace_folder 报错，列出允许的根。
+    let server = ondemand_server(&p, &fixture, &seen, 8, vec![], Duration::from_secs(1));
+    let err = server.codebase_retrieval("find x", None).unwrap_err();
+    assert!(
+        err.starts_with(
+            "workspace_folder is required: pass the absolute path of the current project root (allowed roots: "
+        ),
+        "{err}"
+    );
+    assert!(err.contains(&resolved(&p.work).display().to_string()));
+
+    // 静态单工作区 + 根：省略也报错（不得静默落到静态工作区）。
+    let fixed = p.work.join("a");
+    let both = ondemand_server(
+        &p,
+        &fixture,
+        &seen,
+        8,
+        vec![fixed.clone()],
+        Duration::from_secs(1),
+    );
+    assert!(both.codebase_retrieval("find x", None).is_err());
+    // 静态工作区仍可显式指定；静态与按需共存。
+    assert_eq!(ask(&both, &fixed).unwrap(), "ready");
+    assert_eq!(both.ondemand_indexers().len(), 0);
+    let other = p.work.join("b");
+    std::fs::create_dir_all(&other).unwrap();
+    assert_eq!(ask(&both, &other).unwrap(), "ready");
+    assert_eq!(both.ondemand_indexers().len(), 1);
+    assert_eq!(both.indexers().len(), 1);
+    both.shutdown();
+    server.shutdown();
+
+    // 未配置根：单静态工作区省略仍可用，行为不变。
+    let legacy = server_for(&fixed, &fixture, Duration::from_secs(1));
+    assert_eq!(
+        legacy.codebase_retrieval("find x", None).unwrap().status,
+        "ready"
+    );
+    let err = legacy
+        .codebase_retrieval("find x", Some(p.work.to_str().unwrap()))
+        .unwrap_err();
+    assert!(err.contains("allowed: "), "{err}");
+    assert!(legacy.ondemand_roots().is_empty());
+    legacy.shutdown();
+}
+
+#[test]
+fn ondemand_explicit_state_dir_takes_priority() {
+    let p = projects(&["a"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let mut opts = options(Duration::from_secs(1));
+    opts.ondemand_roots = vec![p.work.clone()];
+    opts.state_dir = Some(p.states.clone());
+    let server =
+        create_server(&settings(&p.work), opts, recording_factory(&fixture, &seen)).unwrap();
+    ask(&server, &p.work.join("a")).unwrap();
+    assert_eq!(
+        seen.lock().unwrap()[0].1,
+        Some(state_path(&p.states, &resolved(&p.work.join("a"))))
+    );
+    server.shutdown();
+}
+
+#[test]
+fn ondemand_lru_stops_least_recently_used_idle_indexer_and_keeps_state() {
+    let p = projects(&["a", "b", "c"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 2, vec![], Duration::from_secs(2));
+    let (a, b, c) = (p.work.join("a"), p.work.join("b"), p.work.join("c"));
+
+    ask(&server, &a).unwrap();
+    ask(&server, &b).unwrap();
+    ask(&server, &a).unwrap(); // a 比 b 新
+    assert_eq!(server.ondemand_indexers().len(), 2);
+    ask(&server, &c).unwrap(); // 超出上限：停掉最久未用的 b
+    assert_eq!(
+        (
+            closes(&fixture, &a),
+            closes(&fixture, &b),
+            closes(&fixture, &c)
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(server.ondemand_indexers().len(), 2);
+
+    // 再次激活 b：复用同一个状态库（之后只做增量同步）；此时最久未用的是 a。
+    let syncs_before = count(&fixture.calls, "sync");
+    ask(&server, &b).unwrap();
+    assert_eq!(count(&fixture.calls, "sync"), syncs_before + 1);
+    assert_eq!(
+        (
+            closes(&fixture, &a),
+            closes(&fixture, &b),
+            closes(&fixture, &c)
+        ),
+        (1, 1, 0)
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let states_of_b: Vec<_> = seen
+            .iter()
+            .filter(|(root, _)| *root == resolved(&b))
+            .map(|(_, state)| state.clone())
+            .collect();
+        assert_eq!(states_of_b.len(), 2);
+        assert_eq!(states_of_b[0], states_of_b[1]);
+        assert!(states_of_b[0].is_some());
+    }
+    // 仍在表里的索引器被复用，不会重复同步。
+    let syncs = count(&fixture.calls, "sync");
+    ask(&server, &c).unwrap();
+    ask(&server, &b).unwrap();
+    assert_eq!(count(&fixture.calls, "sync"), syncs);
+    server.shutdown();
+    assert_eq!(
+        (
+            closes(&fixture, &a),
+            closes(&fixture, &b),
+            closes(&fixture, &c)
+        ),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn ondemand_lru_never_stops_indexers_with_calls_in_flight() {
+    let p = projects(&["a", "b", "c"]);
+    let gate = Gate::default();
+    let fixture = Fixture {
+        gate: Some(gate.clone()),
+        ..Fixture::default()
+    };
+    let seen: SeenStates = Arc::default();
+    let server = Arc::new(ondemand_server(
+        &p,
+        &fixture,
+        &seen,
+        2,
+        vec![],
+        Duration::from_millis(200),
+    ));
+    let (a, b, c) = (p.work.join("a"), p.work.join("b"), p.work.join("c"));
+    // a 的调用不设截止时间，卡在初始同步里（在途）。
+    let in_flight = {
+        let server = Arc::clone(&server);
+        let a = a.clone();
+        std::thread::spawn(move || {
+            server
+                .codebase_retrieval_until("find x", Some(a.to_str().unwrap()), None)
+                .map(|payload| payload.status)
+        })
+    };
+    while count(&fixture.calls, "sync") < 1 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // b 在 200 ms 后返回 indexing（调用结束，不在途）；创建 c 时只能淘汰 b，a 在途不能停。
+    assert_eq!(ask(&server, &b).unwrap(), "indexing");
+    let releaser = {
+        let gate = gate.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            gate.set();
+        })
+    };
+    ask(&server, &c).unwrap(); // 同一个闸门卡住了 c 的同步，返回 indexing 也无妨
+    let mut roots: Vec<PathBuf> = server
+        .ondemand_indexers()
+        .iter()
+        .map(|i| i.root().to_path_buf())
+        .collect();
+    roots.sort();
+    let mut expected = vec![resolved(&a), resolved(&c)];
+    expected.sort();
+    assert_eq!(roots, expected);
+    releaser.join().unwrap();
+    assert_eq!(in_flight.join().unwrap().unwrap(), "ready");
+    assert_eq!(closes(&fixture, &b), 1);
+    assert_eq!(closes(&fixture, &a), 0);
+    server.shutdown();
+}
+
+#[test]
+fn ondemand_allows_exceeding_limit_when_everything_is_in_use() {
+    let p = projects(&["a", "b"]);
+    let gate = Gate::default();
+    let fixture = Fixture {
+        gate: Some(gate.clone()),
+        ..Fixture::default()
+    };
+    let seen: SeenStates = Arc::default();
+    let server = Arc::new(ondemand_server(
+        &p,
+        &fixture,
+        &seen,
+        1,
+        vec![],
+        Duration::from_secs(5),
+    ));
+    let handles: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|name| {
+            let server = Arc::clone(&server);
+            let dir = p.work.join(name);
+            std::thread::spawn(move || {
+                server
+                    .codebase_retrieval_until("find x", Some(dir.to_str().unwrap()), None)
+                    .map(|payload| payload.status)
+            })
+        })
+        .collect();
+    while server.ondemand_indexers().len() < 2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.ondemand_indexers().len(), 2);
+    gate.set();
+    for handle in handles {
+        assert_eq!(handle.join().unwrap().unwrap(), "ready");
+    }
+    assert_eq!(closes(&fixture, &p.work.join("a")), 0);
+    server.shutdown();
+}
+
+#[test]
+fn tools_list_schema_requires_workspace_folder_only_when_roots_are_configured() {
+    // 未配置根：逐字等同黄金样本。
+    assert_eq!(
+        serde_json::to_value(tool_definition_for(&[])).unwrap(),
+        serde_json::to_value(tool_definition()).unwrap()
+    );
+    let roots = vec![PathBuf::from("/srv/work"), PathBuf::from("/srv/other")];
+    let tool = serde_json::to_value(tool_definition_for(&roots)).unwrap();
+    let schema = &tool["inputSchema"];
+    assert_eq!(
+        schema["required"],
+        json!(["information_request", "workspace_folder"])
+    );
+    let description = schema["properties"]["workspace_folder"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        description.starts_with("Path to the workspace folder to search."),
+        "{description}"
+    );
+    assert!(description.contains("必须传当前项目根目录的绝对路径"));
+    assert!(description.ends_with("本服务按需索引以下目录中的项目：/srv/work, /srv/other"));
+    assert!(
+        schema["properties"]["workspace_folder"]
+            .get("default")
+            .is_none()
+    );
+    assert_eq!(tool["description"], TOOL_DESCRIPTION);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_ondemand_tools_list_and_calls() {
+    let p = projects(&["a"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 8, vec![], Duration::from_secs(2));
+    let a = p.work.join("a");
+    let responses = session(
+        server,
+        vec![
+            json!({"name":"codebase-retrieval","arguments":{"information_request":"x"}}),
+            json!({"name":"codebase-retrieval","arguments":{"information_request":"x","workspace_folder":a.to_str().unwrap()}}),
+            json!({"name":"codebase-retrieval","arguments":{"information_request":"x","workspace_folder":p.states.to_str().unwrap()}}),
+        ],
+    )
+    .await;
+    let tool = &responses[&2]["result"]["tools"][0];
+    assert_eq!(
+        tool["inputSchema"]["required"],
+        json!(["information_request", "workspace_folder"])
+    );
+    let missing = &responses[&10]["result"];
+    assert_eq!(missing["isError"], true);
+    assert!(
+        missing["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Error executing tool codebase-retrieval: workspace_folder is required: pass the absolute path")
+    );
+    let ok = &responses[&11]["result"];
+    assert_eq!(ok["isError"], false);
+    assert_eq!(
+        ok["structuredContent"]["workspace_folder"],
+        resolved(&a).display().to_string()
+    );
+    assert_eq!(responses[&12]["result"]["isError"], true);
+    // 退出时按需索引器也被停止。
+    assert_eq!(closes(&fixture, &a), 1);
+}
+
+#[test]
+fn windows_path_comparison_follows_normcase() {
+    // Windows：不区分大小写、`/` 与 `\` 等价、尾部分隔符无关。
+    assert_eq!(
+        path_key("D:/WorkCode/Proj/", true),
+        path_key("d:\\workcode\\proj", true)
+    );
+    assert_eq!(path_key("D:\\WorkCode\\Proj", true), "d:\\workcode\\proj");
+    assert!(is_within_root(
+        "D:\\WORKCODE\\Proj\\sub",
+        "d:/workcode",
+        true
+    ));
+    assert!(is_within_root("d:\\workcode", "D:\\WorkCode\\", true));
+    assert!(!is_within_root(
+        "D:\\workcode-evil\\x",
+        "D:\\workcode",
+        true
+    ));
+    assert!(!is_within_root("E:\\workcode\\x", "D:\\workcode", true));
+    assert!(!is_within_root("D:\\", "D:\\workcode", true));
+    // Unix：区分大小写，`\` 不是分隔符。
+    assert_ne!(path_key("/Work/Proj", false), path_key("/work/proj", false));
+    assert!(!is_within_root("/Work/Proj", "/work", false));
+    assert!(is_within_root("/work/Proj/x", "/work", false));
+    assert!(is_within_root("/work", "/work/", false));
+    assert!(!is_within_root("/workspace", "/work", false));
+    assert!(!is_within_root("/a\\b", "/a/b", false));
+}
+
+fn config_from(
+    overrides: McpOverrides,
+    env: &[(&str, String)],
+) -> oce_client::error::ClientResult<McpConfiguration> {
+    let env: std::collections::HashMap<String, String> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    McpConfiguration::from_environment_with(overrides, &|k| env.get(k).cloned())
+}
+
+#[test]
+fn ondemand_configuration_parsing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let a = tmp.path().join("a");
+    let b = tmp.path().join("b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+
+    // 默认值：未配置根，最大 8 个。
+    let plain = config_from(
+        McpOverrides {
+            workspace_roots: Some(vec![a.clone()]),
+            ..Default::default()
+        },
+        &[],
+    )
+    .unwrap();
+    assert!(plain.ondemand_roots.is_empty());
+    assert_eq!(plain.max_workspaces, 8);
+
+    // 只配根：零个静态工作区，不做 cwd 回退。
+    let only_roots = config_from(
+        McpOverrides {
+            ondemand_roots: Some(vec![a.clone(), b.clone(), a.clone()]),
+            ..Default::default()
+        },
+        &[],
+    )
+    .unwrap();
+    assert!(only_roots.workspace_roots.is_empty());
+    assert_eq!(only_roots.ondemand_roots, vec![resolved(&a), resolved(&b)]);
+
+    // 环境变量（平台路径分隔符）与参数优先级；OCE_MAX_WORKSPACES。
+    let joined = std::env::join_paths([&a, &b])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let from_env = config_from(
+        McpOverrides::default(),
+        &[
+            ("OCE_WORKSPACE_ROOTS", joined.clone()),
+            ("OCE_MAX_WORKSPACES", "3".to_string()),
+            ("OCE_WORKSPACE", a.to_string_lossy().into_owned()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(from_env.ondemand_roots, vec![resolved(&a), resolved(&b)]);
+    assert_eq!(from_env.max_workspaces, 3);
+    // 静态工作区与根可同时配置。
+    assert_eq!(from_env.workspace_roots, vec![resolved(&a)]);
+    let overridden = config_from(
+        McpOverrides {
+            ondemand_roots: Some(vec![b.clone()]),
+            max_workspaces: Some(5),
+            ..Default::default()
+        },
+        &[
+            ("OCE_WORKSPACE_ROOTS", joined),
+            ("OCE_MAX_WORKSPACES", "3".to_string()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(overridden.ondemand_roots, vec![resolved(&b)]);
+    assert_eq!(overridden.max_workspaces, 5);
+
+    // 非法值：不存在、文件、文件系统根、上限为 0 / 非数字。
+    let err = config_from(
+        McpOverrides {
+            ondemand_roots: Some(vec![tmp.path().join("missing")]),
+            ..Default::default()
+        },
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("workspace root is not a directory"),
+        "{err}"
+    );
+    std::fs::write(tmp.path().join("f"), "x").unwrap();
+    assert!(
+        config_from(
+            McpOverrides {
+                ondemand_roots: Some(vec![tmp.path().join("f")]),
+                ..Default::default()
+            },
+            &[]
+        )
+        .is_err()
+    );
+    let fs_root = if cfg!(windows) {
+        PathBuf::from("C:\\")
+    } else {
+        PathBuf::from("/")
+    };
+    let err = config_from(
+        McpOverrides {
+            ondemand_roots: Some(vec![fs_root.clone()]),
+            ..Default::default()
+        },
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("filesystem root"), "{err}");
+    let err = config_from(
+        McpOverrides::default(),
+        &[(
+            "OCE_WORKSPACE_ROOTS",
+            fs_root.to_string_lossy().into_owned(),
+        )],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("filesystem root"), "{err}");
+    for bad in ["0", "many"] {
+        assert!(
+            config_from(
+                McpOverrides {
+                    ondemand_roots: Some(vec![a.clone()]),
+                    ..Default::default()
+                },
+                &[("OCE_MAX_WORKSPACES", bad.to_string())]
+            )
+            .is_err()
+        );
+    }
+    // create_server 也拒绝文件系统根。
+    let mut opts = options(Duration::from_secs(1));
+    opts.ondemand_roots = vec![fs_root];
+    assert!(create_server(&settings(&a), opts, Fixture::default().factory()).is_err());
+}
+
+#[test]
+fn cli_arguments_map_ondemand_options() {
+    let args = McpArgs::try_parse_from([
+        "oce-client-mcp",
+        "--workspace-root",
+        "/w1",
+        "--workspace-root",
+        "/w2",
+        "--max-workspaces",
+        "4",
+    ])
+    .unwrap();
+    let overrides = overrides_from_args(&args).unwrap();
+    assert_eq!(
+        overrides.ondemand_roots,
+        Some(vec![PathBuf::from("/w1"), PathBuf::from("/w2")])
+    );
+    assert_eq!(overrides.max_workspaces, Some(4));
+    let bare = overrides_from_args(&McpArgs::try_parse_from(["oce-client-mcp"]).unwrap()).unwrap();
+    assert!(bare.ondemand_roots.is_none());
+    assert!(bare.max_workspaces.is_none());
 }

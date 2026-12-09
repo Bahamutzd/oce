@@ -79,6 +79,17 @@ Rust 版新增的选项（CLI 全局参数与 `oce-client-mcp` 参数同名）�
 - `--upload-concurrency` / `OCE_UPLOAD_CONCURRENCY`（默认 2，1 = Python 版的串行上传）：同时在途的 batch-upload 请求数。
 - `--http-timeout` / `OCE_HTTP_TIMEOUT`（秒，默认 300；Python 版固定 60）：个人模式服务端在 batch-upload 请求内同步完成嵌入，
   大批次遇到模型限流时会超过 60 秒。
+- `--workspace-root PATH`（可重复）/ `OCE_WORKSPACE_ROOTS`（按平台路径分隔符分隔）、`--max-workspaces N` / `OCE_MAX_WORKSPACES`（默认 8）：
+  **按需索引**，用于 MCPHub 等拿不到项目启动目录的代理托管场景。注册一次即可服务所有项目：
+  `oce-client-mcp --workspace-root D:\workcode --state-dir C:\Users\me\.oce\state`。
+  - 配了根且没有 `--workspace`/`OCE_WORKSPACE(S)` 时，不回退到当前目录，以零个固定工作区启动；固定工作区与根可同时配置。
+  - 此时 `workspace_folder` 在 `tools/list` 里是必填，模型必须传当前项目根目录的绝对路径（省略会报错，不会静默落到某个工作区）。
+    路径须是已存在的目录且位于某个根之下（按解析后的真实路径判断，`..` 与符号链接都逃逸不出去，等于根本身也允许）；
+    首次使用时后台开始初始同步，就绪前按 `ready_timeout` 返回 indexing。
+  - 状态库：有 `--state-dir` 用它（文件名与固定工作区同一哈希规则），否则放在 `~/.oce/client-state`
+    （Windows 为 `%USERPROFILE%\.oce\client-state`），不写进仓库；`--state-path` 对按需工作区不生效。
+  - 同时活动（监听 + 索引线程）的按需工作区不超过 `--max-workspaces`：超出时停掉最久未使用且没有在途调用的那个
+    （其状态库保留，再用时只做增量同步）；全部在用时允许暂时超出。Windows 上路径比较不区分大小写。
 - 上传后等待就绪改为退避轮询（0.25 s 起、上限 2 s，总时长不超过 HTTP 超时；Python 版只等 5 秒，服务模式下大仓库会误判失败）。
 
 修正的 Python 版缺陷：服务端数据被重置或 checkpoint 被回收后会整体补传并重建（Python 版只新建空链、检索缺内容）；

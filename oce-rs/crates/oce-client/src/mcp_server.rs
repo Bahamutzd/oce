@@ -12,7 +12,8 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -32,7 +33,8 @@ use crate::indexer::{
     IndexerBackend, RetrievalPayload, WaitStatus, WorkspaceIndexer, expand_user, resolve_path,
 };
 use crate::runtime::{
-    ClientSettings, InitialSync, McpConfiguration, McpOverrides, iter_runtime_patterns,
+    ClientSettings, DEFAULT_MAX_WORKSPACES, InitialSync, McpConfiguration, McpOverrides,
+    iter_runtime_patterns,
 };
 
 /// 工具名。
@@ -48,6 +50,36 @@ pub const TOOL_DESCRIPTION: &str = "This tool is Open Context Engine(oce), Open 
 
 pub const INFORMATION_REQUEST_DESCRIPTION: &str = "A description of the information you need.";
 pub const WORKSPACE_FOLDER_DESCRIPTION: &str = "Path to the workspace folder to search. Required when multiple workspace folders are open. Use the folder paths shown in your system prompt.";
+
+/// 配置了按需根时追加到 `workspace_folder` 描述后的说明（根列表由 `, ` 连接）。
+pub fn ondemand_description(roots: &[PathBuf]) -> String {
+    let listed: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    format!(
+        "{WORKSPACE_FOLDER_DESCRIPTION} 必须传当前项目根目录的绝对路径；本服务按需索引以下目录中的项目：{}",
+        listed.join(", ")
+    )
+}
+
+/// 配置了按需根时的 inputSchema：`workspace_folder` 必填，描述追加按需根说明。
+fn ondemand_input_schema(roots: &[PathBuf]) -> JsonObject {
+    json_object(json!({
+        "properties": {
+            "information_request": {
+                "description": INFORMATION_REQUEST_DESCRIPTION,
+                "title": "Information Request",
+                "type": "string"
+            },
+            "workspace_folder": {
+                "description": ondemand_description(roots),
+                "title": "Workspace Folder",
+                "type": "string"
+            }
+        },
+        "required": ["information_request", "workspace_folder"],
+        "title": "codebase_retrievalArguments",
+        "type": "object"
+    }))
+}
 
 /// 工具的 inputSchema，逐项对齐 FastMCP 的输出（含 `title`、`default: null`）。
 fn input_schema() -> JsonObject {
@@ -92,6 +124,19 @@ pub fn tool_definition() -> Tool {
         .with_raw_output_schema(Arc::new(output_schema()))
 }
 
+/// 配置了按需根（`ondemand_roots` 非空）时的工具定义；为空时与 [`tool_definition`] 逐字相同。
+pub fn tool_definition_for(ondemand_roots: &[PathBuf]) -> Tool {
+    if ondemand_roots.is_empty() {
+        return tool_definition();
+    }
+    Tool::new(
+        TOOL_NAME,
+        TOOL_DESCRIPTION,
+        ondemand_input_schema(ondemand_roots),
+    )
+    .with_raw_output_schema(Arc::new(output_schema()))
+}
+
 /// Python `create_server` 的关键字参数。
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
@@ -102,6 +147,12 @@ pub struct ServerOptions {
     pub initial_sync: InitialSync,
     pub ready_timeout: Duration,
     pub log_level: String,
+    /// Rust 版新增：允许按需索引的上级目录（已解析）；非空且 `workspace_roots` 为空时零个静态工作区启动。
+    pub ondemand_roots: Vec<PathBuf>,
+    /// Rust 版新增：同时活动的按需工作区上限。
+    pub max_workspaces: usize,
+    /// Rust 版新增：按需工作区默认状态目录（无 `state_dir` 时使用）；`None` 为 `~/.oce/client-state`。
+    pub ondemand_state_dir: Option<PathBuf>,
 }
 
 impl Default for ServerOptions {
@@ -113,6 +164,9 @@ impl Default for ServerOptions {
             initial_sync: InitialSync::Background,
             ready_timeout: Duration::from_secs(3),
             log_level: "warning".to_string(),
+            ondemand_roots: Vec::new(),
+            max_workspaces: DEFAULT_MAX_WORKSPACES,
+            ondemand_state_dir: None,
         }
     }
 }
@@ -128,11 +182,93 @@ pub fn real_backend_factory() -> BackendFactory {
 struct Core {
     /// 去重后的工作区根，保持配置顺序（报错信息按此顺序列出）。
     roots: Vec<PathBuf>,
-    indexers: HashMap<PathBuf, WorkspaceIndexer>,
+    indexers: HashMap<PathBuf, Arc<WorkspaceIndexer>>,
     ready_timeout: Duration,
     initial_sync: InitialSync,
     /// 每个工作区的工具调用并发闸门：超出的调用在异步侧排队，不占用 blocking 线程。
     gates: HashMap<PathBuf, Arc<Semaphore>>,
+    /// 按需索引：允许的上级目录（已解析）。
+    ondemand_roots: Vec<PathBuf>,
+    max_workspaces: usize,
+    /// 按需工作区状态库所在目录（`--state-dir`，否则 `~/.oce/client-state`）。
+    ondemand_state_dir: PathBuf,
+    base_settings: ClientSettings,
+    backend_factory: BackendFactory,
+    debounce_ms: u64,
+    ondemand: Mutex<OnDemand>,
+}
+
+/// 按需工作区表。
+#[derive(Default)]
+struct OnDemand {
+    /// 键为 `path_key`（Windows 不区分大小写）。
+    entries: HashMap<String, OnDemandEntry>,
+    /// 单调递增的使用序号（LRU）。
+    tick: u64,
+    /// 已 `shutdown`：不再创建新的按需索引器。
+    closed: bool,
+}
+
+struct OnDemandEntry {
+    indexer: Arc<WorkspaceIndexer>,
+    gate: Arc<Semaphore>,
+    /// 在途调用数（含排队等名额的调用）；非 0 时不会被活动上限淘汰。
+    inflight: Arc<AtomicUsize>,
+    last_used: u64,
+}
+
+/// 在途调用计数的持有者：drop 时减一。
+struct InflightGuard(Arc<AtomicUsize>);
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 一次工具调用解析出的目标工作区。
+struct Target {
+    indexer: Arc<WorkspaceIndexer>,
+    gate: Arc<Semaphore>,
+    /// 按需工作区的在途计数（静态工作区为 `None`）。
+    guard: Option<InflightGuard>,
+    /// 因超出活动上限被移出表、等待停止的按需索引器。
+    evicted: Vec<Arc<WorkspaceIndexer>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 路径按组件拆开后的比较键（`windows` 时按 `os.path.normcase`：小写、`/`→`\`；忽略空组件与 `.`）。
+fn path_components(path: &str, windows: bool) -> Vec<String> {
+    let text = normcase(path, windows);
+    let separator = if windows { '\\' } else { '/' };
+    text.split(separator)
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string)
+        .collect()
+}
+
+/// 路径的比较键：同一路径（Windows 上不计大小写与斜杠方向、尾部分隔符）得到同一个键。
+pub fn path_key(path: &str, windows: bool) -> String {
+    path_components(path, windows).join(if windows { "\\" } else { "/" })
+}
+
+/// `path` 是否位于 `root` 之下（按路径组件判断，等于 `root` 本身也算）。两者都应是已解析的绝对路径。
+pub fn is_within_root(path: &str, root: &str, windows: bool) -> bool {
+    let root_parts = path_components(root, windows);
+    let path_parts = path_components(path, windows);
+    path_parts.len() >= root_parts.len() && path_parts[..root_parts.len()] == root_parts[..]
+}
+
+/// 按需工作区默认状态目录：`~/.oce/client-state`（Windows 为 `%USERPROFILE%\.oce\client-state`）。
+pub fn default_ondemand_state_dir() -> Option<PathBuf> {
+    // 与 `expand_user` 一致：HOME 优先，其次 USERPROFILE；都没有时无法确定，由调用方报错。
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(resolve_path(&expand_user(Path::new("~/.oce/client-state"))))
 }
 
 /// 同一工作区同时进入 `spawn_blocking` 的工具调用上限。检索本身在运行时锁上串行，
@@ -151,17 +287,56 @@ pub fn create_server(
     options: ServerOptions,
     backend_factory: BackendFactory,
 ) -> ClientResult<OceMcpServer> {
+    let mut ondemand_roots: Vec<PathBuf> = Vec::new();
+    for root in &options.ondemand_roots {
+        let resolved = resolve_path(&expand_user(root));
+        if !resolved.is_dir() {
+            return Err(ClientError::Configuration(format!(
+                "workspace root is not a directory: {}",
+                resolved.display()
+            )));
+        }
+        if resolved.parent().is_none() {
+            return Err(ClientError::Configuration(format!(
+                "refusing to use the filesystem root as a workspace root: {}",
+                resolved.display()
+            )));
+        }
+        let key = path_key(&resolved.to_string_lossy(), cfg!(windows));
+        if !ondemand_roots
+            .iter()
+            .any(|r| path_key(&r.to_string_lossy(), cfg!(windows)) == key)
+        {
+            ondemand_roots.push(resolved);
+        }
+    }
     let configured: Vec<PathBuf> = match options.workspace_roots {
         Some(roots) if !roots.is_empty() => roots,
+        // 配了按需根且没有静态工作区：零个静态工作区，不回退到 settings.root。
+        _ if !ondemand_roots.is_empty() => Vec::new(),
         _ => vec![settings.root.clone()],
     };
     let mut roots: Vec<PathBuf> = Vec::new();
     for root in &configured {
         let resolved = resolve_path(&expand_user(root));
-        if !roots.contains(&resolved) {
+        let key = path_key(&resolved.to_string_lossy(), cfg!(windows));
+        if !roots
+            .iter()
+            .any(|r| path_key(&r.to_string_lossy(), cfg!(windows)) == key)
+        {
             roots.push(resolved);
         }
     }
+    let ondemand_state_dir = match (&options.state_dir, &options.ondemand_state_dir) {
+        (Some(dir), _) | (None, Some(dir)) => resolve_path(&expand_user(dir)),
+        (None, None) if ondemand_roots.is_empty() => PathBuf::new(),
+        (None, None) => default_ondemand_state_dir().ok_or_else(|| {
+            ClientError::Configuration(
+                "cannot determine the home directory for on-demand state files; pass --state-dir"
+                    .to_string(),
+            )
+        })?,
+    };
     for root in &roots {
         if !root.is_dir() {
             return Err(ClientError::Configuration(format!(
@@ -192,7 +367,11 @@ pub fn create_server(
         );
         indexers.insert(
             root.clone(),
-            WorkspaceIndexer::new(root_settings, backend, options.debounce_ms),
+            Arc::new(WorkspaceIndexer::new(
+                root_settings,
+                backend,
+                options.debounce_ms,
+            )),
         );
     }
     Ok(OceMcpServer {
@@ -202,6 +381,13 @@ pub fn create_server(
             ready_timeout: options.ready_timeout,
             initial_sync: options.initial_sync,
             gates,
+            ondemand_roots,
+            max_workspaces: options.max_workspaces.max(1),
+            ondemand_state_dir,
+            base_settings: settings.clone(),
+            backend_factory,
+            debounce_ms: options.debounce_ms,
+            ondemand: Mutex::new(OnDemand::default()),
         }),
     })
 }
@@ -235,8 +421,22 @@ impl OceMcpServer {
         &self.core.roots
     }
 
-    pub fn indexers(&self) -> &HashMap<PathBuf, WorkspaceIndexer> {
+    pub fn indexers(&self) -> &HashMap<PathBuf, Arc<WorkspaceIndexer>> {
         &self.core.indexers
+    }
+
+    /// 允许按需索引的上级目录（已解析）。
+    pub fn ondemand_roots(&self) -> &[PathBuf] {
+        &self.core.ondemand_roots
+    }
+
+    /// 当前活动的按需索引器（顺序不定）；供测试与诊断。
+    pub fn ondemand_indexers(&self) -> Vec<Arc<WorkspaceIndexer>> {
+        lock(&self.core.ondemand)
+            .entries
+            .values()
+            .map(|entry| Arc::clone(&entry.indexer))
+            .collect()
     }
 
     /// Python lifespan 的进入部分：按 `initial_sync` 启动索引；blocking 模式等到全部就绪，失败则报错。
@@ -271,41 +471,169 @@ impl OceMcpServer {
         for indexer in self.core.indexers.values() {
             indexer.stop();
         }
+        let ondemand: Vec<Arc<WorkspaceIndexer>> = {
+            let mut table = lock(&self.core.ondemand);
+            table.closed = true;
+            table.entries.drain().map(|(_, e)| e.indexer).collect()
+        };
+        for indexer in ondemand {
+            indexer.stop();
+        }
     }
 
-    fn indexer_for(&self, workspace_folder: Option<&str>) -> Result<&WorkspaceIndexer, String> {
+    /// 静态工作区中与 `requested` 相同（Windows 不区分大小写）的那个根。
+    fn find_static(&self, requested: &Path) -> Option<&PathBuf> {
+        let key = path_key(&requested.to_string_lossy(), cfg!(windows));
+        self.core
+            .roots
+            .iter()
+            .find(|root| path_key(&root.to_string_lossy(), cfg!(windows)) == key)
+    }
+
+    /// 「未配置」错误里的候选列表：未配置按需根时与 Python 版一致（`allowed: ...`）。
+    fn describe_roots(&self) -> String {
+        let core = &self.core;
+        let list = |paths: &[PathBuf]| -> String {
+            paths
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if core.ondemand_roots.is_empty() {
+            return format!("allowed: {}", list(&core.roots));
+        }
+        let configured = if core.roots.is_empty() {
+            "(none)".to_string()
+        } else {
+            list(&core.roots)
+        };
+        format!(
+            "configured workspaces: {configured}; allowed roots: {}",
+            list(&core.ondemand_roots)
+        )
+    }
+
+    /// 解析工具调用的目标工作区；按需工作区在此取或创建，并登记在途调用。
+    fn resolve_target(&self, workspace_folder: Option<&str>) -> Result<Target, String> {
         let core = &self.core;
         let Some(folder) = workspace_folder else {
+            if !core.ondemand_roots.is_empty() {
+                let allowed: Vec<String> = core
+                    .ondemand_roots
+                    .iter()
+                    .map(|r| r.display().to_string())
+                    .collect();
+                return Err(format!(
+                    "workspace_folder is required: pass the absolute path of the current project root (allowed roots: {})",
+                    allowed.join(", ")
+                ));
+            }
             if core.indexers.len() != 1 {
                 return Err(
                     "workspace_folder is required when multiple workspaces are configured"
                         .to_string(),
                 );
             }
-            return core
+            let root = core
                 .roots
                 .first()
-                .and_then(|root| core.indexers.get(root))
-                .ok_or_else(|| "at least one workspace is required".to_string());
+                .ok_or_else(|| "at least one workspace is required".to_string())?;
+            return self.static_target(root);
         };
         if folder.trim().is_empty() {
             return Err("workspace_folder must not be empty".to_string());
         }
         let requested = resolve_path(&expand_user(Path::new(folder)));
-        core.indexers.get(&requested).ok_or_else(|| {
-            let allowed: Vec<String> = core.roots.iter().map(|r| r.display().to_string()).collect();
-            format!(
-                "workspace_folder is not configured: {}; allowed: {}",
-                requested.display(),
-                allowed.join(", ")
-            )
-        })
+        if let Some(root) = self.find_static(&requested) {
+            return self.static_target(root);
+        }
+        if !core.ondemand_roots.is_empty() && requested.is_dir() {
+            // `resolve_path` 已解析符号链接并归一 `..`，这里用真实路径判断是否位于某个根之下。
+            let text = requested.to_string_lossy();
+            let allowed = core
+                .ondemand_roots
+                .iter()
+                .any(|root| is_within_root(&text, &root.to_string_lossy(), cfg!(windows)));
+            if allowed {
+                return self.ondemand_target(requested);
+            }
+        }
+        Err(format!(
+            "workspace_folder is not configured: {}; {}",
+            requested.display(),
+            self.describe_roots()
+        ))
     }
 
-    /// 请求对应工作区的并发闸门；工作区无法解析时返回 `None`（调用会很快以参数错误返回，无需排队）。
-    fn gate_for(&self, workspace_folder: Option<&str>) -> Option<Arc<Semaphore>> {
-        let indexer = self.indexer_for(workspace_folder).ok()?;
-        self.core.gates.get(indexer.root()).cloned()
+    fn static_target(&self, root: &PathBuf) -> Result<Target, String> {
+        let core = &self.core;
+        match (core.indexers.get(root), core.gates.get(root)) {
+            (Some(indexer), Some(gate)) => Ok(Target {
+                indexer: Arc::clone(indexer),
+                gate: Arc::clone(gate),
+                guard: None,
+                evicted: Vec::new(),
+            }),
+            _ => Err("at least one workspace is required".to_string()),
+        }
+    }
+
+    fn ondemand_target(&self, requested: PathBuf) -> Result<Target, String> {
+        let core = &self.core;
+        let key = path_key(&requested.to_string_lossy(), cfg!(windows));
+        let mut table = lock(&core.ondemand);
+        if table.closed {
+            return Err("server is shutting down".to_string());
+        }
+        table.tick += 1;
+        let tick = table.tick;
+        if let Some(entry) = table.entries.get_mut(&key) {
+            entry.last_used = tick;
+            entry.inflight.fetch_add(1, Ordering::SeqCst);
+            return Ok(Target {
+                indexer: Arc::clone(&entry.indexer),
+                gate: Arc::clone(&entry.gate),
+                guard: Some(InflightGuard(Arc::clone(&entry.inflight))),
+                evicted: Vec::new(),
+            });
+        }
+        let mut settings = core.base_settings.clone();
+        settings.root = requested.clone();
+        settings.state_path = Some(state_path(&core.ondemand_state_dir, &requested));
+        let backend = (core.backend_factory)(&settings);
+        let indexer = Arc::new(WorkspaceIndexer::new(settings, backend, core.debounce_ms));
+        let gate = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS_PER_WORKSPACE));
+        let inflight = Arc::new(AtomicUsize::new(1));
+        table.entries.insert(
+            key.clone(),
+            OnDemandEntry {
+                indexer: Arc::clone(&indexer),
+                gate: Arc::clone(&gate),
+                inflight: Arc::clone(&inflight),
+                last_used: tick,
+            },
+        );
+        // 超出活动上限：停掉最久未使用且没有在途调用的按需索引器（状态库保留）；全部在用时允许暂时超出。
+        let mut evicted = Vec::new();
+        while table.entries.len() > core.max_workspaces {
+            let victim = table
+                .entries
+                .iter()
+                .filter(|(k, e)| **k != key && e.inflight.load(Ordering::SeqCst) == 0)
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = victim else { break };
+            if let Some(entry) = table.entries.remove(&victim) {
+                evicted.push(entry.indexer);
+            }
+        }
+        Ok(Target {
+            indexer,
+            gate,
+            guard: Some(InflightGuard(inflight)),
+            evicted,
+        })
     }
 
     /// Python `codebase_retrieval` 的同步版本（阻塞，调用方应放进 `spawn_blocking`）。
@@ -333,23 +661,17 @@ impl OceMcpServer {
         if information_request.trim().is_empty() {
             return Err("information_request must not be empty".to_string());
         }
-        let indexer = self.indexer_for(workspace_folder)?;
-        indexer
-            .retrieve_until(information_request, deadline)
-            .map_err(|err| err.to_string())
-    }
-
-    /// 排队超过 `ready_timeout` 仍没拿到并发名额、且索引未就绪时返回的载荷（与 `retrieve` 的未就绪载荷一致）；
-    /// 索引已就绪（名额只是被其它检索占用）或工作区无法解析时返回 `None`，调用方应继续等名额。
-    fn unready_payload_on_gate_timeout(
-        &self,
-        workspace_folder: Option<&str>,
-    ) -> Option<RetrievalPayload> {
-        let indexer = self.indexer_for(workspace_folder).ok()?;
-        if indexer.is_ready() {
-            return None;
+        let target = self.resolve_target(workspace_folder)?;
+        // 同步入口本身就在阻塞线程里：直接停掉被淘汰的索引器。
+        for victim in &target.evicted {
+            victim.stop();
         }
-        Some(indexer.unready_payload(indexer.unready_status()))
+        let result = target
+            .indexer
+            .retrieve_until(information_request, deadline)
+            .map_err(|err| err.to_string());
+        drop(target.guard);
+        result
     }
 }
 
@@ -441,7 +763,9 @@ impl ServerHandler for OceMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(vec![tool_definition()]))
+        Ok(ListToolsResult::with_all_items(vec![tool_definition_for(
+            &self.core.ondemand_roots,
+        )]))
     }
 
     async fn call_tool(
@@ -467,48 +791,62 @@ impl ServerHandler for OceMcpServer {
         let server = self.clone();
         // 请求进入时建立截止时间：排队等并发名额与就绪等待共用 `ready_timeout` 这一份预算。
         let deadline = Instant::now().checked_add(server.core.ready_timeout);
+        let target = match server.resolve_target(workspace_folder.as_deref()) {
+            Ok(target) => target,
+            Err(message) => return Ok(tool_error(format!("{prefix}{message}"))),
+        };
+        let Target {
+            indexer,
+            gate,
+            guard,
+            evicted,
+        } = target;
+        if !evicted.is_empty() {
+            // 停止要等监听与工作线程退出：放进阻塞线程，不阻塞运行时。
+            tokio::task::spawn_blocking(move || {
+                for victim in evicted {
+                    victim.stop();
+                }
+            });
+        }
         // 先在异步侧排队再进入 blocking 池：并发调用风暴下线程数有界。
         // 调用被取消时 future 被丢弃，名额随之归还。
         let mut early_payload = None;
-        let permit = match server.gate_for(workspace_folder.as_deref()) {
-            Some(gate) => {
-                let waited = match deadline {
-                    Some(deadline) => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        tokio::time::timeout(remaining, Arc::clone(&gate).acquire_owned())
-                            .await
-                            .ok()
-                    }
-                    None => Some(Arc::clone(&gate).acquire_owned().await),
-                };
-                match waited {
-                    Some(acquired) => acquired.ok(),
-                    None => {
-                        // 预算耗尽仍未拿到名额：索引未就绪就按 indexing 返回；已就绪则只是名额被
-                        // 其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
-                        early_payload =
-                            server.unready_payload_on_gate_timeout(workspace_folder.as_deref());
-                        if early_payload.is_some() {
-                            None
-                        } else {
-                            gate.acquire_owned().await.ok()
-                        }
+        let permit = {
+            let waited = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    tokio::time::timeout(remaining, Arc::clone(&gate).acquire_owned())
+                        .await
+                        .ok()
+                }
+                None => Some(Arc::clone(&gate).acquire_owned().await),
+            };
+            match waited {
+                Some(acquired) => acquired.ok(),
+                None => {
+                    // 预算耗尽仍未拿到名额：索引未就绪就按 indexing 返回；已就绪则只是名额被
+                    // 其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
+                    if !indexer.is_ready() {
+                        early_payload = Some(indexer.unready_payload(indexer.unready_status()));
+                        None
+                    } else {
+                        gate.acquire_owned().await.ok()
                     }
                 }
             }
-            None => None,
         };
         let payload = if let Some(payload) = early_payload {
             payload
         } else {
             let outcome = tokio::task::spawn_blocking(move || {
-                // 名额随阻塞工作结束才归还（即使调用方已取消），保证 blocking 线程数有界。
+                // 名额与在途计数随阻塞工作结束才归还（即使调用方已取消），保证 blocking 线程数有界，
+                // 也保证按需索引器不会在检索进行中被淘汰。
                 let _permit = permit;
-                server.codebase_retrieval_until(
-                    &information_request,
-                    workspace_folder.as_deref(),
-                    deadline,
-                )
+                let _guard = guard;
+                indexer
+                    .retrieve_until(&information_request, deadline)
+                    .map_err(|err| err.to_string())
             })
             .await;
             match outcome {
@@ -609,6 +947,9 @@ pub fn run_mcp_configuration(configuration: McpConfiguration) -> ClientResult<()
         initial_sync: configuration.initial_sync,
         ready_timeout: configuration.ready_timeout,
         log_level: configuration.log_level.clone(),
+        ondemand_roots: configuration.ondemand_roots.clone(),
+        max_workspaces: configuration.max_workspaces,
+        ondemand_state_dir: None,
     };
     let server = create_server(&configuration.client, options, real_backend_factory())?;
     // 单线程运行时：阻塞工作（等就绪、检索、启停）全在 spawn_blocking 池里，异步侧只做 JSON-RPC 收发与排队。
@@ -664,6 +1005,16 @@ pub struct McpArgs {
     /// (Rust 版新增) per-request HTTP timeout in seconds (OCE_HTTP_TIMEOUT, default 300)
     #[arg(long = "http-timeout")]
     pub http_timeout: Option<f64>,
+    /// (Rust 版新增) parent directory under which projects are indexed on demand; repeat for several roots
+    /// (OCE_WORKSPACE_ROOTS, platform path separator). For proxies such as MCPHub that cannot pass the project directory:
+    /// with it and no --workspace the server starts with zero fixed workspaces and every call must pass an
+    /// absolute workspace_folder inside one of the roots. State files go to --state-dir, else ~/.oce/client-state
+    #[arg(long = "workspace-root", value_name = "PATH", action = clap::ArgAction::Append)]
+    pub workspace_root: Vec<PathBuf>,
+    /// (Rust 版新增) max on-demand workspaces kept active at once; the least recently used idle one is stopped
+    /// (its state file is kept) (OCE_MAX_WORKSPACES, default 8)
+    #[arg(long = "max-workspaces")]
+    pub max_workspaces: Option<usize>,
 }
 
 /// Python `mcp_configuration_from_args` 的第一半：命令行参数 → `McpOverrides`。
@@ -691,6 +1042,8 @@ pub fn overrides_from_args(args: &McpArgs) -> ClientResult<McpOverrides> {
         log_level: args.log_level.clone(),
         upload_concurrency: args.upload_concurrency,
         http_timeout,
+        ondemand_roots: (!args.workspace_root.is_empty()).then(|| args.workspace_root.clone()),
+        max_workspaces: args.max_workspaces,
     })
 }
 
