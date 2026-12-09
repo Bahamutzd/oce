@@ -900,3 +900,30 @@ fn every_sync_releases_idle_heap() {
         "增量同步后应整理一次堆"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn rescan_signal_works_when_gitignore_is_symlink_outside_workspace() {
+    // 回归：监听溢出的「全量重扫」信号不能依赖 `<root>/.gitignore` 路径本身——
+    // 它是指向工作区外的符号链接时，路径解析后会被当成普通的工作区外路径而丢弃。
+    let outer = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(outer.path().join("shared.ignore"), "*.log\n").unwrap();
+    std::os::unix::fs::symlink(outer.path().join("shared.ignore"), root.join(".gitignore"))
+        .unwrap();
+    fs::write(root.join("a.py"), "a").unwrap();
+    let api = FakeApi::default();
+    let mut context = open(&root, &api, options());
+    context.sync().unwrap();
+    fs::write(root.join("new.py"), "new").unwrap();
+    context.sync_changes(&[], true).unwrap();
+    let snapshot = context.snapshot().unwrap();
+    assert!(
+        snapshot
+            .files
+            .get("new.py")
+            .is_some_and(|r| r.status == FileStatus::Present),
+        "溢出重扫后新增文件必须被跟踪"
+    );
+}

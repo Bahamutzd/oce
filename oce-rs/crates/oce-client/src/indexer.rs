@@ -21,7 +21,7 @@ use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::RetrievalResult;
 use crate::runtime::{ClientRuntime, ClientSettings};
 use crate::util::state_file_paths;
-use crate::watcher::{ChangeCallback, WatchHandle};
+use crate::watcher::{ChangeBatch, ChangeCallback, WatchHandle};
 
 /// 索引器对运行时的全部需求（Python 版对 `ClientRuntime.context()` 的三种调用）。
 /// 实现者自行决定何时懒加载上下文；`ClientRuntime` 的实现见下。
@@ -348,9 +348,9 @@ impl WorkspaceIndexer {
         }
         // 先建监听：失败时索引器保持未启动，调用方可重试（Python 在失败时已置 started，会留下半启动状态）。
         let weak: Weak<Shared> = Arc::downgrade(shared);
-        let callback: ChangeCallback = Box::new(move |paths| {
+        let callback: ChangeCallback = Box::new(move |batch| {
             if let Some(shared) = weak.upgrade() {
-                shared.notify_changes(paths);
+                shared.notify_batch(batch);
             }
         });
         let watch = (shared.watch_factory)(&shared.root, callback, shared.debounce_ms)?;
@@ -422,6 +422,11 @@ impl WorkspaceIndexer {
     /// watcher 回调入口（也可由测试直接调用）。
     pub fn notify_changes(&self, paths: HashSet<PathBuf>) {
         self.shared.notify_changes(paths);
+    }
+
+    /// watcher 回调入口（带「全量重扫」信号的批次）。
+    pub fn notify_batch(&self, batch: ChangeBatch) {
+        self.shared.notify_batch(batch);
     }
 
     pub fn wait_until_ready(&self, timeout: Option<Duration>) -> ClientResult<WaitStatus> {
@@ -509,6 +514,14 @@ impl Shared {
     }
 
     fn notify_changes(&self, paths: HashSet<PathBuf>) {
+        self.notify_batch(ChangeBatch {
+            paths,
+            rescan: false,
+        });
+    }
+
+    fn notify_batch(&self, batch: ChangeBatch) {
+        let ChangeBatch { paths, rescan } = batch;
         let matcher = self.ignore_matcher();
         let mut relevant: HashSet<PathBuf> = HashSet::new();
         for path in paths {
@@ -528,7 +541,10 @@ impl Shared {
                 relevant.insert(resolved);
             }
         }
-        if relevant.is_empty() {
+        if rescan {
+            // 重扫信号与路径无关（不经 resolve_path），规则视图按「可能已被合并掉规则文件变更」作废。
+            *lock(&self.matcher) = None;
+        } else if relevant.is_empty() {
             return;
         }
         let mut st = lock(&self.state);
@@ -536,7 +552,7 @@ impl Shared {
             return;
         }
         st.requested_generation += 1;
-        let rules_changed = relevant.iter().any(|p| is_rule_file(p.file_name()));
+        let rules_changed = rescan || relevant.iter().any(|p| is_rule_file(p.file_name()));
         if rules_changed {
             st.rules_changed = true;
         }

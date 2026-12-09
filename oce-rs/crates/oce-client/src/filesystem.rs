@@ -163,7 +163,8 @@ impl LocalFileSource {
     /// 同 [`read_bytes`](Self::read_bytes)，但用扫描时已知的文件大小预留缓冲，省掉一次 `fstat` 与扩容。
     /// `size_hint` 只影响容量；读取仍最多读 `max_file_size + 1` 字节，以识别扫描后变大的文件。
     pub fn read_bytes_hint(&self, path: &Path, size_hint: u64) -> ClientResult<Vec<u8>> {
-        self.read_text(path, Some(size_hint)).map(String::into_bytes)
+        self.read_text(path, Some(size_hint))
+            .map(String::into_bytes)
     }
 
     /// 准入检查只做一次 UTF-8 验证：验证后直接得到 `String`，`read` 与 `read_bytes` 都不再重复验证。
@@ -297,7 +298,11 @@ mod tests {
         fs::write(&ok, "你好 world").unwrap();
         let want = source.read_bytes(&ok).unwrap();
         for hint in [0, 1, 3, 12, 16, 1 << 40] {
-            assert_eq!(source.read_bytes_hint(&ok, hint).unwrap(), want, "hint={hint}");
+            assert_eq!(
+                source.read_bytes_hint(&ok, hint).unwrap(),
+                want,
+                "hint={hint}"
+            );
         }
         // 扫描后文件变大：提示是旧大小，仍按 max+1 截断并报超限。
         let grown = dir.path().join("grown.txt");

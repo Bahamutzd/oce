@@ -13,7 +13,7 @@ use oce_client::indexer::{
 };
 use oce_client::models::RetrievalResult;
 use oce_client::runtime::ClientSettings;
-use oce_client::watcher::{ChangeCallback, overflow_paths};
+use oce_client::watcher::{ChangeBatch, ChangeCallback};
 
 struct NoWatch;
 impl WatchControl for NoWatch {
@@ -153,7 +153,10 @@ fn watcher_rescan_marker_triggers_full_sync_and_rules_invalidation() {
     indexer.start(true).unwrap();
     ready(&indexer);
     let full_before = counters.full.load(Ordering::SeqCst);
-    indexer.notify_changes(overflow_paths(&root));
+    indexer.notify_batch(ChangeBatch {
+        paths: HashSet::new(),
+        rescan: true,
+    });
     ready(&indexer);
     assert_eq!(counters.full.load(Ordering::SeqCst), full_before + 1);
     assert_eq!(counters.invalidated.load(Ordering::SeqCst), 1);
@@ -184,5 +187,29 @@ fn full_pending_keeps_no_redundant_paths_but_advances_generation() {
     release(&counters);
     ready(&indexer);
     assert_eq!(indexer.status().synced_generation, generation + 50);
+    indexer.stop();
+}
+
+#[cfg(unix)]
+#[test]
+fn rescan_marker_survives_gitignore_symlink_outside_root() {
+    let outer = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(outer.path().join("shared.ignore"), "*.log\n").unwrap();
+    std::os::unix::fs::symlink(outer.path().join("shared.ignore"), root.join(".gitignore"))
+        .unwrap();
+    let counters = Arc::new(Counters::default());
+    let indexer = indexer(&root, &counters);
+    indexer.start(true).unwrap();
+    ready(&indexer);
+    let full_before = counters.full.load(Ordering::SeqCst);
+    indexer.notify_batch(ChangeBatch {
+        paths: HashSet::new(),
+        rescan: true,
+    });
+    ready(&indexer);
+    assert_eq!(counters.full.load(Ordering::SeqCst), full_before + 1);
+    assert_eq!(counters.invalidated.load(Ordering::SeqCst), 1);
     indexer.stop();
 }

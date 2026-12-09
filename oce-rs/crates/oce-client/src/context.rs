@@ -30,7 +30,7 @@ use crate::state::{FileWrite, ReconcileRow, SQLiteStateStore, UpsertRef};
 use crate::util::{
     as_posix, mtime_ns, py_list_repr, py_tuple_repr, resolve_path, state_file_paths,
 };
-use crate::watcher::{ChangeCallback, WatchHandle};
+use crate::watcher::{ChangeBatch, ChangeCallback, WatchHandle};
 
 /// Python `retrieve(scope=...)` 的取值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -289,6 +289,15 @@ impl WorkspaceContext {
         self.core.sync()
     }
 
+    /// 监听回调的同步入口：`rescan` 为真（事件溢出）时忽略路径，作废规则视图并全量对账后同步。
+    pub fn sync_changes(
+        &mut self,
+        changed_paths: &[PathBuf],
+        rescan: bool,
+    ) -> ClientResult<SyncResult> {
+        self.core.sync_changes(changed_paths, rescan)
+    }
+
     /// 只对账给定的变更路径后同步（Python `sync_paths`；路径为绝对路径或相对工作区根的路径）。
     pub fn sync_paths(&mut self, changed_paths: &[PathBuf]) -> ClientResult<SyncResult> {
         self.core.sync_paths(changed_paths)
@@ -309,9 +318,9 @@ impl WorkspaceContext {
     pub fn start_watching(&mut self, debounce_ms: u64) -> ClientResult<&mut WatchHandle> {
         if self.watch.is_none() {
             let core = Arc::clone(&self.core);
-            let callback: ChangeCallback = Box::new(move |paths| {
-                let list: Vec<PathBuf> = paths.into_iter().collect();
-                if let Err(error) = core.sync_paths(&list) {
+            let callback: ChangeCallback = Box::new(move |batch: ChangeBatch| {
+                let list: Vec<PathBuf> = batch.paths.into_iter().collect();
+                if let Err(error) = core.sync_changes(&list, batch.rescan) {
                     eprintln!("oce-client: sync after file change failed: {error}");
                 }
             });
@@ -637,6 +646,15 @@ impl Core {
 
     /// 只对账给定的路径，不返回快照：用 `path = ?` 与主键前缀范围读取受影响的记录，不读全表。
     fn reconcile_paths_inner(&self, changed_paths: &[PathBuf]) -> ClientResult<()> {
+        self.reconcile_changes_inner(changed_paths, false)
+    }
+
+    /// 与 [`Core::reconcile_paths_inner`] 相同；`rescan` 为真（监听溢出）时不看路径，直接作废规则视图并全量对账。
+    fn reconcile_changes_inner(&self, changed_paths: &[PathBuf], rescan: bool) -> ClientResult<()> {
+        if rescan {
+            self.refresh_matcher();
+            return self.reconcile_inner();
+        }
         let mut resolved_paths: BTreeSet<PathBuf> = BTreeSet::new();
         for path in changed_paths {
             let candidate = if path.is_absolute() {
@@ -817,9 +835,14 @@ impl Core {
     }
 
     fn sync_paths(&self, changed_paths: &[PathBuf]) -> ClientResult<SyncResult> {
+        self.sync_changes(changed_paths, false)
+    }
+
+    /// 监听回调用：`rescan` 为真表示事件溢出，需全量重扫（与路径无关）。
+    fn sync_changes(&self, changed_paths: &[PathBuf], rescan: bool) -> ClientResult<SyncResult> {
         let _guard = self.lock_ops();
         let result = self
-            .reconcile_paths_inner(changed_paths)
+            .reconcile_changes_inner(changed_paths, rescan)
             .and_then(|()| self.sync_reconciled());
         release_idle_heap();
         result

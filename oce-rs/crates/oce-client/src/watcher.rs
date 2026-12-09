@@ -16,8 +16,18 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::error::{ClientError, ClientResult};
 
-/// 变更回调：参数为一个防抖窗口内的绝对路径集合。
-pub type ChangeCallback = Box<dyn Fn(HashSet<PathBuf>) + Send + Sync + 'static>;
+/// 一个防抖窗口内合并后的变更批次。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangeBatch {
+    /// 变更的绝对路径集合；`rescan` 为真时为空（逐路径信息已放弃）。
+    pub paths: HashSet<PathBuf>,
+    /// 需要全量重扫（并作废忽略规则视图）：事件数超预算或内核/notify 报告事件丢失。
+    /// 这是独立信号，不依赖任何路径，因此规则文件是符号链接等情形也不会被消费者误判。
+    pub rescan: bool,
+}
+
+/// 变更回调：参数为一个防抖窗口内合并后的批次。
+pub type ChangeCallback = Box<dyn Fn(ChangeBatch) + Send + Sync + 'static>;
 
 const INTERNAL_DIRECTORIES: [&str; 2] = [".git", ".oce-client"];
 
@@ -37,13 +47,6 @@ fn is_relevant(path: &Path) -> bool {
 /// 一个防抖窗口内最多合并的不同路径数；超出后放弃逐路径记录，改为「需全量重扫」。
 /// 按每条约 150 字节估算，上界约 3 MB。
 pub const DEFAULT_MAX_PENDING_PATHS: usize = 20_000;
-
-/// 事件溢出（或内核报告事件丢失）时交给回调的「全量重扫」标记：工作区根下的 `.gitignore`。
-/// 规则文件路径在两个消费者里都意味着「作废忽略规则并全量对账」（`reconcile_paths` 与索引器 `notify_changes`），
-/// 因此既不改变 `ChangeCallback` 签名，也不会漏掉被合并掉的规则文件变更。
-pub fn overflow_paths(root: &Path) -> HashSet<PathBuf> {
-    HashSet::from([root.join(".gitignore")])
-}
 
 /// 防抖窗口内合并后的待处理事件（有界）。
 enum Batch {
@@ -212,7 +215,6 @@ impl WatchHandle {
         let stop_flag = Arc::clone(&stop);
         let debounce = Duration::from_millis(debounce_ms);
         let max_wait = debounce * 10;
-        let rescan_paths = overflow_paths(root);
         let thread = std::thread::Builder::new()
             .name("oce-client-watcher".to_string())
             .spawn(move || {
@@ -228,12 +230,18 @@ impl WatchHandle {
                     if stop_flag.load(Ordering::SeqCst) {
                         return;
                     }
-                    let paths = match batch {
-                        Batch::Paths(paths) => paths,
-                        Batch::Rescan => rescan_paths.clone(),
+                    let batch = match batch {
+                        Batch::Paths(paths) => ChangeBatch {
+                            paths,
+                            rescan: false,
+                        },
+                        Batch::Rescan => ChangeBatch {
+                            paths: HashSet::new(),
+                            rescan: true,
+                        },
                     };
                     // 回调里的 panic 不应该让监听线程悄悄死掉。
-                    let _ = catch_unwind(AssertUnwindSafe(|| callback(paths)));
+                    let _ = catch_unwind(AssertUnwindSafe(|| callback(batch)));
                 }
             })
             .map_err(ClientError::Io)?;
@@ -341,20 +349,14 @@ mod tests {
     }
 
     #[test]
-    fn overflow_paths_is_rule_file_under_root() {
-        let set = overflow_paths(Path::new("/w"));
-        assert_eq!(set, HashSet::from([PathBuf::from("/w/.gitignore")]));
-    }
-
-    #[test]
     fn real_watcher_overflow_delivers_rescan_marker() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let seen: Arc<Mutex<Vec<HashSet<PathBuf>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen: Arc<Mutex<Vec<ChangeBatch>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let mut handle = WatchHandle::with_limit(
             &root,
-            Box::new(move |paths| sink.lock().unwrap().push(paths)),
+            Box::new(move |batch| sink.lock().unwrap().push(batch)),
             50,
             Vec::new(),
             10,
@@ -365,12 +367,7 @@ mod tests {
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if seen
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|set| set.len() == 1 && set.contains(&root.join(".gitignore")))
-            {
+            if seen.lock().unwrap().iter().any(|batch| batch.rescan) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -380,10 +377,10 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert!(
             seen.iter()
-                .any(|set| set.contains(&root.join(".gitignore"))),
+                .any(|batch| batch.rescan && batch.paths.is_empty()),
             "{seen:?}"
         );
-        assert!(seen.iter().all(|set| set.len() <= 10), "{seen:?}");
+        assert!(seen.iter().all(|batch| batch.paths.len() <= 10), "{seen:?}");
     }
 
     #[test]
@@ -401,7 +398,7 @@ mod tests {
         let sink = Arc::clone(&seen);
         let mut handle = WatchHandle::with_excluded(
             &root,
-            Box::new(move |paths| sink.lock().unwrap().extend(paths)),
+            Box::new(move |batch| sink.lock().unwrap().extend(batch.paths)),
             50,
             crate::util::state_file_paths(&root.join("state.sqlite3")),
         )
@@ -439,7 +436,7 @@ mod tests {
         let sink = Arc::clone(&seen);
         let mut handle = WatchHandle::new(
             &root,
-            Box::new(move |paths| sink.lock().unwrap().extend(paths)),
+            Box::new(move |batch| sink.lock().unwrap().extend(batch.paths)),
             50,
         )
         .unwrap();
