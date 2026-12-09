@@ -591,6 +591,31 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 未做：indexer 与 context 共享同一份规则匹配器（收益不确定、需跨模块改动）；名单请求并发（本机无收益）；JSON 流式编码。
 复现：`oce-rs/tools/client/e2e-compare.sh`（与 Python 对照）、`bench-ab.sh`（改前/改后 A/B）。
 
+### 9.11 标识符出现位置召回（grep 式）与多目标保底（2026-12-10）
+
+**问题**（用户 commonengine，Java，3386 文件）：「SM4 和 BCrypt 加密实现」漏 `JmsfBCryptServiceImpl`，「@CestcIgnore 怎么放行」漏
+`GlobalConfigure`，grep 式的 fast-context 能找全。原因：① 查询侧 `extract_symbols` 不把 `BCrypt`/`CestcIgnore` 这类驼峰词、`@注解`、`SM4`
+识别为标识符；② `symbol_occurrences` 只有 Rust/Python/TS/JS 的定义、无引用（全库只有 117 行）；③ scope 超过 `exact_max_scope_blobs=2000` 时精确召回整个跳过；
+④ 最终约 10 个 chunk、每文件 ≤2 个，rerank 用完整问题比对，SM4 的多个文件占满名额，BCrypt 被挤掉；只有一行 `CestcIgnore.class` 的 GlobalConfigure 语义上不像「放行」。
+
+**方案**：新增「标识符出现位置」通道（`oce-intent::extract_ident_terms` + `oce-store::ident`），只在查询含代码线索时运行：
+- 识别 `@X`、驼峰/大小写混排（`BCrypt`）、字母数字混写（`SM4`）、snake_case、限定名、反引号；中文问句里的单个首字母大写库名（Feign、Camunda）为弱线索（降权、不保底）；无线索时结果逐位不变。
+- 派生的按位切片 trigram 签名表（`ident_sig_*`，与 chunk 正文同库），查询时签名初筛 → 按 scope 过滤 → 读正文做大小写不敏感子串校验，含引用，不需要重建索引，**不受 2000 文件上限**；没有「静默退回 LIKE 扫描」。
+- 生命周期：服务就绪前同步构建；每次触发查询前比对水位与覆盖行数，增量补齐（能发现 PostgreSQL 迟到提交）；同步周期由数据库租约锁跨进程串行化；未就绪时在结果最前加固定提示并记审计。
+- 排序：定义/处理用法（`@interface X`、`X.class`、`getAnnotation` 等）与文件名含标识符优先，按选择性（类似 IDF）降权常见词。
+- **最终选择保底**：保底候选取自通道自己的排序（不依赖 rerank 幸存者），每个标识符按「文件名含标识符 > 定义/处理用法 > 通道得分」选，已入选的跳过；注解若总命中多但处理用法 ≤10 个文件，保证前 min(3, 处理文件数) 个都在结果里；只贴注解的文件永不保底；保底总数 ≤ `final_select_k` 一半。
+- `RERANK_MIN_KEEP`（默认 5）：rerank 幸存者过少时用融合顺序补足（用户「锁定账号」一题原来只返回 1 个文件）。
+- 新配置：`RETRIEVAL_IDENT_ENABLED`（默认 true）、`RETRIEVAL_IDENT_WEIGHT`、`RETRIEVAL_IDENT_TOP_K`、`RETRIEVAL_IDENT_MAX_PER_PATH`、
+  `RETRIEVAL_IDENT_TIMEOUT_SECONDS`、`RETRIEVAL_IDENT_READY_WAIT_SECONDS`、`RERANK_MIN_KEEP`。另补 Java/Kotlin/Go/C# 的符号定义模式（只影响新建索引）。
+
+**验证**（用户服务器上线上数据的一致性副本另起实例，真实模型，用户的 10 道原题 + 6 个变体，改前结果为基线）：两道目标题及其变体全部找全
+（BCrypt 两种问法含 JmsfBCryptServiceImpl，@CestcIgnore 两题含 GlobalConfigure）；「锁定账号」1→4 个文件；其余题原来找到的文件无实质丢失
+（个别差异经新旧版各重复测量属于硅基流动的结果波动）；重启 1.1 s 就绪后立即提问即正确；单次检索 0.58–0.70 s，与改前持平。
+真实模型基准（开 rerank，线上配置）：flask 86.37→86.92、cc-switch 76.97→78.45、RuoYi-Vue-Plus（新增的 29 题 Java 集）86.19→86.17；
+关 rerank 时 cc-switch −1.5、RuoYi −3.4（2 题 top1 被标识符命中顶下，ndcg 持平），后续可在关 rerank 时降低该通道权重。
+常驻内存（开 rerank）+5～9 MB，超过最初定的 5 MB 目标，可优化方向：合并 locate 与读正文的查询、缩小连接页缓存。
+过程：codex 审阅 2 轮（P1×2：PG 迟到提交与跨进程同步互相覆盖；P2×4），均已修复；用户数据上迭代验证 6 轮。
+
 ## 10. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；

@@ -137,6 +137,9 @@ docker compose up -d --build
 - `EMBED_TPM_LIMIT`（默认 0 关闭）/ `EMBED_TPM_BURST_TOKENS` / `EMBED_TPM_OPTIMISTIC_START`：嵌入请求按 token 速率预限流，
   每次 HTTP 尝试前准入、用响应 usage 校准估算、429 时所有请求共享冷却。硅基流动推荐 `EMBED_TPM_LIMIT=1200000`、
   `EMBED_TPM_BURST_TOKENS=2000000`（openidea 建索引 429 从 972 降到 200，耗时不变）。
+- `RETRIEVAL_IDENT_ENABLED`（默认开启）：问题里有代码线索（`@注解`、`BCrypt`、`SM4`、snake_case、反引号等）时，按标识符在代码里出现的位置召回（含引用，
+  grep 式，不受 2000 文件上限），并在最终结果里为每个标识符保底（不会被同一问题里其它目标的结果挤掉）。`RERANK_MIN_KEEP`（默认 5）：rerank 幸存者过少时补足。
+  见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.11。
 - `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10，0 关闭）：Linux glibc 下，建索引之后按此间隔调用一次 `malloc_trim(0)`，
   把分配器留住的空闲堆内存还给系统（大仓库建完索引可少占约 200 MB）；其它平台无效。
 
