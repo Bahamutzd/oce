@@ -560,7 +560,7 @@ pub struct McpArgs {
     /// MCP server log level
     #[arg(long = "log-level", value_parser = ["debug", "info", "warning", "error", "critical"])]
     pub log_level: Option<String>,
-    /// (Rust 版新增) concurrent batch-upload requests (OCE_UPLOAD_CONCURRENCY, default 4)
+    /// (Rust 版新增) concurrent batch-upload requests (OCE_UPLOAD_CONCURRENCY, default 2)
     #[arg(long = "upload-concurrency")]
     pub upload_concurrency: Option<usize>,
     /// (Rust 版新增) per-request HTTP timeout in seconds (OCE_HTTP_TIMEOUT, default 300)

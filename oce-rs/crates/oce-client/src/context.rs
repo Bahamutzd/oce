@@ -76,7 +76,7 @@ impl Default for ContextOptions {
             state_path: None,
             runtime_patterns: Vec::new(),
             file_source: LocalFileSource::new(),
-            upload_concurrency: 4,
+            upload_concurrency: 2,
             ready_timeout: crate::http::DEFAULT_HTTP_TIMEOUT,
             ready_poll_initial: Duration::from_millis(250),
             ready_poll_max: Duration::from_secs(2),

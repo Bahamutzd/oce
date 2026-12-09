@@ -3,7 +3,7 @@
 //! 命令、参数、`--json` 输出（键按字母序、Python `json.dumps` 的分隔符）、错误输出格式
 //! （`oce-client: <消息>`，退出码 1）与 Python 版一致。Rust 版新增两个全局参数，同时也有同名环境变量：
 //!
-//! - `--upload-concurrency N`（`OCE_UPLOAD_CONCURRENCY`，默认 4）：同时在途的 batch-upload 请求数，1 即串行；
+//! - `--upload-concurrency N`（`OCE_UPLOAD_CONCURRENCY`，默认 2）：同时在途的 batch-upload 请求数，1 即串行；
 //! - `--http-timeout SECONDS`（`OCE_HTTP_TIMEOUT`，默认 300）：单个 HTTP 请求超时，也是上传后等待 blob 就绪的总时长上限。
 //!
 //! `skill path/install`：技能文件用 `include_str!` 内嵌在二进制里；`skill path` 会把它们写到用户缓存目录
@@ -54,7 +54,7 @@ pub struct Cli {
     /// runtime ignore pattern; can be repeated or comma-separated (OCE_IGNORE)
     #[arg(long = "ignore", value_name = "PATTERN", action = clap::ArgAction::Append, global = true)]
     pub ignore: Vec<String>,
-    /// concurrent batch-upload requests (default: OCE_UPLOAD_CONCURRENCY or 4; 1 = serial)
+    /// concurrent batch-upload requests (default: OCE_UPLOAD_CONCURRENCY or 2; 1 = serial)
     #[arg(long = "upload-concurrency", value_name = "N", global = true)]
     pub upload_concurrency: Option<usize>,
     /// HTTP request timeout in seconds (default: OCE_HTTP_TIMEOUT or 300)

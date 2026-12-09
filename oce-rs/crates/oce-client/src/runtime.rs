@@ -9,7 +9,7 @@
 //! | `OCE_API_KEY` | `sk-opencontextengine` | 数据面密钥（显式设成空串会被拒绝） |
 //! | `OCE_STATE_PATH` | `<workspace>/.oce-client/state.sqlite3` | 状态库路径 |
 //! | `OCE_IGNORE` | 空 | 运行时忽略规则，逗号或换行分隔 |
-//! | `OCE_UPLOAD_CONCURRENCY`（新增） | `4` | 同时在途的 batch-upload 请求数，`1` 即 Python 版的串行上传 |
+//! | `OCE_UPLOAD_CONCURRENCY`（新增） | `2` | 同时在途的 batch-upload 请求数，`1` 即 Python 版的串行上传 |
 //! | `OCE_HTTP_TIMEOUT`（新增） | `300` | 单个 HTTP 请求超时（秒），同时是上传后等待 blob 就绪的总时长上限；Python 版固定 60 秒 |
 //!
 //! MCP 另有 `OCE_WORKSPACES`、`OCE_STATE_DIR`、`OCE_DEBOUNCE_MS`（500）、`OCE_INITIAL_SYNC`（background）、
@@ -27,7 +27,7 @@ use crate::http::{DEFAULT_HTTP_TIMEOUT, OceHttpClient};
 use crate::util::{expand_user, py_splitlines, py_strip, resolve_path};
 
 /// 并发上传默认值：4 个在途请求。
-pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
+pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 2;
 
 /// Python `ClientSettings`。
 #[derive(Debug, Clone, PartialEq)]
@@ -37,7 +37,7 @@ pub struct ClientSettings {
     pub api_key: String,
     pub state_path: Option<PathBuf>,
     pub runtime_patterns: Vec<String>,
-    /// Rust 版新增：同时在途的 batch-upload 请求数（`OCE_UPLOAD_CONCURRENCY`，默认 4；1 = Python 版的串行行为）。
+    /// Rust 版新增：同时在途的 batch-upload 请求数（`OCE_UPLOAD_CONCURRENCY`，默认 2；1 = Python 版的串行行为）。
     pub upload_concurrency: usize,
     /// Rust 版新增：单个 HTTP 请求的超时（`OCE_HTTP_TIMEOUT` 秒，默认 300；Python 版固定 60 秒）。
     /// 个人模式服务端在 batch-upload 请求内同步完成嵌入，大批次在限流时可能超过 60 秒。
@@ -533,7 +533,7 @@ mod tests {
         .unwrap();
         assert_eq!(settings.api_url, DEFAULT_API_URL);
         assert_eq!(settings.api_key, DEFAULT_API_KEY);
-        assert_eq!(settings.upload_concurrency, 4);
+        assert_eq!(settings.upload_concurrency, 2);
         assert_eq!(settings.http_timeout, Duration::from_secs(300));
     }
 
@@ -556,7 +556,7 @@ mod tests {
         let env = env_of(&[
             ("OCE_IGNORE", "*.generated.py, *.cache"),
             ("OCE_API_URL", " http://example.test/// "),
-            ("OCE_UPLOAD_CONCURRENCY", "2"),
+            ("OCE_UPLOAD_CONCURRENCY", "3"),
             ("OCE_HTTP_TIMEOUT", "12.5"),
         ]);
         let settings =
@@ -566,7 +566,7 @@ mod tests {
             .unwrap();
         assert_eq!(settings.runtime_patterns, vec!["*.generated.py", "*.cache"]);
         assert_eq!(settings.api_url, "http://example.test");
-        assert_eq!(settings.upload_concurrency, 2);
+        assert_eq!(settings.upload_concurrency, 3);
         assert_eq!(settings.http_timeout, Duration::from_millis(12_500));
     }
 

@@ -33,7 +33,7 @@ oce-client --root <workspace> --api-url <url> --state-path <file> <command>
   `<workspace>/.oce-client/state.sqlite3`.
 - `--ignore PATTERN`: add a runtime ignore pattern; repeat it when needed.
 - `--upload-concurrency N`: number of concurrent upload requests; otherwise use
-  `OCE_UPLOAD_CONCURRENCY`, then `4` (`1` uploads serially).
+  `OCE_UPLOAD_CONCURRENCY`, then `2` (`1` uploads serially).
 - `--http-timeout SECONDS`: per-request HTTP timeout, also the time allowed for
   uploaded blobs to become ready; otherwise use `OCE_HTTP_TIMEOUT`, then `300`.
 
