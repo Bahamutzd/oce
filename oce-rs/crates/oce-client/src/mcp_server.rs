@@ -315,6 +315,8 @@ struct Core {
     backend_factory: BackendFactory,
     debounce_ms: u64,
     ondemand: Mutex<OnDemand>,
+    /// 测试用：让「创建后台停止线程」失败，验证回退路径。
+    fail_stop_spawn: AtomicBool,
 }
 
 /// 按需工作区表。
@@ -405,16 +407,37 @@ impl Core {
 }
 
 /// 在独立线程里停止被淘汰的索引器（停止要等监听与同步线程退出，不能阻塞运行时）。
+/// 线程创建失败时（达到线程数 / 虚拟内存限制）退回 tokio 的阻塞池，没有运行时则在当前线程里做；
+/// 总之一定会停掉旧实例并清理 `stopping` 记录，不会留下永远挡住该工作区的记录。
 fn spawn_stops(core: &Arc<Core>, victims: Vec<Victim>) {
     for victim in victims {
-        let core = Arc::clone(core);
-        let signal = Arc::clone(&victim.signal);
-        let spawned = std::thread::Builder::new()
-            .name("oce-evict".to_string())
-            .spawn(move || core.finish_stop(victim));
+        // 闭包被 `spawn` 消耗后无法取回受害者，所以放进共享槽里，谁先拿到谁执行。
+        let slot = Arc::new(Mutex::new(Some(victim)));
+        let spawned = if core.fail_stop_spawn.load(Ordering::SeqCst) {
+            Err(std::io::Error::other("injected thread spawn failure"))
+        } else {
+            let core = Arc::clone(core);
+            let slot = Arc::clone(&slot);
+            std::thread::Builder::new()
+                .name("oce-evict".to_string())
+                .spawn(move || {
+                    let victim = lock(&slot).take();
+                    if let Some(victim) = victim {
+                        core.finish_stop(victim);
+                    }
+                })
+        };
         if spawned.is_err() {
-            // 线程创建失败：旧实例留在「正在退出」表里会永久挡住该工作区，这里放弃等待并解除。
-            signal.finish();
+            let victim = lock(&slot).take();
+            if let Some(victim) = victim {
+                let core = Arc::clone(core);
+                match tokio::runtime::Handle::try_current() {
+                    Ok(handle) => {
+                        handle.spawn_blocking(move || core.finish_stop(victim));
+                    }
+                    Err(_) => core.finish_stop(victim),
+                }
+            }
         }
     }
 }
@@ -654,6 +677,7 @@ pub fn create_server(
             backend_factory,
             debounce_ms: options.debounce_ms,
             ondemand: Mutex::new(OnDemand::default()),
+            fail_stop_spawn: AtomicBool::new(false),
         }),
     })
 }
@@ -699,6 +723,12 @@ impl OceMcpServer {
     /// 正在退出（已移出表、旧同步线程尚未结束）的按需工作区数量；供测试与诊断。
     pub fn stopping_count(&self) -> usize {
         lock(&self.core.ondemand).stopping.len()
+    }
+
+    /// 仅供测试：让之后的后台停止线程创建失败（模拟线程数 / 虚拟内存上限）。
+    #[doc(hidden)]
+    pub fn force_stop_spawn_failure(&self, on: bool) {
+        self.core.fail_stop_spawn.store(on, Ordering::SeqCst);
     }
 
     /// 是否开启了 `allow_any_workspace`。
@@ -937,10 +967,14 @@ impl OceMcpServer {
         }
         // 旧实例还在退出：同一工作区任意时刻至多一个同步实例，等它结束后再新建。
         if let Some(signal) = table.stopping.get(&key) {
-            return Ok(Resolved::Stopping {
-                signal: Arc::clone(signal),
-                root: requested,
-            });
+            if !signal.is_done() {
+                return Ok(Resolved::Stopping {
+                    signal: Arc::clone(signal),
+                    root: requested,
+                });
+            }
+            // 信号已完成但记录还在（不应发生）：视为已退出并清掉，避免反复解析成 Stopping。
+            table.stopping.remove(&key);
         }
         let mut settings = core.base_settings.clone();
         settings.root = requested.clone();
@@ -997,12 +1031,14 @@ impl OceMcpServer {
         if information_request.trim().is_empty() {
             return Err("information_request must not be empty".to_string());
         }
+        let mut spun = false;
         let target = loop {
             match self.resolve_target(workspace_folder)? {
                 Resolved::Ready(target) => break target,
                 Resolved::Stopping { signal, root } => {
                     // 预算内等旧实例退出；预算用完返回与未就绪时一致的 indexing 载荷。
-                    if !signal.wait_blocking(deadline) {
+                    // 等完一轮后又解析到「正在退出」说明没有进展，不再忙等，直接按预算耗尽处理。
+                    if !signal.wait_blocking(deadline) || std::mem::replace(&mut spun, true) {
                         return Ok(RetrievalPayload::indexing(root.display().to_string()));
                     }
                 }
@@ -1137,12 +1173,14 @@ impl ServerHandler for OceMcpServer {
         let server = self.clone();
         // 请求进入时建立截止时间：排队等并发名额与就绪等待共用 `ready_timeout` 这一份预算。
         let deadline = Instant::now().checked_add(server.core.ready_timeout);
+        let mut spun = false;
         let target = loop {
             match server.resolve_target(workspace_folder.as_deref()) {
                 Ok(Resolved::Ready(target)) => break target,
                 Ok(Resolved::Stopping { signal, root }) => {
                     // 旧实例仍在退出：在 ready_timeout 预算内等它结束再新建；用完则返回 indexing。
-                    if !signal.wait_until(deadline).await {
+                    // 等完一轮后又解析到「正在退出」说明没有进展，不再忙等。
+                    if !signal.wait_until(deadline).await || std::mem::replace(&mut spun, true) {
                         return structured_result(&RetrievalPayload::indexing(
                             root.display().to_string(),
                         ));

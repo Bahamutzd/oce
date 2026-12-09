@@ -2049,3 +2049,41 @@ fn sync_entry_does_not_wait_for_unrelated_evicted_workspace() {
     gate.set();
     server.shutdown();
 }
+
+#[test]
+fn stop_thread_spawn_failure_still_stops_old_instance_and_clears_record() {
+    let p = projects(&["a", "b"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let server = Arc::new(ondemand_server(
+        &p,
+        &fixture,
+        &seen,
+        1,
+        vec![],
+        Duration::from_millis(300),
+    ));
+    let (a, b) = (p.work.join("a"), p.work.join("b"));
+    assert_eq!(ask(&server, &a).unwrap(), "ready");
+    // 之后创建后台停止线程都会失败：淘汰 a 时必须退回别的方式，真正停掉 a 并清掉记录。
+    server.force_stop_spawn_failure(true);
+    assert_eq!(ask(&server, &b).unwrap(), "ready");
+    assert_eq!(server.stopping_count(), 0);
+    assert_eq!(closes(&fixture, &a), 1);
+    // 再请求 a：不会反复解析成「正在退出」而无限重试；放到线程里并设上限，避免旧行为把测试挂死。
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let server = Arc::clone(&server);
+        let a = a.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ask(&server, &a));
+        });
+    }
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("请求 a 无限重试")
+        .unwrap();
+    assert_eq!(result, "ready");
+    server.force_stop_spawn_failure(false);
+    server.shutdown();
+}
