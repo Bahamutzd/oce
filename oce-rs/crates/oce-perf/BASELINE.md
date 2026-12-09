@@ -663,3 +663,16 @@ f16 本身开销在噪声内；正文回读改为扫描线程内同步完成之�
 
 内存（openidea，`fake-index-memory.sh`）：重启后 405 → 195 MB，检索后 434 → 230–245 MB，建完 547–570 → 303–313 MB，
 峰值 691–757 → 477–499 MB，启动加载 5.1–6.8 → 3.1–3.2 s，数据目录 632 → 633 MB；建索引耗时不变。
+
+## 第五轮 opt5（2026-12-09）
+见 `docs/rust-rewrite-plan.md` §9.8。`oce-perf index --batch 32`，8 核，opt4 与 opt5 交替各 2 次（墙钟 s，括号内为 `cw_commit` 累计）：
+
+| 语料 / 上传并发 | opt4 | opt5 |
+|---|---|---|
+| openidea / 1 | 85.6 (30.5)、83.5 (29.3) | 68.3 (11.9)、70.2 (13.0) |
+| openidea / 4 | 58.3 (36.3)、63.9 (44.4) | 57.1 (29.2)、54.6 (25.4) |
+| cc-switch / 1 | 8.3 (1.3)、7.9 (1.4) | 7.1 (0.6)、7.0 (0.8) |
+
+HTTP（openidea 7432 blob，8 核，单并发，p50，ms）：服务端 `codebase_retrieval_elapsed_ms` added 11.5 → 7.0、checkpoint 9.0 → 7.0、
+checkpoint + 20 个新增 12.0 → 9.0；端到端 added 16.8 → 12.3、checkpoint 11.8 → 10.0。
+`fake-index-memory.sh openidea`：建索引 113.8 → 98.9 s，重启后 195 / 195 MB，检索后 244 / 245 MB，数据目录 632 / 632 MB。
