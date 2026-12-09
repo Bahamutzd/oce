@@ -307,7 +307,7 @@ pub(crate) fn selectivity_weight(df_files: usize, scope_files: usize, weak: bool
 
 /// 够稀有、可参与最终选择保底。
 pub(crate) fn is_selective(weight: f64, weak: bool) -> bool {
-    !weak && weight >= 0.9
+    !weak && weight >= 0.75
 }
 
 /// chunk 的最终得分与命中的标识符位图（权重为 0 的标识符视为未命中）；全部无效时返回 `None`。
@@ -374,6 +374,40 @@ pub(crate) struct Scored {
 ///
 /// 输出顺序：保底项（按得分降序）在前，补位项在后；`score` 重写为名次递减的 (0, 1]，
 /// 供后续 RRF 只取名次。
+fn sort_scored(scored: &mut [Scored]) {
+    scored.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+            .then_with(|| a.hit.start_line.cmp(&b.hit.start_line))
+            .then_with(|| a.hit.blob_name.cmp(&b.hit.blob_name))
+    });
+}
+
+/// 最终选择阶段的保底候选：对每个选择性足够的标识符，按通道自己的得分排序（处理/定义用法优先）
+/// 取前 `per_ident` 个含它的 chunk；同一文件只取 1 个；多标识符按轮次交错（先每个标识符的第 1 个，再第 2 个）。
+pub(crate) fn reserve_picks(
+    scored: &mut [Scored],
+    selective: &[usize],
+    per_ident: usize,
+) -> Vec<SearchHit> {
+    sort_scored(scored);
+    let mut used_paths: HashSet<&str> = HashSet::new();
+    let mut out: Vec<SearchHit> = Vec::new();
+    for _round in 0..per_ident {
+        for &ident in selective {
+            let pick = scored
+                .iter()
+                .find(|s| s.mask & (1 << ident) != 0 && !used_paths.contains(s.hit.path.as_str()));
+            if let Some(s) = pick {
+                used_paths.insert(s.hit.path.as_str());
+                out.push(s.hit.clone());
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn select(
     mut scored: Vec<Scored>,
     reserved_idents: &[usize],

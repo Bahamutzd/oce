@@ -187,6 +187,8 @@ async fn annotation_handlers_first(pool: DbPool, tag: &str, ann: &str) {
         ]),
         "{ranked:?}"
     );
+    // 这里注解贴在 80/84 个文件上，是常见词：不保底。
+    assert!(recall.reserved_hits.is_empty());
     // 每个文件最多 2 个 chunk（这里每文件 1 个 chunk，路径不重复）。
     assert_eq!(ranked.iter().collect::<BTreeSet<_>>().len(), ranked.len());
     // 文档排在业务代码之后（路径先验）。
@@ -246,7 +248,14 @@ async fn multiple_selective_identifiers_are_reserved_and_common_words_are_not() 
         .search_ident(&terms(&["Feign", "BCrypt"]), &names, 5, 2)
         .await
         .unwrap();
-    assert!(recall.reserve.is_empty(), "{:?}", recall.reserve);
+    // Feign 太常见不保底；BCrypt 单独仍保底，且保底候选来自通道排序（带正文）。
+    assert_eq!(recall.reserve, ["bcrypt"]);
+    assert!(
+        recall
+            .reserved_hits
+            .iter()
+            .any(|h| h.path == "src/JmsfBCryptServiceImpl.java" && !h.content.is_empty())
+    );
     let only_feign = store
         .search_ident(&terms(&["Feign"]), &names, 5, 2)
         .await
@@ -559,4 +568,48 @@ async fn incremental_append_crosses_segment_boundary() {
         .await
         .unwrap();
     assert_eq!(recall.hits[0].path, "gen/F4100.rs");
+}
+
+/// 单个强且选择性足够的标识符：通道排序前两位（处理类、定义）作为保底候选，带正文，同一文件只取一个。
+#[tokio::test]
+async fn single_strong_identifier_gets_reserved_handler_chunks() {
+    let pool = sqlite_pool().await;
+    let mut files: Vec<(String, String)> = (0..300)
+        .map(|i| (format!("src/F{i}.java"), format!("class F{i} {{}}")))
+        .collect();
+    for (i, file) in files.iter_mut().enumerate().take(8) {
+        file.1 = format!("@QzIgn\n@GetMapping class F{i} {{}}");
+    }
+    files[20] = (
+        "cfg/GlobalConfigure.java".into(),
+        "class G { boolean f(Method m) { return m.isAnnotationPresent(QzIgn.class); } }".into(),
+    );
+    files[21] = (
+        "proc/Checker.java".into(),
+        "class C { void c(Method m) { m.getAnnotation(QzIgn.class); } }".into(),
+    );
+    let names = seed(&pool, "single", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["@QzIgn"]), &names, 5, 2)
+        .await
+        .unwrap();
+    let reserved: Vec<&str> = recall
+        .reserved_hits
+        .iter()
+        .map(|h| h.path.as_str())
+        .collect();
+    assert_eq!(
+        reserved.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["cfg/GlobalConfigure.java", "proc/Checker.java"]),
+        "{reserved:?}"
+    );
+    assert!(recall.reserved_hits.iter().all(|h| !h.content.is_empty()));
+    // 弱线索不保底。
+    let weak = store
+        .search_ident(&[IdentTerm::weak("QzIgn")], &names, 5, 2)
+        .await
+        .unwrap();
+    assert!(weak.reserved_hits.is_empty());
 }

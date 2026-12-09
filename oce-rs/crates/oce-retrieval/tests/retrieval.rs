@@ -1293,7 +1293,8 @@ fn text_hit(path: &str, content: &str, score: f64) -> SearchHit {
 }
 
 /// SM4 有 12 个文件的高分命中，BCrypt 只有一个文件：不保底时 BCrypt 被挤出最终结果。
-fn sm4_bcrypt_fixture(reserve: Vec<String>) -> (Harness, Arc<FakeIdent>, Vec<String>) {
+/// `reserved`：`"bcrypt"` = 保底 BCrypt 的 chunk，`"dense0"` = 保底一个本来就入选的 chunk，其它 = 不保底。
+fn sm4_bcrypt_fixture(reserved: &str) -> (Harness, Arc<FakeIdent>, Vec<String>) {
     let dense: Vec<SearchHit> = (0..12)
         .map(|i| {
             text_hit(
@@ -1310,11 +1311,16 @@ fn sm4_bcrypt_fixture(reserve: Vec<String>) -> (Harness, Arc<FakeIdent>, Vec<Str
     );
     let mut blobs: Vec<String> = dense.iter().map(|h| h.blob_name.clone()).collect();
     blobs.push(bcrypt.blob_name.clone());
+    let reserved_hits = match reserved {
+        "bcrypt" => vec![bcrypt.clone()],
+        "dense0" => vec![dense[0].clone()],
+        _ => Vec::new(),
+    };
     let ident = FakeIdent::new(IdentRecall {
         hits: vec![bcrypt],
         weight_scale: 1.0,
-        reserve,
-        index_pending: None,
+        reserved_hits,
+        ..Default::default()
     });
     let mut h = deps_with(
         FakeStore {
@@ -1331,7 +1337,7 @@ fn sm4_bcrypt_fixture(reserve: Vec<String>) -> (Harness, Arc<FakeIdent>, Vec<Str
 #[tokio::test]
 async fn reserve_keeps_the_rare_identifier_in_final_selection() {
     // 修前（没有保底名单）：BCrypt 被 12 个 SM4 文件挤出前 10。
-    let (h, _, blobs) = sm4_bcrypt_fixture(Vec::new());
+    let (h, _, blobs) = sm4_bcrypt_fixture("none");
     let pipeline = RetrievalPipeline::new(h.deps, settings(), true)
         .with_symbol_extractor(no_symbols)
         .with_ident_extractor(sm4_bcrypt_terms);
@@ -1345,8 +1351,10 @@ async fn reserve_keeps_the_rare_identifier_in_final_selection() {
         paths(&before.hits)
     );
 
-    // 修后：保底名单含两个标识符，BCrypt 的最高分命中入选，且保底不超过一半名额。
-    let (h, _, blobs) = sm4_bcrypt_fixture(vec!["sm4".into(), "bcrypt".into()]);
+    // 修后：保底候选来自通道自己的排序。即使 rerank 的 top_n 已把 BCrypt 截掉（幸存者里没有它），
+    // 它也入选，且保底不超过一半名额。
+    let (mut h, _, blobs) = sm4_bcrypt_fixture("bcrypt");
+    h.deps.reranker = Arc::new(TruncatingReranker(10));
     let pipeline = RetrievalPipeline::new(h.deps, settings(), true)
         .with_symbol_extractor(no_symbols)
         .with_ident_extractor(sm4_bcrypt_terms);
@@ -1371,15 +1379,15 @@ async fn reserve_keeps_the_rare_identifier_in_final_selection() {
 }
 
 #[tokio::test]
-async fn reserve_with_zero_or_one_identifier_is_bit_identical() {
-    let (h, _, blobs) = sm4_bcrypt_fixture(Vec::new());
+async fn reserve_already_selected_is_bit_identical() {
+    let (h, _, blobs) = sm4_bcrypt_fixture("none");
     let base = RetrievalPipeline::new(h.deps, settings(), true)
         .with_symbol_extractor(no_symbols)
         .with_ident_extractor(sm4_bcrypt_terms)
         .search("q", &blobs)
         .await
         .unwrap();
-    let (h, _, blobs) = sm4_bcrypt_fixture(vec!["bcrypt".into()]);
+    let (h, _, blobs) = sm4_bcrypt_fixture("dense0");
     let one = RetrievalPipeline::new(h.deps, settings(), true)
         .with_symbol_extractor(no_symbols)
         .with_ident_extractor(sm4_bcrypt_terms)
@@ -1573,4 +1581,70 @@ async fn min_keep_keeps_existing_fallback_when_all_rejected() {
     let base = run_with_min_keep(none(), 0).await;
     assert_eq!(base.len(), 8);
     assert_eq!(run_with_min_keep(none(), 5).await, base);
+}
+
+#[tokio::test]
+async fn single_strong_identifier_reserves_handler_chunks_missing_from_rerank() {
+    // 单个强标识符：通道排序前两位是处理类（Processor、GlobalConfigure），
+    // rerank 幸存者（top_n=10）全是贴了注解的 Controller。
+    let controllers: Vec<SearchHit> = (0..12)
+        .map(|i| {
+            text_hit(
+                &format!("web/Ctl{i}.java"),
+                "@CestcIgnore\n@GetMapping class Ctl {}",
+                0.9 - 0.01 * i as f64,
+            )
+        })
+        .collect();
+    let processor = text_hit(
+        "proc/CheckAnnaProcessor.java",
+        "m.isAnnotationPresent(CestcIgnore.class)",
+        0.5,
+    );
+    let global = text_hit("cfg/GlobalConfigure.java", "skip(CestcIgnore.class)", 0.4);
+    let mut blobs: Vec<String> = controllers.iter().map(|h| h.blob_name.clone()).collect();
+    blobs.push(processor.blob_name.clone());
+    blobs.push(global.blob_name.clone());
+    let run = |reserved: Vec<SearchHit>| {
+        let ident = FakeIdent::new(IdentRecall {
+            hits: vec![processor.clone(), global.clone()],
+            weight_scale: 1.0,
+            reserved_hits: reserved,
+            ..Default::default()
+        });
+        let mut h = deps_with(
+            FakeStore {
+                default: controllers.clone(),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        h.deps.ident_store = Some(ident);
+        h.deps.reranker = Arc::new(TruncatingReranker(10));
+        let blobs = blobs.clone();
+        async move {
+            RetrievalPipeline::new(h.deps, settings(), true)
+                .with_symbol_extractor(no_symbols)
+                .with_ident_extractor(|_| vec![IdentTerm::strong("@CestcIgnore")])
+                .search("加了 @CestcIgnore 注解的接口怎么放行", &blobs)
+                .await
+                .unwrap()
+        }
+    };
+    let before = run(Vec::new()).await;
+    assert!(
+        !paths(&before.hits)
+            .iter()
+            .any(|p| p.contains("GlobalConfigure")),
+        "{:?}",
+        paths(&before.hits)
+    );
+    let after = run(vec![processor.clone(), global.clone()]).await;
+    let got = paths(&after.hits);
+    assert!(
+        got.contains(&"proc/CheckAnnaProcessor.java") && got.contains(&"cfg/GlobalConfigure.java"),
+        "{got:?}"
+    );
+    assert_eq!(after.hits.len(), before.hits.len());
 }

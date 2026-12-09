@@ -42,7 +42,8 @@ use tracing::{debug, warn};
 use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
     Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored, build_groups, chunk_score,
-    is_selective, parse_needles, score_content, select, selectivity_weight, signature,
+    is_selective, parse_needles, reserve_picks, score_content, select, selectivity_weight,
+    signature,
 };
 
 const SEGS: &str = "ident_sig_segs";
@@ -1029,17 +1030,20 @@ impl Inner {
                 });
             }
         }
+        // 保底候选先于 select 取（select 会消耗 scored）：来自本通道自己的排序，不依赖 rerank 幸存者。
+        let mut reserved_hits = reserve_picks(&mut scored, &selective, 2);
         let mut hits = select(scored, &selective, top_k, max_per_path);
         let wanted: Vec<String> = {
             let mut seen = HashSet::new();
             hits.iter()
+                .chain(reserved_hits.iter())
                 .filter(|h| seen.insert(h.content_hash.as_str()))
                 .map(|h| h.content_hash.clone())
                 .collect()
         };
         let texts: HashMap<String, String> =
             self.fetch_contents(&wanted).await?.into_iter().collect();
-        for hit in &mut hits {
+        for hit in hits.iter_mut().chain(reserved_hits.iter_mut()) {
             if let Some(content) = texts.get(&hit.content_hash) {
                 hit.content = content.clone();
             }
@@ -1049,16 +1053,30 @@ impl Inner {
         } else {
             weights.iter().copied().fold(0.0, f64::max)
         };
-        // 保底只给「多个标识符各自选择性足够」的情况（只有一个时没有被挤掉的对手）。
-        let reserve = if selective.len() >= 2 {
-            selective.iter().map(|&i| needles[i].bare.clone()).collect()
-        } else {
-            Vec::new()
-        };
+        let reserve: Vec<String> = selective.iter().map(|&i| needles[i].bare.clone()).collect();
+        debug!(
+            idents = ?needles
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!(
+                    "{}{}:files={}/{} weight={:.2}",
+                    n.bare,
+                    if n.weak { "(weak)" } else { "" },
+                    files[i].len(),
+                    scope.len(),
+                    weights[i]
+                ))
+                .collect::<Vec<_>>(),
+            hits = hits.len(),
+            top5 = ?hits.iter().take(5).map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            reserve_candidates = ?reserved_hits.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            "标识符出现位置召回"
+        );
         Ok(IdentRecall {
             hits,
             weight_scale,
             reserve,
+            reserved_hits,
             index_pending: None,
         })
     }

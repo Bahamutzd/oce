@@ -374,7 +374,7 @@ impl RetrievalPipeline {
         }
 
         let t = Instant::now();
-        let reserve = ident_recall.reserve.clone();
+        let reserve = ident_recall.reserved_hits.clone();
         let fused = self.fuse_channels(result_lists, lexical_hits, ident_recall);
         let hits = self.merge_exact_hits(exact_hits, fused, detected);
         audit.add_stage("fuse", elapsed_ms(t));
@@ -404,7 +404,7 @@ impl RetrievalPipeline {
         promote_intent: Option<QueryIntent>,
         applied_intent: Option<QueryIntent>,
         rerank_hint: Option<&str>,
-        reserve: &[String],
+        reserve: &[SearchHit],
         audit: &mut RetrievalAudit,
     ) -> OceResult<Vec<SearchHit>> {
         let use_llm = self.use_llm_rerank(strategy);
@@ -663,6 +663,10 @@ impl RetrievalPipeline {
         if terms.is_empty() {
             return None;
         }
+        debug!(
+            terms = ?terms.iter().map(|t| format!("{}{}", t.text, if t.weak { "(weak)" } else { "" })).collect::<Vec<_>>(),
+            "标识符出现位置通道触发"
+        );
         let call = store.search_ident(
             &terms,
             scope,
@@ -693,57 +697,55 @@ impl RetrievalPipeline {
         }))
     }
 
-    /// 多个代码标识符时的最终选择保底：rerank 与覆盖度选择都拿原问题比较，命中数多的标识符
-    /// （如 SM4 的 4–5 个文件）会占满名额，只有一个文件的标识符（BCrypt）被挤掉。
-    /// 这里为每个没出现在结果里的保底标识符，从候选里取排名最靠前、正文含该标识符的 chunk，
-    /// 放到候选最前再走同一个选择器（每文件上限、字符预算、重叠规则都不变）；保底名额不超过总名额的一半。
-    /// `reserve` 为空（0 或 1 个标识符、低置信线索、常见词）时原样返回，与未引入保底时逐位一致。
+    /// 最终选择保底：rerank 与覆盖度选择都拿原问题比较，命中数多的标识符（SM4 的 4–5 个文件）会占满名额，
+    /// 只有一个文件的标识符（BCrypt）、或只有一行 `X.class` 的处理类（GlobalConfigure）被挤掉，
+    /// 甚至在 rerank 阶段就被 top_n 截掉。因此保底候选取自出现位置通道自己的排序（定义/处理用法优先，已带正文），
+    /// 不依赖 rerank 幸存者：把没入选的保底 chunk 放到候选最前再走同一个选择器
+    /// （每文件上限、字符预算、重叠规则都不变），保底名额不超过总名额的一半。
+    /// `reserved` 为空（无线索、弱线索、常见词、通道关闭）时原样返回，与未引入保底时逐位一致。
     fn reserve_identifiers(
         &self,
         selector: &CoverageSelector,
         hits: &[SearchHit],
         selected: Vec<SearchHit>,
-        reserve: &[String],
+        reserved: &[SearchHit],
     ) -> Vec<SearchHit> {
-        if reserve.len() < 2 {
+        if reserved.is_empty() {
             return selected;
         }
         let top_k = self.settings.final_select_k;
-        let contains = |h: &SearchHit, id: &str| h.content.to_ascii_lowercase().contains(id);
-        let mut forced: Vec<usize> = Vec::new();
-        for id in reserve {
-            if forced.len() >= (top_k / 2).max(1) {
-                break;
-            }
-            if selected.iter().any(|h| contains(h, id)) {
-                continue;
-            }
-            if let Some(index) = hits
-                .iter()
-                .enumerate()
-                .position(|(i, h)| !forced.contains(&i) && contains(h, id))
-            {
-                forced.push(index);
-            }
-        }
+        let have: HashSet<HitKey> = selected.iter().map(search_hit_key).collect();
+        let forced: Vec<SearchHit> = reserved
+            .iter()
+            .filter(|h| !have.contains(&search_hit_key(h)))
+            .take((top_k / 2).max(1))
+            .cloned()
+            .collect();
         if forced.is_empty() {
             return selected;
         }
-        let mut ordered: Vec<SearchHit> = forced.iter().map(|&i| hits[i].clone()).collect();
+        let forced_keys: HashSet<HitKey> = forced.iter().map(search_hit_key).collect();
+        let mut ordered: Vec<SearchHit> = forced.clone();
         ordered.extend(
             hits.iter()
-                .enumerate()
-                .filter(|(i, _)| !forced.contains(i))
-                .map(|(_, h)| h.clone()),
+                .filter(|h| !forced_keys.contains(&search_hit_key(h)))
+                .cloned(),
         );
         let mut out = selector.select(&ordered, top_k);
-        // 恢复原有排名顺序：保底项只是「入选」，不改变展示顺序规则。
-        let rank: HashMap<HitKey, usize> = hits
-            .iter()
-            .enumerate()
-            .map(|(i, h)| (search_hit_key(h), i))
-            .collect();
+        // 恢复原有排名顺序：保底项只是「入选」；不在候选里的保底项排在最后。
+        let mut rank: HashMap<HitKey, usize> = HashMap::new();
+        for (i, h) in forced.iter().enumerate() {
+            rank.insert(search_hit_key(h), hits.len() + i);
+        }
+        for (i, h) in hits.iter().enumerate() {
+            rank.insert(search_hit_key(h), i);
+        }
         out.sort_by_key(|h| rank.get(&search_hit_key(h)).copied().unwrap_or(usize::MAX));
+        debug!(
+            forced = ?forced.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            final_paths = ?out.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
+            "标识符保底"
+        );
         out
     }
 
@@ -946,7 +948,7 @@ impl RetrievalPipeline {
         audit.add_stage("dense", elapsed_ms(t));
         let ident_recall = ident_recall.unwrap_or_default();
         Self::note_ident_pending(&ident_recall, audit);
-        let reserve = ident_recall.reserve.clone();
+        let reserve = ident_recall.reserved_hits.clone();
 
         let content_hits = match content_lists {
             Ok(lists) => self.fuse_channels(lists, lexical_hits, ident_recall),
