@@ -751,3 +751,58 @@ async fn handler_chunk_deep_in_candidates_is_still_verified() {
     assert_eq!(reserved, ["cfg/GlobalConfigure.java"]);
     assert!(recall.reserved[0].top_n);
 }
+
+/// 多个标识符：同时含两者的 chunk 通道得分更高，但类名叫 BCrypt 的文件才是 BCrypt 的首选保底；
+/// 只贴了 `@X` 的 Controller 永远不是保底候选。
+#[tokio::test]
+async fn reserve_prefers_filename_match_and_never_plain_annotation_usage() {
+    let pool = sqlite_pool().await;
+    let mut files: Vec<(String, String)> = (0..300)
+        .map(|i| (format!("src/F{i}.java"), format!("class F{i} {{}}")))
+        .collect();
+    files[0] = (
+        "a/C1.java".into(),
+        "SM4 s; BCrypt b; SM4 t; BCrypt c;".into(),
+    );
+    files[1] = (
+        "a/C2.java".into(),
+        "SM4 s; BCrypt b; SM4 t; BCrypt c;".into(),
+    );
+    files[2] = (
+        "svc/JmsfBCryptServiceImpl.java".into(),
+        "class JmsfBCryptServiceImpl {}".into(),
+    );
+    files[3] = (
+        "svc/SM4EnDecryption.java".into(),
+        "class SM4EnDecryption {}".into(),
+    );
+    for (i, file) in files.iter_mut().enumerate().skip(10).take(6) {
+        file.1 = format!("@QzMark\nclass Ctl{i} {{}}");
+    }
+    files[30] = ("cfg/Handler.java".into(), "x(QzMark.class);".into());
+    let names = seed(&pool, "pref", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["SM4", "BCrypt"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(recall.reserved.len(), 2);
+    assert_eq!(recall.reserved[0].hits[0].path, "svc/SM4EnDecryption.java");
+    assert_eq!(
+        recall.reserved[1].hits[0].path,
+        "svc/JmsfBCryptServiceImpl.java"
+    );
+    // 注解：普通模式下也只取处理用法，贴注解的 Ctl 不会出现。
+    let recall = store
+        .search_ident(&terms(&["@QzMark"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let paths: Vec<&str> = recall
+        .reserved
+        .iter()
+        .flat_map(|g| g.hits.iter())
+        .map(|h| h.path.as_str())
+        .collect();
+    assert_eq!(paths, ["cfg/Handler.java"]);
+}

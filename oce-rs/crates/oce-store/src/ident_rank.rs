@@ -404,6 +404,7 @@ fn sort_scored(scored: &mut [Scored]) {
 pub(crate) fn reserve_picks(
     scored: &mut [Scored],
     selective: &[(usize, bool, usize)],
+    needles: &[Needle],
 ) -> Vec<ReserveGroup> {
     /// 每组最多给管线这么多候选（要跳过已入选的，需要多备几个）。
     const CANDIDATES: usize = 6;
@@ -411,17 +412,36 @@ pub(crate) fn reserve_picks(
     selective
         .iter()
         .map(|&(ident, handler_only, target)| {
-            // handler_only：该标识符到处都是（贴注解的业务代码），只从「定义/处理用法」chunk 里取。
+            let needle = &needles[ident];
+            // 注解标识符：只贴了 `@X` 的业务代码在任何模式下都不是保底候选，只取定义/处理用法。
+            let need_handler = handler_only || needle.annotation;
+            let mut cands: Vec<(bool, bool, &Scored)> = scored
+                .iter()
+                .filter(|s| {
+                    s.mask & (1 << ident) != 0
+                        && (!need_handler || s.handler_mask & (1 << ident) != 0)
+                })
+                .map(|s| {
+                    let name = s
+                        .hit
+                        .path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .contains(needle.bare.as_str());
+                    (name, s.handler_mask & (1 << ident) != 0, s)
+                })
+                .collect();
+            // 排序：文件名/类名含该标识符 > 定义/处理用法 > 通道得分（scored 已按得分降序，稳定排序保留）。
+            cands.sort_by_key(|(name, handler, _)| (!*name, !*handler));
             let mut used_paths: HashSet<&str> = HashSet::new();
             let mut hits = Vec::new();
-            for s in scored.iter() {
+            for (_, _, s) in cands {
                 if hits.len() >= CANDIDATES {
                     break;
                 }
-                if s.mask & (1 << ident) != 0
-                    && (!handler_only || s.handler_mask & (1 << ident) != 0)
-                    && used_paths.insert(s.hit.path.as_str())
-                {
+                if used_paths.insert(s.hit.path.as_str()) {
                     hits.push(s.hit.clone());
                 }
             }

@@ -1084,7 +1084,7 @@ impl Inner {
             }
         }
         // 保底候选先于 select 取（select 会消耗 scored）：来自本通道自己的排序，不依赖 rerank 幸存者。
-        let mut reserved = reserve_picks(&mut scored, &selective);
+        let mut reserved = reserve_picks(&mut scored, &selective, needles);
         let mut hits = select(scored, &selective_idents, top_k, max_per_path);
         let wanted: Vec<String> = {
             let mut seen = HashSet::new();
