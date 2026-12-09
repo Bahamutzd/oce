@@ -43,6 +43,10 @@ impl Gate {
         self.0.1.notify_all();
     }
 
+    fn is_set(&self) -> bool {
+        *self.0.0.lock().unwrap()
+    }
+
     fn wait(&self, timeout: Duration) {
         let (lock, cond) = &*self.0;
         let guard = lock.lock().unwrap();
@@ -112,6 +116,25 @@ impl IndexerRuntime for FakeRuntime {
 
 struct NoopWatch;
 
+/// 监听回调被卡住的监听器：`gate` 放行前一直「未结束」，`join` 像真实实现一样最多等给定时长。
+struct BlockedWatch {
+    gate: Gate,
+}
+
+impl WatchControl for BlockedWatch {
+    fn stop(&self) {}
+
+    fn join(&mut self, timeout: Option<Duration>) {
+        if let Some(limit) = timeout {
+            self.gate.wait(limit);
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.gate.is_set()
+    }
+}
+
 impl WatchControl for NoopWatch {
     fn stop(&self) {}
     fn join(&mut self, _timeout: Option<Duration>) {}
@@ -136,6 +159,8 @@ struct Fixture {
     fail_sync_paths_once: bool,
     fail_sync: Option<String>,
     ignored: Vec<String>,
+    /// 名为 `a` 的工作区的监听器被卡住，直到该闸门放行。
+    blocked_watch_a: Option<Gate>,
     matcher_builds: Arc<AtomicUsize>,
 }
 
@@ -143,8 +168,14 @@ impl Fixture {
     fn factory(&self) -> BackendFactory {
         let fixture = self.clone();
         Arc::new(move |settings: &ClientSettings| {
-            let watch_factory: WatchFactory =
-                Arc::new(|_, _, _| Ok(Box::new(NoopWatch) as Box<dyn WatchControl>));
+            let blocked = fixture.blocked_watch_a.clone();
+            let watch_factory: WatchFactory = Arc::new(move |root, _, _| {
+                let is_a = root.file_name().is_some_and(|name| name == "a");
+                Ok(match &blocked {
+                    Some(gate) if is_a => Box::new(BlockedWatch { gate: gate.clone() }),
+                    _ => Box::new(NoopWatch) as Box<dyn WatchControl>,
+                })
+            });
             let ignored = fixture.ignored.clone();
             let builds = Arc::clone(&fixture.matcher_builds);
             let matcher_factory: MatcherFactory = Arc::new(move |_, _| {
@@ -2152,4 +2183,39 @@ fn reaper_spawn_failure_is_a_startup_error() {
     let mut opts = options(Duration::from_secs(1));
     opts.simulate_reaper_spawn_failure = true;
     assert!(create_server(&settings(&p.work), opts, Fixture::default().factory()).is_ok());
+}
+
+#[test]
+fn blocked_watcher_of_one_evicted_workspace_does_not_delay_cleanup_of_another() {
+    let p = projects(&["a", "b", "c"]);
+    let watch_gate = Gate::default();
+    let fixture = Fixture {
+        blocked_watch_a: Some(watch_gate.clone()),
+        ..Fixture::default()
+    };
+    let seen: SeenStates = Arc::default();
+    let server = ondemand_server(&p, &fixture, &seen, 1, vec![], Duration::from_secs(2));
+    let (a, b, c) = (p.work.join("a"), p.work.join("b"), p.work.join("c"));
+    ask(&server, &a).unwrap();
+    ask(&server, &b).unwrap(); // 淘汰 a：它的监听回调还卡着
+    ask(&server, &c).unwrap(); // 淘汰 b：b 的同步与监听都已空闲
+    // b 的清理不能被 a 的监听器拖住（预算远小于监听器的 2 秒等待）。
+    let started = std::time::Instant::now();
+    while closes(&fixture, &b) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "b 的清理被 a 的监听器拖住了"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(closes(&fixture, &a), 0);
+    // a 的监听器放行后，a 也完成清理。
+    watch_gate.set();
+    let started = std::time::Instant::now();
+    while server.stopping_count() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(closes(&fixture, &a), 1);
+    server.shutdown();
 }

@@ -71,6 +71,10 @@ impl IndexerRuntime for ClientRuntime {
 pub trait WatchControl: Send {
     fn stop(&self);
     fn join(&mut self, timeout: Option<Duration>);
+    /// 监听线程是否已结束（非阻塞检查）。默认视为已结束（没有独立线程的实现）。
+    fn is_finished(&self) -> bool {
+        true
+    }
 }
 
 impl WatchControl for WatchHandle {
@@ -80,6 +84,10 @@ impl WatchControl for WatchHandle {
 
     fn join(&mut self, timeout: Option<Duration>) {
         WatchHandle::join(self, timeout);
+    }
+
+    fn is_finished(&self) -> bool {
+        WatchHandle::is_finished(self)
     }
 }
 
@@ -233,6 +241,8 @@ struct State {
     worker: Option<JoinHandle<()>>,
     /// 运行时已关闭（只关闭一次）。
     runtime_closed: bool,
+    /// 首次 `wait_stopped` 的时刻（监听线程宽限期的起点）。
+    stop_wait_started: Option<Instant>,
 }
 
 impl State {
@@ -252,6 +262,7 @@ impl State {
             watch: None,
             worker: None,
             runtime_closed: false,
+            stop_wait_started: None,
         }
     }
 
@@ -304,6 +315,9 @@ fn is_rule_file(name: Option<&std::ffi::OsStr>) -> bool {
         Some(".gitignore" | ".oceignore")
     )
 }
+
+/// 停止时等监听线程退出的宽限期：同步线程已结束后，监听线程超过它仍未退出就不再等。
+pub const WATCH_STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// Python `WorkspaceIndexer`：拥有一个工作区的后台同步与就绪屏障。
 pub struct WorkspaceIndexer {
@@ -418,26 +432,44 @@ impl WorkspaceIndexer {
     }
 
     /// 等同步线程真正结束并关闭运行时，直到 `deadline`（`None` 为不设限）；返回是否已完全退出。
-    /// 未到期就返回 `false` 时不会丢状态，之后可以再次调用继续等待；运行时只会关闭一次。
+    /// 全程只做非阻塞检查加短睡眠轮询，不做固定时长的等待：截止时间已到时一次检查就返回。
+    /// 未退出的监听与工作线程句柄都保留到下一轮再查，所以返回 `false` 后可以再次调用继续等待；
+    /// 运行时只会关闭一次。监听线程最多等 [`WATCH_STOP_GRACE`]（自首次等待起），超过就不再等它。
     /// 应先调用 [`WorkspaceIndexer::signal_stop`]。
     pub fn wait_stopped(&self, deadline: Option<Instant>) -> bool {
         let shared = &self.shared;
-        let watch = lock(&shared.state).watch.take();
-        if let Some(mut watch) = watch {
-            watch.stop();
-            watch.join(Some(Duration::from_secs(2)));
-        }
+        let first_wait = {
+            let mut st = lock(&shared.state);
+            *st.stop_wait_started.get_or_insert_with(Instant::now)
+        };
         loop {
-            let finished = lock(&shared.state)
+            // 监听线程：已结束才汇合（不会阻塞）；没结束就放回去下一轮再查。
+            let watch = lock(&shared.state).watch.take();
+            let watch_done = match watch {
+                None => true,
+                Some(mut watch) => {
+                    watch.stop();
+                    if watch.is_finished() {
+                        watch.join(Some(Duration::ZERO));
+                        true
+                    } else {
+                        lock(&shared.state).watch = Some(watch);
+                        false
+                    }
+                }
+            };
+            let worker_done = lock(&shared.state)
                 .worker
                 .as_ref()
                 .is_none_or(|worker| worker.is_finished());
-            if finished {
+            // 监听线程卡在耗时回调里时，同步线程结束后宽限一段时间就放弃等它（句柄随实例丢弃）。
+            if worker_done && (watch_done || first_wait.elapsed() >= WATCH_STOP_GRACE) {
                 let worker = lock(&shared.state).worker.take();
                 if let Some(worker) = worker {
                     let _ = worker.join();
                 }
                 let mut st = lock(&shared.state);
+                st.watch = None;
                 if !st.runtime_closed {
                     st.runtime_closed = true;
                     drop(st);
