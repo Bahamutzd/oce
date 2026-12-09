@@ -1,11 +1,34 @@
 //! 对应 Python `context.py`：工作区清单对账、同步规划、上传、checkpoint 与检索。
 //!
-//! 骨架（client-core 实现）：`WorkspaceContext::{sync, sync_paths, retrieve}` 的签名是与 client-mcp 的约定。
+//! 与 Python 版相比的改进（外部行为不变）：
+//! - 对账时先用 `mtime_ns + size` 判断未变文件，只有变化的文件才读取，读文件与 sha256 在多个线程里并行；
+//!   文件内容不写进状态库、也不在内存里常驻，上传时按需读取。
+//! - 上传按批次并发（`upload_concurrency`，1 = Python 的串行）；批次切分规则相同（每批 ≤1000 个、≤2 MiB），
+//!   任何一批失败就不再发新批次，等在途批次结束后报错。
+//! - 上传后等待就绪按退避间隔轮询（0.25 s 起、上限 2 s），总时长上限为 `ready_timeout`（默认等于 HTTP 超时）。
+//!
+//! `WorkspaceContext` 内部是 `Arc` 共享的核心 + 一把操作锁：监听线程与调用线程可以同时持有它，但各操作互斥执行。
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use crate::error::ClientResult;
-use crate::models::{RetrievalResult, SyncResult};
+use serde_json::json;
+
+use crate::error::{ClientError, ClientResult};
+use crate::filesystem::{LocalFileSource, ScannedFile};
+use crate::identity::Sha256BlobIdentity;
+use crate::ignore::LayeredIgnoreMatcher;
+use crate::models::{
+    BlobDelta, BlobUpload, FileRecord, FileStatus, RetrievalResult, SyncResult, UploadPlan,
+    WorkspaceSnapshot,
+};
+use crate::ports::BlobApi;
+use crate::state::{FileRow, SQLiteStateStore};
+use crate::util::{as_posix, mtime_ns, py_list_repr, py_tuple_repr, resolve_path};
+use crate::watcher::{ChangeCallback, WatchHandle};
 
 /// Python `retrieve(scope=...)` 的取值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -15,26 +38,930 @@ pub enum RetrievalScope {
     WorkingSet,
 }
 
+impl RetrievalScope {
+    pub fn parse(value: &str) -> ClientResult<Self> {
+        match value {
+            "workspace" => Ok(RetrievalScope::Workspace),
+            "working_set" => Ok(RetrievalScope::WorkingSet),
+            other => Err(ClientError::Value(format!("unknown scope: {other}"))),
+        }
+    }
+}
+
+/// `WorkspaceContext::open` 的可选参数（对应 Python 构造函数的关键字参数，外加 Rust 版新增项）。
+#[derive(Debug, Clone)]
+pub struct ContextOptions {
+    /// 状态库位置；缺省为 `<root>/.oce-client/state.sqlite3`。
+    pub state_path: Option<PathBuf>,
+    pub runtime_patterns: Vec<String>,
+    pub file_source: LocalFileSource,
+    /// 同时在途的 batch-upload 请求数（1 = 串行）。
+    pub upload_concurrency: usize,
+    /// 上传后等待 blob 就绪的总时长上限（Python：20 次 × 0.25 s）。
+    pub ready_timeout: Duration,
+    /// 就绪轮询的起始间隔（每轮翻倍直到 `ready_poll_max`）。
+    pub ready_poll_initial: Duration,
+    pub ready_poll_max: Duration,
+    /// 单次 find-missing / blob-status 请求的名字数上限。
+    pub max_find_missing: usize,
+    pub max_upload_blobs: usize,
+    pub max_upload_bytes: usize,
+}
+
+impl Default for ContextOptions {
+    fn default() -> Self {
+        Self {
+            state_path: None,
+            runtime_patterns: Vec::new(),
+            file_source: LocalFileSource::new(),
+            upload_concurrency: 4,
+            ready_timeout: crate::http::DEFAULT_HTTP_TIMEOUT,
+            ready_poll_initial: Duration::from_millis(250),
+            ready_poll_max: Duration::from_secs(2),
+            max_find_missing: 1000,
+            max_upload_blobs: 1000,
+            max_upload_bytes: 2 * 1024 * 1024,
+        }
+    }
+}
+
+/// 参与对账的一个待读取文件的哈希结果。
+struct HashedFile {
+    blob_name: String,
+    size: i64,
+    mtime_ns: i64,
+}
+
+/// 待上传的一个 blob（只带元数据；内容在上传该批次时才读取）。
+struct UploadItem {
+    name: String,
+    path: String,
+}
+
+struct Core {
+    root: PathBuf,
+    api: Box<dyn BlobApi>,
+    state: SQLiteStateStore,
+    identity: Sha256BlobIdentity,
+    file_source: LocalFileSource,
+    runtime_patterns: Vec<String>,
+    matcher: Mutex<Option<Arc<LayeredIgnoreMatcher>>>,
+    options: ContextOptions,
+    /// 序列化所有读写工作区状态的操作（监听线程与调用线程共用同一个上下文）。
+    op_lock: Mutex<()>,
+}
+
 /// Python `WorkspaceContext`。
 pub struct WorkspaceContext {
-    _private: (),
+    core: Arc<Core>,
+    watch: Option<WatchHandle>,
 }
 
 impl WorkspaceContext {
+    /// Python `WorkspaceContext.open`：工作区必须是目录；状态库缺省放在 `<root>/.oce-client/state.sqlite3`。
+    pub fn open(root: &Path, api: Box<dyn BlobApi>, options: ContextOptions) -> ClientResult<Self> {
+        let root_path = resolve_path(root);
+        if !root_path.is_dir() {
+            return Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                root_path.display().to_string(),
+            )));
+        }
+        let db_path = match &options.state_path {
+            Some(path) => path.clone(),
+            None => root_path.join(".oce-client").join("state.sqlite3"),
+        };
+        let state = SQLiteStateStore::new(db_path)?;
+        Self::new(root_path, api, state, options)
+    }
+
+    /// Python 构造函数：使用调用方准备好的状态库。
+    pub fn new(
+        root: PathBuf,
+        api: Box<dyn BlobApi>,
+        state: SQLiteStateStore,
+        options: ContextOptions,
+    ) -> ClientResult<Self> {
+        if options.max_find_missing < 1
+            || options.max_upload_blobs < 1
+            || options.max_upload_bytes < 1
+        {
+            return Err(ClientError::Value(
+                "sync batch limits must be positive".into(),
+            ));
+        }
+        let core = Core {
+            root: resolve_path(&root),
+            api,
+            state,
+            identity: Sha256BlobIdentity,
+            file_source: options.file_source.clone(),
+            runtime_patterns: options.runtime_patterns.clone(),
+            matcher: Mutex::new(None),
+            options,
+            op_lock: Mutex::new(()),
+        };
+        Ok(Self {
+            core: Arc::new(core),
+            watch: None,
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.core.root
+    }
+
+    /// 状态库（测试与诊断用，例如查看 outbox）。
+    pub fn state(&self) -> &SQLiteStateStore {
+        &self.core.state
+    }
+
+    /// Python `close`：停止监听并关闭 API 客户端（状态库随上下文释放）。
+    pub fn close(&mut self) {
+        if let Some(mut watch) = self.watch.take() {
+            watch.stop();
+            watch.join(Some(Duration::from_secs(2)));
+        }
+        self.core.api.close();
+    }
+
+    /// 丢弃缓存的忽略规则（`.gitignore` / `.oceignore` 变更后调用）。
+    pub fn refresh_matcher(&self) {
+        self.core.refresh_matcher();
+    }
+
+    /// Python `observe_file`：暂存编辑器里尚未保存的内容（`source='explicit'`）。
+    pub fn observe_file(&mut self, path: &str, content: &str) -> ClientResult<()> {
+        let _guard = self.core.lock_ops();
+        self.core.observe_file(path, content)
+    }
+
+    /// Python `remove_file`：标记文件已删除。
+    pub fn remove_file(&mut self, path: &str) -> ClientResult<()> {
+        let _guard = self.core.lock_ops();
+        self.core.remove_file(path)
+    }
+
+    /// Python `reconcile`：全量扫描工作区并更新状态库。
+    pub fn reconcile(&mut self) -> ClientResult<WorkspaceSnapshot> {
+        let _guard = self.core.lock_ops();
+        self.core.reconcile()
+    }
+
+    /// Python `reconcile_paths`：只对账给定的变更路径（绝对路径或相对工作区根的路径）。
+    pub fn reconcile_paths(
+        &mut self,
+        changed_paths: &[PathBuf],
+    ) -> ClientResult<WorkspaceSnapshot> {
+        let _guard = self.core.lock_ops();
+        self.core.reconcile_paths(changed_paths)
+    }
+
+    pub fn snapshot(&self) -> ClientResult<WorkspaceSnapshot> {
+        self.core.state.load_snapshot()
+    }
+
+    pub fn plan_sync(&self) -> ClientResult<UploadPlan> {
+        self.core.plan_sync()
+    }
+
     /// 全量对账后同步（Python `sync`）。
     pub fn sync(&mut self) -> ClientResult<SyncResult> {
-        unimplemented!("client-core")
+        let _guard = self.core.lock_ops();
+        self.core.sync()
     }
 
     /// 只对账给定的变更路径后同步（Python `sync_paths`；路径为绝对路径或相对工作区根的路径）。
     pub fn sync_paths(&mut self, changed_paths: &[PathBuf]) -> ClientResult<SyncResult> {
-        let _ = changed_paths;
-        unimplemented!("client-core")
+        self.core.sync_paths(changed_paths)
     }
 
-    /// Python `retrieve(query, scope=...)`。
-    pub fn retrieve(&mut self, query: &str, scope: RetrievalScope) -> ClientResult<RetrievalResult> {
-        let _ = (query, scope);
-        unimplemented!("client-core")
+    /// Python `retrieve(query, scope=...)`：状态未同步时先同步。
+    pub fn retrieve(
+        &mut self,
+        query: &str,
+        scope: RetrievalScope,
+    ) -> ClientResult<RetrievalResult> {
+        let _guard = self.core.lock_ops();
+        self.core.retrieve(query, scope)
+    }
+
+    /// Python `start_watching`：启动后台监听，文件变化后在监听线程里按变更路径同步。
+    /// 重复调用返回同一个句柄；同步失败只在 stderr 报告，监听继续（Python 版会因此静默退出监听线程）。
+    pub fn start_watching(&mut self, debounce_ms: u64) -> ClientResult<&mut WatchHandle> {
+        if self.watch.is_none() {
+            let core = Arc::clone(&self.core);
+            let callback: ChangeCallback = Box::new(move |paths| {
+                let list: Vec<PathBuf> = paths.into_iter().collect();
+                if let Err(error) = core.sync_paths(&list) {
+                    eprintln!("oce-client: sync after file change failed: {error}");
+                }
+            });
+            self.watch = Some(WatchHandle::new(&self.core.root, callback, debounce_ms)?);
+        }
+        match self.watch.as_mut() {
+            Some(handle) => Ok(handle),
+            None => Err(ClientError::State("watcher was not started".into())),
+        }
+    }
+}
+
+impl Drop for WorkspaceContext {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Core {
+    fn lock_ops(&self) -> MutexGuard<'_, ()> {
+        self.op_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn matcher(&self) -> Arc<LayeredIgnoreMatcher> {
+        // 规则文件在进程内基本不变，构造要遍历目录树，因此缓存复用；规则文件本身被改动时显式失效。
+        let mut guard = self.matcher.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Arc::clone(existing);
+        }
+        let built = Arc::new(LayeredIgnoreMatcher::new(
+            &self.root,
+            &self.runtime_patterns,
+        ));
+        *guard = Some(Arc::clone(&built));
+        built
+    }
+
+    fn refresh_matcher(&self) {
+        *self.matcher.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Python `_normalize_path`：绝对路径必须在工作区内；相对路径折叠 `.`/重复斜杠，不允许 `..` 越界。
+    fn normalize_path(&self, path: &str) -> ClientResult<String> {
+        let candidate = Path::new(path);
+        let mut normalized = if candidate.is_absolute() {
+            let resolved = resolve_path(candidate);
+            match resolved.strip_prefix(&self.root) {
+                Ok(relative) => as_posix(relative),
+                Err(_) => {
+                    return Err(ClientError::Value(format!(
+                        "path is outside workspace: {path}"
+                    )));
+                }
+            }
+        } else {
+            let unified = if cfg!(windows) {
+                path.replace('\\', "/")
+            } else {
+                path.to_string()
+            };
+            unified
+                .split('/')
+                .filter(|part| !part.is_empty() && *part != ".")
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        while let Some(rest) = normalized.strip_prefix("./") {
+            normalized = rest.to_string();
+        }
+        if normalized.is_empty()
+            || normalized == "."
+            || normalized == ".."
+            || normalized.starts_with("../")
+        {
+            return Err(ClientError::Value(format!(
+                "invalid workspace-relative path: {path}"
+            )));
+        }
+        Ok(normalized)
+    }
+
+    fn observe_file(&self, path: &str, content: &str) -> ClientResult<()> {
+        let normalized = self.normalize_path(path)?;
+        if self.matcher().ignores(&normalized, false) {
+            return Err(ClientError::Value(format!("path is ignored: {normalized}")));
+        }
+        if content.len() as u64 > self.file_source.max_file_size {
+            return Err(ClientError::FileAdmission(format!(
+                "file exceeds {} bytes",
+                self.file_source.max_file_size
+            )));
+        }
+        if content.contains('\0') {
+            return Err(ClientError::FileAdmission(
+                "binary content is not supported".into(),
+            ));
+        }
+        let generation = self.state.current_generation()? + 1;
+        let record = FileRecord {
+            blob_name: Some(self.identity.calculate(&normalized, content)?),
+            path: normalized,
+            status: FileStatus::Present,
+            content: Some(content.to_string()),
+            size: content.len() as i64,
+            mtime_ns: None,
+            source: "explicit".to_string(),
+            generation,
+            committed_blob_name: None,
+        };
+        self.state.upsert_file(&record, None)?;
+        self.state
+            .set_meta("generation", Some(&generation.to_string()))
+    }
+
+    fn remove_file(&self, path: &str) -> ClientResult<()> {
+        let normalized = self.normalize_path(path)?;
+        let generation = self.state.current_generation()? + 1;
+        self.state.mark_deleted_paths(&[normalized], generation)?;
+        self.state
+            .set_meta("generation", Some(&generation.to_string()))
+    }
+
+    /// 读取并哈希一批文件（多线程）；读取失败或不合格的文件对应位置为 `None`。
+    fn hash_files(&self, files: &[ScannedFile]) -> Vec<Option<HashedFile>> {
+        let hash_one = |file: &ScannedFile| -> Option<HashedFile> {
+            let bytes = self.file_source.read_bytes(&file.path).ok()?;
+            let blob_name = self.identity.calculate_bytes(&file.relative, &bytes).ok()?;
+            // Python 读完后重新 stat，记录读取之后的 size/mtime。
+            let metadata = std::fs::metadata(&file.path).ok()?;
+            Some(HashedFile {
+                blob_name,
+                size: metadata.len() as i64,
+                mtime_ns: mtime_ns(&metadata),
+            })
+        };
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 8)
+            .min(files.len().max(1));
+        if workers <= 1 {
+            return files.iter().map(hash_one).collect();
+        }
+        let next = AtomicUsize::new(0);
+        let mut results: Vec<Option<HashedFile>> = Vec::new();
+        results.resize_with(files.len(), || None);
+        let collected: Vec<Vec<(usize, Option<HashedFile>)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= files.len() {
+                                break;
+                            }
+                            local.push((index, hash_one(&files[index])));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or_default())
+                .collect()
+        });
+        for (index, value) in collected.into_iter().flatten() {
+            results[index] = value;
+        }
+        results
+    }
+
+    fn reconcile(&self) -> ClientResult<WorkspaceSnapshot> {
+        self.reconcile_inner()?;
+        self.state.load_snapshot()
+    }
+
+    fn reconcile_inner(&self) -> ClientResult<()> {
+        let generation = self.state.current_generation()? + 1;
+        let current = self.state.load_snapshot()?;
+        let explicit: BTreeMap<&String, &FileRecord> = current
+            .files
+            .iter()
+            .filter(|(_, record)| {
+                record.source == "explicit" && record.status == FileStatus::Present
+            })
+            .collect();
+        let matcher = self.matcher();
+        let scanned = self.file_source.iter_files(&self.root, &matcher);
+
+        let mut records: Vec<FileRecord> = Vec::with_capacity(scanned.len());
+        let mut known_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
+        let mut scanned_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
+        let mut to_read: Vec<&ScannedFile> = Vec::new();
+        for file in &scanned {
+            scanned_paths.insert(file.relative.clone());
+            let unchanged = current.files.get(&file.relative).filter(|existing| {
+                existing.source == "filesystem"
+                    && existing.status == FileStatus::Present
+                    && existing.blob_name.as_deref().is_some_and(|b| !b.is_empty())
+                    && existing.mtime_ns == Some(file.mtime_ns)
+                    && existing.size == file.size as i64
+            });
+            match unchanged {
+                Some(existing) => {
+                    known_paths.insert(file.relative.clone());
+                    records.push(FileRecord {
+                        path: file.relative.clone(),
+                        blob_name: existing.blob_name.clone(),
+                        status: FileStatus::Present,
+                        content: None,
+                        size: existing.size,
+                        mtime_ns: existing.mtime_ns,
+                        source: "filesystem".to_string(),
+                        generation,
+                        committed_blob_name: None,
+                    });
+                }
+                None => to_read.push(file),
+            }
+        }
+
+        let owned: Vec<ScannedFile> = to_read.iter().map(|file| (*file).clone()).collect();
+        let hashed = self.hash_files(&owned);
+        for (file, hashed) in owned.iter().zip(hashed) {
+            // 读取失败或不合格（超限、二进制、非 UTF-8）的文件视为不存在，后面会被标记删除；
+            // Python 版在这里 `continue` 且保留旧记录，会让已变成二进制的文件继续按旧内容被索引。
+            let Some(hashed) = hashed else { continue };
+            known_paths.insert(file.relative.clone());
+            if let Some(overlay) = explicit.get(&file.relative) {
+                if overlay.blob_name.as_deref() != Some(hashed.blob_name.as_str()) {
+                    // 编辑器里的未保存内容与磁盘不同：保留暂存内容。
+                    records.push((*overlay).clone());
+                    continue;
+                }
+            }
+            records.push(FileRecord {
+                path: file.relative.clone(),
+                blob_name: Some(hashed.blob_name),
+                status: FileStatus::Present,
+                content: None,
+                size: hashed.size,
+                mtime_ns: Some(hashed.mtime_ns),
+                source: "filesystem".to_string(),
+                generation,
+                committed_blob_name: None,
+            });
+        }
+        for (path, record) in &explicit {
+            if !scanned_paths.contains(*path) {
+                records.push((*record).clone());
+                known_paths.insert((*path).clone());
+            }
+        }
+        self.state.apply_file_changes(&records, &[], generation)?;
+        let missing_paths: Vec<String> = current
+            .files
+            .keys()
+            .filter(|path| !known_paths.contains(*path) && !explicit.contains_key(path))
+            .cloned()
+            .collect();
+        self.state.mark_missing_paths(&missing_paths, generation)
+    }
+
+    fn reconcile_paths(&self, changed_paths: &[PathBuf]) -> ClientResult<WorkspaceSnapshot> {
+        let mut resolved_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for path in changed_paths {
+            let candidate = if path.is_absolute() {
+                path.clone()
+            } else {
+                self.root.join(path)
+            };
+            resolved_paths.insert(resolve_path(&candidate));
+        }
+        if resolved_paths.is_empty() {
+            return self.state.load_snapshot();
+        }
+        let is_rule_file = |path: &Path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == ".gitignore" || name == ".oceignore")
+        };
+        if resolved_paths.iter().any(|path| is_rule_file(path)) {
+            // 规则文件改写要重建缓存的忽略规则。
+            self.refresh_matcher();
+        }
+        if resolved_paths
+            .iter()
+            .any(|path| is_rule_file(path) || path.is_dir())
+        {
+            // 规则文件或目录变更会影响整棵树，走全量 reconcile。
+            return self.reconcile();
+        }
+
+        let generation = self.state.current_generation()? + 1;
+        let current = self.state.load_snapshot()?;
+        let matcher = self.matcher();
+        let mut records: Vec<FileRecord> = Vec::new();
+        let mut deleted: BTreeSet<String> = BTreeSet::new();
+        for source_path in &resolved_paths {
+            let Ok(relative_path) = source_path.strip_prefix(&self.root) else {
+                continue;
+            };
+            let relative = as_posix(relative_path);
+            let mut tracked: Vec<&String> = Vec::new();
+            if let Some((key, _)) = current.files.get_key_value(&relative) {
+                tracked.push(key);
+            }
+            let prefix = format!("{}/", relative.trim_end_matches('/'));
+            for key in current.files.range(prefix.clone()..).map(|(key, _)| key) {
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                tracked.push(key);
+            }
+            if !source_path.is_file() || matcher.ignores(&relative, false) {
+                deleted.extend(
+                    tracked
+                        .iter()
+                        .filter(|path| current.files[**path].source != "explicit")
+                        .map(|path| (*path).clone()),
+                );
+                continue;
+            }
+            let read_result = std::fs::metadata(source_path)
+                .map_err(ClientError::from)
+                .and_then(|metadata| {
+                    if metadata.len() > self.file_source.max_file_size {
+                        return Ok(None);
+                    }
+                    let bytes = self.file_source.read_bytes(source_path)?;
+                    let metadata = std::fs::metadata(source_path)?;
+                    Ok(Some((bytes, metadata)))
+                });
+            let (bytes, metadata) = match read_result {
+                Ok(Some(pair)) => pair,
+                Ok(None) | Err(_) => {
+                    deleted.extend(tracked.iter().map(|path| (*path).clone()));
+                    continue;
+                }
+            };
+            let blob_name = self.identity.calculate_bytes(&relative, &bytes)?;
+            if let Some(existing) = current.files.get(&relative) {
+                if existing.source == "explicit"
+                    && existing.status == FileStatus::Present
+                    && existing.blob_name.as_deref() != Some(blob_name.as_str())
+                {
+                    records.push(existing.clone());
+                    continue;
+                }
+            }
+            records.push(FileRecord {
+                path: relative.clone(),
+                blob_name: Some(blob_name),
+                status: FileStatus::Present,
+                content: None,
+                size: metadata.len() as i64,
+                mtime_ns: Some(mtime_ns(&metadata)),
+                source: "filesystem".to_string(),
+                generation,
+                committed_blob_name: None,
+            });
+            deleted.remove(&relative);
+        }
+        let deleted: Vec<String> = deleted.into_iter().collect();
+        self.state
+            .apply_file_changes(&records, &deleted, generation)?;
+        self.state.load_snapshot()
+    }
+
+    fn plan_sync(&self) -> ClientResult<UploadPlan> {
+        let mut current_names: BTreeSet<String> = BTreeSet::new();
+        let mut committed_names: BTreeSet<String> = BTreeSet::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for row in self.state.load_file_rows()? {
+            if row.is_present() && row.blob_name.as_deref().is_some_and(|b| !b.is_empty()) {
+                if let Some(name) = &row.blob_name {
+                    current_names.insert(name.clone());
+                }
+            } else if row.status == FileStatus::Skipped.as_str() {
+                skipped.push(row.path.clone());
+            }
+            if let Some(name) = row.committed_blob_name.as_deref() {
+                if !name.is_empty() {
+                    committed_names.insert(name.to_string());
+                }
+            }
+        }
+        skipped.sort();
+        Ok(UploadPlan {
+            uploads: Vec::new(),
+            delta: BlobDelta {
+                checkpoint_id: self.state.get_meta("checkpoint_id")?,
+                added_blobs: current_names
+                    .difference(&committed_names)
+                    .cloned()
+                    .collect(),
+                deleted_blobs: committed_names
+                    .difference(&current_names)
+                    .cloned()
+                    .collect(),
+            },
+            skipped_paths: skipped,
+        })
+    }
+
+    /// 上传后轮询 blob 就绪：退避间隔（起始 `ready_poll_initial`，上限 `ready_poll_max`），
+    /// 总时长不超过 `ready_timeout`；blob-status 按 `max_find_missing` 分批查询。
+    fn wait_ready(&self, names: &[String], checkpoint_id: Option<&str>) -> ClientResult<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let mut delay = self.options.ready_poll_initial;
+        let mut pending: BTreeSet<String> = names.iter().cloned().collect();
+        loop {
+            let list: Vec<String> = pending.iter().cloned().collect();
+            let mut still_pending: BTreeSet<String> = BTreeSet::new();
+            for chunk in list.chunks(self.options.max_find_missing) {
+                let status = self.api.blob_status(chunk, checkpoint_id)?;
+                if status.checkpoint_not_found {
+                    return Err(ClientError::CheckpointResetRequired(
+                        "server checkpoint no longer exists".into(),
+                    ));
+                }
+                if !status.unknown_blob_names.is_empty() {
+                    return Err(ClientError::Api {
+                        status_code: 404,
+                        detail: format!(
+                            "unknown blobs: {}",
+                            py_tuple_repr(&status.unknown_blob_names)
+                        ),
+                    });
+                }
+                still_pending.extend(status.nonindexed_blob_names);
+            }
+            pending = still_pending;
+            if pending.is_empty() {
+                return Ok(());
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= self.options.ready_timeout {
+                let sorted: Vec<&String> = pending.iter().collect();
+                return Err(ClientError::Timeout(format!(
+                    "blobs did not become ready: {}",
+                    py_list_repr(&sorted)
+                )));
+            }
+            std::thread::sleep(delay.min(self.options.ready_timeout - elapsed));
+            delay = (delay * 2).min(self.options.ready_poll_max);
+        }
+    }
+
+    fn sync(&self) -> ClientResult<SyncResult> {
+        self.reconcile_inner()?;
+        self.sync_reconciled()
+    }
+
+    fn sync_paths(&self, changed_paths: &[PathBuf]) -> ClientResult<SyncResult> {
+        let _guard = self.lock_ops();
+        self.reconcile_paths(changed_paths)?;
+        self.sync_reconciled()
+    }
+
+    fn sync_reconciled(&self) -> ClientResult<SyncResult> {
+        let plan = self.plan_sync()?;
+        let payload = json!({
+            "delta": {
+                "checkpoint_id": plan.delta.checkpoint_id.clone().unwrap_or_default(),
+                "added_blobs": plan.delta.added_blobs,
+                "deleted_blobs": plan.delta.deleted_blobs,
+            },
+            "uploads": [],
+        });
+        // 新一轮同步是对之前失败尝试的持久化重试：当前清单是权威，从新计划重试是幂等的。
+        self.state.supersede_pending()?;
+        let operation_id = self.state.add_outbox("sync", &payload)?;
+        let outcome = (|| -> ClientResult<SyncResult> {
+            let result = self.upload_and_commit(&plan)?;
+            self.state.update_outbox(operation_id, "complete", None)?;
+            Ok(result)
+        })();
+        if let Err(error) = &outcome {
+            // 记录失败本身不能掩盖原始错误。
+            let _ = self
+                .state
+                .update_outbox(operation_id, "failed", Some(&error.to_string()));
+        }
+        outcome
+    }
+
+    fn upload_and_commit(&self, plan: &UploadPlan) -> ClientResult<SyncResult> {
+        let rows = self.state.load_file_rows()?;
+        let mut current_records: BTreeMap<&str, &FileRow> = BTreeMap::new();
+        for row in &rows {
+            if row.is_present() {
+                if let Some(name) = row.blob_name.as_deref() {
+                    if !name.is_empty() {
+                        current_records.insert(name, row);
+                    }
+                }
+            }
+        }
+        let current_names: Vec<String> = current_records.keys().map(|n| n.to_string()).collect();
+        let names_to_check: &[String] = if plan.delta.checkpoint_id.is_none() {
+            &current_names
+        } else {
+            &plan.delta.added_blobs
+        };
+        let mut to_upload: BTreeSet<String> = BTreeSet::new();
+        for chunk in names_to_check.chunks(self.options.max_find_missing) {
+            let missing = self.api.find_missing(chunk)?;
+            to_upload.extend(missing.unknown_blob_names);
+            to_upload.extend(missing.nonindexed_blob_names);
+        }
+
+        // 按 Python 的规则切批（≤max_upload_blobs 个、≤max_upload_bytes 字节），
+        // 体积用状态库里的 size（文本字节数）估算，切批阶段不读文件。
+        let mut batches: Vec<Vec<UploadItem>> = Vec::new();
+        let mut batch: Vec<UploadItem> = Vec::new();
+        let mut batch_bytes = 0usize;
+        for name in &to_upload {
+            let Some(row) = current_records.get(name.as_str()) else {
+                return Err(ClientError::BlobCompatibility(format!(
+                    "missing local record for blob {name}"
+                )));
+            };
+            let upload_bytes = row.path.len() + row.size.max(0) as usize;
+            if !batch.is_empty()
+                && (batch.len() >= self.options.max_upload_blobs
+                    || batch_bytes + upload_bytes > self.options.max_upload_bytes)
+            {
+                batches.push(std::mem::take(&mut batch));
+                batch_bytes = 0;
+            }
+            batch.push(UploadItem {
+                name: name.clone(),
+                path: row.path.clone(),
+            });
+            batch_bytes += upload_bytes;
+        }
+        if !batch.is_empty() {
+            batches.push(batch);
+        }
+
+        let uploaded_names = self.upload_batches(&batches)?;
+        let uploaded: Vec<String> = uploaded_names.into_iter().collect();
+        let to_upload_sorted: Vec<String> = to_upload.iter().cloned().collect();
+        self.wait_ready(&to_upload_sorted, None)?;
+
+        let mut checkpoint_id = plan.delta.checkpoint_id.clone();
+        if !plan.delta.added_blobs.is_empty()
+            || !plan.delta.deleted_blobs.is_empty()
+            || checkpoint_id.is_none()
+        {
+            match self.api.checkpoint(
+                checkpoint_id.as_deref(),
+                &plan.delta.added_blobs,
+                &plan.delta.deleted_blobs,
+            ) {
+                Ok(result) => checkpoint_id = Some(result.new_checkpoint_id),
+                Err(error) if error.status_code() == Some(404) => {
+                    // 服务端丢了这条链：从零重建当前工作区。
+                    self.state.set_meta("checkpoint_id", None)?;
+                    let result = self.api.checkpoint(None, &current_names, &[])?;
+                    checkpoint_id = Some(result.new_checkpoint_id);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let deleted_set: HashSet<&str> = plan
+            .delta
+            .deleted_blobs
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let deleted_paths: Vec<String> = self
+            .state
+            .load_file_rows()?
+            .into_iter()
+            .filter(|row| {
+                !row.is_present()
+                    && row
+                        .committed_blob_name
+                        .as_deref()
+                        .is_some_and(|name| deleted_set.contains(name))
+            })
+            .map(|row| row.path)
+            .collect();
+        let generation = self.state.current_generation()?;
+        self.state.commit_sync(
+            checkpoint_id.as_deref().unwrap_or(""),
+            &deleted_paths,
+            generation,
+        )?;
+        Ok(SyncResult {
+            uploaded_blob_names: uploaded,
+            checkpoint_id,
+            added_blobs: plan.delta.added_blobs.clone(),
+            deleted_blobs: plan.delta.deleted_blobs.clone(),
+        })
+    }
+
+    /// 依次/并发上传各批次，返回服务端确认的 blob 名集合。
+    /// 并发时任何一批失败就不再取新批次，等在途批次结束后返回编号最小的那个错误。
+    fn upload_batches(&self, batches: &[Vec<UploadItem>]) -> ClientResult<BTreeSet<String>> {
+        let mut uploaded: BTreeSet<String> = BTreeSet::new();
+        let concurrency = self.options.upload_concurrency.max(1).min(batches.len());
+        if concurrency <= 1 {
+            for items in batches {
+                uploaded.extend(self.upload_one_batch(items)?);
+            }
+            return Ok(uploaded);
+        }
+        let next = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let outcomes: Mutex<Vec<(usize, ClientResult<Vec<String>>)>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..concurrency {
+                scope.spawn(|| {
+                    loop {
+                        if failed.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::SeqCst);
+                        if index >= batches.len() {
+                            break;
+                        }
+                        let outcome = self.upload_one_batch(&batches[index]);
+                        if outcome.is_err() {
+                            failed.store(true, Ordering::SeqCst);
+                        }
+                        outcomes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push((index, outcome));
+                    }
+                });
+            }
+        });
+        let mut outcomes = outcomes.into_inner().unwrap_or_else(|e| e.into_inner());
+        outcomes.sort_by_key(|(index, _)| *index);
+        for (_, outcome) in outcomes {
+            uploaded.extend(outcome?);
+        }
+        Ok(uploaded)
+    }
+
+    fn upload_one_batch(&self, items: &[UploadItem]) -> ClientResult<Vec<String>> {
+        let mut uploads: Vec<BlobUpload> = Vec::with_capacity(items.len());
+        for item in items {
+            // 优先用状态库里暂存的内容（explicit 记录，或 Python 版留下的内容），否则按需读文件。
+            let content = match self.state.load_file_content(&item.path)? {
+                Some(content) => content,
+                None => self.file_source.read(&self.root.join(&item.path))?,
+            };
+            let actual = self.identity.calculate(&item.path, &content)?;
+            if actual != item.name {
+                return Err(ClientError::BlobCompatibility(format!(
+                    "file changed during sync: {}",
+                    item.path
+                )));
+            }
+            uploads.push(BlobUpload {
+                path: item.path.clone(),
+                content,
+                blob_name: item.name.clone(),
+            });
+        }
+        let result = self.api.batch_upload(&uploads)?;
+        let expected: BTreeSet<&str> = uploads.iter().map(|u| u.blob_name.as_str()).collect();
+        let received: BTreeSet<&str> = result.blob_names.iter().map(String::as_str).collect();
+        if received != expected {
+            let received_list: Vec<&str> = received.iter().copied().collect();
+            let expected_list: Vec<&str> = expected.iter().copied().collect();
+            return Err(ClientError::BlobCompatibility(format!(
+                "batch-upload returned {}; expected {}",
+                py_list_repr(&received_list),
+                py_list_repr(&expected_list),
+            )));
+        }
+        Ok(received.into_iter().map(str::to_string).collect())
+    }
+
+    fn retrieve(&self, query: &str, _scope: RetrievalScope) -> ClientResult<RetrievalResult> {
+        let synced = self.state.get_meta("synced_generation")?;
+        let generation = self.state.get_meta("generation")?;
+        // Python 只比较两个值是否相等，从未同步过的新工作区（两者都缺省）会被当作已同步；
+        // 这里把「从未同步」也视为需要先同步。
+        if synced.is_none() || synced != generation {
+            self.sync()?;
+        }
+        let snapshot = self.state.load_snapshot()?;
+        let mut names: Vec<String> = snapshot
+            .files
+            .values()
+            .filter(|record| record.status == FileStatus::Present)
+            .filter_map(|record| record.blob_name.clone())
+            .filter(|name| !name.is_empty())
+            .collect();
+        names.sort();
+        let added: &[String] = if snapshot.checkpoint_id.is_none() {
+            &names
+        } else {
+            &[]
+        };
+        self.api
+            .retrieve(query, snapshot.checkpoint_id.as_deref(), added, &[])
     }
 }

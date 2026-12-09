@@ -1,13 +1,33 @@
 //! 对应 Python `runtime.py`：CLI / MCP 的配置解析（参数 > 环境变量 > 默认值）与懒加载上下文。
 //!
-//! 骨架（client-core 实现，client-mcp 使用）：下面的公开类型、字段与函数签名是两边的约定，
-//! client-core 可以新增字段/方法，但不要改名或改签名。
+//! 环境变量与默认值（与 Python 版一致，另有 Rust 版新增两项）：
+//!
+//! | 环境变量 | 默认值 | 说明 |
+//! | --- | --- | --- |
+//! | `OCE_WORKSPACE` | `.` | 工作区根目录 |
+//! | `OCE_API_URL` | `http://127.0.0.1:8986` | OCE 服务地址 |
+//! | `OCE_API_KEY` | `sk-opencontextengine` | 数据面密钥（显式设成空串会被拒绝） |
+//! | `OCE_STATE_PATH` | `<workspace>/.oce-client/state.sqlite3` | 状态库路径 |
+//! | `OCE_IGNORE` | 空 | 运行时忽略规则，逗号或换行分隔 |
+//! | `OCE_UPLOAD_CONCURRENCY`（新增） | `4` | 同时在途的 batch-upload 请求数，`1` 即 Python 版的串行上传 |
+//! | `OCE_HTTP_TIMEOUT`（新增） | `300` | 单个 HTTP 请求超时（秒），同时是上传后等待 blob 就绪的总时长上限；Python 版固定 60 秒 |
+//!
+//! MCP 另有 `OCE_WORKSPACES`、`OCE_STATE_DIR`、`OCE_DEBOUNCE_MS`（500）、`OCE_INITIAL_SYNC`（background）、
+//! `OCE_READY_TIMEOUT`（3）、`OCE_LOG_LEVEL`（warning）。
+//!
+//! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::context::WorkspaceContext;
-use crate::error::ClientResult;
+use crate::context::{ContextOptions, WorkspaceContext};
+use crate::defaults::{DEFAULT_API_KEY, DEFAULT_API_URL};
+use crate::error::{ClientError, ClientResult};
+use crate::http::{DEFAULT_HTTP_TIMEOUT, OceHttpClient};
+use crate::util::{expand_user, py_splitlines, py_strip, resolve_path};
+
+/// 并发上传默认值：4 个在途请求。
+pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
 
 /// Python `ClientSettings`。
 #[derive(Debug, Clone, PartialEq)]
@@ -36,12 +56,113 @@ pub struct ClientOverrides {
     pub http_timeout: Option<Duration>,
 }
 
+/// 环境变量查询函数（测试里用替身，避免修改进程环境）。
+pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 impl ClientSettings {
     /// Python `ClientSettings.from_environment(..., require_api_key=...)`。
-    pub fn from_environment(overrides: ClientOverrides, require_api_key: bool) -> ClientResult<Self> {
-        let _ = (overrides, require_api_key);
-        unimplemented!("client-core")
+    pub fn from_environment(
+        overrides: ClientOverrides,
+        require_api_key: bool,
+    ) -> ClientResult<Self> {
+        Self::from_environment_with(overrides, require_api_key, &process_env)
     }
+
+    /// 同 [`ClientSettings::from_environment`]，环境变量从 `env` 读取。
+    pub fn from_environment_with(
+        overrides: ClientOverrides,
+        require_api_key: bool,
+        env: EnvLookup<'_>,
+    ) -> ClientResult<Self> {
+        let root_raw = match overrides.root {
+            Some(root) => root,
+            None => PathBuf::from(env("OCE_WORKSPACE").unwrap_or_else(|| ".".to_string())),
+        };
+        let resolved_root = resolve_path(&expand_user(&root_raw.to_string_lossy()));
+        let resolved_url = py_strip(
+            &overrides
+                .api_url
+                .or_else(|| env("OCE_API_URL"))
+                .unwrap_or_else(|| DEFAULT_API_URL.to_string()),
+        )
+        .to_string();
+        let resolved_key = overrides
+            .api_key
+            .or_else(|| env("OCE_API_KEY"))
+            .unwrap_or_else(|| DEFAULT_API_KEY.to_string());
+        let resolved_state = resolve_path_option(
+            overrides
+                .state_path
+                .map(|path| path.to_string_lossy().into_owned()),
+            "OCE_STATE_PATH",
+            env,
+        );
+        if resolved_url.is_empty() {
+            return Err(ClientError::Configuration(
+                "OCE API URL must not be empty".into(),
+            ));
+        }
+        if require_api_key && resolved_key.is_empty() {
+            return Err(ClientError::Configuration(
+                "OCE API key is required; set OCE_API_KEY".into(),
+            ));
+        }
+        let runtime_patterns = match overrides.runtime_patterns {
+            Some(patterns) => patterns,
+            None => iter_runtime_patterns([env("OCE_IGNORE").unwrap_or_default()]),
+        };
+        let upload_concurrency = match overrides.upload_concurrency {
+            Some(value) => value,
+            None => {
+                resolve_usize_option("OCE_UPLOAD_CONCURRENCY", DEFAULT_UPLOAD_CONCURRENCY, env)?
+            }
+        };
+        if upload_concurrency < 1 {
+            return Err(ClientError::Configuration(
+                "upload concurrency must be at least 1".into(),
+            ));
+        }
+        let http_timeout = match overrides.http_timeout {
+            Some(value) => value,
+            None => {
+                let seconds = resolve_float_option(
+                    None,
+                    "OCE_HTTP_TIMEOUT",
+                    DEFAULT_HTTP_TIMEOUT.as_secs_f64(),
+                    env,
+                )?;
+                duration_from_seconds(seconds, "OCE_HTTP_TIMEOUT")?
+            }
+        };
+        if http_timeout.is_zero() {
+            return Err(ClientError::Configuration(
+                "HTTP timeout must be greater than 0".into(),
+            ));
+        }
+        Ok(Self {
+            root: resolved_root,
+            api_url: resolved_url.trim_end_matches('/').to_string(),
+            api_key: resolved_key,
+            state_path: resolved_state,
+            runtime_patterns,
+            upload_concurrency,
+            http_timeout,
+        })
+    }
+}
+
+fn duration_from_seconds(seconds: f64, name: &str) -> ClientResult<Duration> {
+    if seconds.is_nan() || seconds < 0.0 {
+        return Err(ClientError::Configuration(format!(
+            "{name} must be a non-negative number"
+        )));
+    }
+    // 极大值（含 inf）按「几乎不超时」处理。
+    Ok(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::from_secs(u32::MAX as u64)))
 }
 
 /// Python `McpConfiguration.initial_sync` 的取值。
@@ -50,6 +171,16 @@ pub enum InitialSync {
     Background,
     Blocking,
     Off,
+}
+
+impl InitialSync {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InitialSync::Background => "background",
+            InitialSync::Blocking => "blocking",
+            InitialSync::Off => "off",
+        }
+    }
 }
 
 /// Python `McpConfiguration`：长驻 MCP 进程的完整配置。
@@ -84,8 +215,103 @@ pub struct McpOverrides {
 impl McpConfiguration {
     /// Python `McpConfiguration.from_environment`。
     pub fn from_environment(overrides: McpOverrides) -> ClientResult<Self> {
-        let _ = overrides;
-        unimplemented!("client-core")
+        Self::from_environment_with(overrides, &process_env)
+    }
+
+    /// 同 [`McpConfiguration::from_environment`]，环境变量从 `env` 读取。
+    pub fn from_environment_with(
+        overrides: McpOverrides,
+        env: EnvLookup<'_>,
+    ) -> ClientResult<Self> {
+        let roots = resolve_mcp_roots(overrides.workspace_roots, env)?;
+        let resolved_state_dir = resolve_path_option(
+            overrides
+                .state_dir
+                .map(|path| path.to_string_lossy().into_owned()),
+            "OCE_STATE_DIR",
+            env,
+        );
+        let client = ClientSettings::from_environment_with(
+            ClientOverrides {
+                root: Some(roots[0].clone()),
+                api_url: overrides.api_url,
+                api_key: None,
+                state_path: overrides.state_path,
+                runtime_patterns: overrides.runtime_patterns,
+                upload_concurrency: overrides.upload_concurrency,
+                http_timeout: overrides.http_timeout,
+            },
+            true,
+            env,
+        )?;
+        if client.state_path.is_some() && resolved_state_dir.is_some() {
+            return Err(ClientError::Configuration(
+                "MCP state configuration is ambiguous; choose OCE_STATE_PATH/--state-path \
+                 or OCE_STATE_DIR/--state-dir"
+                    .into(),
+            ));
+        }
+        if roots.len() > 1 && client.state_path.is_some() && resolved_state_dir.is_none() {
+            return Err(ClientError::Configuration(
+                "multiple MCP workspaces cannot share OCE_STATE_PATH; use --state-dir \
+                 or OCE_STATE_DIR"
+                    .into(),
+            ));
+        }
+
+        let resolved_debounce =
+            resolve_int_option(overrides.debounce_ms, "OCE_DEBOUNCE_MS", 500, env)?;
+        if resolved_debounce < 0 {
+            return Err(ClientError::Configuration(
+                "debounce-ms must not be negative".into(),
+            ));
+        }
+        let initial_text = py_strip(
+            &overrides
+                .initial_sync
+                .or_else(|| env("OCE_INITIAL_SYNC"))
+                .unwrap_or_else(|| "background".to_string()),
+        )
+        .to_lowercase();
+        let initial_sync = match initial_text.as_str() {
+            "background" => InitialSync::Background,
+            "blocking" => InitialSync::Blocking,
+            "off" => InitialSync::Off,
+            _ => {
+                return Err(ClientError::Configuration(
+                    "initial-sync must be one of: background, blocking, off".into(),
+                ));
+            }
+        };
+        let resolved_timeout =
+            resolve_float_option(overrides.ready_timeout, "OCE_READY_TIMEOUT", 3.0, env)?;
+        if resolved_timeout < 0.0 {
+            return Err(ClientError::Configuration(
+                "ready-timeout must not be negative".into(),
+            ));
+        }
+        let ready_timeout = duration_from_seconds(resolved_timeout, "ready-timeout")?;
+        let log_level = py_strip(
+            &overrides
+                .log_level
+                .or_else(|| env("OCE_LOG_LEVEL"))
+                .unwrap_or_else(|| "warning".to_string()),
+        )
+        .to_lowercase();
+        if !["debug", "info", "warning", "error", "critical"].contains(&log_level.as_str()) {
+            return Err(ClientError::Configuration(
+                "log-level must be one of: debug, info, warning, error, critical".into(),
+            ));
+        }
+        Ok(Self {
+            client,
+            workspace_roots: roots,
+            state_dir: resolved_state_dir,
+            debounce_ms: resolved_debounce as u64,
+            initial_sync,
+            ready_timeout,
+            log_level,
+        })
     }
 }
 
@@ -105,12 +331,48 @@ impl ClientRuntime {
 
     /// 首次调用时打开 HTTP 客户端与状态库（工作区不是目录时报 `Configuration` 错误）。
     pub fn context(&mut self) -> ClientResult<&mut WorkspaceContext> {
-        let _ = &mut self.context;
-        unimplemented!("client-core")
+        if self.context.is_none() {
+            if !self.settings.root.is_dir() {
+                return Err(ClientError::Configuration(format!(
+                    "workspace is not a directory: {}",
+                    self.settings.root.display()
+                )));
+            }
+            let api = OceHttpClient::new(
+                &self.settings.api_url,
+                &self.settings.api_key,
+                self.settings.http_timeout,
+            );
+            let options = ContextOptions {
+                state_path: self.settings.state_path.clone(),
+                runtime_patterns: self.settings.runtime_patterns.clone(),
+                upload_concurrency: self.settings.upload_concurrency,
+                // 等待 blob 就绪的总时长与单请求超时共用同一个配置。
+                ready_timeout: self.settings.http_timeout,
+                ..ContextOptions::default()
+            };
+            self.context = Some(WorkspaceContext::open(
+                &self.settings.root,
+                Box::new(api),
+                options,
+            )?);
+        }
+        match self.context.as_mut() {
+            Some(context) => Ok(context),
+            None => Err(ClientError::State("workspace context unavailable".into())),
+        }
     }
 
     pub fn close(&mut self) {
-        self.context = None;
+        if let Some(mut context) = self.context.take() {
+            context.close();
+        }
+    }
+}
+
+impl Drop for ClientRuntime {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -120,6 +382,252 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let _ = values.into_iter().count();
-    unimplemented!("client-core")
+    let mut patterns = Vec::new();
+    for value in values {
+        let normalized = value.as_ref().replace('\r', "\n");
+        for comma_group in normalized.split(',') {
+            for line in py_splitlines(comma_group) {
+                let stripped = py_strip(line);
+                if !stripped.is_empty() {
+                    patterns.push(stripped.to_string());
+                }
+            }
+        }
+    }
+    patterns
+}
+
+/// Python `_resolve_path_option`：空白字符串视为未设置。
+fn resolve_path_option(value: Option<String>, name: &str, env: EnvLookup<'_>) -> Option<PathBuf> {
+    let raw = value.or_else(|| env(name))?;
+    if py_strip(&raw).is_empty() {
+        return None;
+    }
+    Some(resolve_path(&expand_user(&raw)))
+}
+
+fn resolve_mcp_roots(
+    values: Option<Vec<PathBuf>>,
+    env: EnvLookup<'_>,
+) -> ClientResult<Vec<PathBuf>> {
+    let raw_values: Vec<String> = match values {
+        Some(values) => values
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        None => match env("OCE_WORKSPACES").filter(|text| !text.is_empty()) {
+            Some(configured) => std::env::split_paths(&configured)
+                .map(|path| path.to_string_lossy().into_owned())
+                .filter(|part| !part.is_empty())
+                .collect(),
+            None => match env("OCE_WORKSPACE") {
+                Some(single) if !py_strip(&single).is_empty() => vec![single],
+                _ => Vec::new(),
+            },
+        },
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for value in raw_values {
+        let resolved = resolve_path(&expand_user(&value));
+        if !roots.contains(&resolved) {
+            roots.push(resolved);
+        }
+    }
+    if !roots.is_empty() {
+        return Ok(roots);
+    }
+    // 零配置回退：MCP 宿主以项目目录为工作目录拉起本进程，未显式配置时把当前目录当作项目根。
+    let fallback = resolve_path(&std::env::current_dir()?);
+    if fallback.parent().is_none() {
+        return Err(ClientError::Configuration(
+            "MCP requires at least one workspace; pass --workspace or set \
+             OCE_WORKSPACE/OCE_WORKSPACES (refusing to index the filesystem \
+             root as an implicit fallback)"
+                .into(),
+        ));
+    }
+    Ok(vec![fallback])
+}
+
+fn resolve_int_option(
+    value: Option<i64>,
+    name: &str,
+    default: i64,
+    env: EnvLookup<'_>,
+) -> ClientResult<i64> {
+    if let Some(value) = value {
+        return Ok(value);
+    }
+    match env(name) {
+        None => Ok(default),
+        Some(raw) => py_strip(&raw)
+            .parse::<i64>()
+            .map_err(|_| ClientError::Configuration(format!("{name} must be an integer"))),
+    }
+}
+
+fn resolve_usize_option(name: &str, default: usize, env: EnvLookup<'_>) -> ClientResult<usize> {
+    match env(name) {
+        None => Ok(default),
+        Some(raw) => py_strip(&raw)
+            .parse::<usize>()
+            .map_err(|_| ClientError::Configuration(format!("{name} must be an integer"))),
+    }
+}
+
+fn resolve_float_option(
+    value: Option<f64>,
+    name: &str,
+    default: f64,
+    env: EnvLookup<'_>,
+) -> ClientResult<f64> {
+    if let Some(value) = value {
+        return Ok(value);
+    }
+    match env(name) {
+        None => Ok(default),
+        Some(raw) => py_strip(&raw)
+            .parse::<f64>()
+            .map_err(|_| ClientError::Configuration(format!("{name} must be a number"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn patterns_split_on_commas_and_newlines() {
+        assert_eq!(
+            iter_runtime_patterns(["*.generated.py, *.cache", "a\r\nb,,\n  c  "]),
+            vec!["*.generated.py", "*.cache", "a", "b", "c"]
+        );
+        assert!(iter_runtime_patterns([""]).is_empty());
+    }
+
+    #[test]
+    fn default_service_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_of(&[]);
+        let settings = ClientSettings::from_environment_with(
+            ClientOverrides {
+                root: Some(dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            true,
+            &|k| env.get(k).cloned(),
+        )
+        .unwrap();
+        assert_eq!(settings.api_url, DEFAULT_API_URL);
+        assert_eq!(settings.api_key, DEFAULT_API_KEY);
+        assert_eq!(settings.upload_concurrency, 4);
+        assert_eq!(settings.http_timeout, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn empty_api_key_is_rejected_only_when_required() {
+        let env = env_of(&[("OCE_API_KEY", "")]);
+        let lookup = |k: &str| env.get(k).cloned();
+        let error =
+            ClientSettings::from_environment_with(ClientOverrides::default(), true, &lookup)
+                .unwrap_err();
+        assert!(error.to_string().contains("OCE API key is required"));
+        assert!(
+            ClientSettings::from_environment_with(ClientOverrides::default(), false, &lookup)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn environment_values_are_used() {
+        let env = env_of(&[
+            ("OCE_IGNORE", "*.generated.py, *.cache"),
+            ("OCE_API_URL", " http://example.test/// "),
+            ("OCE_UPLOAD_CONCURRENCY", "2"),
+            ("OCE_HTTP_TIMEOUT", "12.5"),
+        ]);
+        let settings =
+            ClientSettings::from_environment_with(ClientOverrides::default(), true, &|k| {
+                env.get(k).cloned()
+            })
+            .unwrap();
+        assert_eq!(settings.runtime_patterns, vec!["*.generated.py", "*.cache"]);
+        assert_eq!(settings.api_url, "http://example.test");
+        assert_eq!(settings.upload_concurrency, 2);
+        assert_eq!(settings.http_timeout, Duration::from_millis(12_500));
+    }
+
+    #[test]
+    fn invalid_numbers_are_configuration_errors() {
+        let env = env_of(&[("OCE_UPLOAD_CONCURRENCY", "many")]);
+        let error = ClientSettings::from_environment_with(ClientOverrides::default(), true, &|k| {
+            env.get(k).cloned()
+        })
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "OCE_UPLOAD_CONCURRENCY must be an integer"
+        );
+        let env = env_of(&[("OCE_HTTP_TIMEOUT", "0")]);
+        assert!(
+            ClientSettings::from_environment_with(ClientOverrides::default(), true, &|k| env
+                .get(k)
+                .cloned())
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mcp_configuration_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let env = env_of(&[]);
+        let lookup = |k: &str| env.get(k).cloned();
+        let config = McpConfiguration::from_environment_with(
+            McpOverrides {
+                workspace_roots: Some(vec![a.clone(), b.clone(), a.clone()]),
+                ..Default::default()
+            },
+            &lookup,
+        )
+        .unwrap();
+        assert_eq!(config.workspace_roots.len(), 2);
+        assert_eq!(config.debounce_ms, 500);
+        assert_eq!(config.initial_sync, InitialSync::Background);
+        assert_eq!(config.ready_timeout, Duration::from_secs(3));
+        assert_eq!(config.log_level, "warning");
+
+        let error = McpConfiguration::from_environment_with(
+            McpOverrides {
+                workspace_roots: Some(vec![a.clone(), b.clone()]),
+                state_path: Some(dir.path().join("s.sqlite3")),
+                ..Default::default()
+            },
+            &lookup,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("multiple MCP workspaces"));
+
+        let error = McpConfiguration::from_environment_with(
+            McpOverrides {
+                workspace_roots: Some(vec![a.clone()]),
+                initial_sync: Some("sometimes".into()),
+                ..Default::default()
+            },
+            &lookup,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("initial-sync must be one of"));
+    }
 }
