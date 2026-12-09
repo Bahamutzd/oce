@@ -115,6 +115,33 @@ where
     })
 }
 
+/// 路径是否是文件系统根：Unix 的 `/`；Windows 的盘符根（`C:\`、`\\?\C:\`）与 UNC 共享根
+/// （`\\server\share`、`\\?\UNC\server\share`）。先剥掉锚点前缀再数组件，纯函数。
+pub fn is_filesystem_root(path: &str, windows: bool) -> bool {
+    if !windows {
+        return path_components(path, false).is_empty();
+    }
+    let text = normcase(path, true);
+    let (unc, rest) = if let Some(rest) = text
+        .strip_prefix("\\\\?\\unc\\")
+        .or_else(|| text.strip_prefix("\\\\.\\unc\\"))
+    {
+        (true, rest)
+    } else if let Some(rest) = text
+        .strip_prefix("\\\\?\\")
+        .or_else(|| text.strip_prefix("\\\\.\\"))
+    {
+        (false, rest)
+    } else if let Some(rest) = text.strip_prefix("\\\\") {
+        (true, rest)
+    } else {
+        (false, text.as_str())
+    };
+    let count = rest.split('\\').filter(|part| !part.is_empty()).count();
+    // UNC：`server` 与 `share` 两个组件即为共享根；盘符：`c:` 一个组件。
+    count <= if unc { 2 } else { 1 }
+}
+
 /// `allow_any_workspace` 下被直接拒绝的目录：文件系统根、用户主目录本身、主目录的直接父目录
 /// （按 `normcase` 语义比较；纯函数，便于在任意平台上验证 Windows 规则）。返回拒绝原因。
 pub fn forbidden_workspace_reason(
@@ -122,10 +149,10 @@ pub fn forbidden_workspace_reason(
     home: Option<&str>,
     windows: bool,
 ) -> Option<&'static str> {
-    let parts = path_components(path, windows);
-    if parts.is_empty() || (windows && parts.len() == 1) {
+    if is_filesystem_root(path, windows) {
         return Some("the filesystem root");
     }
+    let parts = path_components(path, windows);
     let home_parts = path_components(home?, windows);
     if home_parts.is_empty() {
         return None;

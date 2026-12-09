@@ -1967,3 +1967,40 @@ fn allow_any_workspace_configuration_parsing() {
         None
     );
 }
+
+#[test]
+fn allow_any_workspace_rejects_windows_unc_and_drive_roots() {
+    let home = Some("C:\\Users\\Me");
+    for root in [
+        "\\\\server\\share",
+        "\\\\server\\share\\",
+        "\\\\SERVER\\Share\\",
+        "//server/share/",
+        "\\\\?\\UNC\\server\\share\\",
+        "\\\\?\\unc\\server\\share",
+        "\\\\?\\C:\\",
+        "\\\\?\\c:",
+        "C:\\",
+        "c:/",
+    ] {
+        assert_eq!(
+            forbidden_workspace_reason(root, home, true),
+            Some("the filesystem root"),
+            "{root}"
+        );
+    }
+    // 共享下的子目录、盘符下的子目录不是根。
+    for dir in [
+        "\\\\server\\share\\proj",
+        "\\\\?\\UNC\\server\\share\\proj",
+        "\\\\?\\C:\\proj",
+        "C:\\proj",
+    ] {
+        assert_eq!(forbidden_workspace_reason(dir, home, true), None, "{dir}");
+    }
+    // Unix 上 `\\server\share` 只是普通文件名，不当作根。
+    assert_eq!(
+        forbidden_workspace_reason("/srv/\\\\server\\share", None, false),
+        None
+    );
+}
