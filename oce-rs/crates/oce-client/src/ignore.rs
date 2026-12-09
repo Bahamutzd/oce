@@ -357,8 +357,10 @@ struct LayerBudget {
     cap: usize,
 }
 
-/// 同时驻留的子目录规则层编译结果的规则条数上限（约 25 MB 量级，见 `LayerBudget`）。
-const RESIDENT_RULE_CAP: usize = 8192;
+/// 同时驻留的子目录规则层编译结果的规则条数上限（每条约 3 KB，上限约 100 MB 量级，见 `LayerBudget`）。
+/// 取得偏高：上千个子包各带 `.gitignore` 的 monorepo 规则条数可达上万，若低于实际工作集，
+/// 每次全量扫描都会反复淘汰与重编译（合成仓库实测一轮多 5 s）；这个上限只防病态规则集把内存撑到数百 MB。
+const RESIDENT_RULE_CAP: usize = 32768;
 
 impl LayerBudget {
     fn new(cap: usize) -> Self {
