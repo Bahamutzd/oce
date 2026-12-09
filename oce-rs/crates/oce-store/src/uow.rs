@@ -45,6 +45,11 @@ impl UnitOfWorkFactory for SqlUnitOfWorkFactory {
 }
 
 impl SqlUnitOfWorkFactory {
+    #[cfg(test)]
+    pub(crate) fn checkpoints_completed(&self) -> u64 {
+        self.checkpointer.completed()
+    }
+
     fn wrap(
         tx: conn::Tx,
         checkpoint: Option<(DbPool, Arc<WalCheckpointer>)>,

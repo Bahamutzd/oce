@@ -217,12 +217,19 @@ pub(crate) use qb;
 pub(crate) struct WalCheckpointer {
     commits: std::sync::atomic::AtomicU64,
     running: Arc<std::sync::atomic::AtomicBool>,
+    /// 后台 checkpoint 执行完成（无论成败）的次数，供测试独立观察后台任务确实跑过。
+    completed: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// 每多少次写提交触发一次后台 checkpoint（约 8 批 × 数 MB 脏页，A/B 中 4 与 8 相当）。
 const CHECKPOINT_EVERY_COMMITS: u64 = 8;
 
 impl WalCheckpointer {
+    #[cfg(test)]
+    pub(crate) fn completed(&self) -> u64 {
+        self.completed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// 在一次成功的写提交之后调用；非 SQLite、单连接（内存库）池不做。
     pub(crate) fn after_commit(&self, pool: &DbPool) {
         use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
@@ -237,6 +244,7 @@ impl WalCheckpointer {
         }
         let pool = pool.clone();
         let running = self.running.clone();
+        let completed = self.completed.clone();
         tokio::spawn(async move {
             if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
                 .execute(&pool)
@@ -244,6 +252,7 @@ impl WalCheckpointer {
             {
                 tracing::debug!(error = %e, "后台 WAL checkpoint 失败");
             }
+            completed.fetch_add(1, Relaxed);
             running.store(false, Release);
         });
     }
