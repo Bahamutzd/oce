@@ -2087,3 +2087,65 @@ fn stop_thread_spawn_failure_still_stops_old_instance_and_clears_record() {
     server.force_stop_spawn_failure(false);
     server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_spawn_failure_inside_tokio_defers_and_retries_without_new_threads() {
+    let p = projects(&["a", "b"]);
+    let fixture = Fixture::default();
+    let seen: SeenStates = Arc::default();
+    let server = Arc::new(ondemand_server(
+        &p,
+        &fixture,
+        &seen,
+        1,
+        vec![],
+        Duration::from_millis(200),
+    ));
+    let (a, b) = (p.work.join("a"), p.work.join("b"));
+    let run = |dir: PathBuf| {
+        let server = Arc::clone(&server);
+        async move {
+            tokio::task::spawn_blocking(move || ask(&server, &dir))
+                .await
+                .unwrap()
+        }
+    };
+    let created_a = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(root, _)| *root == resolved(&a))
+            .count()
+    };
+    assert_eq!(run(a.clone()).await.unwrap(), "ready");
+    // 停止线程创建失败，且处在 Tokio 上下文里：不能依赖任何要再建线程的回退（阻塞池同样会 panic），
+    // 也不能在此执行长时间停止；停止任务留待之后重试。
+    server.force_stop_spawn_failure(true);
+    assert_eq!(run(b.clone()).await.unwrap(), "ready");
+    assert_eq!(server.stopping_count(), 1);
+    assert_eq!(closes(&fixture, &a), 0);
+    // 期间请求 a：在 ready_timeout 预算内返回 indexing，不忙等、不新建第二个实例。
+    let started = std::time::Instant::now();
+    assert_eq!(run(a.clone()).await.unwrap(), "indexing");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(created_a(), 1);
+    assert_eq!(server.stopping_count(), 1);
+    // 钩子恢复后，下一次尝试能完成停止并清理记录。
+    server.force_stop_spawn_failure(false);
+    let started = std::time::Instant::now();
+    loop {
+        if run(a.clone()).await.unwrap() == "ready" {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(5), "重试没有完成");
+    }
+    assert_eq!(closes(&fixture, &a), 1);
+    assert_eq!(created_a(), 2);
+    let server = Arc::clone(&server);
+    tokio::task::spawn_blocking(move || {
+        settle(&server);
+        server.shutdown();
+    })
+    .await
+    .unwrap();
+}
