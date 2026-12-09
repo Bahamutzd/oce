@@ -163,6 +163,8 @@ const ANNOTATION_APIS: [&str; 6] = [
 /// 预过滤分组：同一组内的 trigram 必须同时命中。
 pub(crate) struct Group {
     pub ident: usize,
+    /// 只有一个 trigram 的短标识符（`SM4`）：签名误判率高，需要验证更多候选才不漏真命中。
+    pub short: bool,
     /// 「处理/定义」类分组（候选少而精），优先收集。
     pub handler: bool,
     /// 掩码的置位列号：按位切片签名里这一组必须同时为 1 的列。
@@ -187,6 +189,7 @@ pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
                     groups.push(Group {
                         ident: i,
                         handler: true,
+                        short: false,
                         bits: mask_bits(&mask),
                     });
                 }
@@ -199,6 +202,7 @@ pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
                     groups.push(Group {
                         ident: i,
                         handler: true,
+                        short: false,
                         bits: mask_bits(&mask),
                     });
                 }
@@ -208,6 +212,7 @@ pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
             groups.push(Group {
                 ident: i,
                 handler: false,
+                short: b.len() <= 3,
                 bits: mask_bits(&mask),
             });
         }
@@ -310,6 +315,14 @@ pub(crate) fn is_selective(weight: f64, weak: bool) -> bool {
     !weak && weight >= 0.75
 }
 
+/// 权重大于 0 且有「定义/处理用法」特征的标识符位图。
+pub(crate) fn handler_mask(features: &[IdentFeature], weights: &[f64]) -> u32 {
+    features
+        .iter()
+        .filter(|f| f.handler > 0.0 && weights.get(f.idx).copied().unwrap_or(0.0) > 0.0)
+        .fold(0, |m, f| m | (1 << f.idx))
+}
+
 /// chunk 的最终得分与命中的标识符位图（权重为 0 的标识符视为未命中）；全部无效时返回 `None`。
 pub(crate) fn chunk_score(
     features: &[IdentFeature],
@@ -365,6 +378,8 @@ pub(crate) fn path_prior(path: &str) -> f64 {
 pub(crate) struct Scored {
     pub hit: SearchHit,
     pub mask: u32,
+    /// 命中的标识符里，哪些是「定义/处理用法」（`@interface`、`X.class`、`instanceof`、注解 API）。
+    pub handler_mask: u32,
     pub score: f64,
 }
 
@@ -388,17 +403,20 @@ fn sort_scored(scored: &mut [Scored]) {
 /// 取前 `per_ident` 个含它的 chunk；同一文件只取 1 个；多标识符按轮次交错（先每个标识符的第 1 个，再第 2 个）。
 pub(crate) fn reserve_picks(
     scored: &mut [Scored],
-    selective: &[usize],
+    selective: &[(usize, bool)],
     per_ident: usize,
 ) -> Vec<SearchHit> {
     sort_scored(scored);
     let mut used_paths: HashSet<&str> = HashSet::new();
     let mut out: Vec<SearchHit> = Vec::new();
     for _round in 0..per_ident {
-        for &ident in selective {
-            let pick = scored
-                .iter()
-                .find(|s| s.mask & (1 << ident) != 0 && !used_paths.contains(s.hit.path.as_str()));
+        for &(ident, handler_only) in selective {
+            // handler_only：该标识符到处都是（贴注解的业务代码），只从「定义/处理用法」chunk 里取。
+            let pick = scored.iter().find(|s| {
+                s.mask & (1 << ident) != 0
+                    && (!handler_only || s.handler_mask & (1 << ident) != 0)
+                    && !used_paths.contains(s.hit.path.as_str())
+            });
             if let Some(s) = pick {
                 used_paths.insert(s.hit.path.as_str());
                 out.push(s.hit.clone());
@@ -578,6 +596,7 @@ mod tests {
                 end_line: start + 1,
             },
             mask,
+            handler_mask: 0,
             score,
         }
     }

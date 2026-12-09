@@ -42,8 +42,8 @@ use tracing::{debug, warn};
 use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
     Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored, build_groups, chunk_score,
-    is_selective, parse_needles, reserve_picks, score_content, select, selectivity_weight,
-    signature,
+    handler_mask, is_selective, parse_needles, reserve_picks, score_content, select,
+    selectivity_weight, signature,
 };
 
 const SEGS: &str = "ident_sig_segs";
@@ -64,7 +64,9 @@ const BASE_GROUP_CAP: usize = 250;
 const COMMON_THRESHOLD: usize = 300;
 const COMMON_CAP: usize = 150;
 /// 进入正文验证的 chunk 上限（scope 内、去重后）。
-const MAX_VERIFY: usize = 600;
+/// 短标识符（只有一个 trigram，如 `SM4`）的签名误判率高，候选里真命中占比低：多验证一些，免得漏掉。
+const SHORT_CAP: usize = 1_500;
+const MAX_VERIFY: usize = 1_800;
 /// 映射到 blob 出现位置时每批 content_hash 数。
 const LOCATE_BATCH: usize = 1_000;
 /// 读正文每批 content_hash 数。
@@ -647,7 +649,7 @@ impl Inner {
         &self,
         groups: &[Group],
         needle_count: usize,
-    ) -> OceResult<(Vec<Hash>, Vec<usize>)> {
+    ) -> OceResult<(Vec<Hash>, Vec<usize>, Vec<usize>)> {
         let segs: Vec<(i64, usize)> = {
             let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id");
             macro_rules! all {
@@ -718,6 +720,8 @@ impl Inner {
             .map(|g| {
                 if g.handler {
                     HANDLER_GROUP_CAP
+                } else if g.short {
+                    SHORT_CAP
                 } else {
                     BASE_GROUP_CAP
                 }
@@ -818,6 +822,7 @@ impl Inner {
         }
         // 普通分组按标识符轮流取，位置 k 取每个标识符的第 k 个候选。
         let mut base_totals = vec![0usize; needle_count];
+        let mut base_taken = vec![0usize; needle_count];
         let base: Vec<(&Vec<(usize, usize)>, usize)> = (0..needle_count)
             .filter_map(|ident| {
                 groups
@@ -825,11 +830,12 @@ impl Inner {
                     .position(|g| !g.handler && g.ident == ident)
                     .map(|gi| {
                         base_totals[ident] = totals[gi];
-                        let limit = if totals[gi] > COMMON_THRESHOLD {
+                        let limit = if totals[gi] > COMMON_THRESHOLD && !groups[gi].short {
                             COMMON_CAP
                         } else {
                             usize::MAX
                         };
+                        base_taken[ident] = found[gi].len().min(limit);
                         (&found[gi], limit)
                     })
             })
@@ -849,7 +855,7 @@ impl Inner {
                 }
             }
         }
-        Ok((ordered, base_totals))
+        Ok((ordered, base_totals, base_taken))
     }
 
     async fn locate(
@@ -958,7 +964,7 @@ impl Inner {
         if groups.is_empty() {
             return Ok(IdentRecall::default());
         }
-        let (candidates, base_totals) = self.scan(&groups, needles.len()).await?;
+        let (candidates, base_totals, base_taken) = self.scan(&groups, needles.len()).await?;
         if candidates.is_empty() {
             return Ok(IdentRecall::default());
         }
@@ -971,6 +977,7 @@ impl Inner {
         let mut verified: Vec<(String, Vec<IdentFeature>)> = Vec::new();
         let mut files: Vec<HashSet<&str>> = vec![HashSet::new(); needles.len()];
         let mut verified_chunks = vec![0usize; needles.len()];
+        let mut handler_files: Vec<HashSet<&str>> = vec![HashSet::new(); needles.len()];
         for (hash, content) in contents {
             let features = score_content(&content.to_ascii_lowercase(), needles);
             if features.is_empty() {
@@ -981,30 +988,48 @@ impl Inner {
                     verified_chunks[f.idx] += 1;
                     for (blob, ..) in places {
                         files[f.idx].insert(blob.as_str());
+                        if f.handler > 0.0 {
+                            handler_files[f.idx].insert(blob.as_str());
+                        }
                     }
                 }
             }
             verified.push((hash, features));
         }
-        // 常见词的候选被 BASE_GROUP_CAP 截断，验证样本里的文件数偏低：按「签名命中总数 / 已验证 chunk 数」
-        // 外推整个 scope 里的命中文件数（样本取自签名表顺序，近似随机）。
+        // 候选被上限截断时，验证样本里的文件数偏低：按「签名命中总数 / 实际验证的候选数」
+        // 外推整个 scope 里的命中文件数（样本取自签名表顺序，近似随机；误判的候选也算在分母里，
+        // 所以短标识符不会被外推放大）。
         let weights: Vec<f64> = needles
             .iter()
             .enumerate()
             .map(|(i, n)| {
                 let mut df = files[i].len() as f64;
-                if verified_chunks[i] > 0 && base_totals[i] > verified_chunks[i] {
-                    df *= base_totals[i] as f64 / verified_chunks[i] as f64;
+                if verified_chunks[i] > 0 && base_totals[i] > base_taken[i] && base_taken[i] > 0 {
+                    df *= base_totals[i] as f64 / base_taken[i] as f64;
                 }
                 selectivity_weight((df.round() as usize).min(scope.len()), scope.len(), n.weak)
             })
             .collect();
-        let selective: Vec<usize> = needles
+        // 参与保底的标识符：(下标, 是否只从定义/处理用法里取)。
+        // - 总命中够稀有：任何含它的 chunk 都可以作为保底；
+        // - 总命中很多（贴注解的业务代码），但「定义/处理用法」只在很少的文件里（<= 10 个或 <= 1% scope）：
+        //   也保底，且只取那些定义/处理用法 chunk，只贴了 `@X` 的业务代码永远不作为保底候选。
+        let selective: Vec<(usize, bool)> = needles
             .iter()
             .enumerate()
-            .filter(|(i, n)| is_selective(weights[*i], n.weak))
-            .map(|(i, _)| i)
+            .filter(|(_, n)| !n.weak)
+            .filter_map(|(i, _)| {
+                if is_selective(weights[i], false) {
+                    return Some((i, false));
+                }
+                let hf = handler_files[i].len();
+                let rare_handler = hf > 0
+                    && weights[i] > 0.0
+                    && (hf <= 10 || (hf as f64) <= scope.len() as f64 * 0.01);
+                rare_handler.then_some((i, true))
+            })
             .collect();
+        let selective_idents: Vec<usize> = selective.iter().map(|(i, _)| *i).collect();
 
         let mut scored: Vec<Scored> = Vec::new();
         for (hash, features) in &verified {
@@ -1026,13 +1051,14 @@ impl Inner {
                         end_line: *end,
                     },
                     mask,
+                    handler_mask: handler_mask(features, &weights),
                     score,
                 });
             }
         }
         // 保底候选先于 select 取（select 会消耗 scored）：来自本通道自己的排序，不依赖 rerank 幸存者。
         let mut reserved_hits = reserve_picks(&mut scored, &selective, 2);
-        let mut hits = select(scored, &selective, top_k, max_per_path);
+        let mut hits = select(scored, &selective_idents, top_k, max_per_path);
         let wanted: Vec<String> = {
             let mut seen = HashSet::new();
             hits.iter()
@@ -1053,17 +1079,23 @@ impl Inner {
         } else {
             weights.iter().copied().fold(0.0, f64::max)
         };
-        let reserve: Vec<String> = selective.iter().map(|&i| needles[i].bare.clone()).collect();
+        let reserve: Vec<String> = selective_idents
+            .iter()
+            .map(|&i| needles[i].bare.clone())
+            .collect();
         debug!(
             idents = ?needles
                 .iter()
                 .enumerate()
                 .map(|(i, n)| format!(
-                    "{}{}:files={}/{} weight={:.2}",
+                    "{}{}:verified_files={}/{} handler_files={} sig_total={} verified={} weight={:.2}",
                     n.bare,
                     if n.weak { "(weak)" } else { "" },
                     files[i].len(),
                     scope.len(),
+                    handler_files[i].len(),
+                    base_totals[i],
+                    base_taken[i],
                     weights[i]
                 ))
                 .collect::<Vec<_>>(),

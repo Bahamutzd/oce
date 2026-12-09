@@ -187,8 +187,15 @@ async fn annotation_handlers_first(pool: DbPool, tag: &str, ann: &str) {
         ]),
         "{ranked:?}"
     );
-    // 这里注解贴在 80/84 个文件上，是常见词：不保底。
-    assert!(recall.reserved_hits.is_empty());
+    // 注解贴在 80/84 个文件上（常见），但定义/处理用法只有 3 个文件：保底只取这些，贴注解的 Controller 永远不是保底候选。
+    let reserved: Vec<&str> = recall
+        .reserved_hits
+        .iter()
+        .map(|h| h.path.as_str())
+        .collect();
+    assert_eq!(reserved.len(), 2, "{reserved:?}");
+    assert!(reserved.iter().all(|p| top3.contains(p)), "{reserved:?}");
+    assert!(recall.reserved_hits.iter().all(|h| !h.content.is_empty()));
     // 每个文件最多 2 个 chunk（这里每文件 1 个 chunk，路径不重复）。
     assert_eq!(ranked.iter().collect::<BTreeSet<_>>().len(), ranked.len());
     // 文档排在业务代码之后（路径先验）。
@@ -609,6 +616,92 @@ async fn single_strong_identifier_gets_reserved_handler_chunks() {
     // 弱线索不保底。
     let weak = store
         .search_ident(&[IdentTerm::weak("QzIgn")], &names, 5, 2)
+        .await
+        .unwrap();
+    assert!(weak.reserved_hits.is_empty());
+}
+
+/// 签名不得有假阴性：`SM4` 出现在各种形态里（类名、驼峰变量、字符串字面量、全大写/小写）都要与暴力子串匹配一致；
+/// 短标识符的候选被上限截断时，日志口径是「验证的/总数」，真命中不能因为误判候选太多而丢失。
+#[tokio::test]
+async fn short_identifier_matches_brute_force_in_all_forms() {
+    let pool = sqlite_pool().await;
+    let forms = [
+        "public class SM4EnDecryption { }",
+        "String sm4Key = load();",
+        "Cipher.getInstance(\"SM4/ECB/PKCS5Padding\");",
+        "// uses Sm4 engine",
+        "x = SM4;",
+        "enum Alg { SM4, AES }",
+    ];
+    let files: Vec<(String, String)> = (0..900)
+        .map(|i| {
+            let body = if i % 15 == 0 {
+                forms[(i / 15) % forms.len()].to_owned()
+            } else {
+                // 大量不含 SM4 的普通代码：把 3 字节签名的误判候选推多。
+                format!("int s{i} = m{i}.apply({i}); String t{i} = \"a{i}b\"; // sm{i} 4{i}")
+            };
+            (format!("src/F{i}.java"), format!("class F{i} {{ {body} }}"))
+        })
+        .collect();
+    let names = seed(&pool, "sm4forms", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["SM4"]), &names, 1000, 1000)
+        .await
+        .unwrap();
+    let got: BTreeSet<String> = recall.hits.iter().map(|h| h.blob_name.clone()).collect();
+    let expected: BTreeSet<String> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, c))| c.to_ascii_lowercase().contains("sm4"))
+        .map(|(i, _)| names[i].clone())
+        .collect();
+    assert!(expected.len() >= 60);
+    assert_eq!(got, expected);
+}
+
+/// 85 个文件里 82 个只贴了 `@X`、3 个有定义/处理用法：保底只取处理类。
+#[tokio::test]
+async fn reserve_only_from_handler_usage_when_identifier_is_everywhere() {
+    let pool = sqlite_pool().await;
+    let mut files: Vec<(String, String)> = (0..300)
+        .map(|i| (format!("src/F{i}.java"), format!("class F{i} {{}}")))
+        .collect();
+    for (i, file) in files.iter_mut().enumerate().take(82) {
+        file.1 = format!("@QzAll\n@GetMapping class C{i} {{}}");
+    }
+    files[100] = (
+        "anno/QzAll.java".into(),
+        "public @interface QzAll {}".into(),
+    );
+    files[101] = ("cfg/GlobalConfigure.java".into(), "x(QzAll.class);".into());
+    files[102] = (
+        "proc/CheckAnnaProcessor.java".into(),
+        "m.getAnnotation(QzAll.class); m.isAnnotationPresent(QzAll.class);".into(),
+    );
+    let names = seed(&pool, "everywhere", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["@QzAll"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let reserved: Vec<&str> = recall
+        .reserved_hits
+        .iter()
+        .map(|h| h.path.as_str())
+        .collect();
+    assert_eq!(reserved.len(), 2, "{reserved:?}");
+    assert!(
+        reserved.iter().all(|p| !p.starts_with("src/")),
+        "贴注解的业务代码不能作为保底: {reserved:?}"
+    );
+    // weak 不保底。
+    let weak = store
+        .search_ident(&[IdentTerm::weak("QzAll")], &names, 10, 2)
         .await
         .unwrap();
     assert!(weak.reserved_hits.is_empty());
