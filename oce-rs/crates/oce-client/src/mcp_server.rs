@@ -318,13 +318,49 @@ struct OnDemandEntry {
     last_used: u64,
 }
 
-/// 在途调用计数的持有者：drop 时减一。
-struct InflightGuard(Arc<AtomicUsize>);
+/// 在途调用计数的持有者：drop 时减一，并安排一次 LRU 收缩（并发期间暂时超出的上限在此恢复）。
+struct InflightGuard {
+    inflight: Arc<AtomicUsize>,
+    core: Arc<Core>,
+}
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
+        let victims = {
+            let mut table = lock(&self.core.ondemand);
+            evict_over_limit(&mut table, self.core.max_workspaces, None)
+        };
+        spawn_stops(&self.core, victims);
     }
+}
+
+/// 活动数超过上限时，把最久未使用且没有在途调用的按需索引器移出表（登记为「正在退出」），
+/// `keep` 指定的键不淘汰。全部在用时返回空，允许暂时超出。
+fn evict_over_limit(table: &mut OnDemand, max: usize, keep: Option<&str>) -> Vec<Victim> {
+    let mut evicted = Vec::new();
+    if table.closed {
+        return evicted;
+    }
+    while table.entries.len() > max {
+        let victim = table
+            .entries
+            .iter()
+            .filter(|(k, e)| Some(k.as_str()) != keep && e.inflight.load(Ordering::SeqCst) == 0)
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone());
+        let Some(key) = victim else { break };
+        if let Some(entry) = table.entries.remove(&key) {
+            let signal = StopSignal::new();
+            table.stopping.insert(key.clone(), Arc::clone(&signal));
+            evicted.push(Victim {
+                key,
+                indexer: entry.indexer,
+                signal,
+            });
+        }
+    }
+    evicted
 }
 
 /// 一次工具调用解析出的目标工作区。
@@ -695,7 +731,10 @@ impl OceMcpServer {
             return Ok(Resolved::Ready(Target {
                 indexer: Arc::clone(&entry.indexer),
                 gate: Arc::clone(&entry.gate),
-                guard: Some(InflightGuard(Arc::clone(&entry.inflight))),
+                guard: Some(InflightGuard {
+                    inflight: Arc::clone(&entry.inflight),
+                    core: Arc::clone(&self.core),
+                }),
                 evicted: Vec::new(),
             }));
         }
@@ -722,30 +761,16 @@ impl OceMcpServer {
                 last_used: tick,
             },
         );
-        // 超出活动上限：停掉最久未使用且没有在途调用的按需索引器（状态库保留）；全部在用时允许暂时超出。
-        let mut evicted = Vec::new();
-        while table.entries.len() > core.max_workspaces {
-            let victim = table
-                .entries
-                .iter()
-                .filter(|(k, e)| **k != key && e.inflight.load(Ordering::SeqCst) == 0)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone());
-            let Some(victim) = victim else { break };
-            if let Some(entry) = table.entries.remove(&victim) {
-                let signal = StopSignal::new();
-                table.stopping.insert(victim.clone(), Arc::clone(&signal));
-                evicted.push(Victim {
-                    key: victim,
-                    indexer: entry.indexer,
-                    signal,
-                });
-            }
-        }
+        // 超出活动上限：停掉最久未使用且没有在途调用的按需索引器（状态库保留）；全部在用时允许暂时超出，
+        // 之后由在途调用释放时的收缩恢复上限。
+        let evicted = evict_over_limit(&mut table, core.max_workspaces, Some(&key));
         Ok(Resolved::Ready(Target {
             indexer,
             gate,
-            guard: Some(InflightGuard(inflight)),
+            guard: Some(InflightGuard {
+                inflight,
+                core: Arc::clone(&self.core),
+            }),
             evicted,
         }))
     }

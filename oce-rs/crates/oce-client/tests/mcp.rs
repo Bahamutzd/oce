@@ -1355,7 +1355,12 @@ fn ondemand_allows_exceeding_limit_when_everything_is_in_use() {
     for handle in handles {
         assert_eq!(handle.join().unwrap().unwrap(), "ready");
     }
-    assert_eq!(closes(&fixture, &p.work.join("a")), 0);
+    // 在途调用释放后安排一次 LRU 收缩，恢复上限（停止在后台线程里做）。
+    let started = std::time::Instant::now();
+    while server.ondemand_indexers().len() > 1 {
+        assert!(started.elapsed() < Duration::from_secs(5), "上限没有恢复");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     server.shutdown();
 }
 
