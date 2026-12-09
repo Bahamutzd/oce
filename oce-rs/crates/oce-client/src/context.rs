@@ -27,7 +27,9 @@ use crate::models::{
 };
 use crate::ports::BlobApi;
 use crate::state::{FileRow, SQLiteStateStore};
-use crate::util::{as_posix, mtime_ns, py_list_repr, py_tuple_repr, resolve_path};
+use crate::util::{
+    as_posix, mtime_ns, py_list_repr, py_tuple_repr, resolve_path, state_file_paths,
+};
 use crate::watcher::{ChangeCallback, WatchHandle};
 
 /// Python `retrieve(scope=...)` 的取值。
@@ -124,6 +126,8 @@ struct Core {
     file_source: LocalFileSource,
     runtime_patterns: Vec<String>,
     matcher: Mutex<Option<Arc<LayeredIgnoreMatcher>>>,
+    /// 状态库及其辅助文件（可能位于工作区内）：不参与扫描，也不触发监听。
+    state_files: Vec<PathBuf>,
     options: ContextOptions,
     /// 序列化所有读写工作区状态的操作（监听线程与调用线程共用同一个上下文）。
     op_lock: Mutex<()>,
@@ -168,6 +172,7 @@ impl WorkspaceContext {
                 "sync batch limits must be positive".into(),
             ));
         }
+        let state_files = state_file_paths(&state.path);
         let core = Core {
             root: resolve_path(&root),
             api,
@@ -176,6 +181,7 @@ impl WorkspaceContext {
             file_source: options.file_source.clone(),
             runtime_patterns: options.runtime_patterns.clone(),
             matcher: Mutex::new(None),
+            state_files,
             options,
             op_lock: Mutex::new(()),
         };
@@ -275,7 +281,12 @@ impl WorkspaceContext {
                     eprintln!("oce-client: sync after file change failed: {error}");
                 }
             });
-            self.watch = Some(WatchHandle::new(&self.core.root, callback, debounce_ms)?);
+            self.watch = Some(WatchHandle::with_excluded(
+                &self.core.root,
+                callback,
+                debounce_ms,
+                self.core.state_files.clone(),
+            )?);
         }
         match self.watch.as_mut() {
             Some(handle) => Ok(handle),
@@ -471,7 +482,8 @@ impl Core {
             .collect();
         let synced = self.synced_generation()?;
         let matcher = self.matcher();
-        let scanned = self.file_source.iter_files(&self.root, &matcher);
+        let mut scanned = self.file_source.iter_files(&self.root, &matcher);
+        scanned.retain(|file| !self.state_files.contains(&file.path));
 
         let mut records: Vec<FileRecord> = Vec::with_capacity(scanned.len());
         let mut known_paths: HashSet<String> = HashSet::with_capacity(scanned.len());
@@ -596,6 +608,9 @@ impl Core {
             let Ok(relative_path) = source_path.strip_prefix(&self.root) else {
                 continue;
             };
+            if self.state_files.contains(source_path) {
+                continue;
+            }
             let relative = as_posix(relative_path);
             let mut tracked: Vec<&String> = Vec::new();
             if let Some((key, _)) = current.files.get_key_value(&relative) {

@@ -804,3 +804,77 @@ fn explicit_remove_survives_reconcile_until_synced() {
     assert!(!members.contains(&a_blob));
     assert_eq!(members.len(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// 状态库放在工作区内：不能被扫描，也不能触发「监听 -> 同步 -> 写库 -> 再监听」的循环
+// （Python 版同样存在：只排除 .git 与 .oce-client 目录）
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn state_files_inside_workspace_are_never_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.py"), "aaa").unwrap();
+    let state_path = root.join("state").join("state.sqlite3");
+    let log: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let options = ContextOptions {
+        state_path: Some(state_path.clone()),
+        file_source: LocalFileSource::new().with_read_log(Arc::clone(&log)),
+        ..options()
+    };
+    let api = FakeApi::default();
+    let mut context = open(&root, &api, options);
+    // 辅助文件在真实运行时会随 WAL 出现；这里手工造出来确认也被排除。
+    fs::write(root.join("state/state.sqlite3-journal"), "j").unwrap();
+    context.sync().unwrap();
+    context
+        .reconcile_paths(&[state_path.clone(), root.join("state/state.sqlite3-journal")])
+        .unwrap();
+    let read: Vec<PathBuf> = log.lock().unwrap().clone();
+    assert!(
+        read.iter().all(|path| !path.starts_with(root.join("state"))),
+        "状态库及其辅助文件不应被读取: {read:?}"
+    );
+    let files = context.snapshot().unwrap().files;
+    assert_eq!(files.keys().collect::<Vec<_>>(), vec!["a.py"]);
+}
+
+fn outbox_count(state_path: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(state_path).unwrap();
+    conn.query_row("SELECT COUNT(*) FROM outbox_operations", [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[test]
+fn watcher_does_not_loop_on_state_database_inside_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("a.py"), "aaa").unwrap();
+    let state_path = root.join("state").join("state.sqlite3");
+    let options = ContextOptions {
+        state_path: Some(state_path.clone()),
+        ..options()
+    };
+    let api = FakeApi::default();
+    let mut context = open(&root, &api, options);
+    context.sync().unwrap();
+    context.start_watching(50).unwrap();
+    fs::write(root.join("b.py"), "bbb-bbb").unwrap();
+    // 等监听触发的那次同步完成。
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if api.state.lock().unwrap().known.len() >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(api.state.lock().unwrap().known.len(), 2);
+    std::thread::sleep(Duration::from_millis(1000));
+    let first = outbox_count(&state_path);
+    std::thread::sleep(Duration::from_millis(1500));
+    let second = outbox_count(&state_path);
+    assert_eq!(first, second, "写状态库不应再触发同步");
+    assert!(second <= 4, "同步次数应当有界: {second}");
+}

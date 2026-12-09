@@ -21,6 +21,7 @@ use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::RetrievalResult;
 use crate::runtime::{ClientRuntime, ClientSettings};
 use crate::watcher::{ChangeCallback, WatchHandle};
+use crate::util::state_file_paths;
 
 /// 索引器对运行时的全部需求（Python 版对 `ClientRuntime.context()` 的三种调用）。
 /// 实现者自行决定何时懒加载上下文；`ClientRuntime` 的实现见下。
@@ -263,6 +264,8 @@ struct Shared {
     settings: ClientSettings,
     debounce_ms: u64,
     root: PathBuf,
+    /// 状态库及其辅助文件（可能位于工作区内）：它们的变化不是工作区变更。
+    state_files: Vec<PathBuf>,
     /// 对应 Python `_condition`（锁 + 条件变量）。
     state: Mutex<State>,
     cond: Condvar,
@@ -296,11 +299,17 @@ pub struct WorkspaceIndexer {
 impl WorkspaceIndexer {
     pub fn new(settings: ClientSettings, backend: IndexerBackend, debounce_ms: u64) -> Self {
         let root = resolve_path(&settings.root);
+        let state_files = settings
+            .state_path
+            .as_deref()
+            .map(state_file_paths)
+            .unwrap_or_default();
         Self {
             shared: Arc::new(Shared {
                 settings,
                 debounce_ms,
                 root,
+                state_files,
                 state: Mutex::new(State::new()),
                 cond: Condvar::new(),
                 runtime: Mutex::new(backend.runtime),
@@ -496,6 +505,9 @@ impl Shared {
         let mut relevant: HashSet<PathBuf> = HashSet::new();
         for path in paths {
             let resolved = resolve_path(&path);
+            if self.state_files.contains(&resolved) {
+                continue;
+            }
             let relative = match resolved.strip_prefix(&self.root) {
                 Ok(rel) => posix_relative(rel),
                 Err(_) => continue,

@@ -219,6 +219,19 @@ fn lexical_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// 状态库文件及 SQLite 的辅助文件（`-wal`/`-shm`/`-journal`）的解析后路径。
+/// 状态库放在工作区内时，它们的变化不能触发监听/同步，也不能被当作工作区文件扫描。
+pub fn state_file_paths(db_path: &Path) -> Vec<PathBuf> {
+    let db = resolve_path(db_path);
+    let mut paths = vec![db.clone()];
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        paths.push(PathBuf::from(name));
+    }
+    paths
+}
+
 /// Python `Path.resolve()`（非 strict）：相对路径按当前目录补全，解析已存在部分的符号链接，
 /// 不存在的尾部原样保留。
 pub fn resolve_path(path: &Path) -> PathBuf {

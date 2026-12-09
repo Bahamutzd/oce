@@ -42,6 +42,17 @@ pub struct WatchHandle {
 
 impl WatchHandle {
     pub fn new(root: &Path, callback: ChangeCallback, debounce_ms: u64) -> ClientResult<Self> {
+        Self::with_excluded(root, callback, debounce_ms, Vec::new())
+    }
+
+    /// 与 [`WatchHandle::new`] 相同，另外忽略 `excluded` 里的路径（解析后的绝对路径，精确匹配）；
+    /// 用于状态库放在工作区内时排除状态库及其 `-wal`/`-shm`/`-journal`，避免「同步写库 → 触发监听 → 再同步」的循环。
+    pub fn with_excluded(
+        root: &Path,
+        callback: ChangeCallback,
+        debounce_ms: u64,
+        excluded: Vec<PathBuf>,
+    ) -> ClientResult<Self> {
         let (tx, rx) = channel();
         let mut watcher = RecommendedWatcher::new(
             move |result| {
@@ -81,7 +92,7 @@ impl WatchHandle {
                             let relevant: Vec<PathBuf> = event
                                 .paths
                                 .into_iter()
-                                .filter(|path| is_relevant(path))
+                                .filter(|path| is_relevant(path) && !excluded.contains(path))
                                 .collect();
                             if !relevant.is_empty() {
                                 if pending.is_empty() {
@@ -164,6 +175,44 @@ mod tests {
         assert!(!is_relevant(Path::new("/w/.git/index")));
         assert!(!is_relevant(Path::new("/w/.oce-client/state.sqlite3")));
         assert!(is_relevant(Path::new("/w/src/main.rs")));
+    }
+
+    #[test]
+    fn excluded_paths_do_not_trigger_callback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let seen: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        let sink = Arc::clone(&seen);
+        let mut handle = WatchHandle::with_excluded(
+            &root,
+            Box::new(move |paths| sink.lock().unwrap().extend(paths)),
+            50,
+            crate::util::state_file_paths(&root.join("state.sqlite3")),
+        )
+        .unwrap();
+        std::fs::write(root.join("state.sqlite3"), "x").unwrap();
+        std::fs::write(root.join("state.sqlite3-wal"), "x").unwrap();
+        std::fs::write(root.join("state.sqlite3-journal"), "x").unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if seen.lock().unwrap().iter().any(|p| p.ends_with("a.txt")) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // 再多等一个防抖窗口，确认被排除的路径不会晚到。
+        std::thread::sleep(Duration::from_millis(200));
+        handle.stop();
+        handle.join(Some(Duration::from_secs(2)));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|p| p.ends_with("a.txt")), "{seen:?}");
+        assert!(
+            !seen
+                .iter()
+                .any(|p| p.to_string_lossy().contains("state.sqlite3")),
+            "{seen:?}"
+        );
     }
 
     #[test]
