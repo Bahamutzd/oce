@@ -16,8 +16,10 @@ pub mod ignore;
 pub mod indexer;
 pub mod mcp_server;
 pub mod models;
+pub mod ports;
 pub mod runtime;
 pub mod state;
+pub mod util;
 pub mod watcher;
 
 pub use error::{ClientError, ClientResult};

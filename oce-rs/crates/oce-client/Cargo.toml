@@ -25,12 +25,23 @@ path = "src/bin/oce-client-mcp.rs"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-clap.workspace = true
 sha2.workspace = true
+hex.workspace = true
+regex.workspace = true
+clap.workspace = true
+# 状态库与 Python 版共用同一份 SQLite 文件；bundled 保证没有系统 SQLite 的平台（Windows）也能单独编译客户端。
+rusqlite = { version = "0.32", features = ["bundled"] }
+# 同步 HTTP 客户端（rustls，不依赖系统 OpenSSL）。ureq 默认的 rustls 供应商是 aws-lc（要 cmake/C 编译链），
+# 这里改用 ring（与 workspace 里 reqwest 一致，Windows 上也只需要 C 编译器），所以关掉默认特性并显式启用 ring。
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# 文件监听；Ctrl-C 处理（watch 命令干净退出）。
+notify = "8"
+ctrlc = { version = "3", features = ["termination"] }
+# MCP server（oce-client-mcp）：官方 Rust SDK 的 stdio 传输；关闭默认特性以去掉 chrono 等用不到的依赖。
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-# MCP 官方 Rust SDK（stdio 传输）。关闭默认特性以去掉 chrono 等用不到的依赖。
 rmcp = { version = "3", default-features = false, features = ["base64", "server", "transport-io"] }
 
 [dev-dependencies]

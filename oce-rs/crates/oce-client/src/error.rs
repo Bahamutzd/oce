@@ -7,9 +7,12 @@ pub enum ClientError {
     /// Python `ClientConfigurationError`。
     #[error("{0}")]
     Configuration(String),
-    /// Python `OceApiError(status_code, detail)`。
-    #[error("{detail}")]
+    /// Python `OceApiError(status_code, detail)`；文本与 Python `str(exc)` 一致。
+    #[error("OCE API request failed ({status_code}): {detail}")]
     Api { status_code: u16, detail: String },
+    /// Python 内置 `ValueError`（参数不合法，例如路径在工作区之外、规则命中被忽略的路径）。
+    #[error("{0}")]
+    Value(String),
     /// Python `FileAdmissionError`。
     #[error("{0}")]
     FileAdmission(String),
@@ -30,6 +33,16 @@ pub enum ClientError {
     State(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
+}
+
+impl ClientError {
+    /// Python `OceApiError` 的状态码（非 API 错误返回 `None`）。
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            ClientError::Api { status_code, .. } => Some(*status_code),
+            _ => None,
+        }
+    }
 }
 
 pub type ClientResult<T> = Result<T, ClientError>;
