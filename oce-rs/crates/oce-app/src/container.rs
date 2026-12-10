@@ -116,7 +116,12 @@ impl Container {
             .enabled
             .then(|| MonitoringCleaner::from_settings(metrics_writer, monitoring));
 
-        let credential_store = Arc::new(SqlCredentialStore::new(pool.clone()));
+        // 嵌入默认窗口 / 批预算注入存储层：分组窗口与渠道批预算的交叉约束在写事务里按「有效值」复验
+        // （渠道或分组未显式设置时回落到这两个环境变量默认值，与运行时一致）。
+        let credential_store = Arc::new(SqlCredentialStore::new(pool.clone()).with_embed_defaults(
+            i64::try_from(settings.embedding.max_input_chars).unwrap_or(i64::MAX),
+            i64::try_from(settings.embedding.max_batch_chars).unwrap_or(i64::MAX),
+        ));
         let resolver: Arc<dyn CredentialResolver> = credential_store.clone();
         let credential_admin: Arc<dyn CredentialAdminStore> = credential_store.clone();
         let group_admin: Arc<dyn ModelGroupAdminStore> = credential_store;
