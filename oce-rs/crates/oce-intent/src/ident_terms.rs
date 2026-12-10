@@ -82,6 +82,27 @@ fn weak_library_name(word: &str) -> bool {
         && word.chars().skip(1).all(|c| c.is_ascii_lowercase())
 }
 
+fn first_upper(word: &str) -> bool {
+    word.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+}
+
+/// C# 特性写法 `[X]`、`[X(...)]`（`System.Obsolete` 取末段）：返回特性名。
+fn bracket_attribute(value: &str) -> Option<&str> {
+    let inner = value.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let name_len = inner
+        .find(|c: char| !(is_ident_char(c) || c == '.'))
+        .unwrap_or(inner.len());
+    let (name, rest) = inner.split_at(name_len);
+    let rest = rest.trim();
+    if !(rest.is_empty() || (rest.starts_with('(') && rest.ends_with(')'))) {
+        return None;
+    }
+    let name = name.rsplit('.').next()?;
+    let ok = (MIN_LEN..=MAX_LEN).contains(&name.chars().count())
+        && name.chars().next().is_some_and(is_ident_start);
+    ok.then_some(name)
+}
+
 /// 把反引号、路径、文件名区间替换为等长空格（保持字节偏移）。
 fn masked(text: &str) -> String {
     let mut current = text.to_owned();
@@ -111,6 +132,13 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
     for caps in BACKTICK.captures_all(text) {
         let Some(m) = caps.get(1) else { continue };
         let value = m.as_str().trim().trim_end_matches("()");
+        // `[CestcIgnore]`：C# 的特性写法，与 `@CestcIgnore` 同义。
+        if let Some(name) = bracket_attribute(value) {
+            if (first_upper(name) || code_shaped(name)) && !NON_SYMBOL_TERMS.contains(&name) {
+                push_unique(&mut found, format!("@{name}"), false);
+            }
+            continue;
+        }
         let suffix = value
             .rsplit_once('.')
             .map(|(_, s)| s.to_ascii_lowercase())
@@ -167,10 +195,9 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
             if annotation {
                 // `@Xxx`：显式注解标记；`@param` 之类全小写单词不算。
                 let first = words[0];
-                let first_upper = first.chars().next().is_some_and(|c| c.is_ascii_uppercase());
                 if words.len() == 1
                     && (MIN_LEN..=MAX_LEN).contains(&first.chars().count())
-                    && (first_upper || code_shaped(first))
+                    && (first_upper(first) || code_shaped(first))
                     && !NON_SYMBOL_TERMS.contains(&first)
                 {
                     push_unique(&mut found, format!("@{first}"), false);
@@ -178,7 +205,18 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
             } else if words.len() == 1 {
                 let w = words[0];
                 if w.chars().count() <= MAX_LEN && !NON_SYMBOL_TERMS.contains(&w) {
-                    if code_shaped(w) {
+                    // 裸写的 `[AllowAnonymous]`、`[CestcIgnore(...)]`：C# 特性，按注解处理；
+                    // Markdown 链接 `[X](url)` 不算，只认首字母大写的驼峰名（`arr[i]`、`[WIP]` 不算）。
+                    let bracketed = i > 0
+                        && chars[i - 1].1 == '['
+                        && match chars.get(j).map(|&(_, ch)| ch) {
+                            Some(']') => chars.get(j + 1).is_none_or(|&(_, ch)| ch != '('),
+                            Some('(') => true,
+                            _ => false,
+                        };
+                    if code_shaped(w) && bracketed && first_upper(w) {
+                        push_unique(&mut found, format!("@{w}"), false);
+                    } else if code_shaped(w) {
                         push_unique(&mut found, w.to_owned(), false);
                     } else if has_cjk && weak_library_name(w) {
                         push_unique(&mut found, w.to_owned(), true);
@@ -307,6 +345,26 @@ mod tests {
             terms("@Transactional 与 @Override 区别"),
             ["@Transactional", "@Override"]
         );
+    }
+
+    #[test]
+    fn csharp_bracket_attributes_are_annotations() {
+        assert_eq!(terms("`[CestcIgnore]` 怎么放行"), ["@CestcIgnore"]);
+        assert_eq!(
+            terms("`[Authorize(Roles = \"Admin\")]` 怎么校验"),
+            ["@Authorize"]
+        );
+        assert_eq!(terms("`[System.Obsolete]` 标在哪些方法上"), ["@Obsolete"]);
+        assert_eq!(
+            terms("[AllowAnonymous] 的接口怎么放行"),
+            ["@AllowAnonymous"]
+        );
+        assert_eq!(terms("加了 [CestcIgnore(\"x\")] 的接口"), ["@CestcIgnore"]);
+        // Markdown 链接、下标、普通单词不算特性。
+        assert_eq!(terms("见 [CestcIgnore](docs/a.md)"), ["CestcIgnore"]);
+        assert_eq!(terms("items[maxSize] 越界"), ["maxSize"]);
+        assert!(terms("[WIP] fix login").is_empty());
+        assert!(terms("`[1, 2, 3]` 是什么").is_empty());
     }
 
     #[test]

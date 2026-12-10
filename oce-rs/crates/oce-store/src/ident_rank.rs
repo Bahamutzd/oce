@@ -150,15 +150,41 @@ pub(crate) fn parse_needles(terms: &[IdentTerm]) -> Vec<Needle> {
     out
 }
 
-/// 注解处理侧常见的反射/查询 API（小写）。
-const ANNOTATION_APIS: [&str; 6] = [
+/// 注解处理侧常见的反射/查询 API（小写）：Java/Kotlin 的注解反射、C# 的特性反射
+/// （`GetCustomAttribute(s)`、ASP.NET Core 终结点的 `GetMetadata<T>`）、TS 的 `Reflect.getMetadata` 与 NestJS `Reflector.get*`。
+const ANNOTATION_APIS: [&str; 9] = [
     "getannotation",
     "isannotationpresent",
     "hasmethodannotation",
     "hasannotation",
     "findannotation",
     "annotatedwith",
+    "getcustomattribute",
+    "getmetadata",
+    "reflector.get",
 ];
+
+/// C# 特性类名的约定后缀（小写）。
+const ATTRIBUTE_SUFFIX: &str = "attribute";
+
+/// 已带 `Attribute` 后缀的名字（`CestcIgnoreAttribute`）；单独的 `Attribute` 不算。
+fn has_attribute_suffix(name: &str) -> bool {
+    name.len() > ATTRIBUTE_SUFFIX.len() && name.ends_with(ATTRIBUTE_SUFFIX)
+}
+
+/// 注解/特性/装饰器在其它语言里的定义与处理用法预过滤：C# 的定义、`typeof(XAttribute)`、
+/// `GetCustomAttribute<XAttribute>()` 都写类全名，一组 `xattribute` 就能精确覆盖；TS 装饰器的定义
+/// 带 `SetMetadata`/`createParamDecorator`/`MethodDecorator`/`PropertyDescriptor` 等特征词，NestJS 的处理方用 `Reflector`。
+fn cross_language_groups(b: &str) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    if !has_attribute_suffix(b) {
+        out.push(vec![format!("{b}{ATTRIBUTE_SUFFIX}")]);
+    }
+    for word in ["decorator", "metadata", "descriptor", "reflector"] {
+        out.push(vec![b.to_owned(), word.to_owned()]);
+    }
+    out
+}
 
 /// 预过滤分组：同一组内的 trigram 必须同时命中。
 pub(crate) struct Group {
@@ -167,64 +193,65 @@ pub(crate) struct Group {
     pub short: bool,
     /// 「处理/定义」类分组（候选少而精），优先收集。
     pub handler: bool,
+    /// 其它语言（C#/TS）的定义/处理用法分组：排在所有标识符的 Java/Kotlin 分组之后、候选上限更小，
+    /// 免得在不用这些语言的仓库里占掉原有分组的验证名额。
+    pub aux: bool,
     /// 掩码的置位列号：按位切片签名里这一组必须同时为 1 的列。
     pub bits: Vec<usize>,
 }
 
+fn push_handler_groups(groups: &mut Vec<Group>, ident: usize, aux: bool, texts: &[Vec<String>]) {
+    for group in texts {
+        let refs: Vec<&str> = group.iter().map(String::as_str).collect();
+        if let Some(mask) = mask_of(&refs) {
+            groups.push(Group {
+                ident,
+                handler: true,
+                aux,
+                short: false,
+                bits: mask_bits(&mask),
+            });
+        }
+    }
+}
+
 pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
     let mut groups = Vec::new();
+    let mut aux = Vec::new();
     for (i, n) in needles.iter().enumerate() {
         let b = n.bare.as_str();
         if n.annotation {
-            let interface = format!("@interface {b}");
-            let class_ref = format!("{b}.class");
-            let instance = format!("instanceof {b}");
-            for texts in [
-                vec![interface.as_str()],
-                vec![class_ref.as_str()],
-                vec![instance.as_str()],
-                vec![b, "annotation"],
-            ] {
-                if let Some(mask) = mask_of(&texts) {
-                    groups.push(Group {
-                        ident: i,
-                        handler: true,
-                        short: false,
-                        bits: mask_bits(&mask),
-                    });
-                }
-            }
+            let texts = [
+                vec![format!("@interface {b}")],
+                vec![format!("{b}.class")],
+                vec![format!("instanceof {b}")],
+                vec![b.to_owned(), "annotation".to_owned()],
+            ];
+            push_handler_groups(&mut groups, i, false, &texts);
         } else if n.type_like {
-            let class_ref = format!("{b}.class");
-            let instance = format!("instanceof {b}");
             // 问句没写 `@` 时也要能找到注解定义（数据驱动判定要靠它）。
-            let interface = format!("@interface {b}");
-            let kotlin = format!("annotation class {b}");
-            for texts in [
-                vec![class_ref.as_str()],
-                vec![instance.as_str()],
-                vec![interface.as_str()],
-                vec![kotlin.as_str()],
-            ] {
-                if let Some(mask) = mask_of(&texts) {
-                    groups.push(Group {
-                        ident: i,
-                        handler: true,
-                        short: false,
-                        bits: mask_bits(&mask),
-                    });
-                }
-            }
+            let texts = [
+                vec![format!("{b}.class")],
+                vec![format!("instanceof {b}")],
+                vec![format!("@interface {b}")],
+                vec![format!("annotation class {b}")],
+            ];
+            push_handler_groups(&mut groups, i, false, &texts);
+        }
+        if n.annotation || n.type_like {
+            push_handler_groups(&mut aux, i, true, &cross_language_groups(b));
         }
         if let Some(mask) = mask_of(&[b]) {
             groups.push(Group {
                 ident: i,
                 handler: false,
+                aux: false,
                 short: b.len() <= 3,
                 bits: mask_bits(&mask),
             });
         }
     }
+    groups.extend(aux);
     groups
 }
 
@@ -245,22 +272,282 @@ const DECLARATION_WORDS: [&str; 10] = [
     "function ",
 ];
 
-/// 正文（已小写）里是否含该标识符的注解定义：Java `@interface X`、Kotlin `annotation class X`。
-pub(crate) fn defines_annotation(lc: &str, bare: &str) -> bool {
-    [
-        format!("@interface {bare}"),
-        format!("annotation class {bare}"),
-    ]
-    .iter()
-    .any(|pattern| {
-        // 名称末尾必须是标识符边界：`@interface TaskLockGuard` 不是 `TaskLock` 的定义。
-        lc.match_indices(pattern.as_str()).any(|(at, _)| {
-            lc[at + pattern.len()..]
+fn is_ident_byte(c: u8) -> bool {
+    // 非 ASCII 字节按标识符字符算（Java/C# 允许 Unicode 标识符），宁可少判定义也不误判。
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80
+}
+
+/// `at` 处的词前面是标识符边界。
+fn starts_word(b: &[u8], at: usize) -> bool {
+    at == 0 || !is_ident_byte(b[at - 1])
+}
+
+/// `end` 处是标识符边界（名称到此结束）。
+fn ends_word(b: &[u8], end: usize) -> bool {
+    b.get(end).is_none_or(|c| !is_ident_byte(*c))
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
+}
+
+/// 从 `i`（指向 `open`）跳过一对配平的括号，返回右括号之后的位置；`max` 字节内不配平返回 `None`。
+fn skip_balanced(b: &[u8], i: usize, open: u8, close: u8, max: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (k, &c) in b.iter().enumerate().skip(i).take(max) {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(k + 1);
+            }
+        }
+    }
+    None
+}
+
+/// 正文里是否含该标识符的注解（或其它语言里的同类物）定义。`lc` 是 `orig` 的 ASCII 小写化（字节偏移一致），
+/// `bare` 为小写标识符：
+/// - Java `@interface X`、Kotlin `annotation class X`；
+/// - C# 特性类 `class XAttribute : Attribute`（类名可省 `Attribute` 后缀，见 [`csharp_attribute_base`]）；
+/// - TS/JS 装饰器：`function X(…)` / `const X = …` 的声明体里有装饰器特征（见 [`decorator_body`]）。
+///
+/// 名称末尾都必须是标识符边界：`@interface TaskLockGuard` 不是 `TaskLock` 的定义。
+pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
+    let b = lc.as_bytes();
+    let ob = orig.as_bytes();
+    lc.match_indices(bare).any(|(at, _)| {
+        let end = at + bare.len();
+        let before = &lc[..at];
+        // Java / Kotlin：沿用原判定（名称后的 Unicode 字母数字也算名称的一部分）。
+        if (before.ends_with("@interface ") || before.ends_with("annotation class "))
+            && lc[end..]
                 .chars()
                 .next()
                 .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
-        })
+        {
+            return true;
+        }
+        let keyword = |kw: &str| before.ends_with(kw) && starts_word(b, at - kw.len());
+        if keyword("class ") {
+            // 类名是 `X` 本身或 `XAttribute`。
+            let suffixed = !has_attribute_suffix(bare)
+                && lc[end..].starts_with(ATTRIBUTE_SUFFIX)
+                && ends_word(b, end + ATTRIBUTE_SUFFIX.len());
+            let name_end = if suffixed {
+                end + ATTRIBUTE_SUFFIX.len()
+            } else {
+                end
+            };
+            return ends_word(b, name_end) && csharp_attribute_base(ob, b, name_end);
+        }
+        if !ends_word(b, end) {
+            return false;
+        }
+        let next = b.get(skip_ws(b, end)).copied();
+        if keyword("function ") {
+            return matches!(next, Some(b'(' | b'<')) && decorator_body(lc, end);
+        }
+        if keyword("const ") || keyword("let ") || keyword("var ") {
+            return matches!(next, Some(b'=' | b':')) && decorator_body(lc, end);
+        }
+        false
     })
+}
+
+/// C# 特性类的基类判定：类名之后（可有泛型参数 `<T>`、主构造函数 `(…)`）同一行的 `:` 后面，**第一个**类型
+/// （C# 规定基类写在最前）的末段以 `Attribute` 结尾、不是接口（原文 `I` + 大写字母开头），且其后只能是
+/// `,`、`{`、`;`、`<`、`where` 或行尾。由此排除：
+/// - `class ProductAttribute : BaseEntity<ProductAttribute>`（实体类，泛型实参不算）、`class SkuAttribute : IAttribute`；
+/// - Kotlin `class XAttribute : Attribute()`（基类后紧跟构造调用）；
+/// - Python `class XAttribute(Base):`（冒号后换行是类体）。
+fn csharp_attribute_base(orig: &[u8], b: &[u8], name_end: usize) -> bool {
+    let mut i = skip_ws(b, name_end);
+    for (open, close) in [(b'<', b'>'), (b'(', b')')] {
+        if b.get(i) == Some(&open) {
+            let Some(next) = skip_balanced(b, i, open, close, 400) else {
+                return false;
+            };
+            i = skip_ws(b, next);
+        }
+    }
+    if b.get(i) != Some(&b':') || b.get(i + 1) == Some(&b':') {
+        return false;
+    }
+    let mut j = i + 1;
+    while matches!(b.get(j), Some(b' ' | b'\t')) {
+        j += 1;
+    }
+    let start = j;
+    while b
+        .get(j)
+        .is_some_and(|c| is_ident_byte(*c) || matches!(c, b'.' | b':'))
+    {
+        j += 1;
+    }
+    let last_start = b[start..j]
+        .iter()
+        .rposition(|c| matches!(c, b'.' | b':'))
+        .map_or(start, |p| start + p + 1);
+    let last = &b[last_start..j];
+    if !last.ends_with(ATTRIBUTE_SUFFIX.as_bytes()) {
+        return false;
+    }
+    let interface = last.len() > 1
+        && orig.get(last_start) == Some(&b'I')
+        && orig.get(last_start + 1).is_some_and(u8::is_ascii_uppercase);
+    if interface {
+        return false;
+    }
+    let k = skip_ws(b, j);
+    match b.get(k) {
+        None | Some(b',' | b'{' | b';' | b'<') => true,
+        Some(_) => b[k..].starts_with(b"where") && ends_word(b, k + 5),
+    }
+}
+
+/// TS/JS 装饰器声明体最多看这么多字节（再截到下一个顶层声明）。
+const DECORATOR_BODY_MAX: usize = 800;
+/// 顶层声明的起点（行首）：声明体截到这里，免得把下一个声明的特征算到这个名字上。
+const TOP_LEVEL_STARTS: [&str; 12] = [
+    "\nexport ",
+    "\nfunction ",
+    "\nasync ",
+    "\nconst ",
+    "\nlet ",
+    "\nvar ",
+    "\nclass ",
+    "\ninterface ",
+    "\ntype ",
+    "\nmodule.exports",
+    "\n}",
+    "\n@",
+];
+/// 装饰器工厂常调用的 API（小写，后面紧跟 `(` 或泛型 `<`）：NestJS 的 `SetMetadata`、`createParamDecorator`、
+/// `applyDecorators`、`Reflector.createDecorator`，reflect-metadata 的 `Reflect.defineMetadata`，Angular 的 `make*Decorator`。
+const DECORATOR_CALLS: [&str; 8] = [
+    "setmetadata",
+    "createparamdecorator",
+    "applydecorators",
+    "reflector.createdecorator",
+    "reflect.definemetadata",
+    "makedecorator",
+    "makeparamdecorator",
+    "makepropdecorator",
+];
+/// 装饰器的类型名后缀（小写）：`MethodDecorator`、`ClassDecorator`、NestJS `CustomDecorator`、TS 5 的 `…DecoratorContext`。
+const DECORATOR_TYPES: [&str; 6] = [
+    "methoddecorator",
+    "classdecorator",
+    "propertydecorator",
+    "parameterdecorator",
+    "customdecorator",
+    "decoratorcontext",
+];
+
+/// 从名称之后（`start`）到下一个顶层声明为止的声明体里，有没有装饰器特征：调用 [`DECORATOR_CALLS`]、
+/// 类型名以 [`DECORATOR_TYPES`] 结尾，或 `descriptor: PropertyDescriptor` 这种类型标注
+/// （只认冒号后的类型，`Object.getOwnPropertyDescriptor` 不算）。
+fn decorator_body(lc: &str, start: usize) -> bool {
+    let b = lc.as_bytes();
+    let mut limit = (start + DECORATOR_BODY_MAX).min(lc.len());
+    while !lc.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    let mut body_end = limit;
+    if let Some(cut) = TOP_LEVEL_STARTS
+        .iter()
+        .filter_map(|m| lc[start..limit].find(m))
+        .min()
+    {
+        body_end = start + cut;
+    }
+    let body = &lc[start..body_end];
+    let call = DECORATOR_CALLS.iter().any(|m| {
+        body.match_indices(m).any(|(at, _)| {
+            let abs = start + at;
+            let qualified = abs > 0 && b[abs - 1] == b'.';
+            starts_word(b, abs)
+                && !qualified
+                && matches!(b.get(skip_ws(b, abs + m.len())), Some(b'(' | b'<'))
+        })
+    });
+    if call {
+        return true;
+    }
+    let mut i = start;
+    while i < body_end {
+        if !is_ident_byte(b[i]) {
+            i += 1;
+            continue;
+        }
+        let tok_start = i;
+        while i < body_end && is_ident_byte(b[i]) {
+            i += 1;
+        }
+        let tok = &lc[tok_start..i];
+        if DECORATOR_TYPES.iter().any(|t| tok.ends_with(t)) {
+            return true;
+        }
+        if tok == "propertydescriptor" || tok == "typedpropertydescriptor" {
+            let mut k = tok_start;
+            while k > 0 && b[k - 1].is_ascii_whitespace() {
+                k -= 1;
+            }
+            if k > 0 && b[k - 1] == b':' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// C# 特性的泛型反射/元数据 API（小写），`Api<XAttribute>` 算处理用法。
+const CSHARP_GENERIC_APIS: [&str; 5] = [
+    "getcustomattribute",
+    "getcustomattributes",
+    "oftype",
+    "getmetadata",
+    "getorderedmetadata",
+];
+
+/// C# 特性的处理用法：`typeof(XAttribute)`（或不带后缀的 `typeof(X)`）、`GetCustomAttribute<XAttribute>()` 这类
+/// 泛型 API 的引用次数，以及有没有 `is XAttribute` 类型判断。类型引用必须写类全名，`[X]` 的省略写法只用于贴特性。
+fn csharp_attribute_usage(lc: &str, bare: &str) -> (usize, bool) {
+    let b = lc.as_bytes();
+    let mut refs = 0;
+    let mut type_check = false;
+    for (at, _) in lc.match_indices(bare) {
+        let mut end = at + bare.len();
+        let mut suffixed = has_attribute_suffix(bare);
+        if !suffixed && lc[end..].starts_with(ATTRIBUTE_SUFFIX) {
+            end += ATTRIBUTE_SUFFIX.len();
+            suffixed = true;
+        }
+        if !ends_word(b, end) {
+            continue;
+        }
+        let before = &lc[..at];
+        let close = b.get(end).copied();
+        if before.ends_with("typeof(") && close == Some(b')') {
+            refs += 1;
+        } else if suffixed && close == Some(b'>') && before.ends_with('<') {
+            let api_end = at - 1;
+            if CSHARP_GENERIC_APIS
+                .iter()
+                .any(|api| lc[..api_end].ends_with(api) && starts_word(b, api_end - api.len()))
+            {
+                refs += 1;
+            }
+        } else if suffixed && before.ends_with("is ") && starts_word(b, at - 3) {
+            type_check = true;
+        }
+    }
+    (refs, type_check)
 }
 
 /// 数据驱动的注解判定：scope 内存在某标识符的注解定义，就按注解处理（与问句里有没有写 `@` 无关）；
@@ -287,8 +574,10 @@ pub(crate) struct IdentFeature {
     pub handler: f64,
 }
 
-/// 在（已 ASCII 小写化的）正文上验证并提取每个标识符的命中特征；一个都没命中返回空。
-pub(crate) fn score_content(lc: &str, needles: &[Needle]) -> Vec<IdentFeature> {
+/// 在正文上（ASCII 小写化后比对）验证并提取每个标识符的命中特征；一个都没命中返回空。
+pub(crate) fn score_content(content: &str, needles: &[Needle]) -> Vec<IdentFeature> {
+    let lc = content.to_ascii_lowercase();
+    let lc = lc.as_str();
     let mut out = Vec::new();
     for (idx, n) in needles.iter().enumerate() {
         let b = n.bare.as_str();
@@ -298,17 +587,26 @@ pub(crate) fn score_content(lc: &str, needles: &[Needle]) -> Vec<IdentFeature> {
         }
         let mut plain = occ.min(5) as f64;
         let mut handler = 0.0;
-        if n.annotation && defines_annotation(lc, b) {
+        if n.annotation && defines_annotation(content, lc, b) {
             handler += 40.0;
         }
+        // 类型引用（Java `X.class`、C# `typeof(XAttribute)`）与类型判断（`instanceof X`、C# `is XAttribute`）。
+        let mut refs = 0;
+        let mut type_check = false;
         if n.annotation || n.type_like {
-            let refs = count_occurrences(lc, &format!("{b}.class"));
-            if refs > 0 {
-                handler += 30.0 + 3.0 * (refs.min(5) - 1) as f64;
-            }
-            if lc.contains(&format!("instanceof {b}")) {
-                handler += 25.0;
-            }
+            refs += count_occurrences(lc, &format!("{b}.class"));
+            type_check |= lc.contains(&format!("instanceof {b}"));
+        }
+        if n.annotation {
+            let (cs_refs, cs_check) = csharp_attribute_usage(lc, b);
+            refs += cs_refs;
+            type_check |= cs_check;
+        }
+        if refs > 0 {
+            handler += 30.0 + 3.0 * (refs.min(5) - 1) as f64;
+        }
+        if type_check {
+            handler += 25.0;
         }
         if n.annotation && ANNOTATION_APIS.iter().any(|api| lc.contains(api)) {
             handler += 20.0;
@@ -744,32 +1042,137 @@ mod tests {
         assert_eq!(only_usage.len(), 5);
     }
 
+    /// 测试用：原文与小写同时传入（判定接口名要看原文大小写）。
+    fn defines(text: &str, bare: &str) -> bool {
+        defines_annotation(text, &text.to_ascii_lowercase(), bare)
+    }
+
+    #[test]
+    fn csharp_attribute_class_is_an_annotation_definition() {
+        for text in [
+            "public sealed class CestcIgnoreAttribute : Attribute {}",
+            "public class CestcIgnoreAttribute : System.Attribute\n{",
+            "class CestcIgnoreAttribute: global::System.Attribute { }",
+            "public class CestcIgnoreAttribute\n    : ActionFilterAttribute, IAsyncActionFilter\n{",
+            "public class CestcIgnoreAttribute<T> : Attribute where T : class {}",
+            "public class CestcIgnoreAttribute(string name) : Attribute;",
+            // 不带后缀的类名也合法。
+            "public class CestcIgnore : Attribute {}",
+        ] {
+            assert!(defines(text, "cestcignore"), "{text}");
+        }
+        // 问句写的是全名。
+        assert!(defines(
+            "class CestcIgnoreAttribute : Attribute {}",
+            "cestcignoreattribute"
+        ));
+        for text in [
+            // 实体类：基类不是特性，泛型实参、后面的接口都不算。
+            "public class CestcIgnoreAttribute : BaseEntity<CestcIgnoreAttribute> {}",
+            "public class CestcIgnoreAttribute : Entity, IAttribute {}",
+            "public class CestcIgnoreAttribute : IProductAttribute {}",
+            // Kotlin 普通类、Python 类、Java 类。
+            "class CestcIgnoreAttribute : Attribute() {}",
+            "class CestcIgnoreAttribute(Base):\n    attribute = 1",
+            "public class CestcIgnoreAttribute extends Attribute {}",
+            // 前缀：CestcIgnoreAttributes / CestcIgnoreXAttribute 不是 CestcIgnore 的定义。
+            "class CestcIgnoreAttributes : Attribute {}",
+            "class CestcIgnoreXAttribute : Attribute {}",
+            "class MyCestcIgnoreAttribute : Attribute {}",
+        ] {
+            assert!(!defines(text, "cestcignore"), "{text}");
+        }
+    }
+
+    #[test]
+    fn ts_decorator_definition_needs_decorator_traits() {
+        for text in [
+            "export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);",
+            "export const Roles = (...roles: Role[]) => SetMetadata(ROLES_KEY, roles);",
+            "export const CurrentUser = createParamDecorator(\n  (data: unknown, ctx: ExecutionContext) => ctx.switchToHttp().getRequest().user,\n);",
+            "export const Permission = Reflector.createDecorator<string[]>();",
+            "export function Permission(code: string): MethodDecorator {\n  return (target, key, descriptor) => {};\n}",
+            "export function Permission(code: string) {\n  return applyDecorators(UseGuards(AuthGuard), SetMetadata('perm', code));\n}",
+            "export function Permission(target: any, key: string, descriptor: PropertyDescriptor) {\n  const original = descriptor.value;\n}",
+            "export function Permission<T>(value: T, context: ClassMethodDecoratorContext) {}",
+            "export const Permission: CustomDecorator<string> = SetMetadata('perm', true);",
+            "function Permission(code) {\n  return function (target, key, descriptor) { Reflect.defineMetadata('perm', code, target, key); };\n}",
+        ] {
+            let bare = if text.contains("Public") {
+                "public"
+            } else if text.contains("Roles") {
+                "roles"
+            } else if text.contains("CurrentUser") {
+                "currentuser"
+            } else {
+                "permission"
+            };
+            assert!(defines(text, bare), "{text}");
+        }
+        for text in [
+            // 普通函数/常量：没有装饰器特征。
+            "export function Permission(code: string) {\n  return code.length > 0;\n}",
+            "export const Permission = { read: 1, write: 2 };",
+            // 特征在下一个顶层声明里，不算到这个名字上。
+            "export const Permission = 'perm';\nexport const Public = () => SetMetadata(IS_PUBLIC_KEY, true);",
+            "export function Permission() {\n  return 1;\n}\nfunction other(): MethodDecorator { return () => {}; }",
+            // `getOwnPropertyDescriptor`、成员调用 `x.setMetadata(` 不是装饰器特征。
+            "function Permission(obj) {\n  return Object.getOwnPropertyDescriptor(obj, 'x');\n}",
+            "function Permission(meta) {\n  meta.setMetadata('k', 1);\n}",
+            // 名称前缀、不是声明。
+            "export const PermissionKey = () => SetMetadata('perm', true);",
+            "const x = Permission(SetMetadata('perm', true));",
+        ] {
+            assert!(!defines(text, "permission"), "{text}");
+        }
+    }
+
+    #[test]
+    fn csharp_and_ts_handler_usage_outscores_plain_attribute() {
+        let n = needles(&["@CestcIgnore"]);
+        let plain = "[CestcIgnore]\n[HttpGet(\"x\")]\npublic string X() => \"\";";
+        for handler in [
+            "if (method.GetCustomAttribute<CestcIgnoreAttribute>() != null) return;",
+            "var skip = Attribute.IsDefined(method, typeof(CestcIgnoreAttribute));",
+            "if (endpoint?.Metadata.GetMetadata<CestcIgnoreAttribute>() is not null) return;",
+            "if (filter is CestcIgnoreAttribute) return;",
+        ] {
+            let h = total(handler, &n, "B.cs").unwrap().1;
+            let p = total(plain, &n, "A.cs").unwrap().1;
+            // 只有 `typeof`/`is` 时 +25～30，再加反射 API 时 +45 以上。
+            assert!(h >= p + 25.0, "{handler}: {h} {p}");
+        }
+        let def = "public sealed class CestcIgnoreAttribute : Attribute {}";
+        assert!(total(def, &n, "C.cs").unwrap().1 > total(plain, &n, "A.cs").unwrap().1 + 30.0);
+        // 只贴特性的 chunk 没有处理用法。
+        assert_eq!(score_content(plain, &n)[0].handler, 0.0);
+        // `List<CestcIgnoreAttribute>` 这类普通泛型不算处理用法。
+        assert_eq!(
+            score_content("List<CestcIgnoreAttribute> xs;", &n)[0].handler,
+            0.0
+        );
+
+        let ts = needles(&["@Roles"]);
+        let guard = "const roles = this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, [ctx.getHandler()]);";
+        let usage = "@Roles(Role.Admin)\n@Get()\nfindAll() {}";
+        assert!(score_content(guard, &ts)[0].handler > 0.0);
+        assert_eq!(score_content(usage, &ts)[0].handler, 0.0);
+    }
+
     #[test]
     fn annotation_is_data_driven_when_defined_in_scope() {
-        assert!(defines_annotation(
-            "public @interface cestcignore {}",
-            "cestcignore"
-        ));
-        assert!(defines_annotation(
-            "annotation class cestcignore",
-            "cestcignore"
-        ));
-        assert!(!defines_annotation("class cestcignore {}", "cestcignore"));
+        assert!(defines("public @interface cestcignore {}", "cestcignore"));
+        assert!(defines("annotation class cestcignore", "cestcignore"));
+        assert!(!defines("class cestcignore {}", "cestcignore"));
         // 名称末尾必须是标识符边界：TaskLockGuard 的定义不是 TaskLock 的定义。
-        assert!(!defines_annotation(
-            "public @interface tasklockguard {}",
-            "tasklock"
-        ));
-        assert!(!defines_annotation(
-            "annotation class tasklock_x",
-            "tasklock"
-        ));
-        assert!(!defines_annotation("@interface tasklock$1", "tasklock"));
-        assert!(defines_annotation(
+        assert!(!defines("public @interface tasklockguard {}", "tasklock"));
+        assert!(!defines("annotation class tasklock_x", "tasklock"));
+        assert!(!defines("@interface tasklock$1", "tasklock"));
+        assert!(defines(
             "@interface tasklockguard {} @interface tasklock {}",
             "tasklock"
         ));
-        assert!(defines_annotation("@interface tasklock", "tasklock"));
+        assert!(defines("@interface tasklock", "tasklock"));
         let n = needles(&["CestcIgnore", "SM4"]);
         let marked = mark_defined_annotations(&n, &[true, false]);
         assert!(marked[0].annotation && !marked[1].annotation);

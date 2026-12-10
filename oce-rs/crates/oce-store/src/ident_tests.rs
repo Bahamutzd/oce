@@ -1135,6 +1135,125 @@ async fn annotation_detected_from_definition_without_at_sign() {
     );
 }
 
+/// C# 特性与 TS 装饰器同样按定义数据驱动：问句写 `QzSkipAuth`（或 `[QzSkipAuth]`、`@QzSkipAuth`），
+/// scope 里有 `class QzSkipAuthAttribute : Attribute` / 带 `SetMetadata` 的装饰器工厂时按注解处理：
+/// 定义与处理方（`GetCustomAttribute<…>`、`Reflector`）在前，只贴特性/装饰器的 Controller 不进通道输出。
+#[tokio::test]
+async fn csharp_and_ts_annotations_detected_from_definition() {
+    let pool = sqlite_pool().await;
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..60 {
+        files.push((
+            format!("cs/Ctl{i}.cs"),
+            format!("public class Ctl{i}Controller : ControllerBase {{\n  [QzSkipAuth]\n  [HttpGet]\n  public string X() => \"\";\n}}"),
+        ));
+        files.push((
+            format!("ts/ctl{i}.controller.ts"),
+            format!("@Controller('c{i}')\nexport class Ctl{i}Controller {{\n  @QzPublic()\n  @Get()\n  find() {{}}\n}}"),
+        ));
+    }
+    files.push((
+        "cs/QzSkipAuthAttribute.cs".to_owned(),
+        "[AttributeUsage(AttributeTargets.Method)]\npublic sealed class QzSkipAuthAttribute : Attribute { }".to_owned(),
+    ));
+    files.push((
+        "cs/AuthFilter.cs".to_owned(),
+        "public class AuthFilter : IAuthorizationFilter {\n  public void OnAuthorization(AuthorizationFilterContext ctx) {\n    if (ctx.ActionDescriptor.EndpointMetadata.OfType<QzSkipAuthAttribute>().Any()) return;\n  }\n}".to_owned(),
+    ));
+    files.push((
+        "ts/public.decorator.ts".to_owned(),
+        "export const QzPublic = Reflector.createDecorator<boolean>();".to_owned(),
+    ));
+    files.push((
+        "ts/auth.guard.ts".to_owned(),
+        "@Injectable()\nexport class AuthGuard implements CanActivate {\n  canActivate(ctx: ExecutionContext) {\n    const open = this.reflector.get(QzPublic, ctx.getHandler());\n    return open;\n  }\n}".to_owned(),
+    ));
+    let names = seed(&pool, "cs-ts", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+
+    for query in [["QzSkipAuth"], ["@QzSkipAuth"]] {
+        let recall = store
+            .search_ident(&terms(&query), &names, 10, 2)
+            .await
+            .unwrap();
+        let ranked: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+        assert_eq!(
+            ranked,
+            BTreeSet::from(["cs/QzSkipAuthAttribute.cs", "cs/AuthFilter.cs"]),
+            "{query:?} {ranked:?}"
+        );
+    }
+    for query in [["QzPublic"], ["@QzPublic"]] {
+        let recall = store
+            .search_ident(&terms(&query), &names, 10, 2)
+            .await
+            .unwrap();
+        let ranked: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+        assert_eq!(
+            ranked,
+            BTreeSet::from(["ts/public.decorator.ts", "ts/auth.guard.ts"]),
+            "{query:?} {ranked:?}"
+        );
+        let reserved: Vec<&str> = recall
+            .reserved
+            .iter()
+            .flat_map(|g| g.hits.iter())
+            .map(|h| h.path.as_str())
+            .collect();
+        assert!(
+            reserved.iter().all(|p| !p.contains("controller")),
+            "{reserved:?}"
+        );
+    }
+}
+
+/// C# 实体类 `ProductAttribute : BaseEntity<ProductAttribute>`、普通 TS 函数不能被误判为注解：
+/// 只是引用它们的文件照常返回。
+#[tokio::test]
+async fn csharp_entity_and_plain_ts_function_are_not_annotations() {
+    let pool = sqlite_pool().await;
+    let files: Vec<(String, String)> = vec![
+        (
+            "cs/QzSkuAttribute.cs".into(),
+            "public class QzSkuAttribute : BaseEntity<QzSkuAttribute>, IAttribute { public string Name { get; set; } }".into(),
+        ),
+        (
+            "cs/SkuService.cs".into(),
+            "public class SkuService { List<QzSkuAttribute> Load() => db.Set<QzSkuAttribute>().ToList(); }".into(),
+        ),
+        (
+            "cs/SkuController.cs".into(),
+            "public class SkuController { QzSkuAttribute Get(int id) => null; }".into(),
+        ),
+        (
+            "ts/format.ts".into(),
+            "export function QzFormatDate(d: Date): string {\n  return d.toISOString();\n}".into(),
+        ),
+        (
+            "ts/a.ts".into(),
+            "import { QzFormatDate } from './format';\nconst s = QzFormatDate(new Date());".into(),
+        ),
+        (
+            "ts/b.ts".into(),
+            "export const label = (d: Date) => QzFormatDate(d);".into(),
+        ),
+    ];
+    let names = seed(&pool, "cs-ts-neg", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["QzSkuAttribute"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(recall.hits.len(), 3, "{:?}", paths(&recall.hits));
+    let recall = store
+        .search_ident(&terms(&["QzFormatDate"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(recall.hits.len(), 3, "{:?}", paths(&recall.hits));
+}
+
 /// 库里没有注解定义：不过滤（贴注解的 chunk 是仅有的证据）。
 #[tokio::test]
 async fn no_annotation_definition_means_no_filtering() {

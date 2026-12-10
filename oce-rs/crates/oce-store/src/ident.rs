@@ -58,6 +58,8 @@ const COL_BYTES: usize = SEG_CHUNKS / 8;
 const COL_STRIDE: i64 = SIG_BITS_N as i64;
 /// 每个「处理/定义」分组最多收集的候选 chunk。
 const HANDLER_GROUP_CAP: usize = 300;
+/// 其它语言（C#/TS）的定义/处理用法分组最多收集的候选 chunk（真命中通常只有个位数）。
+const AUX_GROUP_CAP: usize = 100;
 /// 每个普通分组最多收集的候选 chunk。
 const BASE_GROUP_CAP: usize = 250;
 /// 强注解标识符（`@X`）的普通分组验证上限：处理类可能排在候选很靠后的位置，
@@ -143,7 +145,8 @@ struct BaseList {
 }
 
 struct ScanOut {
-    handler: Vec<Vec<Hash>>,
+    /// 「处理/定义」分组的候选与按 scope 过滤后最多取的个数。
+    handler: Vec<(Vec<Hash>, usize)>,
     base: Vec<Option<BaseList>>,
 }
 
@@ -154,7 +157,7 @@ impl ScanOut {
     fn union(&self) -> Vec<Hash> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for h in self.handler.iter().flatten() {
+        for h in self.handler.iter().flat_map(|(list, _)| list) {
             if seen.insert(*h) {
                 out.push(*h);
             }
@@ -183,12 +186,8 @@ impl ScanOut {
     fn order(&self, in_scope: &HashSet<Hash>) -> (Vec<Hash>, Vec<usize>, Vec<usize>, bool) {
         let mut seen: HashSet<Hash> = HashSet::new();
         let mut ordered: Vec<Hash> = Vec::new();
-        for list in &self.handler {
-            for h in list
-                .iter()
-                .filter(|h| in_scope.contains(*h))
-                .take(HANDLER_GROUP_CAP)
-            {
+        for (list, limit) in &self.handler {
+            for h in list.iter().filter(|h| in_scope.contains(*h)).take(*limit) {
                 if seen.insert(*h) {
                     ordered.push(*h);
                 }
@@ -1046,7 +1045,9 @@ impl Inner {
         let caps: Vec<usize> = groups
             .iter()
             .map(|g| {
-                let base = if g.handler {
+                let base = if g.aux {
+                    AUX_GROUP_CAP
+                } else if g.handler {
                     HANDLER_GROUP_CAP
                 } else if g.short {
                     SHORT_CAP
@@ -1150,7 +1151,7 @@ impl Inner {
                 .filter_map(|(si, pos)| hash_at(*si, *pos))
                 .collect();
             if group.handler {
-                out.handler.push(hashes);
+                out.handler.push((hashes, caps[gi] / depth));
             } else {
                 let limit = if totals[gi] > COMMON_THRESHOLD && !group.short && shallow[group.ident]
                 {
@@ -1314,7 +1315,7 @@ impl Inner {
             for (_, content) in &contents {
                 let lc = content.to_ascii_lowercase();
                 for &i in &candidates {
-                    if !defined[i] && defines_annotation(&lc, &needles[i].bare) {
+                    if !defined[i] && defines_annotation(content, &lc, &needles[i].bare) {
                         defined[i] = true;
                     }
                 }
@@ -1328,7 +1329,7 @@ impl Inner {
         let mut verified_chunks = vec![0usize; needles.len()];
         let mut handler_files: Vec<HashSet<&str>> = vec![HashSet::new(); needles.len()];
         for (hash, content) in contents {
-            let features = score_content(&content.to_ascii_lowercase(), needles);
+            let features = score_content(&content, needles);
             if features.is_empty() {
                 continue;
             }
