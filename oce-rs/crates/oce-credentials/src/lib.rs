@@ -195,6 +195,12 @@ struct IdRow {
     id: i64,
 }
 
+/// 只取 kind 的行（校验凭据归属时读分组 kind）。
+#[derive(Debug, Clone, FromRow)]
+struct KindRow {
+    kind: String,
+}
+
 /// 只取计数的行。
 #[derive(Debug, Clone, FromRow)]
 struct CountRow {
@@ -521,20 +527,7 @@ impl SqlCredentialStore {
         }
     }
 
-    /// 写入类语句（带 RETURNING *）：唯一冲突映射为 `CredentialConflict`。
-    async fn write_returning(&self, sql: &str, args: Vec<Arg>) -> OceResult<Option<Row>> {
-        match &self.pool {
-            DbPool::Sqlite(p) => bind_all!(sqlx::query_as::<_, Row>(sql), args)
-                .fetch_optional(p)
-                .await
-                .map_err(map_write),
-            DbPool::Postgres(p) => bind_all!(sqlx::query_as::<_, Row>(sql), args)
-                .fetch_optional(p)
-                .await
-                .map_err(map_write),
-        }
-    }
-
+    #[cfg(test)]
     async fn get_row(&self, id: i64) -> OceResult<Option<Row>> {
         let sql = format!("SELECT * FROM model_credentials WHERE id = {}", self.ph(1));
         Ok(self
@@ -544,21 +537,60 @@ impl SqlCredentialStore {
             .next())
     }
 
-    /// 校验凭据归属：分组必须存在，且 kind 与凭据（更新后的）kind 一致。
-    async fn check_group_for(&self, group_id: i64, kind: &str) -> OceResult<()> {
-        let sql = format!("SELECT kind FROM model_groups WHERE id = {}", self.ph(1));
-        let rows: Vec<(String,)> = match &self.pool {
-            DbPool::Sqlite(p) => sqlx::query_as(&sql).bind(group_id).fetch_all(p).await,
-            DbPool::Postgres(p) => sqlx::query_as(&sql).bind(group_id).fetch_all(p).await,
-        }
-        .map_err(map_db)?;
+    /// 事务内校验凭据归属：分组必须存在，且 kind 与凭据（更新后的）kind 一致。
+    /// PG 用 `FOR SHARE` 锁住分组行，使「校验通过」到「提交」之间分组不会被并发删除；
+    /// SQLite 先拿写锁，整个事务期间无其它写入者。校验与写入必须在同一事务里。
+    async fn tx_check_group_for(&self, tx: &mut Tx, group_id: i64, kind: &str) -> OceResult<()> {
+        self.tx_write_lock(tx, group_id).await?;
+        let lock = if matches!(self.pool, DbPool::Postgres(_)) {
+            " FOR SHARE"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT kind FROM model_groups WHERE id = {}{lock}",
+            self.ph(1)
+        );
+        let rows = tx
+            .fetch::<KindRow>(&sql, vec![Arg::Int(Some(group_id))])
+            .await
+            .map_err(map_db)?;
         match rows.first() {
             None => Err(group_id_invalid(format!("group {group_id} does not exist"))),
-            Some((group_kind,)) if group_kind != kind => Err(group_id_invalid(format!(
-                "group {group_id} has kind {group_kind:?}, which does not match credential kind {kind:?}"
+            Some(r) if r.kind != kind => Err(group_id_invalid(format!(
+                "group {group_id} has kind {:?}, which does not match credential kind {kind:?}",
+                r.kind
             ))),
             Some(_) => Ok(()),
         }
+    }
+
+    /// 事务内读取并锁住凭据行：PG `FOR UPDATE`；SQLite 先做空写入拿写锁。
+    /// 读取、套用补丁、归属校验、写入都在持锁期间完成，并发 PATCH 因此串行。
+    async fn tx_get_row_locked(&self, tx: &mut Tx, id: i64) -> OceResult<Option<Row>> {
+        let lock = match self.pool {
+            DbPool::Sqlite(_) => {
+                let sql = format!(
+                    "UPDATE model_credentials SET id = id WHERE id = {}",
+                    self.ph(1)
+                );
+                tx.execute(&sql, vec![Arg::Int(Some(id))])
+                    .await
+                    .map_err(map_db)?;
+                ""
+            }
+            DbPool::Postgres(_) => " FOR UPDATE",
+        };
+        let sql = format!(
+            "SELECT * FROM model_credentials WHERE id = {}{lock}",
+            self.ph(1)
+        );
+        Ok(tx
+            .fetch::<Row>(&sql, vec![Arg::Int(Some(id))])
+            .await
+            .map_err(map_db)?
+            .into_iter()
+            .next())
     }
 
     async fn begin(&self) -> OceResult<Tx> {
@@ -607,17 +639,23 @@ impl SqlCredentialStore {
             .next())
     }
 
-    /// 事务内：把同 kind 其它启用分组置为 disabled。PG 先按 id 顺序锁住该 kind 的全部分组行，
-    /// 避免两个并发启用互相等待对方持有的行而死锁（锁住后串行执行，后到者胜出）。
-    async fn tx_disable_others(&self, tx: &mut Tx, kind: &str, keep_id: i64) -> OceResult<()> {
+    /// 事务内：把同 kind 其它启用分组置为 disabled，返回目标分组 `keep_id` 是否仍存在。
+    /// PG 先按 id 顺序锁住该 kind 的全部分组行（避免并发启用互相等待而死锁，锁住后串行，后到者胜出），
+    /// 并在拿到锁之后重新确认目标仍在；目标已被并发删除时不做任何停用，调用方应回滚。
+    /// SQLite 在事务开头已持写锁，目标存在性由此前的读取保证。
+    async fn tx_disable_others(&self, tx: &mut Tx, kind: &str, keep_id: i64) -> OceResult<bool> {
         if matches!(self.pool, DbPool::Postgres(_)) {
             let sql = format!(
                 "SELECT id FROM model_groups WHERE kind = {} ORDER BY id FOR UPDATE",
                 self.ph(1)
             );
-            tx.fetch::<IdRow>(&sql, vec![Arg::Text(Some(kind.to_string()))])
+            let ids = tx
+                .fetch::<IdRow>(&sql, vec![Arg::Text(Some(kind.to_string()))])
                 .await
                 .map_err(map_group_write)?;
+            if !ids.iter().any(|r| r.id == keep_id) {
+                return Ok(false);
+            }
         }
         let sql = format!(
             "UPDATE model_groups SET status = 'disabled', updated_at = {} \
@@ -636,10 +674,11 @@ impl SqlCredentialStore {
         )
         .await
         .map_err(map_group_write)?;
-        Ok(())
+        Ok(true)
     }
 
-    async fn insert_row(&self, row: &Row) -> OceResult<CredentialRecord> {
+    /// 事务内插入一行凭据并返回保存后的记录；唯一冲突映射为 `CredentialConflict`。
+    async fn tx_insert_row(&self, tx: &mut Tx, row: &Row) -> OceResult<CredentialRecord> {
         let cols = row.columns();
         let names: Vec<&str> = cols.iter().map(|c| c.0).collect();
         let phs: Vec<String> = (1..=cols.len()).map(|i| self.ph(i)).collect();
@@ -649,9 +688,12 @@ impl SqlCredentialStore {
             phs.join(", ")
         );
         let args = cols.into_iter().map(|c| c.1).collect();
-        let saved = self
-            .write_returning(&sql, args)
-            .await?
+        let saved = tx
+            .fetch::<Row>(&sql, args)
+            .await
+            .map_err(map_write)?
+            .into_iter()
+            .next()
             .ok_or_else(|| OceError::infra("credential insert returned no row"))?;
         Ok(saved.to_record())
     }
@@ -672,10 +714,14 @@ impl CredentialAdminStore for SqlCredentialStore {
     async fn create(&self, data: CredentialCreate) -> OceResult<CredentialRecord> {
         validate_kind(&data.kind)?;
         let row = Row::from_create(data, Utc::now());
+        let mut tx = self.begin().await?;
         if let Some(group_id) = row.group_id {
-            self.check_group_for(group_id, &row.kind).await?;
+            self.tx_check_group_for(&mut tx, group_id, &row.kind)
+                .await?;
         }
-        self.insert_row(&row).await
+        let record = self.tx_insert_row(&mut tx, &row).await?;
+        tx.commit().await.map_err(map_write)?;
+        Ok(record)
     }
 
     async fn update(
@@ -686,7 +732,8 @@ impl CredentialAdminStore for SqlCredentialStore {
         if let Some(kind) = &changes.kind {
             validate_kind(kind)?;
         }
-        let Some(mut row) = self.get_row(credential_id).await? else {
+        let mut tx = self.begin().await?;
+        let Some(mut row) = self.tx_get_row_locked(&mut tx, credential_id).await? else {
             return Ok(None);
         };
         let mut touched = Row::patched_columns(&changes);
@@ -695,7 +742,8 @@ impl CredentialAdminStore for SqlCredentialStore {
         let regroup = changes.kind.is_some() || changes.group_id.is_some_and(|g| g != 0);
         row.apply_patch(changes);
         if let (true, Some(group_id)) = (regroup, row.group_id) {
-            self.check_group_for(group_id, &row.kind).await?;
+            self.tx_check_group_for(&mut tx, group_id, &row.kind)
+                .await?;
         }
         row.updated_at = Utc::now();
 
@@ -717,10 +765,14 @@ impl CredentialAdminStore for SqlCredentialStore {
         );
         let mut args: Vec<Arg> = cols.into_iter().map(|c| c.1).collect();
         args.push(Arg::Int(Some(credential_id)));
-        Ok(self
-            .write_returning(&sql, args)
-            .await?
-            .map(|r| r.to_record()))
+        let saved = tx
+            .fetch::<Row>(&sql, args)
+            .await
+            .map_err(map_write)?
+            .into_iter()
+            .next();
+        tx.commit().await.map_err(map_write)?;
+        Ok(saved.map(|r| r.to_record()))
     }
 
     async fn delete(&self, credential_id: i64) -> OceResult<bool> {
@@ -749,19 +801,23 @@ impl CredentialAdminStore for SqlCredentialStore {
         if let Some(kind) = &changes.kind {
             validate_kind(kind)?;
         }
-        let Some(mut row) = self.get_row(credential_id).await? else {
+        let mut tx = self.begin().await?;
+        let Some(mut row) = self.tx_get_row_locked(&mut tx, credential_id).await? else {
             return Ok(None);
         };
         // 省略 api_key 即复用源 key：这正是「同一把 key 换用途」复制的关键。
         row.apply_patch(changes);
         if let Some(group_id) = row.group_id {
-            self.check_group_for(group_id, &row.kind).await?;
+            self.tx_check_group_for(&mut tx, group_id, &row.kind)
+                .await?;
         }
         let now = Utc::now();
         row.created_at = now;
         row.updated_at = now;
         row.last_used_at = None;
-        Ok(Some(self.insert_row(&row).await?))
+        let record = self.tx_insert_row(&mut tx, &row).await?;
+        tx.commit().await.map_err(map_write)?;
+        Ok(Some(record))
     }
 }
 
@@ -800,12 +856,20 @@ impl CredentialResolver for SqlCredentialStore {
             return Ok(None);
         };
         let sql = format!(
-            "SELECT * FROM model_credentials WHERE group_id = {} AND status = 'active' \
+            "SELECT * FROM model_credentials WHERE group_id = {} AND kind = {} AND status = 'active' \
              AND endpoint IS NOT NULL AND model IS NOT NULL ORDER BY priority, id",
-            self.ph(1)
+            self.ph(1),
+            self.ph(2)
         );
+        // 再按 kind 过滤作为纵深防御：即使有历史脏数据（凭据 kind 与分组不一致）也不会混进池里。
         let rows = self
-            .fetch_rows(&sql, vec![Arg::Int(Some(group.id))])
+            .fetch_rows(
+                &sql,
+                vec![
+                    Arg::Int(Some(group.id)),
+                    Arg::Text(Some(group.kind.clone())),
+                ],
+            )
             .await?;
         Ok(Some(
             group.to_active(rows.iter().map(Row::to_active).collect()),
@@ -868,7 +932,9 @@ impl ModelGroupAdminStore for SqlCredentialStore {
             .map(|r| r.id)
             .ok_or_else(|| OceError::infra("model group insert returned no row"))?;
         if want_active {
-            self.tx_disable_others(&mut tx, &data.kind, id).await?;
+            if !self.tx_disable_others(&mut tx, &data.kind, id).await? {
+                return Err(OceError::infra("model group vanished during activation"));
+            }
             let sql = format!(
                 "UPDATE model_groups SET status = 'active', updated_at = {} WHERE id = {}",
                 self.ph(1),
@@ -917,9 +983,13 @@ impl ModelGroupAdminStore for SqlCredentialStore {
             cols.push(("min_score", Arg::Float(changes.min_score)));
         }
         cols.push(("updated_at", Arg::Time(Utc::now())));
-        if changes.status.as_deref() == Some(GROUP_STATUS_ACTIVE) {
-            self.tx_disable_others(&mut tx, &current.kind, group_id)
-                .await?;
+        if changes.status.as_deref() == Some(GROUP_STATUS_ACTIVE)
+            && !self
+                .tx_disable_others(&mut tx, &current.kind, group_id)
+                .await?
+        {
+            // 目标在拿到分组锁前已被并发删除：回滚（drop），不能留下「其它分组已停用」的副作用。
+            return Ok(None);
         }
         let sets: Vec<String> = cols
             .iter()
@@ -933,10 +1003,18 @@ impl ModelGroupAdminStore for SqlCredentialStore {
         );
         let mut args: Vec<Arg> = cols.into_iter().map(|c| c.1).collect();
         args.push(Arg::Int(Some(group_id)));
-        tx.execute(&sql, args).await.map_err(map_group_write)?;
-        let row = self.tx_get_group(&mut tx, group_id).await?;
+        let affected = tx.execute(&sql, args).await.map_err(map_group_write)?;
+        let row = if affected == 0 {
+            None
+        } else {
+            self.tx_get_group(&mut tx, group_id).await?
+        };
+        let Some(row) = row else {
+            // 目标不存在：不提交（连同可能已做的停用一并回滚）。
+            return Ok(None);
+        };
         tx.commit().await.map_err(map_group_write)?;
-        Ok(row.map(|r| r.to_record()))
+        Ok(Some(row.to_record()))
     }
 
     async fn delete_group(&self, group_id: i64) -> OceResult<bool> {
@@ -1978,5 +2056,208 @@ mod tests {
         assert!(s.delete_group(a.id).await.unwrap());
         assert!(s.delete_group(b.id).await.unwrap());
         assert!(s.delete_group(rg.id).await.unwrap());
+
+        // 并发一致性：校验与写入同事务、启用与删除互斥
+        let sfx = sfx.to_string();
+        race_kind_change_vs_group_join(&s, &sfx).await;
+        race_group_write_vs_delete(&s, &sfx).await;
+        race_activate_vs_delete(&s, "rerank", &sfx).await;
+    }
+
+    // ------------------------------------------------ 并发一致性（SQLite 与 PG 共用）
+
+    /// 并发：A 把未归组凭据改成 rerank，B 把它加入 embed 分组。
+    /// 不变量：最终若有 group_id，凭据 kind 必须与分组 kind 一致；失败只能是 422。
+    async fn race_kind_change_vs_group_join(s: &std::sync::Arc<SqlCredentialStore>, sfx: &str) {
+        let g = s
+            .create_group(group("embed", &format!("race-join-{sfx}")))
+            .await
+            .unwrap();
+        for round in 0..8 {
+            let c = s
+                .create(channel(
+                    "embed",
+                    &format!("race-join-{sfx}-{round}"),
+                    None,
+                    1,
+                ))
+                .await
+                .unwrap();
+            let (s1, s2) = (s.clone(), s.clone());
+            let a = tokio::spawn(async move {
+                s1.update(
+                    c.id,
+                    CredentialPatch {
+                        kind: Some("rerank".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            let b = tokio::spawn(async move {
+                s2.update(
+                    c.id,
+                    CredentialPatch {
+                        group_id: Some(g.id),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            for r in [a.await.unwrap(), b.await.unwrap()] {
+                match r {
+                    Ok(_) => {}
+                    Err(e) => assert!(is_group_id_validation(&e), "{e:?}"),
+                }
+            }
+            let row = s.get_row(c.id).await.unwrap().unwrap();
+            if let Some(gid) = row.group_id {
+                assert_eq!(
+                    (gid, row.kind.as_str()),
+                    (g.id, "embed"),
+                    "kind 与分组不一致"
+                );
+            }
+            assert!(s.delete(c.id).await.unwrap());
+        }
+        assert!(s.delete_group(g.id).await.unwrap());
+    }
+
+    /// 并发：create / duplicate 归入分组 vs 删除该分组。
+    /// 不变量：要么凭据创建成功且删分组被拒（冲突），要么创建被 422 拒绝且分组已删；绝不出现外键 / 基础设施错误。
+    async fn race_group_write_vs_delete(s: &std::sync::Arc<SqlCredentialStore>, sfx: &str) {
+        for round in 0..8 {
+            let g = s
+                .create_group(group("embed", &format!("race-del-{sfx}-{round}")))
+                .await
+                .unwrap();
+            let name = format!("race-del-{sfx}-{round}");
+            let (s1, s2) = (s.clone(), s.clone());
+            let gid = g.id;
+            let create_task =
+                tokio::spawn(async move { s1.create(channel("embed", &name, Some(gid), 1)).await });
+            let delete_task = tokio::spawn(async move { s2.delete_group(gid).await });
+            let created = create_task.await.unwrap();
+            let deleted = delete_task.await.unwrap();
+            match (created, deleted) {
+                (Ok(c), Err(OceError::CredentialConflict(_))) => {
+                    assert!(s.delete(c.id).await.unwrap());
+                    assert!(s.delete_group(gid).await.unwrap());
+                }
+                (Ok(c), Ok(true)) => {
+                    // 先创建后删除不可能成功（组内有渠道）；允许的唯一情形是删除先于创建的提交 ——
+                    // 此时创建必须被拒，所以到这里说明不变量被破坏。
+                    panic!("分组已删除但渠道 {} 仍创建成功", c.id);
+                }
+                (Err(e), Ok(true)) => assert!(is_group_id_validation(&e), "{e:?}"),
+                (c, d) => panic!("unexpected: {c:?} / {d:?}"),
+            }
+        }
+    }
+
+    /// 并发：启用分组 b vs 删除 b。若启用因目标已删而返回 None，原启用分组 a 必须保持 active（不留半截停用）。
+    async fn race_activate_vs_delete(
+        s: &std::sync::Arc<SqlCredentialStore>,
+        kind: &str,
+        sfx: &str,
+    ) {
+        for round in 0..8 {
+            let a = s
+                .create_group(ModelGroupCreate {
+                    status: Some("active".into()),
+                    ..group(kind, &format!("race-act-a-{sfx}-{round}"))
+                })
+                .await
+                .unwrap();
+            let b = s
+                .create_group(group(kind, &format!("race-act-b-{sfx}-{round}")))
+                .await
+                .unwrap();
+            let (s1, s2) = (s.clone(), s.clone());
+            let bid = b.id;
+            let act = tokio::spawn(async move { s1.activate_group(bid).await });
+            let del = tokio::spawn(async move { s2.delete_group(bid).await });
+            let activated = act.await.unwrap().unwrap();
+            assert!(del.await.unwrap().unwrap());
+            let groups = s.list_groups().await.unwrap();
+            let a_now = groups.iter().find(|g| g.id == a.id).unwrap();
+            if activated.is_none() {
+                assert_eq!(a_now.status, "active", "启用返回 None 却停用了原分组");
+            }
+            assert!(groups.iter().all(|g| g.id != bid));
+            assert!(s.delete_group(a.id).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn sqlite_concurrent_consistency() {
+        let path = std::env::temp_dir().join(format!("oce-cred-race-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pool =
+            oce_db::connect_and_migrate(&format!("sqlite+aiosqlite:///{}", path.display()), 4, 0)
+                .await
+                .unwrap();
+        let s = std::sync::Arc::new(SqlCredentialStore::new(pool));
+        race_kind_change_vs_group_join(&s, "s").await;
+        race_group_write_vs_delete(&s, "s").await;
+        race_activate_vs_delete(&s, "embed", "s").await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn activate_and_update_nonexistent_group_leave_active_untouched() {
+        let s = store().await;
+        let a = s
+            .create_group(ModelGroupCreate {
+                status: Some("active".into()),
+                ..group("embed", "a")
+            })
+            .await
+            .unwrap();
+        assert!(s.activate_group(12345).await.unwrap().is_none());
+        assert!(
+            s.update_group(
+                12345,
+                ModelGroupPatch {
+                    status: Some("active".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(s.list_groups().await.unwrap()[0].id, a.id);
+        assert_eq!(s.list_groups().await.unwrap()[0].status, "active");
+    }
+
+    #[tokio::test]
+    async fn resolve_active_group_filters_dirty_kind_rows() {
+        let s = store().await;
+        let g = s
+            .create_group(ModelGroupCreate {
+                status: Some("active".into()),
+                ..group("embed", "g")
+            })
+            .await
+            .unwrap();
+        let ok = s
+            .create(channel("embed", "ok", Some(g.id), 1))
+            .await
+            .unwrap();
+        let dirty = s.create(channel("rerank", "dirty", None, 2)).await.unwrap();
+        // 绕过应用层校验直接写入历史脏数据：rerank 凭据挂在 embed 分组下
+        let DbPool::Sqlite(p) = &s.pool else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE model_credentials SET group_id = ? WHERE id = ?")
+            .bind(g.id)
+            .bind(dirty.id)
+            .execute(p)
+            .await
+            .unwrap();
+        let got = s.resolve_active_group("embed").await.unwrap().unwrap();
+        let ids: Vec<i64> = got.channels.iter().map(|c| c.id).collect();
+        assert_eq!(ids, [ok.id]);
     }
 }
