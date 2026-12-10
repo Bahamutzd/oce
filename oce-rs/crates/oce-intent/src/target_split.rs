@@ -1,0 +1,757 @@
+//! 多目标问题的重排子问题拆分（纯文本）。
+//!
+//! 「用户密码支持哪些加密方式，SM4 和 BCrypt 的实现在哪里」同时问了几件事：rerank 拿整句比对时，
+//! 只回答其中一件的片段（只回答「支持哪些加密方式」的 `EncryptDecryptData`）分数落在中段、贴着截断线，
+//! 远端分数的细微波动就让它时有时无。拆成「通用子问题」与「每个目标一个子问题」分别重排后，
+//! 每个片段在与它最相关的子问题里拿到明确的分数。
+//!
+//! 目标只认 [`extract_ident_terms`] 的强线索（`SM4`、`BCrypt`、`@CestcIgnore`）；弱线索（`Feign`）、
+//! 无线索、单目标、目标过多都不拆分（返回 `None`），调用方保持原有的单查询路径。
+
+use oce_core::search::IdentTerm;
+
+use crate::ident_terms::extract_ident_terms;
+use crate::patterns::{BACKTICK, FILENAME_TOKEN, PATH_TOKEN};
+
+/// 目标数上限：rerank 调用次数随子问题数成倍增加，目标再多时每个子问题也不再有区分度。
+pub const MAX_SPLIT_TARGETS: usize = 4;
+
+/// 子句分隔符；代码 token、反引号内、两个目标之间的逗号不算分隔。
+const CLAUSE_DELIMITERS: &[char] = &['，', '。', '；', ';', ',', '.', '!', '?', '！', '？', '\n'];
+
+/// 并列目标之间的连接词（长的在前：`以及` 先于 `及`）。去掉一个目标时，与它相邻的一个连接词一并去掉。
+const CONNECTORS: &[&str] = &[
+    "以及", "或者", "还有", "and", "or", "&", "和", "与", "及", "跟", "或", "、", "/", "，", ",",
+];
+
+/// 判断「有没有实质内容」时忽略的疑问词、泛指词与虚词（长的在前）：
+/// 去掉目标后只剩「的实现在哪里」「怎么实现的」「是什么」的子问题对重排没有区分度。
+const CJK_FILLERS: &[&str] = &[
+    "在哪里",
+    "在哪儿",
+    "为什么",
+    "怎么样",
+    "是什么",
+    "在哪",
+    "哪里",
+    "哪儿",
+    "哪些",
+    "哪个",
+    "什么",
+    "怎么",
+    "怎样",
+    "如何",
+    "实现",
+    "定义",
+    "调用",
+    "引用",
+    "使用",
+    "用法",
+    "作用",
+    "区别",
+    "代码",
+    "源码",
+    "逻辑",
+    "位置",
+    "方法",
+    "函数",
+    "文件",
+    "处理",
+    "分别",
+    "以及",
+    "或者",
+    "还有",
+    "一下",
+    "请问",
+    "帮我",
+    "找到",
+    "查找",
+    "看看",
+    "的",
+    "地",
+    "得",
+    "了",
+    "吗",
+    "呢",
+    "吧",
+    "啊",
+    "是",
+    "被",
+    "有",
+    "在",
+    "和",
+    "与",
+    "及",
+    "跟",
+    "或",
+    "都",
+    "类",
+    "找",
+    "请",
+];
+
+/// 英文问句里的疑问词、助动词与泛指词（同上，只用于判断实质内容）。
+const EN_FILLERS: &[&str] = &[
+    "about",
+    "and",
+    "are",
+    "between",
+    "call",
+    "called",
+    "calls",
+    "can",
+    "class",
+    "classes",
+    "code",
+    "define",
+    "defined",
+    "definition",
+    "did",
+    "difference",
+    "does",
+    "explain",
+    "file",
+    "files",
+    "find",
+    "for",
+    "from",
+    "function",
+    "functions",
+    "handle",
+    "handled",
+    "how",
+    "implement",
+    "implementation",
+    "implemented",
+    "its",
+    "located",
+    "logic",
+    "method",
+    "methods",
+    "please",
+    "show",
+    "that",
+    "the",
+    "their",
+    "there",
+    "these",
+    "this",
+    "those",
+    "use",
+    "used",
+    "uses",
+    "usage",
+    "was",
+    "were",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "why",
+    "with",
+    "work",
+    "works",
+    "you",
+];
+
+fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// 目标在问题里的一处出现（字节区间含写法外壳：`@X`、`` `X` ``、`[X]`、`X(...)`）。
+#[derive(Debug, Clone, Copy)]
+struct Occurrence {
+    start: usize,
+    end: usize,
+    /// 目标编号（按首次出现顺序）。
+    target: usize,
+}
+
+/// 按标点切出的子句（字节区间不含分隔符）；`delimiter` 是紧随其后的分隔符，拼接子问题时沿用。
+#[derive(Debug, Clone, Copy)]
+struct Clause {
+    start: usize,
+    end: usize,
+    delimiter: Option<char>,
+}
+
+impl Clause {
+    fn contains(&self, o: &Occurrence) -> bool {
+        o.start >= self.start && o.end <= self.end
+    }
+}
+
+/// 多目标问题拆成重排子问题：通用子问题（若有实质内容）在前，其后每个目标一个，去重。
+/// 目标少于 2 个或多于 [`MAX_SPLIT_TARGETS`] 个、不同的子问题少于 2 个时返回 `None`。
+pub fn split_target_queries(query: &str) -> Option<Vec<String>> {
+    split_target_queries_with(query, &extract_ident_terms(query))
+}
+
+/// 同 [`split_target_queries`]，目标取自调用方给出的线索（管线用它注入的提取函数）。
+pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    for term in terms.iter().filter(|t| !t.weak) {
+        let bare = term.text.trim_start_matches('@').to_ascii_lowercase();
+        if !bare.is_empty() && !names.contains(&bare) {
+            names.push(bare);
+        }
+    }
+    if !(2..=MAX_SPLIT_TARGETS).contains(&names.len()) {
+        return None;
+    }
+    let (occurrences, target_count) = find_occurrences(query, &names);
+    if target_count < 2 {
+        return None;
+    }
+    let clauses = split_clauses(query, &occurrences);
+    let cjk = query.chars().any(is_cjk);
+    let targets_in: Vec<Vec<usize>> = clauses
+        .iter()
+        .map(|c| {
+            let mut found: Vec<usize> = occurrences
+                .iter()
+                .filter(|o| c.contains(o))
+                .map(|o| o.target)
+                .collect();
+            found.sort_unstable();
+            found.dedup();
+            found
+        })
+        .collect();
+
+    let mut queries: Vec<String> = Vec::new();
+    let general_parts: Vec<(String, Option<char>)> = if targets_in.iter().any(Vec::is_empty) {
+        clauses
+            .iter()
+            .zip(&targets_in)
+            .filter(|(_, targets)| targets.is_empty())
+            .map(|(c, _)| (render(query, c, &occurrences, |_| true), c.delimiter))
+            .collect()
+    } else {
+        // 没有通用子句：从各子句里去掉全部目标（连同悬空的连接词），只留有实质内容的部分。
+        let mut parts: Vec<(String, Option<char>)> = Vec::new();
+        for c in &clauses {
+            let text = render(query, c, &occurrences, |_| true);
+            if substantive(&text) && !parts.iter().any(|(p, _)| *p == text) {
+                parts.push((text, c.delimiter));
+            }
+        }
+        parts
+    };
+    let general = join(&general_parts, cjk);
+    if substantive(&general) {
+        queries.push(general);
+    }
+    for target in 0..target_count {
+        let parts: Vec<(String, Option<char>)> = clauses
+            .iter()
+            .zip(&targets_in)
+            .filter(|(_, targets)| targets.is_empty() || targets.contains(&target))
+            .map(|(c, _)| (render(query, c, &occurrences, |t| t != target), c.delimiter))
+            .collect();
+        let sub = join(&parts, cjk);
+        if !sub.is_empty() && !queries.contains(&sub) {
+            queries.push(sub);
+        }
+    }
+    (queries.len() >= 2).then_some(queries)
+}
+
+/// 找出各目标在问题里的出现位置。按「代码 token」（`ident(.ident)*`）匹配：token 本身或其中一段与目标
+/// 大小写不敏感相等即算出现，整个 token 一起去掉（`BCrypt.encode`）；同一 token 里的几个目标
+/// （`UserService.getUserById`）是一个限定名，合并为一个目标。路径、文件名里的同名片段不算。
+/// 返回 `(出现位置, 目标数)`，目标按首次出现顺序编号。
+fn find_occurrences(text: &str, names: &[String]) -> (Vec<Occurrence>, usize) {
+    let protected: Vec<(usize, usize)> = PATH_TOKEN
+        .spans(text)
+        .into_iter()
+        .chain(FILENAME_TOKEN.spans(text))
+        .collect();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let byte_at = |idx: usize| chars.get(idx).map_or(text.len(), |&(b, _)| b);
+    let mut tokens: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if !is_ident_char(chars[i].1) || (i > 0 && is_ident_char(chars[i - 1].1)) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+        loop {
+            let seg_start = j;
+            while j < chars.len() && is_ident_char(chars[j].1) {
+                j += 1;
+            }
+            segments.push((byte_at(seg_start), byte_at(j)));
+            let continues =
+                j + 1 < chars.len() && chars[j].1 == '.' && is_ident_char(chars[j + 1].1);
+            if !continues {
+                break;
+            }
+            j += 1;
+        }
+        let (start, end) = (byte_at(i), byte_at(j));
+        i = j;
+        if protected.iter().any(|&(s, e)| start >= s && start < e) {
+            continue;
+        }
+        let whole = &text[start..end];
+        let matched: Vec<usize> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                whole.eq_ignore_ascii_case(name)
+                    || segments
+                        .iter()
+                        .any(|&(s, e)| text[s..e].eq_ignore_ascii_case(name))
+            })
+            .map(|(k, _)| k)
+            .collect();
+        if !matched.is_empty() {
+            tokens.push((start, end, matched));
+        }
+    }
+
+    // 同一 token 里的目标合并（并查集）。
+    let mut parent: Vec<usize> = (0..names.len()).collect();
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for (_, _, matched) in &tokens {
+        for pair in matched.windows(2) {
+            let (a, b) = (root(&mut parent, pair[0]), root(&mut parent, pair[1]));
+            parent[b] = a;
+        }
+    }
+    let mut ids: Vec<Option<usize>> = vec![None; names.len()];
+    let mut count = 0;
+    let mut occurrences = Vec::with_capacity(tokens.len());
+    for (start, end, matched) in tokens {
+        let r = root(&mut parent, matched[0]);
+        let target = *ids[r].get_or_insert_with(|| {
+            count += 1;
+            count - 1
+        });
+        let (start, end) = with_shell(text, start, end);
+        occurrences.push(Occurrence { start, end, target });
+    }
+    (occurrences, count)
+}
+
+/// 把 token 区间扩展到写法外壳：紧随的参数表 `X(...)`、`@X`、`[X]`、反引号。
+fn with_shell(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+    if text[end..].starts_with('(') {
+        if let Some(close) = matching_paren(text, end) {
+            end = close + 1;
+        }
+    }
+    if text[..start].ends_with('@') {
+        start -= 1;
+    }
+    if text[..start].ends_with('[') && text[end..].starts_with(']') {
+        start -= 1;
+        end += 1;
+    }
+    if text[..start].ends_with('`') && text[end..].starts_with('`') {
+        start -= 1;
+        end += 1;
+    }
+    (start, end)
+}
+
+/// `open` 处的 `(` 对应的 `)`；跨行或过长（> 160 字符）不认。
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, c) in text[open..].char_indices().take(160) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            '\n' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 按标点切子句。目标（含外壳）、反引号内、标识符之间的点号（`v1.2`）不切；
+/// 两个目标之间只隔一个逗号（`SM4，BCrypt 的实现`）时逗号是并列连接，也不切。
+fn split_clauses(text: &str, occurrences: &[Occurrence]) -> Vec<Clause> {
+    let ticks = BACKTICK.spans(text);
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut clauses = Vec::new();
+    let mut start = 0;
+    for (k, &(b, c)) in chars.iter().enumerate() {
+        if !CLAUSE_DELIMITERS.contains(&c) {
+            continue;
+        }
+        let in_target = occurrences.iter().any(|o| b >= o.start && b < o.end);
+        let in_ticks = ticks.iter().any(|&(s, e)| b > s && b < e);
+        let dotted = c == '.'
+            && k > 0
+            && is_ident_char(chars[k - 1].1)
+            && chars.get(k + 1).is_some_and(|&(_, n)| is_ident_char(n));
+        let listed = matches!(c, ',' | '，') && {
+            let before = text[..b].trim_end().len();
+            let after = text.len() - text[b + c.len_utf8()..].trim_start().len();
+            occurrences.iter().any(|o| o.end == before)
+                && occurrences.iter().any(|o| o.start == after)
+        };
+        if in_target || in_ticks || dotted || listed {
+            continue;
+        }
+        if !text[start..b].trim().is_empty() {
+            clauses.push(Clause {
+                start,
+                end: b,
+                delimiter: Some(c),
+            });
+        }
+        start = b + c.len_utf8();
+    }
+    if !text[start..].trim().is_empty() {
+        clauses.push(Clause {
+            start,
+            end: text.len(),
+            delimiter: None,
+        });
+    }
+    clauses
+}
+
+/// 子句原文去掉 `drop` 为真的目标（连同外壳与相邻的一个连接词），整理空白；没有要去掉的目标时原样（去首尾空白）。
+fn render(
+    text: &str,
+    clause: &Clause,
+    occurrences: &[Occurrence],
+    drop: impl Fn(usize) -> bool,
+) -> String {
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    for o in occurrences
+        .iter()
+        .filter(|o| clause.contains(o) && drop(o.target))
+    {
+        cuts.push((o.start, o.end));
+        let free = |cut: &(usize, usize), cuts: &[(usize, usize)]| {
+            !cuts.iter().any(|&(s, e)| cut.0 < e && s < cut.1)
+        };
+        let before = connector_before(text, clause.start, o.start).filter(|c| free(c, &cuts));
+        if let Some(cut) =
+            before.or_else(|| connector_after(text, o.end, clause.end).filter(|c| free(c, &cuts)))
+        {
+            cuts.push(cut);
+        }
+    }
+    let raw = &text[clause.start..clause.end];
+    if cuts.is_empty() {
+        return raw.trim().to_owned();
+    }
+    cuts.sort_unstable();
+    let mut out = String::with_capacity(raw.len());
+    // 删除处两侧都是英文字母数字时留一个空格，免得把前后两个词粘在一起。
+    let mut keep = |piece: &str| {
+        let glued = out
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+            && piece
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if glued {
+            out.push(' ');
+        }
+        out.push_str(piece);
+    };
+    let mut pos = clause.start;
+    for (s, e) in cuts {
+        if s > pos {
+            keep(&text[pos..s]);
+        }
+        pos = pos.max(e);
+    }
+    keep(&text[pos..clause.end]);
+    tidy(&out)
+}
+
+/// 位置 `at` 之前（跳过空白）紧挨着的连接词区间。英文连接词要求整词。
+fn connector_before(text: &str, lo: usize, at: usize) -> Option<(usize, usize)> {
+    let head = text[lo..at].trim_end();
+    let end = lo + head.len();
+    CONNECTORS.iter().find_map(|conn| {
+        if !head.ends_with(conn) {
+            return None;
+        }
+        let start = end - conn.len();
+        let word = conn.starts_with(|c: char| c.is_ascii_alphabetic());
+        let glued = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        (!word || !glued).then_some((start, end))
+    })
+}
+
+/// 位置 `at` 之后（跳过空白）紧挨着的连接词区间。英文连接词要求整词。
+fn connector_after(text: &str, at: usize, hi: usize) -> Option<(usize, usize)> {
+    let tail = text[at..hi].trim_start();
+    let start = hi - tail.len();
+    CONNECTORS.iter().find_map(|conn| {
+        if !tail.starts_with(conn) {
+            return None;
+        }
+        let end = start + conn.len();
+        let word = conn.starts_with(|c: char| c.is_ascii_alphabetic());
+        let glued = text[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        (!word || !glued).then_some((start, end))
+    })
+}
+
+/// 合并空白、去掉两个非 ASCII 字符（汉字、全角标点）之间因删除留下的空格、去掉开头悬空的「的」。
+fn tidy(text: &str) -> String {
+    let collapsed: Vec<char> = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    for (k, &c) in collapsed.iter().enumerate() {
+        let between_wide = c == ' '
+            && k > 0
+            && !collapsed[k - 1].is_ascii()
+            && collapsed.get(k + 1).is_some_and(|n| !n.is_ascii());
+        if !between_wide {
+            out.push(c);
+        }
+    }
+    out.strip_prefix('的').unwrap_or(&out).trim().to_owned()
+}
+
+/// 子句按原顺序拼接，子句之间沿用原分隔符（原文最后一个子句没有分隔符时用逗号）。
+fn join(parts: &[(String, Option<char>)], cjk: bool) -> String {
+    let parts: Vec<&(String, Option<char>)> = parts.iter().filter(|(t, _)| !t.is_empty()).collect();
+    let mut out = String::new();
+    for (k, (text, delimiter)) in parts.iter().enumerate() {
+        out.push_str(text);
+        if k + 1 == parts.len() {
+            break;
+        }
+        match delimiter {
+            Some('\n') => out.push('\n'),
+            Some(c) if c.is_ascii() => {
+                out.push(*c);
+                out.push(' ');
+            }
+            Some(c) => out.push(*c),
+            None if cjk => out.push('，'),
+            None => out.push_str(", "),
+        }
+    }
+    out
+}
+
+/// 去掉疑问词、泛指词与虚词后，至少还有 2 个汉字或一个 3 个字母以上的英文词。
+fn substantive(text: &str) -> bool {
+    let mut rest = text.to_owned();
+    for filler in CJK_FILLERS {
+        rest = rest.replace(filler, " ");
+    }
+    if rest.chars().filter(|&c| is_cjk(c)).count() >= 2 {
+        return true;
+    }
+    rest.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|w| w.len() >= 3 && !EN_FILLERS.contains(&w.to_ascii_lowercase().as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(q: &str) -> Option<Vec<String>> {
+        split_target_queries(q)
+    }
+
+    #[test]
+    fn user_reported_multi_target_queries() {
+        assert_eq!(
+            split("用户密码支持哪些加密方式，SM4 和 BCrypt 的实现在哪里").unwrap(),
+            [
+                "用户密码支持哪些加密方式",
+                "用户密码支持哪些加密方式，SM4 的实现在哪里",
+                "用户密码支持哪些加密方式，BCrypt 的实现在哪里",
+            ]
+        );
+        assert_eq!(
+            split("SM4 和 BCrypt 加密实现").unwrap(),
+            ["加密实现", "SM4 加密实现", "BCrypt 加密实现"]
+        );
+        assert_eq!(
+            split("用户密码支持哪些加密方式。SM4 的实现在哪里。BCrypt 的实现在哪里。").unwrap(),
+            [
+                "用户密码支持哪些加密方式",
+                "用户密码支持哪些加密方式。SM4 的实现在哪里",
+                "用户密码支持哪些加密方式。BCrypt 的实现在哪里",
+            ]
+        );
+        // 不加空格、连接词紧贴目标。
+        assert_eq!(
+            split("SM4和BCrypt是怎么实现的").unwrap(),
+            ["SM4是怎么实现的", "BCrypt是怎么实现的"]
+        );
+    }
+
+    #[test]
+    fn no_split_without_multiple_strong_targets() {
+        for q in [
+            // 无线索
+            "数据字典的缓存刷新是怎么实现的",
+            "登录密码输错多次后锁定账号的逻辑在哪里",
+            // 单目标
+            "BCrypt 密码加密的实现在哪里",
+            "加了 @CestcIgnore 注解的接口是怎么被识别为免登录放行的",
+            "MinIO 文件上传是怎么实现的",
+            // 只有弱线索
+            "Feign 调用下游服务时如何透传请求头里的 token",
+            "工作流任务审批通过时在哪里调用 Camunda 完成任务",
+            // 同一个目标写了两遍（大小写不同）
+            "BCrypt 和 bcrypt 的区别",
+            // 限定名里的两段是一个目标
+            "UserService.getUserById 在哪里调用",
+        ] {
+            assert_eq!(split(q), None, "{q}");
+        }
+        // 弱线索不算目标：一强一弱也不拆分。
+        assert_eq!(split("Feign 调用时 BCrypt 怎么用"), None);
+    }
+
+    #[test]
+    fn too_many_targets_are_not_split() {
+        assert!(split("SM4、SM3、AES256 和 BCrypt 的实现").is_some());
+        assert_eq!(split("SM4、SM3、AES256、RSA2048 和 BCrypt 的实现"), None);
+    }
+
+    #[test]
+    fn writing_shells_are_removed_with_the_target() {
+        assert_eq!(
+            split("`SM4` 和 `[BCrypt]` 加密实现").unwrap(),
+            ["加密实现", "`SM4` 加密实现", "`[BCrypt]` 加密实现"]
+        );
+        assert_eq!(
+            split("加了 @CestcIgnore 或 [AllowAnonymous] 的接口怎么放行").unwrap(),
+            [
+                "加了的接口怎么放行",
+                "加了 @CestcIgnore 的接口怎么放行",
+                "加了 [AllowAnonymous] 的接口怎么放行",
+            ]
+        );
+        assert_eq!(
+            split("`[CestcIgnore(\"x, y\")]` 与 @SkipAuth 是怎么放行的").unwrap(),
+            [
+                "是怎么放行的",
+                "`[CestcIgnore(\"x, y\")]` 是怎么放行的",
+                "@SkipAuth 是怎么放行的",
+            ]
+        );
+        // `BCrypt.encode(pwd)`：整个调用一起去掉，括号里的逗号不切子句。
+        assert_eq!(
+            split("SM4Utils 和 BCrypt.encode(pwd, salt) 的区别").unwrap(),
+            ["SM4Utils 的区别", "BCrypt.encode(pwd, salt) 的区别"]
+        );
+    }
+
+    #[test]
+    fn dangling_connectors_and_lists() {
+        assert_eq!(
+            split("SM4、SM3 以及 BCrypt 的加密实现").unwrap(),
+            [
+                "加密实现",
+                "SM4 的加密实现",
+                "SM3 的加密实现",
+                "BCrypt 的加密实现",
+            ]
+        );
+        // 两个目标之间只隔一个逗号：是并列，不切子句。
+        assert_eq!(
+            split("SM4，BCrypt 的实现在哪里").unwrap(),
+            ["SM4 的实现在哪里", "BCrypt 的实现在哪里"]
+        );
+        // 去掉目标后只剩空话：不要通用子问题。
+        assert_eq!(
+            split("SM4 和 BCrypt 是什么").unwrap(),
+            ["SM4 是什么", "BCrypt 是什么"]
+        );
+        assert_eq!(
+            split("How are SM4 and BCrypt implemented?").unwrap(),
+            ["How are SM4 implemented", "How are BCrypt implemented"]
+        );
+        assert_eq!(
+            split("How do SM4 and BCrypt hash passwords").unwrap(),
+            [
+                "How do hash passwords",
+                "How do SM4 hash passwords",
+                "How do BCrypt hash passwords",
+            ]
+        );
+    }
+
+    #[test]
+    fn clauses_without_targets_form_the_general_query() {
+        // 通用子句可以在后面；每个子问题按原顺序拼接。
+        assert_eq!(
+            split("SM4 的实现在哪里，BCrypt 的实现在哪里，它们分别用于哪些业务场景").unwrap(),
+            [
+                "它们分别用于哪些业务场景",
+                "SM4 的实现在哪里，它们分别用于哪些业务场景",
+                "BCrypt 的实现在哪里，它们分别用于哪些业务场景",
+            ]
+        );
+        // 没有通用子句、各子句去掉目标后都是空话：只有各目标的子问题。
+        assert_eq!(
+            split("SM4 的实现在哪里？BCrypt 的实现在哪里？").unwrap(),
+            ["SM4 的实现在哪里", "BCrypt 的实现在哪里"]
+        );
+        // 通用子句本身是空话：不单独成为子问题，但仍拼进各目标的子问题。
+        assert_eq!(
+            split("请问，SM4 和 BCrypt 在哪里").unwrap(),
+            ["请问，SM4 在哪里", "请问，BCrypt 在哪里"]
+        );
+    }
+
+    #[test]
+    fn identical_sub_queries_collapse() {
+        // 目标都出现在路径里（路径不算出现位置）：子问题全都相同，不拆分。
+        assert_eq!(
+            split_target_queries_with(
+                "src/SM4/BCrypt.java 是什么",
+                &[IdentTerm::strong("SM4"), IdentTerm::strong("BCrypt")]
+            ),
+            None
+        );
+        // 线索在问题里找不到（注入的提取函数）：不拆分。
+        assert_eq!(
+            split_target_queries_with(
+                "q",
+                &[IdentTerm::strong("SM4"), IdentTerm::strong("BCrypt")]
+            ),
+            None
+        );
+    }
+}
