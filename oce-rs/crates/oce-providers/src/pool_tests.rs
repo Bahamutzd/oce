@@ -272,6 +272,7 @@ fn embed_channel(id: i64, priority: i64, base: &str, model: &str) -> EmbedChanne
         name: format!("渠道{id}"),
         priority,
         query_priority: None,
+        purpose: String::new(),
         endpoint: format!("{base}/v1/embeddings"),
         api_key: format!("key-{id}"),
         model: model.into(),
@@ -658,6 +659,67 @@ async fn query_priority_ties_balance_retrieval_only() {
         pool.embed_query(&format!("q{i}")).await.unwrap();
     }
     assert_eq!((a.calls(), b.calls()), (6, 2), "同层无限制渠道轮询均分");
+}
+
+/// 用途：A 只建索引、B 只检索（priority 都一样），两条路径互不借用。
+fn purpose_pool(base_a: &str, base_b: &str) -> ChannelPoolEmbedder {
+    let mut index_only = embed_channel(1, 1, base_a, "m");
+    index_only.purpose = "index".into();
+    let mut query_only = embed_channel(2, 1, base_b, "m");
+    query_only.purpose = "query".into();
+    embed_pool(vec![index_only, query_only]).with_query_cache_capacity(0)
+}
+
+#[tokio::test]
+async fn purpose_keeps_each_path_on_its_own_channels() {
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = purpose_pool(&base_a, &base_b);
+    pool.embed_documents(&texts(4)).await.unwrap();
+    for i in 0..3 {
+        pool.embed_query(&format!("q{i}")).await.unwrap();
+    }
+    assert_eq!((a.calls(), b.calls()), (4, 3));
+}
+
+#[tokio::test]
+async fn purpose_excluded_channel_is_never_a_backup() {
+    // 只检索的 B 故障：查询失败，不会落到只建索引的 A。
+    let (a, b) = (Mock::new(1), Mock::with_mode(1, Mode::Status(503, None)));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = purpose_pool(&base_a, &base_b);
+    assert!(pool.embed_query("q").await.is_err());
+    assert_eq!(a.calls(), 0, "只建索引的渠道不做检索备用");
+    assert!(b.calls() >= 1);
+    // 只建索引的 A 故障：建索引失败，不会落到只检索的 B。
+    let (a, b) = (Mock::with_mode(1, Mode::Status(503, None)), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = purpose_pool(&base_a, &base_b);
+    assert!(pool.embed_documents(&texts(2)).await.is_err());
+    assert_eq!(b.calls(), 0);
+    assert!(a.calls() >= 1);
+}
+
+#[tokio::test]
+async fn pool_requires_a_channel_for_each_path() {
+    let mut only_index = embed_channel(1, 1, "http://127.0.0.1:9", "m");
+    only_index.purpose = "index".into();
+    let err = ChannelPoolEmbedder::new(
+        EmbedPoolConfig {
+            model: "group-model".into(),
+            dimensions: 4,
+            max_input_chars: 100,
+            input_overlap_chars: 4,
+            query_instruction: String::new(),
+            query_input_type: String::new(),
+            document_input_type: String::new(),
+            channels: vec![only_index],
+        },
+        None,
+    )
+    .err()
+    .expect("没有检索渠道应报错");
+    assert!(err.to_string().contains("queries"), "{err}");
 }
 
 #[tokio::test]
@@ -1204,6 +1266,43 @@ async fn configured_embedder_passes_channel_query_priority() {
         stats.iter().map(|s| s.requests).sum::<u64>(),
         a.calls() as u64 + 1
     );
+}
+
+#[tokio::test]
+async fn configured_embedder_rejects_group_without_a_query_channel() {
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let resolver = Arc::new(GroupResolver::default());
+    let only_index = |id: i64, base: &str| ActiveCredential {
+        purpose: "index".into(),
+        ..channel_cred("embed", id, base, "m")
+    };
+    resolver.groups.lock().unwrap().insert(
+        "embed".into(),
+        group("embed", vec![only_index(1, &base_a), only_index(2, &base_b)]),
+    );
+    let e = CredentialConfiguredEmbedder::new(resolver.clone(), embed_settings(), 4, None);
+    let err = e.reload().await.unwrap_err();
+    assert!(err.to_string().contains("检索"), "{err}");
+    // 改成一个只检索、一个都用：可以加载，检索不走只建索引的渠道
+    resolver.groups.lock().unwrap().insert(
+        "embed".into(),
+        group(
+            "embed",
+            vec![
+                only_index(1, &base_a),
+                ActiveCredential {
+                    purpose: "query".into(),
+                    ..channel_cred("embed", 2, &base_b, "m")
+                },
+            ],
+        ),
+    );
+    e.reload().await.unwrap();
+    e.embed_query("q").await.unwrap();
+    e.embed_documents(&texts(2)).await.unwrap();
+    assert_eq!(b.calls(), 1);
+    assert!(a.calls() >= 1);
 }
 
 #[tokio::test]

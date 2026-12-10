@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use oce_core::credentials::ChannelRuntimeStats;
+use oce_core::credentials::{ChannelRuntimeStats, purpose_allows_index, purpose_allows_query};
 use oce_core::metrics::MetricsSink;
 use oce_core::ports::Embedder;
 use oce_core::{OceError, OceResult};
@@ -42,6 +42,8 @@ pub struct EmbedChannelConfig {
     pub priority: i64,
     /// 检索路径（算查询向量）的优先级；`None` = 与 `priority` 相同。建索引路径按 `priority`。
     pub query_priority: Option<i64>,
+    /// 用途（`CHANNEL_PURPOSES` 之一；空串 = `all`）：不含某条路径时该渠道不参与那条路径。
+    pub purpose: String,
     /// 完整 URL，例如 `https://api.example.com/v1/embeddings`。
     pub endpoint: String,
     pub api_key: String,
@@ -115,6 +117,16 @@ impl ChannelPoolEmbedder {
             ));
         }
         let mut channels = config.channels;
+        for (path, allowed) in [
+            ("indexing", purpose_allows_index as fn(&str) -> bool),
+            ("queries", purpose_allows_query),
+        ] {
+            if !channels.iter().any(|c| allowed(&c.purpose)) {
+                return Err(OceError::infra(format!(
+                    "Embedding group has no channel for {path}"
+                )));
+            }
+        }
         channels.sort_by_key(|c| (c.priority, c.credential_id));
         let mut specs = Vec::with_capacity(channels.len());
         let mut clients = Vec::with_capacity(channels.len());
@@ -139,6 +151,8 @@ impl ChannelPoolEmbedder {
                 group_id: c.group_id,
                 priority: c.priority,
                 query_priority: c.query_priority,
+                in_query_path: purpose_allows_query(&c.purpose),
+                in_index_path: purpose_allows_index(&c.purpose),
                 max_concurrency: Some(c.max_concurrency),
                 rpm: c.rpm,
                 tpm_bucket: None,

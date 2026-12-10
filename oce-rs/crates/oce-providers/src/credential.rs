@@ -12,7 +12,8 @@ use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use oce_config::settings::{EmbeddingSettings, LLMSettings, RerankSettings, RetrievalSettings};
 use oce_core::credentials::{
-    ActiveCredential, ActiveGroup, ChannelRuntimeStats, CredentialResolver,
+    ActiveCredential, ActiveGroup, ChannelRuntimeStats, CredentialResolver, purpose_allows_index,
+    purpose_allows_query,
 };
 use oce_core::intent::{IntentPrediction, IntentProvider, IntentProviderError};
 use oce_core::metrics::MetricsSink;
@@ -230,6 +231,7 @@ impl CredentialConfiguredEmbedder {
                 name: c.name.clone(),
                 priority: c.priority,
                 query_priority: c.query_priority,
+                purpose: c.purpose.clone(),
                 endpoint: endpoint.to_owned(),
                 api_key: c.api_key.clone(),
                 model: model.to_owned(),
@@ -253,6 +255,17 @@ impl CredentialConfiguredEmbedder {
                 )));
             }
             return Err(not_ready("没有可用渠道".into()));
+        }
+        // 渠道用途可以只选检索或只选建索引：两条路径各自至少要有一个渠道。
+        for (path, allowed) in [
+            ("建索引", purpose_allows_index as fn(&str) -> bool),
+            ("检索", purpose_allows_query),
+        ] {
+            if !channels.iter().any(|c| allowed(&c.purpose)) {
+                return Err(not_ready(format!(
+                    "没有可用于{path}的渠道（检查组内渠道的用途）"
+                )));
+            }
         }
         ChannelPoolEmbedder::new(
             EmbedPoolConfig {

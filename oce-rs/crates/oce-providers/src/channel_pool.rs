@@ -4,6 +4,7 @@
 //! - 每个渠道一份 [`Channel`] 运行时状态（并发计数、RPM 令牌桶、可选 TPM、冷却、统计计数）；
 //! - [`ChannelSet::select`] 按 priority 分层主备、同层按剩余额度比例选、并列轮询，并在选中时原子占用额度；
 //!   检索路径按渠道的检索优先级（`query_priority`，未设置时同 priority）分层，建索引路径按 priority；
+//!   渠道用途（`purpose`）不含某条路径时，该渠道不进入这条路径的分层，也不计入它的渠道数与时间份额；
 //! - [`run_batches`] 把一组条目放进共享队列，选渠道、按渠道的批大小取批、并发发送；
 //!   失败的批整批放回队首，按失败类型让渠道冷却并换渠道重试。
 //!
@@ -242,6 +243,9 @@ pub(crate) struct ChannelSpec {
     pub(crate) priority: i64,
     /// 检索路径的优先级；`None` = 与 `priority` 相同。
     pub(crate) query_priority: Option<i64>,
+    /// 是否参与检索路径 / 建索引路径（由渠道用途决定；重排渠道两者都为 true）。
+    pub(crate) in_query_path: bool,
+    pub(crate) in_index_path: bool,
     /// 同时在途请求数上限；`None` = 不限。
     pub(crate) max_concurrency: Option<usize>,
     /// RPM；`None` = 不限。
@@ -272,6 +276,8 @@ pub(crate) struct Channel {
     pub(crate) priority: i64,
     /// 检索路径的生效优先级（未单独设置时等于 `priority`）。
     pub(crate) query_priority: i64,
+    in_query_path: bool,
+    in_index_path: bool,
     max_concurrency: Option<usize>,
     pub(crate) timeout: Duration,
     pub(crate) embed_throttle: Option<EmbedThrottle>,
@@ -318,6 +324,8 @@ impl Channel {
             index,
             priority: spec.priority,
             query_priority: spec.query_priority.unwrap_or(spec.priority),
+            in_query_path: spec.in_query_path,
+            in_index_path: spec.in_index_path,
             max_concurrency: spec.max_concurrency.filter(|v| *v > 0),
             timeout: spec.timeout,
             embed_throttle: spec.embed_throttle,
@@ -593,9 +601,13 @@ pub(crate) enum Selection {
 pub(crate) struct ChannelSet {
     channels: Vec<Arc<Channel>>,
     /// 建索引路径的分层：每层是同 priority 的渠道下标，层按 priority 升序、层内按 id 升序。
+    /// 只含参与建索引路径的渠道。
     tiers: Vec<Vec<usize>>,
-    /// 检索路径的分层：同上，但按检索优先级（`query_priority`，未设置时同 priority）。
+    /// 检索路径的分层：同上，但按检索优先级（`query_priority`，未设置时同 priority），只含参与检索路径的渠道。
     query_tiers: Vec<Vec<usize>>,
+    /// 两条路径各自的渠道下标（按 `channels` 顺序）。
+    index_members: Vec<usize>,
+    query_members: Vec<usize>,
     notify: Arc<Notify>,
     /// 同层并列时的轮询游标，两条路径各一个：共用时交替的建索引与检索调用会互相错开相位，
     /// 让某一路径总落在同一个渠道上。
@@ -612,12 +624,21 @@ impl ChannelSet {
             .enumerate()
             .map(|(index, spec)| Arc::new(Channel::new(spec, index)))
             .collect();
-        let tiers = build_tiers(&channels, |c| c.priority);
-        let query_tiers = build_tiers(&channels, |c| c.query_priority);
+        let tiers = build_tiers(&channels, |c| c.in_index_path, |c| c.priority);
+        let query_tiers = build_tiers(&channels, |c| c.in_query_path, |c| c.query_priority);
+        let members = |keep: fn(&Channel) -> bool| -> Vec<usize> {
+            (0..channels.len())
+                .filter(|&i| keep(&channels[i]))
+                .collect()
+        };
+        let index_members = members(|c| c.in_index_path);
+        let query_members = members(|c| c.in_query_path);
         Self {
             channels,
             tiers,
             query_tiers,
+            index_members,
+            query_members,
             notify: Arc::new(Notify::new()),
             rr: AtomicUsize::new(0),
             query_rr: AtomicUsize::new(0),
@@ -643,10 +664,20 @@ impl ChannelSet {
         self.channels.len()
     }
 
-    pub(crate) fn max_timeout(&self) -> Duration {
-        self.channels
+    /// 参与某条路径的渠道下标（`query` = 检索路径）。
+    pub(crate) fn members(&self, query: bool) -> &[usize] {
+        if query {
+            &self.query_members
+        } else {
+            &self.index_members
+        }
+    }
+
+    /// 参与某条路径的渠道里最长的超时（检索路径据此定整轮截止）。
+    pub(crate) fn max_timeout(&self, query: bool) -> Duration {
+        self.members(query)
             .iter()
-            .map(|c| c.timeout)
+            .map(|&i| self.channels[i].timeout)
             .max()
             .unwrap_or(Duration::from_secs(60))
     }
@@ -667,7 +698,9 @@ impl ChannelSet {
         horizon: Duration,
     ) -> usize {
         let now = Instant::now();
-        (0..self.channels.len())
+        self.members(options.query_tiers)
+            .iter()
+            .copied()
             .filter(|&i| i != chosen && !excluded(i))
             .filter(|&i| {
                 let channel = &self.channels[i];
@@ -765,9 +798,15 @@ impl ChannelSet {
     }
 }
 
-/// 按 `key`（优先级）把渠道分层：层按 key 升序，层内按 (priority, id) 即 `channels` 的原有顺序。
-fn build_tiers(channels: &[Arc<Channel>], key: impl Fn(&Channel) -> i64) -> Vec<Vec<usize>> {
-    let mut order: Vec<usize> = (0..channels.len()).collect();
+/// 把参与该路径（`keep`）的渠道按 `key`（优先级）分层：层按 key 升序，层内按 (priority, id) 即 `channels` 的原有顺序。
+fn build_tiers(
+    channels: &[Arc<Channel>],
+    keep: impl Fn(&Channel) -> bool,
+    key: impl Fn(&Channel) -> i64,
+) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..channels.len())
+        .filter(|&i| keep(&channels[i]))
+        .collect();
     // 稳定排序：同 key 的渠道保持 `channels` 里的 (priority, id) 顺序。
     order.sort_by_key(|&i| key(&channels[i]));
     let mut tiers: Vec<Vec<usize>> = Vec::new();
@@ -966,7 +1005,7 @@ pub(crate) async fn run_batches<W: BatchWork>(
         DispatchMode::Retrieval => {
             // 整轮截止时间在入口确定一次，向下传递；单次尝试与 `run_inner` 内部的兜底都用它。
             // 外层再留一小段宽限作最后的保险（正常情况下内部先到期并做完失败记账）。
-            let deadline = Instant::now() + set.max_timeout();
+            let deadline = Instant::now() + set.max_timeout(true);
             let inner = run_inner(set, work, total, mode, what, Some(deadline));
             tokio::time::timeout_at(deadline + OUTER_GRACE, inner)
                 .await
@@ -987,7 +1026,8 @@ async fn run_inner<W: BatchWork>(
     what: &str,
     deadline: Option<Instant>,
 ) -> OceResult<()> {
-    let n = set.len();
+    // 只数参与本路径的渠道：放弃次数、检索路径「每个渠道试一次」都以它为准。
+    let n = set.members(mode == DispatchMode::Retrieval).len();
     let policy = set.policy;
     let mut state = Dispatch {
         mode,
@@ -1172,6 +1212,8 @@ mod tests {
             group_id: 1,
             priority: 1,
             query_priority: None,
+            in_query_path: true,
+            in_index_path: true,
             max_concurrency: Some(50),
             rpm,
             tpm_bucket,
@@ -1195,6 +1237,50 @@ mod tests {
 
     fn pick(set: &ChannelSet, estimate: u64) -> Selection {
         set.select(&|_| estimate, &|_| false, OPTIONS)
+    }
+
+    #[test]
+    fn purpose_filters_tiers_members_and_timeouts() {
+        let mk = |id: i64, priority: i64, query: bool, index: bool, secs: u64| ChannelSpec {
+            id,
+            priority,
+            in_query_path: query,
+            in_index_path: index,
+            timeout: Duration::from_secs(secs),
+            ..spec(None, None, None)
+        };
+        let set = ChannelSet::new(
+            vec![
+                mk(1, 1, false, true, 50),
+                mk(2, 1, true, true, 5),
+                mk(3, 2, true, false, 9),
+            ],
+            PoolPolicy::default(),
+        );
+        assert_eq!(set.tiers, vec![vec![0, 1]]);
+        assert_eq!(set.query_tiers, vec![vec![1], vec![2]]);
+        assert_eq!(
+            (set.members(false), set.members(true)),
+            (&[0, 1][..], &[1, 2][..])
+        );
+        assert_eq!(
+            set.max_timeout(true),
+            Duration::from_secs(9),
+            "只看检索路径的渠道"
+        );
+        let query = ProbeOptions {
+            query_tiers: true,
+            ..OPTIONS
+        };
+        // 检索选中渠道 2（下标 1）后，还可能恢复的只有渠道 3，只建索引的渠道 1 不分时间份额。
+        assert_eq!(
+            set.count_recoverable(1, &|_| 0, &|_| false, query, Duration::from_secs(5)),
+            1
+        );
+        match set.select(&|_| 0, &|_| false, OPTIONS) {
+            Selection::Acquired { index, .. } => assert!(index <= 1),
+            _ => panic!("应能放行"),
+        }
     }
 
     #[test]

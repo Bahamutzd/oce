@@ -22,6 +22,20 @@ pub const CREDENTIAL_KINDS: [&str; 5] =
 /// 支持模型分组的 kind。chat 三类仍按单条凭据工作。
 pub const GROUP_KINDS: [&str; 2] = ["embed", "rerank"];
 
+/// 嵌入渠道的用途：`all` = 检索与建索引都用，`query` = 只用于检索（算查询向量），`index` = 只用于建索引。
+/// 只有嵌入渠道池读取；重排只在检索时调用，不看用途。
+pub const CHANNEL_PURPOSES: [&str; 3] = ["all", "query", "index"];
+
+/// 该用途是否参与检索路径（空串视为 `all`）。
+pub fn purpose_allows_query(purpose: &str) -> bool {
+    purpose != "index"
+}
+
+/// 该用途是否参与建索引路径（空串视为 `all`）。
+pub fn purpose_allows_index(purpose: &str) -> bool {
+    purpose != "query"
+}
+
 /// 管理面视图：不含明文 key，只暴露末 4 位。
 #[derive(Debug, Clone, Serialize)]
 pub struct CredentialRecord {
@@ -34,6 +48,8 @@ pub struct CredentialRecord {
     /// 嵌入渠道在检索路径（算查询向量）上的优先级；`None` = 与 `priority` 相同。
     /// 建索引路径仍按 `priority` 分层，两条路径因此可以各有主备（如检索走低延迟的收费渠道、建索引走免费渠道）。
     pub query_priority: Option<i64>,
+    /// 嵌入渠道的用途（`CHANNEL_PURPOSES` 之一），默认 `all`。
+    pub purpose: String,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub timeout_seconds: i64,
@@ -76,6 +92,8 @@ pub struct CredentialCreate {
     pub priority: Option<i64>,
     /// 检索优先级；`None` 或 `Some(0)` = 与 `priority` 相同（不单独设置）。
     pub query_priority: Option<i64>,
+    /// 用途（`CHANNEL_PURPOSES` 之一）；`None` = `all`。
+    pub purpose: Option<String>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub timeout_seconds: Option<i64>,
@@ -110,6 +128,8 @@ pub struct CredentialPatch {
     pub priority: Option<i64>,
     /// 检索优先级：`Some(0)` = 清空（回到与 `priority` 相同），`None` = 不改。
     pub query_priority: Option<i64>,
+    /// 用途（`CHANNEL_PURPOSES` 之一）；`None` = 不改。
+    pub purpose: Option<String>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub timeout_seconds: Option<i64>,
@@ -145,6 +165,8 @@ pub struct ActiveCredential {
     pub priority: i64,
     /// 检索优先级；`None` = 与 `priority` 相同。只有嵌入渠道池使用。
     pub query_priority: Option<i64>,
+    /// 用途（`CHANNEL_PURPOSES` 之一；空串 = `all`）。只有嵌入渠道池使用。
+    pub purpose: String,
     pub timeout_seconds: i64,
     pub rate_limit: Option<i64>,
     pub max_concurrency: Option<i64>,

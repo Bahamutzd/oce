@@ -136,6 +136,7 @@ fn sample_record(id: i64) -> CredentialRecord {
         status: "active".into(),
         priority: 100,
         query_priority: None,
+        purpose: "all".into(),
         endpoint: None,
         model: None,
         timeout_seconds: 30,
@@ -1249,15 +1250,26 @@ async fn credential_group_fields_pass_through_and_serialize() {
         Method::PATCH,
         "/admin/credentials/7",
         Some(ADMIN_KEY),
-        Some(json!({"group_id": 0, "max_concurrency": 4, "tpm_limit": 100, "query_priority": "5"})),
+        Some(json!({"group_id": 0, "max_concurrency": 4, "tpm_limit": 100, "query_priority": "5", "purpose": "query"})),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    // 用途只接受 all / query / index
+    let (s, _, _) = send(
+        &h,
+        Method::PATCH,
+        "/admin/credentials/7",
+        Some(ADMIN_KEY),
+        Some(json!({"purpose": "both"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     let (s, v) = admin_get(&h, "/admin/credentials").await;
     assert_eq!(s, StatusCode::OK);
     assert!(v["credentials"][0].get("group_id").is_some());
     assert!(v["credentials"][0].get("max_concurrency").is_some());
     assert!(v["credentials"][0].get("query_priority").is_some());
+    assert_eq!(v["credentials"][0]["purpose"], "all");
 }
 
 #[tokio::test]

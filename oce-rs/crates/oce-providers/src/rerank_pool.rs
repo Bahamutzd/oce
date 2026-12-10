@@ -104,8 +104,10 @@ impl ChannelPoolReranker {
                 kind: "rerank".to_owned(),
                 group_id: c.group_id,
                 priority: c.priority,
-                // 重排只在检索时调用，按 priority 分层即可。
+                // 重排只在检索时调用，按 priority 分层即可，不看用途。
                 query_priority: None,
+                in_query_path: true,
+                in_index_path: true,
                 max_concurrency: c.max_concurrency,
                 rpm: c.rpm,
                 tpm_bucket: c.tpm,

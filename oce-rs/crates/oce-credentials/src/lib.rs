@@ -7,9 +7,10 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oce_core::credentials::{
-    ActiveCredential, ActiveGroup, CREDENTIAL_KINDS, CredentialAdminStore, CredentialCreate,
-    CredentialPatch, CredentialRecord, CredentialResolver, GROUP_KINDS, ModelGroupAdminStore,
-    ModelGroupCreate, ModelGroupPatch, ModelGroupRecord, api_key_last4,
+    ActiveCredential, ActiveGroup, CHANNEL_PURPOSES, CREDENTIAL_KINDS, CredentialAdminStore,
+    CredentialCreate, CredentialPatch, CredentialRecord, CredentialResolver, GROUP_KINDS,
+    ModelGroupAdminStore, ModelGroupCreate, ModelGroupPatch, ModelGroupRecord, api_key_last4,
+    purpose_allows_index, purpose_allows_query,
 };
 use oce_core::{OceError, OceResult};
 use oce_db::DbPool;
@@ -21,6 +22,7 @@ use sqlx::sqlite::SqliteRow;
 const DEFAULT_STATUS: &str = "active";
 const DEFAULT_PRIORITY: i64 = 100;
 const DEFAULT_TIMEOUT_SECONDS: i64 = 30;
+const DEFAULT_PURPOSE: &str = "all";
 const GROUP_STATUS_ACTIVE: &str = "active";
 const GROUP_STATUS_DISABLED: &str = "disabled";
 
@@ -58,6 +60,7 @@ struct Row {
     group_id: Option<i64>,
     max_concurrency: Option<i64>,
     query_priority: Option<i64>,
+    purpose: String,
 }
 
 /// 绑定参数的动态值，两种方言共用同一份列顺序。
@@ -96,6 +99,17 @@ fn validate_kind(kind: &str) -> OceResult<()> {
             code: "VALIDATION_ERROR".into(),
             details: Default::default(),
         })
+    }
+}
+
+/// 渠道用途必须是 `CHANNEL_PURPOSES` 之一（422，路径 `body.purpose`）。
+fn validate_purpose(purpose: Option<&str>) -> OceResult<()> {
+    match purpose {
+        Some(p) if !CHANNEL_PURPOSES.contains(&p) => Err(group_field_invalid(
+            "purpose",
+            format!("purpose must be one of {CHANNEL_PURPOSES:?}, got {p:?}"),
+        )),
+        _ => Ok(()),
     }
 }
 
@@ -297,6 +311,7 @@ impl Row {
             status: self.status.clone(),
             priority: self.priority,
             query_priority: self.query_priority,
+            purpose: self.purpose.clone(),
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
             timeout_seconds: self.timeout_seconds,
@@ -334,6 +349,7 @@ impl Row {
             model: self.model.clone(),
             priority: self.priority,
             query_priority: self.query_priority,
+            purpose: self.purpose.clone(),
             timeout_seconds: self.timeout_seconds,
             rate_limit: self.rate_limit,
             max_concurrency: self.max_concurrency,
@@ -388,6 +404,7 @@ impl Row {
             max_concurrency: data.max_concurrency,
             // 0 / 缺省 = 不单独设置（与 priority 相同）
             query_priority: data.query_priority.filter(|p| *p != 0),
+            purpose: data.purpose.unwrap_or_else(|| DEFAULT_PURPOSE.into()),
         }
     }
 
@@ -399,7 +416,7 @@ impl Row {
         macro_rules! set_opt {
             ($($f:ident),*) => { $( if p.$f.is_some() { self.$f = p.$f; } )* };
         }
-        set!(kind, name, status, priority, timeout_seconds);
+        set!(kind, name, status, priority, timeout_seconds, purpose);
         set_opt!(
             provider,
             endpoint,
@@ -466,7 +483,8 @@ impl Row {
             num_rewrites,
             max_concurrency,
             group_id,
-            query_priority
+            query_priority,
+            purpose
         );
         if p.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
             cols.extend(["api_key", "api_key_hash"]);
@@ -506,6 +524,7 @@ impl Row {
             ("group_id", Arg::Int(self.group_id)),
             ("max_concurrency", Arg::Int(self.max_concurrency)),
             ("query_priority", Arg::Int(self.query_priority)),
+            ("purpose", t(&self.purpose)),
             ("created_at", Arg::Time(self.created_at)),
             ("updated_at", Arg::Time(self.updated_at)),
         ]
@@ -766,17 +785,31 @@ impl SqlCredentialStore {
             .fetch::<Row>(&sql, vec![Arg::Int(Some(group.id))])
             .await
             .map_err(map_db)?;
-        if channels
+        let usable: Vec<&Row> = channels
             .iter()
-            .any(|c| self.embed_budget_ok(group.max_input_chars, c.max_batch_chars))
-        {
-            Ok(())
-        } else {
-            Err(group_field_invalid(
+            .filter(|c| self.embed_budget_ok(group.max_input_chars, c.max_batch_chars))
+            .collect();
+        if usable.is_empty() {
+            return Err(group_field_invalid(
                 "status",
                 "an active embed group needs at least one usable channel (active, endpoint and model set, batch budget >= window)".into(),
-            ))
+            ));
         }
+        // 检索与建索引各自至少要有一个可用渠道（渠道用途可以只选其一）。
+        for (path, allowed) in [
+            ("query", purpose_allows_query as fn(&str) -> bool),
+            ("index", purpose_allows_index),
+        ] {
+            if !usable.iter().any(|c| allowed(&c.purpose)) {
+                return Err(group_field_invalid(
+                    "status",
+                    format!(
+                        "an active embed group needs at least one usable channel whose purpose includes {path}"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// 分组写事务内（改窗口后、提交前）校验：嵌入分组内每个启用渠道的有效预算 ≥ 分组有效窗口。
@@ -929,6 +962,7 @@ impl CredentialAdminStore for SqlCredentialStore {
 
     async fn create(&self, data: CredentialCreate) -> OceResult<CredentialRecord> {
         validate_kind(&data.kind)?;
+        validate_purpose(data.purpose.as_deref())?;
         let row = Row::from_create(data, Utc::now());
         let mut tx = self.begin().await?;
         if let Some(group_id) = row.group_id {
@@ -949,6 +983,7 @@ impl CredentialAdminStore for SqlCredentialStore {
         if let Some(kind) = &changes.kind {
             validate_kind(kind)?;
         }
+        validate_purpose(changes.purpose.as_deref())?;
         let mut tx = self.begin().await?;
         let new_group = changes.group_id.filter(|g| *g != 0);
         let Some(mut row) = self
@@ -1030,6 +1065,7 @@ impl CredentialAdminStore for SqlCredentialStore {
         if let Some(kind) = &changes.kind {
             validate_kind(kind)?;
         }
+        validate_purpose(changes.purpose.as_deref())?;
         let mut tx = self.begin().await?;
         let new_group = changes.group_id.filter(|g| *g != 0);
         let Some(mut row) = self
@@ -2961,6 +2997,142 @@ mod tests {
             assert!(s.delete_group(a.id).await.unwrap());
             assert!(s.delete_group(bid).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn purpose_write_validate_duplicate_and_resolve() {
+        let s = store().await;
+        let eg = s.create_group(group("embed", "eg")).await.unwrap();
+        let loc_purpose = |e: &OceError| {
+            matches!(e, OceError::Validation { details, .. }
+                if details.get("loc") == Some(&serde_json::json!(["body", "purpose"])))
+        };
+        // 默认 all
+        let c = s
+            .create(channel("embed", "c", Some(eg.id), 1))
+            .await
+            .unwrap();
+        assert_eq!(c.purpose, "all");
+        // 非法取值 → 422（创建 / 更新 / 复制），且不落库
+        let err = s
+            .create(CredentialCreate {
+                purpose: Some("both".into()),
+                ..channel("embed", "bad", Some(eg.id), 1)
+            })
+            .await
+            .unwrap_err();
+        assert!(loc_purpose(&err), "{err:?}");
+        let bad = CredentialPatch {
+            purpose: Some("".into()),
+            ..Default::default()
+        };
+        assert!(loc_purpose(&s.update(c.id, bad.clone()).await.unwrap_err()));
+        assert!(loc_purpose(&s.duplicate(c.id, bad).await.unwrap_err()));
+        // PATCH 改用途；不带 purpose 不改
+        let upd = s
+            .update(
+                c.id,
+                CredentialPatch {
+                    purpose: Some("index".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upd.purpose, "index");
+        let upd = s
+            .update(
+                c.id,
+                CredentialPatch {
+                    note: Some("n".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upd.purpose, "index");
+        // 复制继承
+        let dup = s
+            .duplicate(
+                c.id,
+                CredentialPatch {
+                    name: Some("c-copy".into()),
+                    api_key: Some("k2".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dup.purpose, "index");
+        let q = s
+            .create(CredentialCreate {
+                purpose: Some("query".into()),
+                ..channel("embed", "q", Some(eg.id), 2)
+            })
+            .await
+            .unwrap();
+        s.activate_group(eg.id).await.unwrap();
+        let got = s.resolve_active_group("embed").await.unwrap().unwrap();
+        let pairs: Vec<(i64, String)> = got
+            .channels
+            .iter()
+            .map(|ch| (ch.id, ch.purpose.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (c.id, "index".to_owned()),
+                (dup.id, "index".to_owned()),
+                (q.id, "query".to_owned())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_needs_a_usable_channel_for_each_path() {
+        let s = store().await.with_dense_dim(8);
+        let g = s
+            .create_group(ModelGroupCreate {
+                dimensions: Some(8),
+                ..group("embed", "g")
+            })
+            .await
+            .unwrap();
+        s.create(CredentialCreate {
+            purpose: Some("index".into()),
+            ..channel("embed", "i", Some(g.id), 1)
+        })
+        .await
+        .unwrap();
+        // 只有建索引渠道：检索没有可用渠道
+        let err = s.activate_group(g.id).await.unwrap_err();
+        assert!(err.to_string().contains("query"), "{err:?}");
+        // 停用的「仅检索」渠道不算
+        let q = s
+            .create(CredentialCreate {
+                purpose: Some("query".into()),
+                status: Some("disabled".into()),
+                ..channel("embed", "q", Some(g.id), 2)
+            })
+            .await
+            .unwrap();
+        assert!(s.activate_group(g.id).await.is_err());
+        s.update(
+            q.id,
+            CredentialPatch {
+                status: Some("active".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s.activate_group(g.id).await.unwrap().unwrap().status,
+            "active"
+        );
     }
 
     #[tokio::test]

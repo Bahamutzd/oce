@@ -23,7 +23,7 @@
 | 层级 | embed | rerank |
 |---|---|---|
 | 分组 | `model`（模型类标识，决定默认查询指令与缓存键）、`dimensions`（必填，须等于 `MILVUS_DENSE_DIM`）、`max_input_chars`、`input_overlap_chars`（长文本切段，影响池化后的向量）、`query_instruction`（空 = 按 `model` 推导默认值） | `model`（决定默认重排指令与缓存键）、`top_n`、`min_score` |
-| 渠道 | `endpoint`、`model`、`api_key`、`provider`、`status`、`priority`、`query_priority`（检索优先级）、`timeout_seconds`、`rate_limit`（RPM）、`tpm_limit`（TPM）、`max_concurrency`、`max_batch_size`（单请求条数）、`max_batch_chars` | `endpoint`、`model`、`api_key`、`provider`、`status`、`priority`、`timeout_seconds`、`rate_limit`（RPM）、`tpm_limit`（TPM）、`max_concurrency`、`max_batch_size`（单请求最多文档数，超出则拆成多次请求） |
+| 渠道 | `endpoint`、`model`、`api_key`、`provider`、`status`、`priority`、`query_priority`（检索优先级）、`purpose`（用途：all / query / index）、`timeout_seconds`、`rate_limit`（RPM）、`tpm_limit`（TPM）、`max_concurrency`、`max_batch_size`（单请求条数）、`max_batch_chars` | `endpoint`、`model`、`api_key`、`provider`、`status`、`priority`、`timeout_seconds`、`rate_limit`（RPM）、`tpm_limit`（TPM）、`max_concurrency`、`max_batch_size`（单请求最多文档数，超出则拆成多次请求） |
 
 渠道上的 `dimensions`、`max_input_chars`、`input_overlap_chars`、`top_n`、`min_score` 在分组模式下**不生效**（以分组为准）；
 管理接口在渠道加入嵌入分组时校验：渠道若填了 `dimensions` 必须等于分组的维度。
@@ -54,6 +54,7 @@
 - `model_credentials` 加 `group_id`（外键，可空）与 `max_concurrency`，索引 `(group_id, status, priority)`。
 
 迁移 `0006_query_priority.sql`：`model_credentials` 加 `query_priority`（可空；空 = 与 `priority` 相同，见 §5.3）。
+迁移 `0007_channel_purpose.sql`：`model_credentials` 加 `purpose TEXT NOT NULL DEFAULT 'all'`（`all` / `query` / `index`，见 §5.3）。
 
 ## 4. 存储（`oce-credentials`，实现 `oce-core::credentials` 的契约）
 
@@ -61,8 +62,9 @@
 - `CredentialResolver::resolve_active_group(kind)`：取该 kind 下 status='active' 的分组；渠道 = `group_id = 分组 id AND status='active'
   AND endpoint IS NOT NULL AND model IS NOT NULL`，按 `priority, id` 升序；`ActiveCredential` 填全（含 name、priority、rate_limit、
   max_concurrency、group_id）。
-- `CredentialAdminStore`：create / update / duplicate 读写 `group_id`、`max_concurrency`、`query_priority`；PATCH 时 `group_id = Some(0)` 表示置空，
-  `query_priority = Some(0)` 表示清空（创建时 0 同样视为不设置）。
+- `CredentialAdminStore`：create / update / duplicate 读写 `group_id`、`max_concurrency`、`query_priority`、`purpose`；PATCH 时 `group_id = Some(0)` 表示置空，
+  `query_priority = Some(0)` 表示清空（创建时 0 同样视为不设置）；`purpose` 不在 `CHANNEL_PURPOSES` 里 → 422（`body.purpose`）。
+  启用嵌入分组时（注入了 `dense_dim`）除「至少一个可用渠道」外，还要求检索与建索引两条路径各自至少有一个可用渠道。
   `group_id` 指向的分组必须存在且 kind 与凭据相同，否则 `OceError::Validation`（422）。
 - `ModelGroupAdminStore`（新 trait，同一个 `SqlCredentialStore` 实现）：
   - `list_groups`：按 kind、id 排序，带 `channel_count` / `active_channel_count`；
@@ -103,7 +105,10 @@
    建索引路径（`embed_documents`）仍按 `priority`；未设置时两者相同。典型用法：检索走低延迟的收费渠道
    （`query_priority` 小）、建索引走免费渠道（`priority` 小），两边互为备用——检索主渠道不可用时查询落到免费渠道，
    免费渠道全部不可用时建索引才用收费渠道（并发占满不算不可用，见上）。同层内的顺序与轮询不受影响。
-   重排只在检索时调用，按 `priority` 分层，不读 `query_priority`。
+   **用途**（`purpose`）：`query` = 只参与检索、`index` = 只参与建索引、`all`（默认）= 都参与。不参与某条路径的渠道
+   不进入那条路径的分层，也不计入它的渠道数（放弃次数、每个渠道试一次）、时间份额与整轮超时，因此永远不会成为那条路径的备用。
+   两条路径各自至少要有一个渠道，否则构建渠道池时报 `ServiceNotReady`（热加载失败、保留旧配置）。
+   重排只在检索时调用，按 `priority` 分层，不读 `query_priority` 与 `purpose`。
 2. 同层内只考虑「现在就能放行」的渠道：不在冷却、有空闲并发名额、RPM 桶有令牌、TPM 能放行本次预估 token。
 3. 同层多个可放行时按**剩余额度比例**选：`score = min(空闲并发/并发上限, RPM 余量/RPM 容量, TPM 余量/TPM 容量)`（不限的维度记 1.0），
    取最大者；并列时轮询。这样请求量会自然按各渠道的限制成比例分摊。
@@ -155,7 +160,7 @@
 | `DELETE /admin/model-groups/{group_id}` | 204；组内还有渠道 409 |
 | `POST /admin/model-groups/{group_id}/activate` | 启用（同 kind 其它分组自动停用）。校验：embed 的 `dimensions` 等于 `MILVUS_DENSE_DIM`；组内至少一个启用且 endpoint、model 非空的渠道；否则 422。**不自动热加载**（与凭据一致），面板启用后自动调用 `/admin/credentials/reload`。 |
 | `GET /admin/model-groups/runtime` | `{"channels": [ChannelRuntimeStats…]}` |
-| `/admin/credentials*` | 请求与响应增加 `group_id`、`max_concurrency`、`query_priority`；`group_id=0` 表示移出分组，`query_priority=0` 表示清空；加入分组时校验 kind 一致、嵌入维度一致 |
+| `/admin/credentials*` | 请求与响应增加 `group_id`、`max_concurrency`、`query_priority`、`purpose`；`group_id=0` 表示移出分组，`query_priority=0` 表示清空，`purpose` 只接受 all / query / index；加入分组时校验 kind 一致、嵌入维度一致 |
 | `POST /admin/credentials/reload` | 不变；`pool_size` 改为嵌入实际渠道数（单条模式仍为 1） |
 
 错误码沿用现有映射：`Validation` → 422、`CredentialConflict` → 409、`NotFound` → 404。
@@ -168,7 +173,11 @@
   卡片里列出组内渠道（名称、平台、模型名、优先级、限制摘要、运行时统计：请求 / 429 / 失败 / 在途 / 冷却）。
 - 分组对话框：类型、名称、模型类、维度（嵌入）、最大输入字符数与重叠（嵌入）、查询指令（嵌入）、Top N 与最低分数（重排）、备注。
 - 凭据（渠道）对话框：新增「所属分组」（只列同类型分组 + 不分组）与「限制」区：速率限制（RPM）、TPM 限制、并发上限、
-  最大批大小（重排显示为「单次最多文档数」）、批量字符数（嵌入）。选了嵌入分组时在优先级旁显示「检索优先级」（留空 = 同优先级，清空时发 0）。
+  最大批大小（重排显示为「单次最多文档数」）、批量字符数（嵌入）。选了嵌入分组时不显示数字优先级，改为「检索」「建索引」两个下拉（主用 / 备用 / 不用）。
+- 分组卡片里嵌入渠道的每一行直接带「检索」「建索引」两个下拉，改了立即保存并热加载。角色与字段的换算（`site/src/channelRoles.js`）：
+  建索引角色看 `priority`、检索角色看 `query_priority`（空则同 `priority`），≤ 100 为主用、更大为备用，不参与该路径为不用；
+  选主用 / 备用分别写 100 / 200，改建索引角色时若检索优先级为空先把检索角色固定下来；两条路径不能都选不用（应停用渠道），
+  也不能把某条路径的最后一个启用渠道设成不用。
 - 凭据表格增加「所属分组」列。
 - 启用 / 停用分组后自动热加载并提示结果。文案中英两套（沿用现有 i18n）。
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use oce_core::credentials::{
     CredentialAdminStore, CredentialCreate, CredentialPatch, CredentialRecord,
     ModelGroupAdminStore, ModelGroupCreate, ModelGroupPatch, ModelGroupRecord,
+    purpose_allows_index, purpose_allows_query,
 };
 use oce_core::{OceError, OceResult};
 
@@ -271,15 +272,18 @@ impl ModelGroupService {
                 None => return Err(field_invalid("dimensions", "embed 分组缺少 dimensions")),
             }
         }
-        // 与运行时 build_pool 一致：active、endpoint 与 model 非空，嵌入还要求有效批预算 >= 分组窗口。
+        // 与运行时 build_pool 一致：active、endpoint 与 model 非空，嵌入还要求有效批预算 >= 分组窗口，
+        // 且检索与建索引两条路径各自至少有一个渠道（渠道用途可以只选其一）。
         let mut excluded = Vec::new();
+        let (mut for_query, mut for_index) = (false, false);
         for c in self.credentials.list().await? {
             if c.group_id != Some(group.id) || !is_usable_channel(&c) {
                 continue;
             }
-            if group.kind == "embed"
-                && let Err(e) = self.check_batch_budget(max_input_chars, c.max_batch_chars)
-            {
+            if group.kind != "embed" {
+                return Ok(());
+            }
+            if let Err(e) = self.check_batch_budget(max_input_chars, c.max_batch_chars) {
                 let reason = match e {
                     OceError::Validation { message, .. } => message,
                     other => other.to_string(),
@@ -287,7 +291,18 @@ impl ModelGroupService {
                 excluded.push(format!("渠道 {} ({}): {reason}", c.id, c.name));
                 continue;
             }
-            return Ok(());
+            for_query |= purpose_allows_query(&c.purpose);
+            for_index |= purpose_allows_index(&c.purpose);
+            if for_query && for_index {
+                return Ok(());
+            }
+        }
+        if for_query || for_index {
+            let path = if for_query { "建索引" } else { "检索" };
+            return Err(field_invalid(
+                "status",
+                format!("分组没有可用于{path}的渠道（检查渠道的用途）"),
+            ));
         }
         if excluded.is_empty() {
             Err(field_invalid("status", "分组没有可用渠道"))
@@ -538,6 +553,29 @@ mod tests {
         let active = s.activate(g.id).await.unwrap();
         assert_eq!(active.status, "active");
         assert!(matches!(s.activate(9999).await, Err(OceError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn activate_requires_a_usable_channel_for_each_path() {
+        let s = service().await;
+        let g = s.create(embed_group("g", Some(DIM))).await.unwrap();
+        s.credentials
+            .create(CredentialCreate {
+                purpose: Some("query".into()),
+                ..channel(Some(g.id), Some("http://x/v1"), Some("m"))
+            })
+            .await
+            .unwrap();
+        let err = s.activate(g.id).await.unwrap_err();
+        assert!(err.to_string().contains("建索引"), "{err}");
+        s.credentials
+            .create(CredentialCreate {
+                purpose: Some("index".into()),
+                ..channel(Some(g.id), Some("http://y/v1"), Some("m"))
+            })
+            .await
+            .unwrap();
+        assert_eq!(s.activate(g.id).await.unwrap().status, "active");
     }
 
     #[tokio::test]

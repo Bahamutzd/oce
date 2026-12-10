@@ -170,6 +170,25 @@ impl CredentialStatus {
     }
 }
 
+/// 嵌入渠道的用途：都用 / 只检索 / 只建索引（与 `CHANNEL_PURPOSES` 一致）。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialPurpose {
+    All,
+    Query,
+    Index,
+}
+
+impl CredentialPurpose {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Query => "query",
+            Self::Index => "index",
+        }
+    }
+}
+
 fn default_status() -> CredentialStatus {
     CredentialStatus::Active
 }
@@ -193,6 +212,8 @@ pub struct CredentialCreateRequest {
     /// 嵌入渠道的检索优先级；省略 / 0 = 与 priority 相同。
     #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub query_priority: Option<i64>,
+    /// 嵌入渠道的用途；省略 = all。
+    pub purpose: Option<CredentialPurpose>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     #[serde(default = "default_timeout", deserialize_with = "crate::lenient::int")]
@@ -251,6 +272,7 @@ impl From<CredentialCreateRequest> for CredentialCreate {
             status: Some(r.status.as_str().into()),
             priority: Some(r.priority),
             query_priority: r.query_priority,
+            purpose: r.purpose.map(|p| p.as_str().into()),
             endpoint: r.endpoint,
             model: r.model,
             timeout_seconds: Some(r.timeout_seconds),
@@ -288,6 +310,8 @@ pub struct CredentialPatchRequest {
     /// 嵌入渠道的检索优先级；更新时 0 = 清空（回到与 priority 相同）。
     #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub query_priority: Option<i64>,
+    /// 嵌入渠道的用途；省略 = 不改。
+    pub purpose: Option<CredentialPurpose>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     #[serde(default, deserialize_with = "crate::lenient::opt_int")]
@@ -357,6 +381,7 @@ impl From<CredentialPatchRequest> for CredentialPatch {
             status: r.status.map(|s| s.as_str().into()),
             priority: r.priority,
             query_priority: r.query_priority,
+            purpose: r.purpose.map(|p| p.as_str().into()),
             endpoint: r.endpoint,
             model: r.model,
             timeout_seconds: r.timeout_seconds,
