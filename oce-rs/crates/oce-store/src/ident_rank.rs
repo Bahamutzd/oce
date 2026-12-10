@@ -313,20 +313,65 @@ fn skip_balanced(b: &[u8], i: usize, open: u8, close: u8, max: usize) -> Option<
     None
 }
 
-/// 正文里是否含该标识符的注解（或其它语言里的同类物）定义。`lc` 是 `orig` 的 ASCII 小写化（字节偏移一致），
-/// `bare` 为小写标识符：
-/// - Java `@interface X`、Kotlin `annotation class X`；
-/// - C# 特性类 `class XAttribute : Attribute`（类名可省 `Attribute` 后缀，见 [`csharp_attribute_base`]）；
-/// - TS/JS 装饰器：`function X(…)` / `const X = …` 的声明体里有装饰器特征（见 [`decorator_body`]）。
-///
-/// 名称末尾都必须是标识符边界：`@interface TaskLockGuard` 不是 `TaskLock` 的定义。
+/// 一个 chunk 里关于「某标识符是不是注解」的证据，跨 chunk 用 [`AnnotationEvidence::merge`] 汇总。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AnnotationEvidence {
+    /// Java `@interface X`、Kotlin `annotation class X`：语法上就是注解。
+    pub jvm: bool,
+    /// C# 特性类，类名带约定后缀：`class XAttribute : Attribute`。
+    pub csharp: bool,
+    /// C# 不带后缀的特性类 `class X : Attribute`：别处的 `X` 引用分不清是不是在处理特性，只在问句显式写了 `@X`/`[X]` 时用。
+    pub csharp_bare: bool,
+    /// TS/JS 装饰器工厂：`function X` / `const X` 的声明里有装饰器特征。
+    pub decorator: bool,
+    /// 有 `@X` 贴用（TS 装饰器、Java/Kotlin 注解）。
+    pub at_applied: bool,
+    /// 有 C# 贴特性写法 `[X]`、`[X(...)]`、`[A, X]`、`[method: X]`。
+    pub bracket_applied: bool,
+}
+
+impl AnnotationEvidence {
+    pub fn merge(&mut self, other: Self) {
+        self.jvm |= other.jvm;
+        self.csharp |= other.csharp;
+        self.csharp_bare |= other.csharp_bare;
+        self.decorator |= other.decorator;
+        self.at_applied |= other.at_applied;
+        self.bracket_applied |= other.bracket_applied;
+    }
+
+    /// 有任何一种定义（问句显式写了 `@X` 时，定义 chunk 按处理用法加分）。
+    pub fn defines(&self) -> bool {
+        self.jvm || self.csharp || self.csharp_bare || self.decorator
+    }
+
+    /// 数据驱动判定（问句没写 `@`）：Java/Kotlin 定义本身就够；C# 特性类与 TS 装饰器工厂还要在 scope 里真的被贴用过
+    /// （`[X]` / `@X`）——装饰器工厂本质是普通函数，词法上的误判（字符串、正则、无分号语句边界等）由「没人贴用」兜住，
+    /// 不会把普通常量升级为注解、进而把它的正常引用当噪声过滤。
+    pub fn data_driven(&self) -> bool {
+        self.jvm || (self.csharp && self.bracket_applied) || (self.decorator && self.at_applied)
+    }
+}
+
+/// 正文里是否含该标识符的注解（或其它语言里的同类物）定义，见 [`annotation_evidence`]。
+#[cfg(test)]
 pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
+    annotation_evidence(orig, lc, bare).defines()
+}
+
+/// 收集正文里该标识符的注解证据。`lc` 是 `orig` 的 ASCII 小写化（字节偏移一致），`bare` 为小写标识符：
+/// - 定义：Java `@interface X`、Kotlin `annotation class X`；C# 特性类 `class XAttribute : Attribute`（见 [`csharp_attribute_base`]）；
+///   TS/JS 装饰器 `function X(…)` / `const X = …` 的声明体里有装饰器特征（见 [`decorator_body`]）。
+///   名称末尾都必须是标识符边界：`@interface TaskLockGuard` 不是 `TaskLock` 的定义。
+/// - 贴用：`@X`；C# `[X]`、`[X(...)]`、`[A, X]`、`[method: X]`（`cache[X]` 这类下标不算）。
+pub(crate) fn annotation_evidence(orig: &str, lc: &str, bare: &str) -> AnnotationEvidence {
     let b = lc.as_bytes();
     let ob = orig.as_bytes();
     // 整个 chunk 的「是不是代码」标记：只在名字紧跟声明关键字时才需要，按需算一次。
     let code = std::cell::OnceCell::new();
     let is_code = |pos: usize| code.get_or_init(|| code_mask(b))[pos];
-    lc.match_indices(bare).any(|(at, _)| {
+    let mut ev = AnnotationEvidence::default();
+    for (at, _) in lc.match_indices(bare) {
         let end = at + bare.len();
         let before = &lc[..at];
         // Java / Kotlin：沿用原判定（名称后的 Unicode 字母数字也算名称的一部分）。
@@ -336,36 +381,88 @@ pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
                 .next()
                 .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
         {
-            return true;
+            ev.jvm = true;
+            continue;
+        }
+        if !starts_word(b, at) {
+            continue;
+        }
+        // 名字是 `X` 本身或 `XAttribute`。
+        let suffixed_here = !has_attribute_suffix(bare)
+            && lc[end..].starts_with(ATTRIBUTE_SUFFIX)
+            && ends_word(b, end + ATTRIBUTE_SUFFIX.len());
+        let name_end = if suffixed_here {
+            end + ATTRIBUTE_SUFFIX.len()
+        } else {
+            end
+        };
+        if !ends_word(b, name_end) {
+            continue;
+        }
+        // 贴用。
+        if at > 0 && b[at - 1] == b'@' {
+            ev.at_applied = true;
+            continue;
+        }
+        if bracket_applied(b, at, name_end) {
+            ev.bracket_applied = true;
+            continue;
         }
         // C#/TS 的声明关键字必须是代码（不在注释、字符串里的示例文本中）；先比关键字，命中了才看词法标记。
         let keyword = |kw: &str| {
             before.ends_with(kw) && starts_word(b, at - kw.len()) && is_code(at - kw.len())
         };
         if keyword("class ") {
-            // 类名是 `X` 本身或 `XAttribute`。
-            let suffixed = !has_attribute_suffix(bare)
-                && lc[end..].starts_with(ATTRIBUTE_SUFFIX)
-                && ends_word(b, end + ATTRIBUTE_SUFFIX.len());
-            let name_end = if suffixed {
-                end + ATTRIBUTE_SUFFIX.len()
-            } else {
-                end
-            };
-            return ends_word(b, name_end) && csharp_attribute_base(ob, b, name_end);
+            if csharp_attribute_base(ob, b, name_end) {
+                if suffixed_here || has_attribute_suffix(bare) {
+                    ev.csharp = true;
+                } else {
+                    ev.csharp_bare = true;
+                }
+            }
+            continue;
         }
-        if !ends_word(b, end) {
-            return false;
+        if name_end != end {
+            continue;
         }
         let next = b.get(skip_ws(b, end)).copied();
-        if keyword("function ") {
-            return matches!(next, Some(b'(' | b'<')) && decorator_body(b, end);
+        let declared = (keyword("function ") && matches!(next, Some(b'(' | b'<')))
+            || ((keyword("const ") || keyword("let ") || keyword("var "))
+                && matches!(next, Some(b'=' | b':')));
+        if declared && decorator_body(b, end) {
+            ev.decorator = true;
         }
-        if keyword("const ") || keyword("let ") || keyword("var ") {
-            return matches!(next, Some(b'=' | b':')) && decorator_body(b, end);
+    }
+    ev
+}
+
+/// C# 贴特性：名字（`b[at..end]`，可带限定名）前是 `[`（`[` 前不能紧跟接收者，`cache[X]` 是下标），
+/// 或是 `,` / `:` 且本行以 `[` 开头（`[HttpGet, X]`、`[method: X]`）；名字后是 `]`、`(` 或 `,`。
+fn bracket_applied(b: &[u8], at: usize, end: usize) -> bool {
+    if !matches!(b.get(skip_ws(b, end)), Some(b']' | b'(' | b',')) {
+        return false;
+    }
+    let p = before_qualified(b, at);
+    if p == 0 {
+        return false;
+    }
+    match b[p - 1] {
+        b'[' => {
+            let mut k = p - 1;
+            while k > 0 && matches!(b[k - 1], b' ' | b'\t') {
+                k -= 1;
+            }
+            !(k > 0 && (is_ident_byte(b[k - 1]) || matches!(b[k - 1], b')' | b']')))
         }
-        false
-    })
+        b',' | b':' => {
+            let line_start = b[..p]
+                .iter()
+                .rposition(|c| *c == b'\n')
+                .map_or(0, |x| x + 1);
+            b[line_start..p].trim_ascii_start().starts_with(b"[")
+        }
+        _ => false,
+    }
 }
 
 /// 逐字节标记是不是代码（不在字符串、注释里）：C 系语法（Java/Kotlin/C#/TS/JS）的近似词法。
@@ -782,7 +879,7 @@ pub(crate) fn score_content(content: &str, needles: &[Needle]) -> Vec<IdentFeatu
         }
         let mut plain = occ.min(5) as f64;
         let mut handler = 0.0;
-        if n.annotation && defines_annotation(content, lc, b) {
+        if n.annotation && annotation_evidence(content, lc, b).defines() {
             handler += 40.0;
         }
         // 类型引用（Java `X.class`、C# `typeof(XAttribute)`）与类型判断（`instanceof X`、C# `is XAttribute`）。
@@ -1386,6 +1483,50 @@ mod tests {
         // 多行装饰器工厂：特征在函数体深处、中间有空行和注释。
         let factory = "export function Permission(code: string) {\n  // 记录权限码 (见 docs)\n  const k = `perm:${code}`;\n\n  return (target: object, key: string, descriptor: PropertyDescriptor) => {\n    Reflect.defineMetadata(k, true, descriptor.value);\n  };\n}";
         assert!(defines(factory, "permission"));
+    }
+
+    fn evidence(texts: &[&str], bare: &str) -> AnnotationEvidence {
+        let mut ev = AnnotationEvidence::default();
+        for t in texts {
+            ev.merge(annotation_evidence(t, &t.to_ascii_lowercase(), bare));
+        }
+        ev
+    }
+
+    /// 数据驱动判定：C# 特性类与 TS 装饰器工厂还要在 scope 里被贴用过；Java/Kotlin 定义本身就够。
+    #[test]
+    fn data_driven_needs_application_for_csharp_and_ts() {
+        // C#：定义 + `[X]` 贴用才算；只有定义不算；不带后缀的特性类不做数据驱动判定。
+        let def = "public sealed class CestcIgnoreAttribute : Attribute {}";
+        assert!(
+            evidence(
+                &[def, "[CestcIgnore]\npublic IActionResult A() => Ok();"],
+                "cestcignore"
+            )
+            .data_driven()
+        );
+        assert!(evidence(&[def, "[HttpGet, CestcIgnore(\"x\")]"], "cestcignore").data_driven());
+        assert!(evidence(&[def, "  [method: CestcIgnore]"], "cestcignore").data_driven());
+        assert!(!evidence(&[def], "cestcignore").data_driven());
+        assert!(!evidence(&[def, "var v = cache[CestcIgnore];"], "cestcignore").data_driven());
+        let bare = "public class CestcIgnore : Attribute {}";
+        let ev = evidence(&[bare, "[CestcIgnore]"], "cestcignore");
+        assert!(ev.defines() && !ev.data_driven());
+        // TS：定义 + `@X` 贴用。
+        let deco = "export const Roles = (...r: string[]) => SetMetadata('roles', r);";
+        assert!(evidence(&[deco, "@Roles('admin')\n@Get()\nfind() {}"], "roles").data_driven());
+        assert!(!evidence(&[deco], "roles").data_driven());
+        // 词法边界没切准的普通常量（无分号语句、比较、正则）：就算误判成定义，也没人用 `@X` 贴它。
+        for text in [
+            "export const PermissionKey = 'perm'\nReflect.defineMetadata(PermissionKey, true, target)",
+            "export const PermissionKey = a<b, Public = () => SetMetadata('p', true);",
+            "export const PermissionKey = /MethodDecorator/;",
+        ] {
+            let ev = evidence(&[text, "SetMetadata(PermissionKey, 1);"], "permissionkey");
+            assert!(!ev.data_driven(), "{text}");
+        }
+        // Java/Kotlin 不需要贴用证据（与此前行为一致）。
+        assert!(evidence(&["public @interface CestcIgnore {}"], "cestcignore").data_driven());
     }
 
     /// 同一行里大量普通引用：定义判定必须是线性的（只有紧跟声明关键字的命中才做词法分析）。

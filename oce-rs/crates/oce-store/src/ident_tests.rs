@@ -1254,6 +1254,58 @@ async fn csharp_entity_and_plain_ts_function_are_not_annotations() {
     assert_eq!(recall.hits.len(), 3, "{:?}", paths(&recall.hits));
 }
 
+/// 词法没切准、看起来像装饰器工厂的普通常量，以及不带后缀的 C# 特性类：都不做数据驱动判定，引用照常返回。
+#[tokio::test]
+async fn lookalike_definitions_without_application_keep_references() {
+    let pool = sqlite_pool().await;
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "ts/keys.ts".into(),
+            "export const QzPermKey = 'perm'\nReflect.defineMetadata(QzPermKey, true, Target)\n"
+                .into(),
+        ),
+        ("ts/a.ts".into(), "SetMetadata(QzPermKey, 1);".into()),
+        (
+            "ts/b.ts".into(),
+            "import { QzPermKey } from './keys'\nuse(QzPermKey)".into(),
+        ),
+        (
+            "cs/QzSkipBare.cs".into(),
+            "public class QzSkipBare : Attribute { }".into(),
+        ),
+        (
+            "cs/Process.cs".into(),
+            "class P { void Process(QzSkipBare attr) { Log(attr); } }".into(),
+        ),
+    ];
+    for i in 0..5 {
+        files.push((
+            format!("cs/Ctl{i}.cs"),
+            format!("class Ctl{i} {{\n  [QzSkipBare]\n  public string X() => \"\";\n}}"),
+        ));
+    }
+    let names = seed(&pool, "lookalike", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["QzPermKey"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let ranked: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+    assert_eq!(
+        ranked,
+        BTreeSet::from(["ts/keys.ts", "ts/a.ts", "ts/b.ts"]),
+        "{ranked:?}"
+    );
+    let recall = store
+        .search_ident(&terms(&["QzSkipBare"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let ranked: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+    assert!(ranked.contains("cs/Process.cs"), "{ranked:?}");
+    assert!(ranked.contains("cs/Ctl0.cs"), "{ranked:?}");
+}
+
 /// 库里没有注解定义：不过滤（贴注解的 chunk 是仅有的证据）。
 #[tokio::test]
 async fn no_annotation_definition_means_no_filtering() {

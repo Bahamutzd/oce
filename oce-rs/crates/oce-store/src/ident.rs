@@ -41,9 +41,9 @@ use tracing::{debug, warn};
 
 use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
-    Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored, build_groups, chunk_score,
-    defines_annotation, drop_annotation_noise, handler_mask, is_selective,
-    mark_defined_annotations, parse_needles, reserve_picks, score_content, select,
+    AnnotationEvidence, Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored,
+    annotation_evidence, build_groups, chunk_score, drop_annotation_noise, handler_mask,
+    is_selective, mark_defined_annotations, parse_needles, reserve_picks, score_content, select,
     selectivity_weight, signature,
 };
 
@@ -1365,17 +1365,21 @@ impl Inner {
             .filter(|(_, n)| !n.annotation && !n.weak && n.type_like)
             .map(|(i, _)| i)
             .collect();
-        let mut defined = vec![false; needles.len()];
+        let mut evidence = vec![AnnotationEvidence::default(); needles.len()];
         if !candidates.is_empty() {
             for (_, content) in &contents {
                 let lc = content.to_ascii_lowercase();
                 for &i in &candidates {
-                    if !defined[i] && defines_annotation(content, &lc, &needles[i].bare) {
-                        defined[i] = true;
+                    if !evidence[i].jvm {
+                        evidence[i].merge(annotation_evidence(content, &lc, &needles[i].bare));
                     }
                 }
             }
         }
+        let defined: Vec<bool> = evidence
+            .iter()
+            .map(AnnotationEvidence::data_driven)
+            .collect();
         let needles_owned = mark_defined_annotations(needles, &defined);
         let needles: &[Needle] = &needles_owned;
 
