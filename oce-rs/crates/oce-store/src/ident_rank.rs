@@ -461,22 +461,46 @@ fn bracket_applied(b: &[u8], at: usize, end: usize) -> bool {
         return false;
     }
     match b[p - 1] {
-        b'[' => {
-            let mut k = p - 1;
-            while k > 0 && matches!(b[k - 1], b' ' | b'\t') {
-                k -= 1;
-            }
-            !(k > 0 && (is_ident_byte(b[k - 1]) || matches!(b[k - 1], b')' | b']')))
-        }
+        b'[' => attribute_section_open(b, p - 1),
+        // `[HttpGet, X]`、`[method: X]`，特性列表可以跨行：往回找到未配对的 `[`（中途遇到未配对的 `(` 是在参数里）。
         b',' | b':' => {
-            let line_start = b[..p]
-                .iter()
-                .rposition(|c| *c == b'\n')
-                .map_or(0, |x| x + 1);
-            b[line_start..p].trim_ascii_start().starts_with(b"[")
+            let mut depth = 0usize;
+            let mut k = p - 1;
+            let floor = k.saturating_sub(400);
+            while k > floor {
+                k -= 1;
+                match b[k] {
+                    b']' | b')' => depth += 1,
+                    b'(' => {
+                        if depth == 0 {
+                            return false;
+                        }
+                        depth -= 1;
+                    }
+                    b'[' => {
+                        if depth == 0 {
+                            return attribute_section_open(b, k);
+                        }
+                        depth -= 1;
+                    }
+                    b';' | b'{' | b'}' => return false,
+                    _ => {}
+                }
+            }
+            false
         }
         _ => false,
     }
+}
+
+/// `b[k] == '['` 是特性节的开头，而不是下标：前面不能紧跟接收者（标识符、`)`）。
+/// 前面是 `]` 时按连续的特性节处理（`[HttpGet][X]`）。
+fn attribute_section_open(b: &[u8], k: usize) -> bool {
+    let mut m = k;
+    while m > 0 && matches!(b[m - 1], b' ' | b'\t') {
+        m -= 1;
+    }
+    !(m > 0 && (is_ident_byte(b[m - 1]) || b[m - 1] == b')'))
 }
 
 /// 逐字节标记是不是代码（不在字符串、注释里）：C 系语法（Java/Kotlin/C#/TS/JS）的近似词法。
@@ -907,19 +931,30 @@ pub(crate) fn mark_defined_annotations(
         .collect()
 }
 
-/// TS 装饰器的元数据读取：`x.get(X, …)`、`x.get<T>(X, …)`（NestJS `Reflector` 注入成任意变量名都认）。
+/// TS 装饰器的处理用法：元数据读取 `x.get(X, …)`、`x.get<T>(X, …)`（NestJS `Reflector` 注入成任意变量名、
+/// 实参带命名空间前缀 `Auth.X` 都认），以及在别的工厂里组合调用 `X()`（`applyDecorators(X(), Get('/'))`）。
+/// 贴用 `@X(...)` 与声明 `function X(` 不算。
 fn decorator_get_call(lc: &str, bare: &str) -> bool {
     let b = lc.as_bytes();
     lc.match_indices(bare).any(|(at, _)| {
         let end = at + bare.len();
-        if !starts_word(b, at) || !ends_word(b, end) || b.get(skip_ws(b, end)) != Some(&b',') {
+        if !starts_word(b, at) || !ends_word(b, end) {
             return false;
         }
-        let mut k = at;
-        while k > 0 && b[k - 1].is_ascii_whitespace() {
-            k -= 1;
+        let next = b.get(skip_ws(b, end)).copied();
+        let mut k = before_qualified(b, at);
+        if next == Some(b'(') {
+            // 组合调用：前面不是 `@`（贴用）、不是声明关键字。
+            let before = &lc[..k];
+            let declared = ["function", "const", "let", "var"]
+                .iter()
+                .any(|kw| before.ends_with(kw) && starts_word(b, k - kw.len()));
+            return k == at
+                && !(at > 0 && b[at - 1] == b'@')
+                && !declared
+                && !before.ends_with('.');
         }
-        if k == 0 || b[k - 1] != b'(' {
+        if next != Some(b',') || k == 0 || b[k - 1] != b'(' {
             return false;
         }
         k -= 1;
@@ -1720,6 +1755,9 @@ mod tests {
         }
         // 只贴特性（含多个特性、带参数、写全名、带目标）不算。
         for usage in [
+            "[HttpGet][CestcIgnoreAttribute]",
+            "[\n    HttpGet,\n    CestcIgnoreAttribute\n]",
+            "[\n    HttpGet,\n    CestcIgnore(\"x\")\n]",
             "[CestcIgnore, HttpGet]",
             "[HttpGet, CestcIgnore(\"x\")]",
             "[Auth.CestcIgnore]",
@@ -1740,14 +1778,21 @@ mod tests {
             // Reflector 注入成别的变量名。
             "const v = this.reflection.get(Roles, ctx.getHandler());",
             "const v = this.reflection.get<string[]>(Roles, ctx.getHandler());",
+            "const v = this.reflection.get(Auth.Roles, ctx.getHandler());",
+            // 在别的工厂里组合调用。
+            "export function AdminOnly() {\n  return applyDecorators(Roles('admin'), UseGuards(RolesGuard));\n}",
         ] {
             assert!(score_content(guard, &ts)[0].handler > 0.0, "{guard}");
         }
         assert_eq!(score_content(usage, &ts)[0].handler, 0.0);
-        assert_eq!(
-            score_content("const m = new Map(); m.get(key, Roles);", &ts)[0].handler,
-            0.0
-        );
+        for text in [
+            "const m = new Map(); m.get(key, Roles);",
+            "import { Roles } from './roles.decorator';",
+            "@Roles('admin')\nfindAll() {}",
+            "obj.Roles('x');",
+        ] {
+            assert_eq!(score_content(text, &ts)[0].handler, 0.0, "{text}");
+        }
     }
 
     /// 处理用法按定义所在语言启用：scope 里没有 C# 特性类 / TS 装饰器定义时，Java 外部注解（`@RequestAttribute`）
