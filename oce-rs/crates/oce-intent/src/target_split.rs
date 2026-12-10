@@ -10,7 +10,7 @@
 
 use oce_core::search::IdentTerm;
 
-use crate::ident_terms::extract_ident_terms;
+use crate::ident_terms::{MAX_IDENT_TERMS, extract_ident_terms};
 use crate::patterns::{BACKTICK, FILENAME_TOKEN, FLOW_ARROW, PATH_TOKEN};
 
 /// 目标数上限（合并限定名之后计数）：rerank 调用次数随子问题数成倍增加，目标再多时每个子问题也不再有区分度。
@@ -198,7 +198,12 @@ pub fn split_target_queries(query: &str) -> Option<Vec<String>> {
 }
 
 /// 同 [`split_target_queries`]，目标取自调用方给出的线索（管线用它注入的提取函数）。
+/// 线索来自 [`extract_ident_terms`]，至多 [`MAX_IDENT_TERMS`] 个：数量达到上限时可能被截断过，
+/// 漏掉的线索无从判断目标数是否超限，一律不拆分。
 pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec<String>> {
+    if terms.len() >= MAX_IDENT_TERMS {
+        return None;
+    }
     let mut names: Vec<String> = Vec::new();
     for term in terms.iter().filter(|t| !t.weak) {
         let bare = term.text.trim_start_matches('@').to_ascii_lowercase();
@@ -274,8 +279,9 @@ pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec
 /// （`UserService.deleteUserById`）是另一个目标；`BCrypt.encode` 与单独的 `BCrypt` 是同一个目标。
 /// 路径、文件名里的同名片段不算。返回 `(出现位置, 目标数)`，目标按首次出现顺序编号。
 /// 去掉目标会留下残缺写法、或拆开会丢掉问题含义时返回 `None`：出现次数超过 [`MAX_TARGET_OCCURRENCES`]；
-/// 外壳包住了另一个目标（`SM4Utils(user_id)`）；目标挨着没能并入限定名的 `::`、`#`（`::SM4`、`SM4::<T>`、
-/// `Foo#bar`）；目标挨着调用链箭头（`A -> B`，问的是两者之间的关系）。
+/// 外壳包住了另一个目标（`SM4Utils(user_id)`）；参数表认不出来（括号没闭合、字符串没闭合）；
+/// 目标（含外壳）挨着没能并入限定名的 `::`、`#`、成员访问或下标（`::SM4`、`SM4::<T>`、`Foo#bar`、
+/// `getUserById(id).isActive()`、`` `SM4`::<Key> ``）；目标（含外壳）挨着调用链箭头（`A -> B`，问的是两者之间的关系）。
 fn find_occurrences(text: &str, names: &[String]) -> Option<(Vec<Occurrence>, usize)> {
     // 标识符字符都是 ASCII，按字节扫描即可（多字节字符的字节都 >= 0x80，不会被当成标识符）。
     let bytes = text.as_bytes();
@@ -331,10 +337,7 @@ fn find_occurrences(text: &str, names: &[String]) -> Option<(Vec<Occurrence>, us
         if paths.covers(text, start, end) {
             continue;
         }
-        let dangling = ["::", "#"]
-            .iter()
-            .any(|sep| text[..start].ends_with(sep) || text[end..].starts_with(sep));
-        if dangling || beside_flow_arrow(text, start, end) {
+        if glued(text, start, end, false) {
             return None;
         }
         matched.sort_unstable();
@@ -345,9 +348,10 @@ fn find_occurrences(text: &str, names: &[String]) -> Option<(Vec<Occurrence>, us
                 targets.len() - 1
             }
         };
-        let (start, end) = with_shell(text, start, end);
+        let (start, end) = with_shell(text, start, end)?;
         // 外壳（参数表）包住了后面的目标：去掉外层目标会连带去掉里面的目标，不拆分。
-        if occurrences.last().is_some_and(|prev| start < prev.end) {
+        if occurrences.last().is_some_and(|prev| start < prev.end) || glued(text, start, end, true)
+        {
             return None;
         }
         occurrences.push(Occurrence { start, end, target });
@@ -392,6 +396,28 @@ impl PathSpans {
     }
 }
 
+/// 去掉 `[start, end)` 后是否会留下残缺写法，或目标处在调用链里。`shelled` 为假时检查 token 本身：
+/// 前后紧挨着没能并入限定名的 `::`、`#`，或前面紧挨着 `.`（`).isActive` 的成员）；为真时检查含外壳的区间，
+/// 另外不许后面紧跟成员访问、调用、下标（`getUserById(id).isActive()`、`` `SM4`::<Key> ``），也不许前后紧贴标识符或括号。
+/// 两种都检查可隔空白的调用链箭头。
+fn glued(text: &str, start: usize, end: usize, shelled: bool) -> bool {
+    let ident_start = |c: char| c.is_ascii_alphabetic() || c == '_' || c == '$';
+    let (before, after) = (&text[..start], &text[end..]);
+    let joiner_before = before.ends_with("::") || before.ends_with('#') || before.ends_with('.');
+    let joiner_after = after.starts_with("::") || after.starts_with('#');
+    let continued = shelled
+        && (after.starts_with(['(', '['])
+            || after.chars().next().is_some_and(is_ident_char)
+            || after
+                .strip_prefix('.')
+                .is_some_and(|rest| rest.starts_with(ident_start))
+            || before
+                .chars()
+                .next_back()
+                .is_some_and(|c| is_ident_char(c) || matches!(c, ')' | ']')));
+    joiner_before || joiner_after || continued || beside_flow_arrow(text, start, end)
+}
+
 /// 目标挨着（可隔空白）调用链箭头（`->`、`→`、`=>` …，与 `patterns::FLOW_ARROW` 一致）。
 fn beside_flow_arrow(text: &str, start: usize, end: usize) -> bool {
     // 箭头至多 3 个字符：只看目标前后各 3 个字符，不扫描全文。
@@ -405,12 +431,10 @@ fn beside_flow_arrow(text: &str, start: usize, end: usize) -> bool {
         || FLOW_ARROW.match_at(&tail, 0)
 }
 
-/// 把 token 区间扩展到写法外壳：紧随的参数表 `X(...)`、`@X`、`[X]`、反引号。
-fn with_shell(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+/// 把 token 区间扩展到写法外壳：紧随的参数表 `X(...)`、`@X`、`[X]`、反引号。参数表认不出来时返回 `None`。
+fn with_shell(text: &str, mut start: usize, mut end: usize) -> Option<(usize, usize)> {
     if text[end..].starts_with('(') {
-        if let Some(close) = matching_paren(text, end) {
-            end = close + 1;
-        }
+        end = matching_paren(text, end)? + 1;
     }
     if text[..start].ends_with('@') {
         start -= 1;
@@ -423,14 +447,35 @@ fn with_shell(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
         start -= 1;
         end += 1;
     }
-    (start, end)
+    Some((start, end))
 }
 
-/// `open` 处的 `(` 对应的 `)`；跨行或过长（> 160 字符）不认。
+/// `open` 处的 `(` 对应的 `)`：跳过字符串（`"…"`、`'…'`）里的括号与反斜杠转义的字符。
+/// 跨行、过长（> 160 字符）、括号或字符串没闭合时不认。
 fn matching_paren(text: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
     for (offset, c) in text[open..].char_indices().take(160) {
+        if c == '\n' {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
         match c {
+            '"' | '\'' => quote = Some(c),
             '(' => depth += 1,
             ')' => {
                 depth = depth.saturating_sub(1);
@@ -438,14 +483,14 @@ fn matching_paren(text: &str, open: usize) -> Option<usize> {
                     return Some(open + offset);
                 }
             }
-            '\n' => return None,
             _ => {}
         }
     }
     None
 }
 
-/// 按标点切子句。目标（含外壳）、反引号内、标识符之间的点号（`v1.2`）不切；
+/// 按标点切子句。目标（含外壳）、反引号内、标识符之间的点号（`v1.2`）、紧跟标识符起始字符的点号
+/// （调用表达式里的 `(id).isActive()`）不切；
 /// 两个目标之间只隔一个逗号（`SM4，BCrypt 的实现`）时逗号是并列连接，也不切。
 fn split_clauses(text: &str, occurrences: &[Occurrence]) -> Vec<Clause> {
     // 反引号区间有序且不重叠，按游标前进（分隔符很多时不逐个比较全部区间）。
@@ -463,10 +508,10 @@ fn split_clauses(text: &str, occurrences: &[Occurrence]) -> Vec<Clause> {
         }
         let in_target = occurrences.iter().any(|o| b >= o.start && b < o.end);
         let in_ticks = ticks.get(tick).is_some_and(|&(s, e)| b > s && b < e);
+        let next = chars.get(k + 1).map(|&(_, n)| n);
         let dotted = c == '.'
-            && k > 0
-            && is_ident_char(chars[k - 1].1)
-            && chars.get(k + 1).is_some_and(|&(_, n)| is_ident_char(n));
+            && (next.is_some_and(|n| n.is_ascii_alphabetic() || n == '_' || n == '$')
+                || (k > 0 && is_ident_char(chars[k - 1].1) && next.is_some_and(is_ident_char)));
         let listed = matches!(c, ',' | '，') && {
             let before = text[..b].trim_end().len();
             let after = text.len() - text[b + c.len_utf8()..].trim_start().len();
@@ -939,5 +984,65 @@ mod tests {
         ] {
             assert_eq!(split(q), None, "{q}");
         }
+    }
+
+    #[test]
+    fn boundaries_are_checked_again_after_shell_extension() {
+        for q in [
+            // 外壳（反引号）外面紧挨着调用链箭头、残缺的 `::`。
+            "`SM4Cipher` -> `BCryptHasher` 的调用链",
+            "`SM4Cipher`::<Key> 和 BCrypt 的实现",
+            // 参数表后面继续成员访问、下标：去掉目标会留下 `.isActive()`、`[0]`。
+            "UserService.getUserById(id).isActive() 怎么实现",
+            "UserService.getUserById(id).isActive() 和 BCrypt 怎么实现",
+            "BCrypt 和 UserService.getUserById(id).isActive() 怎么实现",
+            "SM4Key[0] 和 BCrypt 的实现",
+            "getUser(id).SM4Cipher 和 BCrypt 的实现",
+        ] {
+            assert_eq!(split(q), None, "{q}");
+        }
+    }
+
+    #[test]
+    fn member_access_dots_are_not_clause_delimiters() {
+        // 不含目标的调用表达式 `load(id).value` 不在 `.` 处切开。
+        assert_eq!(
+            split("load(id).value 为空时，SM4 和 BCrypt 怎么处理").unwrap(),
+            [
+                "load(id).value 为空时",
+                "load(id).value 为空时，SM4 怎么处理",
+                "load(id).value 为空时，BCrypt 怎么处理",
+            ]
+        );
+    }
+
+    #[test]
+    fn parameter_lists_skip_strings_and_escapes() {
+        assert_eq!(
+            split("SM4Utils(\")\") 和 BCrypt 的实现在哪里").unwrap(),
+            ["SM4Utils(\")\") 的实现在哪里", "BCrypt 的实现在哪里"]
+        );
+        assert_eq!(
+            split("SM4Utils('\\'', x) 和 BCrypt 的实现在哪里").unwrap(),
+            ["SM4Utils('\\'', x) 的实现在哪里", "BCrypt 的实现在哪里"]
+        );
+        // 认不出参数表（字符串或括号没闭合）：不拆分。
+        assert_eq!(split("SM4Utils(\"x 和 BCrypt 的实现在哪里"), None);
+        assert_eq!(split("SM4Utils(x 和 BCrypt 的实现在哪里"), None);
+    }
+
+    #[test]
+    fn possibly_truncated_terms_are_not_split() {
+        // 4 个双段限定名 + BCrypt 共 9 个线索，提取结果截断到 8 个（BCrypt 被截掉）：
+        // 只看截断后的线索会以为只有 4 个目标，实际是 5 个。线索数达到上限即不拆分。
+        let q = "UserService.getUserById、OrderService.getOrderById、RoleService.getRoleById、\
+                 MenuService.getMenuById 和 BCrypt 的实现在哪里";
+        assert_eq!(extract_ident_terms(q).len(), MAX_IDENT_TERMS);
+        assert_eq!(split(q), None);
+        // 未达上限时照常按合并后的目标数判断。
+        assert!(
+            split("UserService.getUserById、OrderService.getOrderById 和 BCrypt 的实现在哪里")
+                .is_some()
+        );
     }
 }
