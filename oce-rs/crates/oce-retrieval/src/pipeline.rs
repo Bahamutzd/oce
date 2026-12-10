@@ -87,6 +87,9 @@ struct SplitRerank {
     ranked: Vec<SearchHit>,
     /// 只在子问题里幸存的候选：彼此按各子问题里的最高分排，分数封顶到原问题最后一个幸存者的分数。
     extra: Vec<SearchHit>,
+    /// `extra` 里各候选封顶前的真实分数（各子问题里的最高分）：判断置信度下限用它，
+    /// 封顶后的分数只用来维持原问题定的顺序。
+    real_scores: HashMap<HitKey, f64>,
     /// 各查询的幸存者（第一个是原问题），用于每个子问题的保底。
     per_query: Vec<Vec<SearchHit>>,
 }
@@ -509,14 +512,17 @@ impl RetrievalPipeline {
         };
         let mut split_survivors: Vec<Vec<SearchHit>> = Vec::new();
         let mut split_extra: Vec<SearchHit> = Vec::new();
+        let mut split_real_scores: HashMap<HitKey, f64> = HashMap::new();
         let (mut reranked, tail) = match split {
             Some(SplitRerank {
                 ranked,
                 extra,
+                real_scores,
                 per_query,
             }) => {
                 split_survivors = per_query;
                 split_extra = extra;
+                split_real_scores = real_scores;
                 (ranked, Vec::new())
             }
             None => match self.rerank_scored(&rerank_query, hits.clone()).await {
@@ -564,7 +570,19 @@ impl RetrievalPipeline {
 
         let t = Instant::now();
         let floor = self.settings.confidence_floor;
-        hits.retain(|h| h.score * factor(&h.path) >= floor);
+        if split_real_scores.is_empty() {
+            hits.retain(|h| h.score * factor(&h.path) >= floor);
+        } else {
+            // 只在子问题里幸存的候选按真实分数（封顶前）判断下限：封顶只为排在原问题幸存者之后，
+            // 不能让子问题里的高分候选（通用子问题 0.91、封顶成 0.55）被下限误删。
+            hits.retain(|h| {
+                let real = split_real_scores
+                    .get(&search_hit_key(h))
+                    .copied()
+                    .unwrap_or(h.score);
+                real * factor(&h.path) >= floor
+            });
+        }
         let selector = self.selector_for(strategy, applied_intent)?;
         let selected = selector.select(&hits, self.settings.final_select_k);
         // 子问题的保底分组排在标识符通道的分组之后，共用同一个总上限与轮流分配。
@@ -639,6 +657,7 @@ impl RetrievalPipeline {
             return Some(SplitRerank {
                 ranked,
                 extra: Vec::new(),
+                real_scores: HashMap::new(),
                 per_query,
             });
         };
@@ -648,12 +667,15 @@ impl RetrievalPipeline {
             .filter(|h| !kept.contains(&search_hit_key(h)))
             .collect();
         sort_rerank_output(&mut extra);
+        let real_scores: HashMap<HitKey, f64> =
+            extra.iter().map(|h| (search_hit_key(h), h.score)).collect();
         for h in &mut extra {
             h.score = h.score.min(floor);
         }
         Some(SplitRerank {
             ranked: original,
             extra,
+            real_scores,
             per_query,
         })
     }

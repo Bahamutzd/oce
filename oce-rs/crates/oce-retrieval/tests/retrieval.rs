@@ -2580,6 +2580,37 @@ async fn identifier_and_split_reserves_share_the_cap() {
 }
 
 #[tokio::test]
+async fn split_rerank_judges_the_confidence_floor_on_real_scores() {
+    let with_floor = || RetrievalSettings {
+        confidence_floor: 0.6,
+        ..settings()
+    };
+    let off = run_split(
+        Arc::new(split_reranker()),
+        split_candidates(),
+        with_floor(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    // 不拆分：原问题里 LoginController 0.55 低于下限被删。
+    assert_eq!(paths(&off), [SM4_UTIL, SM4_CONFIG, BCRYPT]);
+    let on = run_split(
+        Arc::new(split_reranker()),
+        split_candidates(),
+        with_floor(),
+        true,
+        MULTI_Q,
+    )
+    .await;
+    // EncryptDecryptData 在通用子问题里 0.91，封顶成 0.55 后仍按 0.91 过下限，排在原问题幸存者之后；
+    // UserController 真实最高分 0.52，照常被下限删掉。
+    assert_eq!(paths(&on), [SM4_UTIL, SM4_CONFIG, BCRYPT, ENCRYPT_DATA]);
+    assert_eq!(&on[..3], &off[..]);
+    assert!(on[3].score <= 0.55, "{}", on[3].score);
+}
+
+#[tokio::test]
 async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
     let subs = multi_subs();
     let off = run_split(
