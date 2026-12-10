@@ -57,7 +57,6 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager", "script"] }
 # 切块
 tree-sitter = "0.25"
-tree-sitter-language = "0.1"
 # 系统信息
 sysinfo = "0.33"
 # 分配器维护（仅 oce-alloc 在 Linux glibc 下调用 malloc_trim）
