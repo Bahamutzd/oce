@@ -66,26 +66,39 @@ run() {
   for f in "$OUT"/*.jsonl; do : > "$f"; done
   .venv/bin/oce bench run --base-url http://127.0.0.1:$PORT --repo "$REPO" --repo-root "$ROOT/corpora/$REPO" \
       --tag "e2e-$label" --timeout 3600 --runs-dir "$OUT/runs-$label" > "$OUT/bench-$label.log" 2>&1
+  local bench_rc=$?
   api GET /admin/model-groups/runtime > "$OUT/runtime-$label.json"
   mkdir -p "$OUT/proxy-$label"; cp "$OUT"/*.jsonl "$OUT/proxy-$label/" 2>/dev/null
   kill $spid; wait $spid 2>/dev/null
   rm -rf "$data"
+  # 函数在 `||` 条件里调用，set -e 不生效：显式传播评测的退出码。
+  [ $bench_rc -eq 0 ] || { echo "评测 $label 失败（退出码 $bench_rc），见 $OUT/bench-$label.log" >&2; return 1; }
 }
 run baseline || exit 1
 run groups || exit 1
 python3 - "$OUT" <<'PY'
 import collections, glob, json, os, sys
 out = sys.argv[1]
+problems = []
 def rec(label):
     f = glob.glob(f"{out}/runs-{label}/**/*.json", recursive=True)
     return json.load(open(f[0])) if f else None
 b, g = rec("baseline"), rec("groups")
 for label, r in (("无分组", b), ("分组", g)):
-    if r: print(f"{label}: score={r['score_pct']:.4f} top1={r['top1_total']} ndcg={r['ndcg_total']:.4f} errors={sum(1 for q in r['per_query'] if q.get('error'))}")
-    else: print(f"{label}: 没有结果")
+    if r:
+        errors = sum(1 for q in r['per_query'] if q.get('error'))
+        print(f"{label}: score={r['score_pct']:.4f} top1={r['top1_total']} ndcg={r['ndcg_total']:.4f} errors={errors}")
+        if errors:
+            problems.append(f"{label} 有 {errors} 道题报错")
+    else:
+        print(f"{label}: 没有结果"); problems.append(f"{label} 没有结果")
 if b and g:
+    if len(b["per_query"]) != len(g["per_query"]):
+        problems.append("两遍题数不同")
     same = all(qb["top_paths"] == qg["top_paths"] for qb, qg in zip(b["per_query"], g["per_query"]))
     print("逐题 top_paths 完全一致:", same)
+    if not same:
+        problems.append("逐题 top_paths 不一致")
 print("各渠道收到的请求（分组那一遍）：")
 for f in sorted(glob.glob(f"{out}/proxy-groups/*.jsonl")):
     rows = [json.loads(l) for l in open(f) if l.strip()]
@@ -97,5 +110,8 @@ try:
     for c in rt.get("channels", []):
         print("  运行时:", {k: c[k] for k in ("name", "requests", "successes", "rate_limited", "failures", "in_flight", "cooldown_seconds", "tokens")})
 except Exception as e:
-    print("运行时统计读取失败:", e)
+    print("运行时统计读取失败:", e); problems.append("运行时统计读取失败")
+if problems:
+    sys.exit("端到端验证失败：" + "；".join(problems))
+print("端到端验证通过")
 PY
