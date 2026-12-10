@@ -135,6 +135,7 @@ fn sample_record(id: i64) -> CredentialRecord {
         name: "n".into(),
         status: "active".into(),
         priority: 100,
+        query_priority: None,
         endpoint: None,
         model: None,
         timeout_seconds: 30,
@@ -1248,7 +1249,7 @@ async fn credential_group_fields_pass_through_and_serialize() {
         Method::PATCH,
         "/admin/credentials/7",
         Some(ADMIN_KEY),
-        Some(json!({"group_id": 0, "max_concurrency": 4, "tpm_limit": 100})),
+        Some(json!({"group_id": 0, "max_concurrency": 4, "tpm_limit": 100, "query_priority": "5"})),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -1256,6 +1257,7 @@ async fn credential_group_fields_pass_through_and_serialize() {
     assert_eq!(s, StatusCode::OK);
     assert!(v["credentials"][0].get("group_id").is_some());
     assert!(v["credentials"][0].get("max_concurrency").is_some());
+    assert!(v["credentials"][0].get("query_priority").is_some());
 }
 
 #[tokio::test]

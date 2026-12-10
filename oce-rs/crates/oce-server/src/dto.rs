@@ -190,6 +190,9 @@ pub struct CredentialCreateRequest {
     pub status: CredentialStatus,
     #[serde(default = "default_priority", deserialize_with = "crate::lenient::int")]
     pub priority: i64,
+    /// 嵌入渠道的检索优先级；省略 / 0 = 与 priority 相同。
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub query_priority: Option<i64>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     #[serde(default = "default_timeout", deserialize_with = "crate::lenient::int")]
@@ -247,6 +250,7 @@ impl From<CredentialCreateRequest> for CredentialCreate {
             provider: r.provider,
             status: Some(r.status.as_str().into()),
             priority: Some(r.priority),
+            query_priority: r.query_priority,
             endpoint: r.endpoint,
             model: r.model,
             timeout_seconds: Some(r.timeout_seconds),
@@ -281,6 +285,9 @@ pub struct CredentialPatchRequest {
     pub status: Option<CredentialStatus>,
     #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub priority: Option<i64>,
+    /// 嵌入渠道的检索优先级；更新时 0 = 清空（回到与 priority 相同）。
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub query_priority: Option<i64>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     #[serde(default, deserialize_with = "crate::lenient::opt_int")]
@@ -349,6 +356,7 @@ impl From<CredentialPatchRequest> for CredentialPatch {
             provider: r.provider,
             status: r.status.map(|s| s.as_str().into()),
             priority: r.priority,
+            query_priority: r.query_priority,
             endpoint: r.endpoint,
             model: r.model,
             timeout_seconds: r.timeout_seconds,

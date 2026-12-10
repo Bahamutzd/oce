@@ -271,6 +271,7 @@ fn embed_channel(id: i64, priority: i64, base: &str, model: &str) -> EmbedChanne
         group_id: 7,
         name: format!("渠道{id}"),
         priority,
+        query_priority: None,
         endpoint: format!("{base}/v1/embeddings"),
         api_key: format!("key-{id}"),
         model: model.into(),
@@ -593,6 +594,70 @@ async fn embed_uses_primary_tier_until_it_is_unavailable() {
     ]);
     pool.embed_documents(&texts(5)).await.unwrap();
     assert_eq!((a.calls(), b.calls()), (5, 0), "备用层只在主层不可用时使用");
+}
+
+/// 检索与建索引各有主渠道：A 建索引优先（priority 1、检索优先级 2），B 检索优先（priority 2、检索优先级 1）。
+fn split_purpose_pool(base_a: &str, base_b: &str) -> ChannelPoolEmbedder {
+    let mut index_primary = embed_channel(1, 1, base_a, "m");
+    index_primary.query_priority = Some(2);
+    let mut query_primary = embed_channel(2, 2, base_b, "m");
+    query_primary.query_priority = Some(1);
+    embed_pool(vec![index_primary, query_primary])
+}
+
+#[tokio::test]
+async fn query_priority_splits_retrieval_and_indexing_primaries() {
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = split_purpose_pool(&base_a, &base_b);
+    let out = pool.embed_documents(&texts(5)).await.unwrap();
+    assert_in_order(&out, 5);
+    assert_eq!((a.calls(), b.calls()), (5, 0), "建索引按 priority：只走 A");
+    for i in 0..3 {
+        pool.embed_query(&format!("q{i}")).await.unwrap();
+    }
+    assert_eq!((a.calls(), b.calls()), (5, 3), "检索按检索优先级：只走 B");
+}
+
+#[tokio::test]
+async fn query_priority_tiers_still_fail_over_to_each_other() {
+    // 检索主渠道 B 故障：查询切到 A（A 在检索路径上是备用层）。
+    let (a, b) = (Mock::new(1), Mock::with_mode(1, Mode::Status(503, None)));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = split_purpose_pool(&base_a, &base_b);
+    pool.embed_query("q").await.unwrap();
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+
+    // 建索引主渠道 A 故障：文档切到 B（B 在建索引路径上是备用层）。
+    let (a, b) = (Mock::with_mode(1, Mode::Status(503, None)), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut index_primary = embed_channel(1, 1, &base_a, "m");
+    index_primary.query_priority = Some(2);
+    index_primary.max_concurrency = 1;
+    let mut query_primary = embed_channel(2, 2, &base_b, "m");
+    query_primary.query_priority = Some(1);
+    let pool = embed_pool(vec![index_primary, query_primary]);
+    let out = pool.embed_documents(&texts(4)).await.unwrap();
+    assert_in_order(&out, 4);
+    assert_eq!((a.calls(), b.calls()), (1, 4));
+}
+
+#[tokio::test]
+async fn query_priority_ties_balance_retrieval_only() {
+    // A、B 建索引分主备，检索优先级相同：检索在两者间均分，建索引只走 A。
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut first = embed_channel(1, 1, &base_a, "m");
+    first.query_priority = Some(5);
+    let mut second = embed_channel(2, 2, &base_b, "m");
+    second.query_priority = Some(5);
+    let pool = embed_pool(vec![first, second]).with_query_cache_capacity(0);
+    pool.embed_documents(&texts(4)).await.unwrap();
+    assert_eq!((a.calls(), b.calls()), (4, 0));
+    for i in 0..4 {
+        pool.embed_query(&format!("q{i}")).await.unwrap();
+    }
+    assert_eq!((a.calls(), b.calls()), (6, 2), "同层无限制渠道轮询均分");
 }
 
 #[tokio::test]
@@ -1088,6 +1153,33 @@ async fn configured_embedder_builds_pool_from_group() {
     resolver.groups.lock().unwrap().clear();
     assert!(e.reload().await.is_err());
     assert_eq!(e.pool_size(), 2);
+}
+
+#[tokio::test]
+async fn configured_embedder_passes_channel_query_priority() {
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let resolver = Arc::new(GroupResolver::default());
+    let index_primary = ActiveCredential {
+        query_priority: Some(20),
+        ..channel_cred("embed", 1, &base_a, "m")
+    };
+    let query_primary = ActiveCredential {
+        query_priority: Some(10),
+        ..channel_cred("embed", 2, &base_b, "m")
+    };
+    resolver.groups.lock().unwrap().insert(
+        "embed".into(),
+        group("embed", vec![index_primary, query_primary]),
+    );
+    let e = CredentialConfiguredEmbedder::new(resolver, embed_settings(), 4, None);
+    e.reload().await.unwrap();
+    e.embed_documents(&texts(3)).await.unwrap();
+    e.embed_query("q").await.unwrap();
+    assert!(a.calls() >= 1, "建索引走 priority 小的渠道 1");
+    assert_eq!(b.calls(), 1, "检索走检索优先级小的渠道 2");
+    let stats = e.channel_stats();
+    assert_eq!(stats.iter().map(|s| s.requests).sum::<u64>(), a.calls() as u64 + 1);
 }
 
 #[tokio::test]

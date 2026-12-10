@@ -40,6 +40,8 @@ pub struct EmbedChannelConfig {
     pub group_id: i64,
     pub name: String,
     pub priority: i64,
+    /// 检索路径（算查询向量）的优先级；`None` = 与 `priority` 相同。建索引路径按 `priority`。
+    pub query_priority: Option<i64>,
     /// 完整 URL，例如 `https://api.example.com/v1/embeddings`。
     pub endpoint: String,
     pub api_key: String,
@@ -136,6 +138,7 @@ impl ChannelPoolEmbedder {
                 kind: "embed".to_owned(),
                 group_id: c.group_id,
                 priority: c.priority,
+                query_priority: c.query_priority,
                 max_concurrency: Some(c.max_concurrency),
                 rpm: c.rpm,
                 tpm_bucket: None,

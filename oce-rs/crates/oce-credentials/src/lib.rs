@@ -57,6 +57,7 @@ struct Row {
     updated_at: DateTime<Utc>,
     group_id: Option<i64>,
     max_concurrency: Option<i64>,
+    query_priority: Option<i64>,
 }
 
 /// 绑定参数的动态值，两种方言共用同一份列顺序。
@@ -295,6 +296,7 @@ impl Row {
             name: self.name.clone(),
             status: self.status.clone(),
             priority: self.priority,
+            query_priority: self.query_priority,
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
             timeout_seconds: self.timeout_seconds,
@@ -331,6 +333,7 @@ impl Row {
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
             priority: self.priority,
+            query_priority: self.query_priority,
             timeout_seconds: self.timeout_seconds,
             rate_limit: self.rate_limit,
             max_concurrency: self.max_concurrency,
@@ -383,6 +386,8 @@ impl Row {
             // 创建时 0 / 缺省都视为未归组
             group_id: data.group_id.filter(|g| *g != 0),
             max_concurrency: data.max_concurrency,
+            // 0 / 缺省 = 不单独设置（与 priority 相同）
+            query_priority: data.query_priority.filter(|p| *p != 0),
         }
     }
 
@@ -418,6 +423,10 @@ impl Row {
         // group_id：Some(0) = 移出分组（置空）
         if let Some(g) = p.group_id {
             self.group_id = if g == 0 { None } else { Some(g) };
+        }
+        // query_priority：Some(0) = 清空（回到与 priority 相同）
+        if let Some(q) = p.query_priority {
+            self.query_priority = if q == 0 { None } else { Some(q) };
         }
         if let Some(key) = p.api_key.filter(|k| !k.is_empty()) {
             self.api_key_hash = hash_key(&key);
@@ -456,7 +465,8 @@ impl Row {
             snippet_chars,
             num_rewrites,
             max_concurrency,
-            group_id
+            group_id,
+            query_priority
         );
         if p.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
             cols.extend(["api_key", "api_key_hash"]);
@@ -495,6 +505,7 @@ impl Row {
             ("num_rewrites", Arg::Int(self.num_rewrites)),
             ("group_id", Arg::Int(self.group_id)),
             ("max_concurrency", Arg::Int(self.max_concurrency)),
+            ("query_priority", Arg::Int(self.query_priority)),
             ("created_at", Arg::Time(self.created_at)),
             ("updated_at", Arg::Time(self.updated_at)),
         ]
@@ -1957,6 +1968,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_priority_write_clear_duplicate_and_resolve() {
+        let s = store().await;
+        let eg = s.create_group(group("embed", "eg")).await.unwrap();
+        // 创建：0 视为不设置
+        let zero = s
+            .create(CredentialCreate {
+                query_priority: Some(0),
+                ..channel("embed", "zero", Some(eg.id), 1)
+            })
+            .await
+            .unwrap();
+        assert_eq!(zero.query_priority, None);
+        let c = s
+            .create(CredentialCreate {
+                query_priority: Some(5),
+                ..channel("embed", "c", Some(eg.id), 200)
+            })
+            .await
+            .unwrap();
+        assert_eq!((c.priority, c.query_priority), (200, Some(5)));
+        // PATCH 不带 query_priority 不改
+        let upd = s
+            .update(
+                c.id,
+                CredentialPatch {
+                    note: Some("n".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upd.query_priority, Some(5));
+        // 解析生效分组时带出检索优先级（渠道仍按 priority、id 排序）
+        let got = s.resolve_active_group("embed").await.unwrap();
+        assert!(got.is_none(), "分组未启用");
+        s.activate_group(eg.id).await.unwrap();
+        let got = s.resolve_active_group("embed").await.unwrap().unwrap();
+        let pairs: Vec<(i64, Option<i64>)> = got
+            .channels
+            .iter()
+            .map(|ch| (ch.id, ch.query_priority))
+            .collect();
+        assert_eq!(pairs, [(zero.id, None), (c.id, Some(5))]);
+        // 复制继承源行的检索优先级
+        let dup = s
+            .duplicate(
+                c.id,
+                CredentialPatch {
+                    name: Some("c-copy".into()),
+                    api_key: Some("other-key".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dup.query_priority, Some(5));
+        // PATCH 0 = 清空
+        let upd = s
+            .update(
+                c.id,
+                CredentialPatch {
+                    query_priority: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(upd.query_priority, None);
+        let listed = s.list().await.unwrap();
+        assert_eq!(
+            listed.iter().find(|r| r.id == c.id).unwrap().query_priority,
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn credential_group_id_write_clear_and_kind_validation() {
         let s = store().await;
         let eg = s.create_group(group("embed", "eg")).await.unwrap();
@@ -2215,6 +2305,7 @@ mod tests {
         let c1 = s
             .create(CredentialCreate {
                 max_concurrency: Some(2),
+                query_priority: Some(9),
                 ..channel("embed", &nm("c1"), Some(a.id), 1)
             })
             .await
@@ -2242,6 +2333,10 @@ mod tests {
         let ids: Vec<i64> = got.channels.iter().map(|c| c.id).collect();
         assert_eq!(ids, [c1.id, c2.id]);
         assert_eq!(got.channels[0].max_concurrency, Some(2));
+        assert_eq!(
+            (got.channels[0].query_priority, got.channels[1].query_priority),
+            (Some(9), None)
+        );
         let groups = s.list_groups().await.unwrap();
         let ga = groups.iter().find(|g| g.id == a.id).unwrap();
         assert_eq!((ga.channel_count, ga.active_channel_count), (2, 2));

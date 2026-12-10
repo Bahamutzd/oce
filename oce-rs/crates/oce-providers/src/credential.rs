@@ -229,6 +229,7 @@ impl CredentialConfiguredEmbedder {
                 group_id: group.id,
                 name: c.name.clone(),
                 priority: c.priority,
+                query_priority: c.query_priority,
                 endpoint: endpoint.to_owned(),
                 api_key: c.api_key.clone(),
                 model: model.to_owned(),

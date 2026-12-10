@@ -3,6 +3,7 @@
 //! 嵌入池与重排池共用这里的 [`ChannelSet`] 与 [`run_batches`]：
 //! - 每个渠道一份 [`Channel`] 运行时状态（并发计数、RPM 令牌桶、可选 TPM、冷却、统计计数）；
 //! - [`ChannelSet::select`] 按 priority 分层主备、同层按剩余额度比例选、并列轮询，并在选中时原子占用额度；
+//!   检索路径按渠道的检索优先级（`query_priority`，未设置时同 priority）分层，建索引路径按 priority；
 //! - [`run_batches`] 把一组条目放进共享队列，选渠道、按渠道的批大小取批、并发发送；
 //!   失败的批整批放回队首，按失败类型让渠道冷却并换渠道重试。
 //!
@@ -239,6 +240,8 @@ pub(crate) struct ChannelSpec {
     pub(crate) kind: String,
     pub(crate) group_id: i64,
     pub(crate) priority: i64,
+    /// 检索路径的优先级；`None` = 与 `priority` 相同。
+    pub(crate) query_priority: Option<i64>,
     /// 同时在途请求数上限；`None` = 不限。
     pub(crate) max_concurrency: Option<usize>,
     /// RPM；`None` = 不限。
@@ -267,6 +270,8 @@ pub(crate) struct Channel {
     /// 在 [`ChannelSet`] 里的位置：嵌入池 / 重排池用它查渠道自己的请求参数。
     pub(crate) index: usize,
     pub(crate) priority: i64,
+    /// 检索路径的生效优先级（未单独设置时等于 `priority`）。
+    pub(crate) query_priority: i64,
     max_concurrency: Option<usize>,
     pub(crate) timeout: Duration,
     pub(crate) embed_throttle: Option<EmbedThrottle>,
@@ -299,6 +304,8 @@ pub(crate) struct ProbeOptions {
     pub(crate) strict_tiers: bool,
     /// 给检索预留的额度比例（建索引路径 = `PoolPolicy::index_reserve_ratio`，检索路径 = 0）。
     pub(crate) reserve_ratio: f64,
+    /// 按检索优先级分层（检索路径 = true，建索引路径 = false 按 priority 分层）。
+    pub(crate) query_tiers: bool,
 }
 
 impl Channel {
@@ -310,6 +317,7 @@ impl Channel {
             group_id: spec.group_id,
             index,
             priority: spec.priority,
+            query_priority: spec.query_priority.unwrap_or(spec.priority),
             max_concurrency: spec.max_concurrency.filter(|v| *v > 0),
             timeout: spec.timeout,
             embed_throttle: spec.embed_throttle,
@@ -584,8 +592,10 @@ pub(crate) enum Selection {
 /// 一个分组的全部渠道，按 (priority, id) 升序。
 pub(crate) struct ChannelSet {
     channels: Vec<Arc<Channel>>,
-    /// 每一层（同 priority）在 `channels` 里的区间。
-    tiers: Vec<std::ops::Range<usize>>,
+    /// 建索引路径的分层：每层是同 priority 的渠道下标，层按 priority 升序、层内按 id 升序。
+    tiers: Vec<Vec<usize>>,
+    /// 检索路径的分层：同上，但按检索优先级（`query_priority`，未设置时同 priority）。
+    query_tiers: Vec<Vec<usize>>,
     notify: Arc<Notify>,
     rr: AtomicUsize,
     pub(crate) policy: PoolPolicy,
@@ -599,17 +609,12 @@ impl ChannelSet {
             .enumerate()
             .map(|(index, spec)| Arc::new(Channel::new(spec, index)))
             .collect();
-        let mut tiers = Vec::new();
-        let mut start = 0;
-        for i in 1..=channels.len() {
-            if i == channels.len() || channels[i].priority != channels[start].priority {
-                tiers.push(start..i);
-                start = i;
-            }
-        }
+        let tiers = build_tiers(&channels, |c| c.priority);
+        let query_tiers = build_tiers(&channels, |c| c.query_priority);
         Self {
             channels,
             tiers,
+            query_tiers,
             notify: Arc::new(Notify::new()),
             rr: AtomicUsize::new(0),
             policy,
@@ -685,10 +690,15 @@ impl ChannelSet {
             let mut any_candidate = false;
             let mut busy_any = false;
             let mut picked = None;
-            'tiers: for tier in &self.tiers {
+            let tiers = if options.query_tiers {
+                &self.query_tiers
+            } else {
+                &self.tiers
+            };
+            'tiers: for tier in tiers {
                 let mut tier_busy = false;
                 let mut ready: Vec<(usize, f64)> = Vec::new();
-                for index in tier.clone() {
+                for &index in tier {
                     if excluded(index) {
                         continue;
                     }
@@ -745,6 +755,21 @@ impl ChannelSet {
             busy: false,
         }
     }
+}
+
+/// 按 `key`（优先级）把渠道分层：层按 key 升序，层内按 (priority, id) 即 `channels` 的原有顺序。
+fn build_tiers(channels: &[Arc<Channel>], key: impl Fn(&Channel) -> i64) -> Vec<Vec<usize>> {
+    let mut order: Vec<usize> = (0..channels.len()).collect();
+    // 稳定排序：同 key 的渠道保持 `channels` 里的 (priority, id) 顺序。
+    order.sort_by_key(|&i| key(&channels[i]));
+    let mut tiers: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match tiers.last_mut() {
+            Some(tier) if key(&channels[tier[0]]) == key(&channels[i]) => tier.push(i),
+            _ => tiers.push(vec![i]),
+        }
+    }
+    tiers
 }
 
 /// 单次尝试的截止时间比整轮截止至少早这么多，保证单次尝试的超时先于整轮截止触发并走故障记账。
@@ -987,6 +1012,7 @@ async fn run_inner<W: BatchWork>(
         } else {
             0.0
         },
+        query_tiers: mode == DispatchMode::Retrieval,
     };
     let base = work.base_tokens();
     // 建索引路径没有整轮截止：用一个到不了的时间点占位。
@@ -1137,6 +1163,7 @@ mod tests {
             kind: "embed".into(),
             group_id: 1,
             priority: 1,
+            query_priority: None,
             max_concurrency: Some(50),
             rpm,
             tpm_bucket,
@@ -1155,10 +1182,46 @@ mod tests {
         wait_embed_tpm: true,
         strict_tiers: false,
         reserve_ratio: 0.0,
+        query_tiers: false,
     };
 
     fn pick(set: &ChannelSet, estimate: u64) -> Selection {
         set.select(&|_| estimate, &|_| false, OPTIONS)
+    }
+
+    #[test]
+    fn query_tiers_follow_query_priority_and_fall_back_to_priority() {
+        let mk = |id: i64, priority: i64, query_priority: Option<i64>| ChannelSpec {
+            id,
+            priority,
+            query_priority,
+            ..spec(None, None, None)
+        };
+        // specs 按 (priority, id) 升序传入
+        let set = ChannelSet::new(
+            vec![mk(1, 1, Some(3)), mk(2, 1, None), mk(3, 2, None), mk(4, 2, Some(1))],
+            PoolPolicy::default(),
+        );
+        assert_eq!(set.tiers, vec![vec![0, 1], vec![2, 3]]);
+        // 检索：渠道 4（1）、渠道 2（未设置 = 1）同层，按原顺序；渠道 3（2）；渠道 1（3）
+        assert_eq!(set.query_tiers, vec![vec![1, 3], vec![2], vec![0]]);
+        let query = ProbeOptions {
+            query_tiers: true,
+            ..OPTIONS
+        };
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            match set.select(&|_| 0, &|_| false, query) {
+                Selection::Acquired { index, .. } => seen.push(index),
+                _ => panic!("应能放行"),
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [1, 1, 3, 3], "检索只在检索优先级最小的一层里轮询");
+        match set.select(&|_| 0, &|_| false, OPTIONS) {
+            Selection::Acquired { index, .. } => assert!(index <= 1, "建索引按 priority"),
+            _ => panic!("应能放行"),
+        }
     }
 
     #[tokio::test]

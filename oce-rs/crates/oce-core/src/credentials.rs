@@ -31,6 +31,9 @@ pub struct CredentialRecord {
     pub name: String,
     pub status: String,
     pub priority: i64,
+    /// 嵌入渠道在检索路径（算查询向量）上的优先级；`None` = 与 `priority` 相同。
+    /// 建索引路径仍按 `priority` 分层，两条路径因此可以各有主备（如检索走低延迟的收费渠道、建索引走免费渠道）。
+    pub query_priority: Option<i64>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub timeout_seconds: i64,
@@ -71,6 +74,8 @@ pub struct CredentialCreate {
     pub provider: Option<String>,
     pub status: Option<String>,
     pub priority: Option<i64>,
+    /// 检索优先级；`None` 或 `Some(0)` = 与 `priority` 相同（不单独设置）。
+    pub query_priority: Option<i64>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub timeout_seconds: Option<i64>,
@@ -103,6 +108,8 @@ pub struct CredentialPatch {
     pub provider: Option<String>,
     pub status: Option<String>,
     pub priority: Option<i64>,
+    /// 检索优先级：`Some(0)` = 清空（回到与 `priority` 相同），`None` = 不改。
+    pub query_priority: Option<i64>,
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub timeout_seconds: Option<i64>,
@@ -136,6 +143,8 @@ pub struct ActiveCredential {
     pub endpoint: Option<String>,
     pub model: Option<String>,
     pub priority: i64,
+    /// 检索优先级；`None` = 与 `priority` 相同。只有嵌入渠道池使用。
+    pub query_priority: Option<i64>,
     pub timeout_seconds: i64,
     pub rate_limit: Option<i64>,
     pub max_concurrency: Option<i64>,
