@@ -2561,6 +2561,7 @@ async fn run_chunks(
 }
 
 /// 同 `run_chunks`，另让标识符通道返回给定的保底分组（为空时不接通道）。
+/// 这组片段级用例按每个子问题保底 2 名构造（`RERANK_SPLIT_RESERVE` 曾经的默认值），显式设置以保持原有语义。
 async fn run_chunks_with_ident(
     candidates: Vec<SearchHit>,
     tables: [Vec<(String, u32, f64)>; 4],
@@ -2604,6 +2605,7 @@ async fn run_chunks_with_ident(
     RetrievalPipeline::new(h.deps, settings, false)
         .with_symbol_extractor(no_symbols)
         .with_rerank_split_targets(split)
+        .with_rerank_split_reserve(2)
         .search(MULTI_Q, &blobs)
         .await
         .unwrap()

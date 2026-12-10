@@ -160,7 +160,7 @@ impl Default for RerankSettings {
             cache_size: 512,
             cache_ttl_seconds: 600.0,
             split_targets: true,
-            split_reserve: 2,
+            split_reserve: 3,
             timeout_seconds: 60.0,
             instruct: None,
         }

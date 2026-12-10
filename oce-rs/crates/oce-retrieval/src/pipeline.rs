@@ -75,7 +75,7 @@ pub struct RetrievalPipeline {
     rerank_score_precision: usize,
     /// 多目标问题按子问题分别重排（`RERANK_SPLIT_TARGETS`），默认开启。
     rerank_split_targets: bool,
-    /// 每个子问题保证进入最终结果的前几名（`RERANK_SPLIT_RESERVE`），默认 2；0 = 只合并分数、不保底。
+    /// 每个子问题保证进入最终结果的前几名（`RERANK_SPLIT_RESERVE`），默认 3；0 = 只合并分数、不保底。
     rerank_split_reserve: usize,
 }
 
@@ -194,7 +194,7 @@ impl RetrievalPipeline {
             rerank_min_keep: 0,
             rerank_score_precision: 3,
             rerank_split_targets: true,
-            rerank_split_reserve: 2,
+            rerank_split_reserve: 3,
         }
     }
 

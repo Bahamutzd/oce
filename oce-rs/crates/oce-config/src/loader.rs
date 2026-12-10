@@ -494,9 +494,9 @@ mod tests {
         assert_eq!(s.rerank.score_precision, 3);
         assert_eq!(s.rerank.cache_size, 512);
         assert_eq!(s.rerank.cache_ttl_seconds, 600.0);
-        // 多目标问题按子问题重排默认开启，每个子问题保底前 2 名。
+        // 多目标问题按子问题重排默认开启，每个子问题保底前 3 名。
         assert!(s.rerank.split_targets);
-        assert_eq!(s.rerank.split_reserve, 2);
+        assert_eq!(s.rerank.split_reserve, 3);
         let s = Settings::from_vars(&vars(&[
             ("RERANK_SCORE_PRECISION", "2"),
             ("RERANK_CACHE_SIZE", "0"),
