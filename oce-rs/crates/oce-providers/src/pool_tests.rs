@@ -45,6 +45,8 @@ enum Mode {
     DropLast,
     /// 重排：HTTP 200 但返回这段固定 JSON。
     Raw(&'static str),
+    /// 重排：忽略请求的 top_n，返回全部文档（兼容端点）。
+    AllDocs,
 }
 
 struct Mock {
@@ -222,7 +224,11 @@ async fn rerank_handler(
         .map(|(i, d)| (i, doc_score(d.as_str().unwrap())))
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let top_n = body["top_n"].as_u64().unwrap() as usize;
+    let top_n = if matches!(mode, Mode::AllDocs) {
+        docs.len()
+    } else {
+        body["top_n"].as_u64().unwrap() as usize
+    };
     let results: Vec<Value> = scored
         .into_iter()
         .take(top_n)
@@ -253,6 +259,9 @@ fn fast_policy() -> PoolPolicy {
         retrieval_max_wait: Duration::from_millis(50),
         index_rate_limit_patience: Duration::from_secs(5),
         index_min_failures: 3,
+        rate_window: Duration::from_secs(60),
+        rate_window_slack: Duration::from_millis(10),
+        index_reserve_ratio: 0.1,
     }
 }
 
@@ -346,13 +355,13 @@ async fn embed_rpm_bucket_limits_requests_and_spills_to_other_channel() {
     let (a, b) = (Mock::new(5), Mock::new(5));
     let (base_a, base_b) = (serve(&a).await, serve(&b).await);
     let mut ca = embed_channel(1, 100, &base_a, "m");
-    ca.rpm = Some(60); // 1/s，突发 10
+    ca.rpm = Some(10); // 建索引最多用 90% => 窗口内最多 9 次
     let cb = embed_channel(2, 100, &base_b, "m");
     let pool = embed_pool(vec![ca, cb]);
     let out = pool.embed_documents(&texts(40)).await.unwrap();
     assert_in_order(&out, 40);
     assert!(a.calls() >= 1, "A 应分到请求");
-    assert!(a.calls() <= 11, "A 超过 RPM 突发容量: {}", a.calls());
+    assert!(a.calls() <= 9, "A 超过 RPM 窗口上限: {}", a.calls());
     assert_eq!(a.calls() + b.calls(), 40);
 }
 
@@ -361,15 +370,19 @@ async fn embed_single_channel_waits_for_rpm_tokens() {
     let a = Mock::new(1);
     let base = serve(&a).await;
     let mut ca = embed_channel(1, 100, &base, "m");
-    ca.rpm = Some(60); // 突发 10，之后每秒 1 个
-    let pool = embed_pool(vec![ca]);
+    ca.rpm = Some(5); // 建索引每个窗口最多 4 次
+    let pool = embed_pool(vec![ca]).with_policy(PoolPolicy {
+        rate_window: Duration::from_millis(400),
+        ..fast_policy()
+    });
     let started = Instant::now();
-    // 12 个请求：前 10 个立即放行，后 2 个要等令牌补充。
+    // 12 个请求：每个 400ms 窗口放行 4 个，要跨 3 个窗口。
     let out = pool.embed_documents(&texts(12)).await.unwrap();
     assert_in_order(&out, 12);
     assert!(
-        started.elapsed() >= Duration::from_millis(1500),
-        "没有被 RPM 限速"
+        started.elapsed() >= Duration::from_millis(750),
+        "没有被 RPM 限速: {:?}",
+        started.elapsed()
     );
     assert_eq!(a.calls(), 12);
 }
@@ -1393,4 +1406,171 @@ async fn rerank_split_simulates_remote_top_n_truncation_on_raw_scores() {
         let got = pool.rerank("q", candidates.clone()).await.unwrap();
         assert_eq!(got, expected, "批大小 {batch} 的拆分结果应与不拆分逐位一致");
     }
+}
+
+// ---------------------------------------------------------------------------
+// 严格滑动窗口上游 + 检索预留
+// ---------------------------------------------------------------------------
+
+/// 按滑动窗口严格计数的上游：窗口内请求数达到上限就返回 429（模拟 fault-proxy）。
+struct StrictUpstream {
+    window: Duration,
+    limit: usize,
+    seen: Mutex<std::collections::VecDeque<Instant>>,
+    ok: AtomicUsize,
+    limited: AtomicUsize,
+}
+
+async fn strict_handler(
+    State(up): State<Arc<StrictUpstream>>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    {
+        let mut seen = up.seen.lock().unwrap();
+        let now = Instant::now();
+        while seen
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= up.window)
+        {
+            seen.pop_front();
+        }
+        if seen.len() >= up.limit {
+            up.limited.fetch_add(1, Ordering::SeqCst);
+            return status_response(429, None);
+        }
+        seen.push_back(now);
+    }
+    up.ok.fetch_add(1, Ordering::SeqCst);
+    let data: Vec<Value> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            json!({"index": i, "embedding": [t.as_str().unwrap().chars().count() as f64, 1.0, 0.0, 0.0]})
+        })
+        .collect();
+    Json(json!({"data": data, "usage": {"total_tokens": 1}})).into_response()
+}
+
+#[tokio::test]
+async fn full_load_indexing_never_trips_strict_upstream_and_queries_still_succeed() {
+    let window = Duration::from_millis(400);
+    let up = Arc::new(StrictUpstream {
+        window,
+        limit: 20,
+        seen: Mutex::new(Default::default()),
+        ok: AtomicUsize::new(0),
+        limited: AtomicUsize::new(0),
+    });
+    let addr = spawn(
+        Router::new()
+            .route("/v1/embeddings", post(strict_handler))
+            .with_state(up.clone()),
+    )
+    .await;
+    let mut channel = embed_channel(1, 1, &format!("http://{addr}"), "m");
+    channel.rpm = Some(20);
+    let pool = Arc::new(embed_pool(vec![channel]).with_policy(PoolPolicy {
+        rate_window: window,
+        rate_window_slack: Duration::from_millis(100),
+        retrieval_max_wait: Duration::from_millis(600),
+        ..fast_policy()
+    }));
+    // 持续满负荷建索引：90 个单条批次，每个窗口最多放行 18 个（上限 20 的 90%）。
+    let indexing = {
+        let pool = pool.clone();
+        tokio::spawn(async move { pool.embed_documents(&texts(90)).await })
+    };
+    // 建索引期间不停发检索：每个窗口至少有 2 个预留额度，查询应全部成功。
+    let mut queries = 0;
+    while !indexing.is_finished() {
+        pool.embed_query(&format!("query {queries}"))
+            .await
+            .expect("满负荷建索引期间检索应成功");
+        queries += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let out = indexing.await.unwrap().unwrap();
+    assert_in_order(&out, 90);
+    assert!(queries >= 5, "应有足够多的检索发生在建索引期间: {queries}");
+    assert_eq!(
+        up.limited.load(Ordering::SeqCst),
+        0,
+        "上游一次 429 都不应收到"
+    );
+}
+
+#[tokio::test]
+async fn rerank_tpm_window_is_strict_and_reserves_nothing_for_retrieval_path() {
+    // 重排只有检索路径：TPM 用满整个窗口，且任意窗口内估算 token 合计不超过上限。
+    let mock = Mock::new(1);
+    let base = serve(&mock).await;
+    let mut channel = rerank_channel(1, 1, &base, "m");
+    channel.tpm = Some(12);
+    let pool = rerank_pool(vec![channel], 3).with_policy(PoolPolicy {
+        rate_window: Duration::from_millis(300),
+        retrieval_max_wait: Duration::from_millis(500),
+        ..fast_policy()
+    });
+    let started = Instant::now();
+    for i in 0..6 {
+        let out = pool.rerank(&format!("q{i}"), hits(4)).await.unwrap();
+        assert!(!out.is_empty());
+    }
+    assert_eq!(mock.calls(), 6);
+    assert!(
+        started.elapsed() >= Duration::from_millis(1200),
+        "TPM 窗口应限速"
+    );
+}
+
+#[tokio::test]
+async fn rerank_unsplit_over_returned_results_match_single_credential() {
+    // top_n=1，端点却返回两条：原单条路径取整后同分按路径选 a；池在未拆分时不能提前按原始分数截断。
+    let raw = r#"{"results": [{"index": 0, "relevance_score": 0.5002}, {"index": 1, "relevance_score": 0.5004}]}"#;
+    let (m1, m2) = (
+        Mock::with_mode(1, Mode::Raw(raw)),
+        Mock::with_mode(1, Mode::Raw(raw)),
+    );
+    let (base1, base2) = (serve(&m1).await, serve(&m2).await);
+    let candidates = vec![hit("a"), hit("b")];
+    let mut cfg = RerankerConfig::new(format!("{base1}/v1/rerank"), "k".into(), "m".into());
+    cfg.top_n = 1;
+    cfg.min_score = 0.0;
+    cfg.cache_size = 0;
+    let expected = OpenAIReranker::new(cfg, None)
+        .unwrap()
+        .rerank("q", candidates.clone())
+        .await
+        .unwrap();
+    assert_eq!(expected[0].blob_name, "a");
+    let pool = rerank_pool(vec![rerank_channel(1, 1, &base2, "m")], 1);
+    assert_eq!(pool.rerank("q", candidates).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn rerank_split_with_remote_over_return_matches_single_credential() {
+    // 远端忽略 top_n、返回全部文档：拆分时不能再模拟截断，否则与单条路径（取整后按路径选）不一致。
+    let candidates: Vec<SearchHit> = (0..12).map(|i| hit(&format!("bnd{i:02}"))).collect();
+    let (m1, m2) = (
+        Mock::with_mode(1, Mode::AllDocs),
+        Mock::with_mode(1, Mode::AllDocs),
+    );
+    let (base1, base2) = (serve(&m1).await, serve(&m2).await);
+    let mut cfg = RerankerConfig::new(format!("{base1}/v1/rerank"), "k".into(), "m".into());
+    cfg.top_n = 10;
+    cfg.min_score = 0.0;
+    cfg.cache_size = 0;
+    let expected = OpenAIReranker::new(cfg, None)
+        .unwrap()
+        .rerank("q", candidates.clone())
+        .await
+        .unwrap();
+    assert_eq!(expected[9].blob_name, "bnd09", "取整同分按路径选 bnd09");
+    let mut channel = rerank_channel(1, 1, &base2, "m");
+    channel.max_batch_size = Some(11);
+    let pool = rerank_pool(vec![channel], 10);
+    assert_eq!(pool.rerank("q", candidates).await.unwrap(), expected);
+    assert_eq!(m2.calls(), 2, "确实拆成了两个请求");
 }

@@ -161,7 +161,7 @@ impl EmbedThrottle {
 
     /// 渠道池选渠道用的只读探测：不预留、不等待，返回（现在放行这一批还需等待多久，剩余额度比例 0..=1）。
     /// 与 [`Self::admit`] 的等待公式一致；探测之后真正发请求仍要走 `admit`（并发竞争时可能还要等一小会儿）。
-    pub(crate) fn probe(&self, raw_estimate: u64) -> (Duration, f64) {
+    pub(crate) fn probe(&self, raw_estimate: u64, reserve_ratio: f64) -> (Duration, f64) {
         let mut state = self.lock();
         let now = Instant::now();
         self.refill(&mut state, now);
@@ -172,15 +172,26 @@ impl EmbedThrottle {
         let need = ((raw_estimate.max(1) as f64) * state.calibration)
             .ceil()
             .max(1.0);
-        let threshold = need.min(self.capacity);
-        let rate_wait = if state.tokens >= threshold {
+        let required = self.required(need, reserve_ratio);
+        let rate_wait = if state.tokens >= required {
             0.0
         } else {
-            (threshold - state.tokens) / self.rate_per_sec
+            (required - state.tokens) / self.rate_per_sec
         };
         let delay = Duration::from_secs_f64(rate_wait)
             .max(state.cooldown_until.saturating_duration_since(now));
         (delay, ratio)
+    }
+
+    /// 放行一批需要桶里至少有多少额度：建索引路径给检索留 `reserve_ratio` 的容量（桶里永远剩这么多不被建索引用掉），
+    /// 本批需求超过可用部分时按「可用容量满即放行、余量记欠账」处理。
+    fn required(&self, need: f64, reserve_ratio: f64) -> f64 {
+        let reserve = if reserve_ratio > 0.0 {
+            self.capacity * reserve_ratio
+        } else {
+            0.0
+        };
+        need.min(self.capacity - reserve) + reserve
     }
 
     /// 归还 [`Self::try_reserve`] 签发、但请求从未发出的预留。
@@ -191,7 +202,12 @@ impl EmbedThrottle {
     /// 不等待的 [`Self::admit`]：现在就能放行才预留额度并返回凭据，否则返回 `None`（什么都不改）。
     /// 渠道池选渠道时用它在选中的同一刻预留 token，避免一批请求同时被派给同一个渠道、
     /// 各自到发送时才发现额度不够。`wait == false`（查询路径）只记账、永远放行。
-    pub(crate) fn try_reserve(&self, raw_estimate: u64, wait: bool) -> Option<Ticket> {
+    pub(crate) fn try_reserve(
+        &self,
+        raw_estimate: u64,
+        wait: bool,
+        reserve_ratio: f64,
+    ) -> Option<Ticket> {
         let mut state = self.lock();
         let now = Instant::now();
         self.refill(&mut state, now);
@@ -199,11 +215,11 @@ impl EmbedThrottle {
             .ceil()
             .max(1.0);
         if wait && !state.optimistic {
-            let threshold = need.min(self.capacity);
-            let rate_wait = if state.tokens >= threshold {
+            let required = self.required(need, reserve_ratio);
+            let rate_wait = if state.tokens >= required {
                 0.0
             } else {
-                (threshold - state.tokens) / self.rate_per_sec
+                (required - state.tokens) / self.rate_per_sec
             };
             if rate_wait > 0.0 || state.cooldown_until > now {
                 return None;

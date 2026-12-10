@@ -40,6 +40,14 @@ pub struct PoolPolicy {
     pub index_rate_limit_patience: Duration,
     /// 建索引路径：同一条目非 429 失败累计 `max(index_min_failures, 2 × 渠道数)` 次放弃。
     pub index_min_failures: usize,
+    /// RPM / TPM 的滑动窗口长度（服务商按「每分钟」计数，默认 60 秒；测试里缩短）。
+    pub rate_window: Duration,
+    /// 滑动窗口的安全余量：本地记录的是「发出」时间，上游看到的是「到达」时间，抖动会让上游窗口里多出几个请求。
+    /// 窗口按 `rate_window + rate_window_slack` 计，保证上游任意 `rate_window` 内也不超限（默认 1 秒，约 1.7% 吞吐）。
+    pub rate_window_slack: Duration,
+    /// 建索引路径给检索预留的额度比例（预留 = max(1, 上限 × 比例)）：建索引最多用上限的 90%，
+    /// 检索路径可以用满，满负荷建索引时检索仍有额度。
+    pub index_reserve_ratio: f64,
 }
 
 impl Default for PoolPolicy {
@@ -53,9 +61,15 @@ impl Default for PoolPolicy {
             retrieval_max_wait: Duration::from_secs(2),
             index_rate_limit_patience: Duration::from_secs(180),
             index_min_failures: 3,
+            rate_window: Duration::from_secs(60),
+            rate_window_slack: Duration::from_secs(1),
+            index_reserve_ratio: 0.1,
         }
     }
 }
+
+/// 滑动窗口的默认长度；`ChannelSet::set_policy` 可按策略改。
+const DEFAULT_RATE_WINDOW: Duration = Duration::from_secs(61);
 
 /// 一次 HTTP 尝试的失败分类（设计 §5.4 表）。
 #[derive(Debug)]
@@ -107,70 +121,119 @@ impl AttemptFailure {
     }
 }
 
-/// 令牌桶：稳态每秒补 `rate_per_sec`，容量 `capacity`。
+/// 精确的滑动窗口计数：记录窗口内每次尝试的时间与用量，保证任意一个窗口长度（默认 60 秒）内的合计 ≤ 上限。
+/// 服务商按「每分钟」严格计数时，令牌桶的突发容量会让任意 60 秒的放行量超过上限，所以不用令牌桶。
 #[derive(Debug)]
-pub(crate) struct TokenBucket {
-    rate_per_sec: f64,
-    capacity: f64,
-    tokens: f64,
-    last: Instant,
+pub(crate) struct SlidingWindow {
+    window: Duration,
+    limit: f64,
+    /// (编号, 时间, 用量)，按时间升序。
+    events: VecDeque<(u64, Instant, f64)>,
+    sum: f64,
+    next_id: u64,
+    /// 见过的最大时间戳。调用方在拿锁之前取的 `now` 可能比别的调度更旧，内部时间必须单调不减：
+    /// 否则乱序的旧时间戳会让窗口「回拨」，滑出的记录又变回窗口内、或同一段时间被重复计入。
+    latest: Instant,
 }
 
-/// 桶容量 = 10 秒的稳态额度（设计 §5.2），至少 1。
-const BUCKET_BURST_SECONDS: f64 = 10.0;
-
-impl TokenBucket {
-    pub(crate) fn per_minute(per_minute: u64) -> Self {
-        let rate_per_sec = per_minute as f64 / 60.0;
-        let capacity = (rate_per_sec * BUCKET_BURST_SECONDS).max(1.0);
+impl SlidingWindow {
+    pub(crate) fn new(limit: u64, window: Duration) -> Self {
         Self {
-            rate_per_sec,
-            capacity,
-            tokens: capacity,
-            last: Instant::now(),
+            window,
+            limit: limit as f64,
+            events: VecDeque::new(),
+            sum: 0.0,
+            next_id: 0,
+            latest: Instant::now(),
         }
     }
 
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
-        self.last = now;
-        self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.capacity);
+    /// 取单调不减的当前时间。
+    fn tick(&mut self, now: Instant) -> Instant {
+        if now > self.latest {
+            self.latest = now;
+        }
+        self.latest
     }
 
-    /// 准入阈值：单次需求超过容量时按容量判断（否则永远等不到）；真正扣除的仍是完整需求。
-    fn threshold(&self, need: f64) -> f64 {
-        need.max(1.0).min(self.capacity)
-    }
-
-    /// 放行 `need` 还要等多久（先 refill）；欠账（负余额）也要等补回阈值。
-    fn wait_for(&mut self, need: f64, now: Instant) -> Duration {
-        self.refill(now);
-        let threshold = self.threshold(need);
-        if self.tokens >= threshold {
-            Duration::ZERO
-        } else {
-            Duration::from_secs_f64((threshold - self.tokens) / self.rate_per_sec)
+    fn prune(&mut self, now: Instant) {
+        let now = self.tick(now);
+        while let Some(&(_, at, amount)) = self.events.front() {
+            if now.saturating_duration_since(at) < self.window {
+                break;
+            }
+            self.events.pop_front();
+            self.sum -= amount;
+        }
+        if self.events.is_empty() {
+            self.sum = 0.0;
         }
     }
 
-    fn ratio(&self) -> f64 {
-        (self.tokens / self.capacity).clamp(0.0, 1.0)
+    /// 本次可用的上限：建索引路径给检索留 `reserve_ratio`（至少 1 个单位）；上限太小留不出余量时不预留。
+    fn cap(&self, reserve_ratio: f64) -> f64 {
+        if reserve_ratio <= 0.0 {
+            return self.limit;
+        }
+        let capped = self.limit - (self.limit * reserve_ratio).max(1.0);
+        if capped < 1.0 { self.limit } else { capped }
     }
 
-    /// 扣除完整需求（允许负余额），返回实际扣除量，供结算 / 退款使用。
-    fn take(&mut self, need: f64) -> f64 {
-        let taken = need.max(1.0);
-        self.tokens -= taken;
-        taken
+    /// 放行 `need` 还要等多久：等最早的若干条滑出窗口，直到 `合计 + need ≤ cap`。
+    /// 单个请求超过整个上限时，只要窗口为空就放行（否则永远等不到）。
+    fn wait_for(&mut self, need: f64, cap: f64, now: Instant) -> Duration {
+        let now = self.tick(now);
+        self.prune(now);
+        let need = need.max(1.0);
+        if self.events.is_empty() || self.sum + need <= cap {
+            return Duration::ZERO;
+        }
+        let mut remaining = self.sum;
+        for &(_, at, amount) in &self.events {
+            remaining -= amount;
+            if remaining <= 1e-9 || remaining + need <= cap {
+                return (at + self.window).saturating_duration_since(now);
+            }
+        }
+        Duration::ZERO
     }
 
-    /// 用实际用量结算：`reserved` 必须是 `take` 返回的扣除量；多用的记欠账，少用的退回（不超过容量）。
-    fn settle(&mut self, reserved: f64, actual: f64) {
-        self.tokens = (self.tokens + reserved - actual).min(self.capacity);
+    fn ratio(&self, cap: f64) -> f64 {
+        ((cap - self.sum) / cap).clamp(0.0, 1.0)
     }
 
-    fn give_back(&mut self, amount: f64) {
-        self.tokens = (self.tokens + amount).min(self.capacity);
+    /// 记一次尝试，返回编号（用于结算 / 退款）。
+    fn take(&mut self, now: Instant, need: f64) -> u64 {
+        let now = self.tick(now);
+        self.prune(now);
+        let amount = need.max(1.0);
+        let id = self.next_id;
+        self.next_id += 1;
+        self.events.push_back((id, now, amount));
+        self.sum += amount;
+        id
+    }
+
+    /// 修正最近一条用量恰为 `reserved` 的记录（调用方只知道估算值、不知道编号时用）。
+    fn settle_latest(&mut self, reserved: f64, actual: f64) {
+        if let Some(event) = self
+            .events
+            .iter_mut()
+            .rev()
+            .find(|e| (e.2 - reserved).abs() < 1e-9)
+        {
+            self.sum += actual - event.2;
+            event.2 = actual;
+        }
+    }
+
+    /// 撤销一次从未发出的尝试。
+    fn remove(&mut self, id: u64) {
+        if let Some(pos) = self.events.iter().position(|e| e.0 == id) {
+            if let Some((_, _, amount)) = self.events.remove(pos) {
+                self.sum -= amount;
+            }
+        }
     }
 }
 
@@ -193,8 +256,8 @@ pub(crate) struct ChannelSpec {
 
 struct ChannelState {
     in_flight: usize,
-    rpm: Option<TokenBucket>,
-    tpm: Option<TokenBucket>,
+    rpm: Option<SlidingWindow>,
+    tpm: Option<SlidingWindow>,
     cooldown_until: Option<Instant>,
     consecutive_rate_limits: u32,
     consecutive_failures: u32,
@@ -239,6 +302,8 @@ pub(crate) struct ProbeOptions {
     /// 严格主备（建索引路径）：某层里有健康但并发占满的渠道时，不溢出到下一层，等名额释放再选；
     /// 只有该层全部在冷却或额度用尽才用下一层。检索路径为 false（延迟优先，主层占满可临时借用下一层）。
     pub(crate) strict_tiers: bool,
+    /// 给检索预留的额度比例（建索引路径 = `PoolPolicy::index_reserve_ratio`，检索路径 = 0）。
+    pub(crate) reserve_ratio: f64,
 }
 
 impl Channel {
@@ -255,11 +320,14 @@ impl Channel {
             embed_throttle: spec.embed_throttle,
             state: Mutex::new(ChannelState {
                 in_flight: 0,
-                rpm: spec.rpm.filter(|v| *v > 0).map(TokenBucket::per_minute),
+                rpm: spec
+                    .rpm
+                    .filter(|v| *v > 0)
+                    .map(|v| SlidingWindow::new(v, DEFAULT_RATE_WINDOW)),
                 tpm: spec
                     .tpm_bucket
                     .filter(|v| *v > 0)
-                    .map(TokenBucket::per_minute),
+                    .map(|v| SlidingWindow::new(v, DEFAULT_RATE_WINDOW)),
                 cooldown_until: None,
                 consecutive_rate_limits: 0,
                 consecutive_failures: 0,
@@ -291,16 +359,19 @@ impl Channel {
         }
         let mut wait = Duration::ZERO;
         let mut score = 1.0f64;
+        let reserve = options.reserve_ratio;
         if let Some(rpm) = state.rpm.as_mut() {
-            wait = wait.max(rpm.wait_for(1.0, now));
-            score = score.min(rpm.ratio());
+            let cap = rpm.cap(reserve);
+            wait = wait.max(rpm.wait_for(1.0, cap, now));
+            score = score.min(rpm.ratio(cap));
         }
         if let Some(tpm) = state.tpm.as_mut() {
-            wait = wait.max(tpm.wait_for(estimate as f64, now));
-            score = score.min(tpm.ratio());
+            let cap = tpm.cap(reserve);
+            wait = wait.max(tpm.wait_for(estimate as f64, cap, now));
+            score = score.min(tpm.ratio(cap));
         }
         if let Some(throttle) = &self.embed_throttle {
-            let (delay, ratio) = throttle.probe(estimate);
+            let (delay, ratio) = throttle.probe(estimate, reserve);
             if options.wait_embed_tpm {
                 wait = wait.max(delay);
             }
@@ -340,12 +411,16 @@ impl Channel {
         }
         // 嵌入 TPM：在选中的同一刻预留 token（探测与预留之间被别人抢走额度则放弃本次，调用方重选）。
         let ticket = match &self.embed_throttle {
-            Some(throttle) => Some(throttle.try_reserve(estimate, options.wait_embed_tpm)?),
+            Some(throttle) => Some(throttle.try_reserve(
+                estimate,
+                options.wait_embed_tpm,
+                options.reserve_ratio,
+            )?),
             None => None,
         };
         state.in_flight += 1;
-        let rpm_taken = state.rpm.as_mut().map(|rpm| rpm.take(1.0));
-        let tpm_taken = state.tpm.as_mut().map(|tpm| tpm.take(estimate as f64));
+        let rpm_taken = state.rpm.as_mut().map(|rpm| rpm.take(now, 1.0));
+        let tpm_taken = state.tpm.as_mut().map(|tpm| tpm.take(now, estimate as f64));
         drop(state);
         Some(Lease {
             channel: self.clone(),
@@ -363,7 +438,7 @@ impl Channel {
             return;
         }
         if let Some(tpm) = self.lock().tpm.as_mut() {
-            tpm.settle(estimate.max(1) as f64, actual as f64);
+            tpm.settle_latest(estimate.max(1) as f64, actual as f64);
         }
     }
 
@@ -458,8 +533,8 @@ pub(crate) struct Lease {
     /// 是否已开始 HTTP 尝试。没开始（整轮被取消、其它批次致命错误提前退出）就释放的 Lease
     /// 要退回预留的 RPM / TPM 额度。
     started: bool,
-    rpm_taken: Option<f64>,
-    tpm_taken: Option<f64>,
+    rpm_taken: Option<u64>,
+    tpm_taken: Option<u64>,
 }
 
 impl Lease {
@@ -476,11 +551,11 @@ impl Drop for Lease {
             let mut state = self.channel.lock();
             state.in_flight = state.in_flight.saturating_sub(1);
             if !self.started {
-                if let (Some(taken), Some(rpm)) = (self.rpm_taken, state.rpm.as_mut()) {
-                    rpm.give_back(taken);
+                if let (Some(id), Some(rpm)) = (self.rpm_taken, state.rpm.as_mut()) {
+                    rpm.remove(id);
                 }
-                if let (Some(taken), Some(tpm)) = (self.tpm_taken, state.tpm.as_mut()) {
-                    tpm.give_back(taken);
+                if let (Some(id), Some(tpm)) = (self.tpm_taken, state.tpm.as_mut()) {
+                    tpm.remove(id);
                 }
             }
         }
@@ -541,6 +616,20 @@ impl ChannelSet {
             notify: Arc::new(Notify::new()),
             rr: AtomicUsize::new(0),
             policy,
+        }
+    }
+
+    /// 换策略（测试用）：同时把滑动窗口长度同步到各渠道。必须在首次使用前调用。
+    pub(crate) fn set_policy(&mut self, policy: PoolPolicy) {
+        self.policy = policy;
+        for channel in &self.channels {
+            let mut state = channel.lock();
+            if let Some(window) = state.rpm.as_mut() {
+                window.window = policy.rate_window + policy.rate_window_slack;
+            }
+            if let Some(window) = state.tpm.as_mut() {
+                window.window = policy.rate_window + policy.rate_window_slack;
+            }
         }
     }
 
@@ -844,6 +933,11 @@ async fn run_inner<W: BatchWork>(
     let options = ProbeOptions {
         wait_embed_tpm: work.wait_embed_tpm(),
         strict_tiers: mode == DispatchMode::Index,
+        reserve_ratio: if mode == DispatchMode::Index {
+            policy.index_reserve_ratio
+        } else {
+            0.0
+        },
     };
     let base = work.base_tokens();
     let mut inflight: FuturesUnordered<BoxFuture<'_, Completed>> = FuturesUnordered::new();
@@ -969,42 +1063,87 @@ mod tests {
     const OPTIONS: ProbeOptions = ProbeOptions {
         wait_embed_tpm: true,
         strict_tiers: false,
+        reserve_ratio: 0.0,
     };
 
     fn pick(set: &ChannelSet, estimate: u64) -> Selection {
         set.select(&|_| estimate, &|_| false, OPTIONS)
     }
 
+    #[tokio::test]
+    async fn window_never_admits_more_than_limit_in_any_window() {
+        let window = Duration::from_millis(200);
+        let mut w = SlidingWindow::new(10, window);
+        let start = Instant::now();
+        let mut admitted: Vec<Instant> = Vec::new();
+        while start.elapsed() < Duration::from_millis(700) {
+            let now = Instant::now();
+            let wait = w.wait_for(1.0, w.cap(0.0), now);
+            if wait.is_zero() {
+                w.take(now, 1.0);
+                admitted.push(now);
+            } else {
+                tokio::time::sleep(wait.min(Duration::from_millis(5))).await;
+            }
+        }
+        for (i, &t) in admitted.iter().enumerate() {
+            let in_window = admitted[i..].iter().filter(|&&u| u < t + window).count();
+            assert!(in_window <= 10, "窗口内放行 {in_window} 次");
+        }
+        assert!(admitted.len() >= 30, "应持续放行: {}", admitted.len());
+    }
+
     #[test]
-    fn bucket_charges_full_need_beyond_capacity_and_keeps_debt() {
-        // TPM=600：容量 100。一个 1000 token 的请求要扣满 1000，欠账 900，稳态不能超过配额。
-        let mut bucket = TokenBucket::per_minute(600);
+    fn window_ignores_out_of_order_timestamps() {
+        // 限额 1 / 窗口 1 秒：较晚拿到锁的调度带着更旧的时间戳进来，不能让窗口回拨而多放行。
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut w = SlidingWindow::new(1, Duration::from_secs(1));
+        w.take(at(500), 1.0);
+        assert!(
+            w.wait_for(1.0, 1.0, at(0)) >= Duration::from_millis(999),
+            "旧时间戳不能回拨窗口"
+        );
+        assert!(
+            w.wait_for(1.0, 1.0, at(1400)) > Duration::ZERO,
+            "第一条还没滑出"
+        );
+        // 先看到较晚的时间，再用旧时间戳取：记录按较晚时间计入，不会比窗口里已有记录更早。
+        let mut w = SlidingWindow::new(2, Duration::from_secs(1));
+        w.take(at(900), 1.0);
+        w.take(at(100), 1.0);
+        assert_eq!(w.events.len(), 2);
+        assert!(w.events.iter().all(|e| e.1 >= at(900)));
+        assert!(
+            w.wait_for(1.0, 2.0, at(1000)) > Duration::ZERO,
+            "两条都按 900ms 之后计入窗口"
+        );
+        assert!(w.wait_for(1.0, 2.0, at(1950)) == Duration::ZERO);
+    }
+
+    #[test]
+    fn window_reserves_share_for_retrieval_and_settles_by_actual() {
         let now = Instant::now();
-        assert_eq!(
-            bucket.wait_for(1000.0, now),
-            Duration::ZERO,
-            "满桶可放行超大请求"
-        );
-        let taken = bucket.take(1000.0);
-        assert_eq!(taken, 1000.0);
-        let wait = bucket.wait_for(1000.0, now);
-        assert!(
-            wait >= Duration::from_secs(89),
-            "欠账要补回才能再放行: {wait:?}"
-        );
-        // 结算按真正扣除的量：实际用了 400 就退回 600。
-        bucket.settle(taken, 400.0);
-        let wait = bucket.wait_for(100.0, now);
-        assert!(
-            wait > Duration::from_secs(39) && wait < Duration::from_secs(41),
-            "{wait:?}"
-        );
+        let mut w = SlidingWindow::new(100, Duration::from_secs(60));
+        assert_eq!(w.cap(0.1), 90.0, "建索引最多用 90%");
+        assert_eq!(w.cap(0.0), 100.0);
+        assert_eq!(SlidingWindow::new(5, Duration::from_secs(60)).cap(0.1), 4.0);
+        assert_eq!(SlidingWindow::new(1, Duration::from_secs(60)).cap(0.1), 1.0);
+        // 单个请求超过整个上限：窗口为空时放行，之后要等它滑出窗口。
+        let id = w.take(now, 1000.0);
+        assert_eq!(w.wait_for(1000.0, 100.0, now), Duration::from_secs(60));
+        assert_eq!(w.wait_for(1.0, 100.0, now), Duration::from_secs(60));
+        // 实际只用了 30：修正后窗口里合计 30，小请求可立即放行。
+        w.settle_latest(1000.0, 30.0);
+        assert_eq!(w.wait_for(60.0, 100.0, now), Duration::ZERO);
+        w.remove(id);
+        assert_eq!(w.sum, 0.0);
     }
 
     #[tokio::test]
     async fn unstarted_lease_refunds_rpm_tpm_and_embed_ticket() {
         let set = ChannelSet::new(
-            vec![spec(Some(60), Some(600), Some(600))],
+            vec![spec(Some(10), Some(600), Some(600))],
             PoolPolicy::default(),
         );
         let mut leases = Vec::new();
@@ -1019,7 +1158,7 @@ mod tests {
         let stats = set.stats();
         assert_eq!((stats[0].in_flight, stats[0].requests), (0, 0));
         let throttle = set.channels[0].embed_throttle.as_ref().unwrap();
-        assert!(throttle.probe(1).1 > 0.99, "嵌入 TPM 预留应退回");
+        assert!(throttle.probe(1, 0.0).1 > 0.99, "嵌入 TPM 预留应退回");
         // RPM 桶容量 10：退款后还能连续放行 10 个，且已开始的不退款。
         let mut started = Vec::new();
         for _ in 0..10 {

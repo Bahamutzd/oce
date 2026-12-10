@@ -6,6 +6,7 @@
 //! - 池在组内切换渠道，全部失败才降级为融合顺序（降级结果不缓存）。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -130,7 +131,7 @@ impl ChannelPoolReranker {
     /// 覆盖冷却 / 等待策略（测试用毫秒级值）。必须在首次使用前调用。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_policy(mut self, policy: PoolPolicy) -> Self {
-        self.set.policy = policy;
+        self.set.set_policy(policy);
         self
     }
 
@@ -153,6 +154,11 @@ struct RerankWork<'a> {
     query_tokens: u64,
     /// (发送列表下标, 原始分数)；所有成功请求合并，合并后才模拟远端截断与取整。
     scores: Mutex<Vec<(usize, f64)>>,
+    /// 成功的子请求数。
+    successes: AtomicUsize,
+    /// 是否有子请求返回了比请求的 `top_n`（`min(top_n, 该请求文档数)`）更多的结果——
+    /// 说明远端不按 top_n 截断，此时不能再模拟截断。
+    over_returned: AtomicBool,
 }
 
 impl BatchWork for RerankWork<'_> {
@@ -202,6 +208,10 @@ impl BatchWork for RerankWork<'_> {
             // rerank 无 prompt/completion 之分：总量记入 prompt，并按该渠道的 credential_id 记账。
             client.usage.report("rerank", &client.model, tokens, 0);
             channel.settle_tpm_bucket(estimate, tokens);
+            if parsed.len() > expected {
+                self.over_returned.store(true, Ordering::Relaxed);
+            }
+            self.successes.fetch_add(1, Ordering::Relaxed);
             let mut scores = self.scores.lock().unwrap_or_else(|p| p.into_inner());
             scores.extend(
                 parsed
@@ -242,6 +252,8 @@ impl Reranker for ChannelPoolReranker {
             query_tokens: estimate_tokens(query),
             documents: &documents,
             scores: Mutex::new(Vec::new()),
+            successes: AtomicUsize::new(0),
+            over_returned: AtomicBool::new(false),
         };
         if let Err(error) = run_batches(
             &self.set,
@@ -259,9 +271,15 @@ impl Reranker for ChannelPoolReranker {
         // 前 top_n，合并后候选可能多于 top_n；若直接取整排序，原始分数排在 top_n 之后、但取整后与第 top_n 名
         // 同分的文档会按路径挤进来，结果与不拆分不一致。所以先按原始分数降序（同分按发送下标升序）
         // 模拟一次远端截断，再走与单条模式完全相同的取整 / 过滤 / 全序 / 截断。
+        // 只有一个子请求（未拆分）时完全沿用单条路径，不做任何截断；拆分且远端确实按 top_n 截断
+        //（没有子请求返回超额结果）时才模拟截断。
+        let split = work.successes.load(Ordering::Relaxed) > 1;
+        let truncating = split && !work.over_returned.load(Ordering::Relaxed);
         let mut merged = work.scores.into_inner().unwrap_or_else(|p| p.into_inner());
-        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        merged.truncate(top_n.min(documents.len()));
+        if truncating {
+            merged.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            merged.truncate(top_n.min(documents.len()));
+        }
         let ranked: Vec<(usize, f64)> = merged
             .into_iter()
             .map(|(index, score)| (index, round_score(score, config.score_precision)))

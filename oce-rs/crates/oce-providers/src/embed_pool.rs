@@ -170,7 +170,7 @@ impl ChannelPoolEmbedder {
     /// 覆盖冷却 / 等待策略（测试用毫秒级值）。必须在首次使用前调用。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_policy(mut self, policy: PoolPolicy) -> Self {
-        self.set.policy = policy;
+        self.set.set_policy(policy);
         self
     }
 
