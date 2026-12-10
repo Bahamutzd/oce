@@ -478,6 +478,15 @@ fn bracket_applied(b: &[u8], at: usize, end: usize) -> bool {
             while k > floor {
                 k -= 1;
                 match b[k] {
+                    // 往回跳过同一行里的字符串（`[HttpGet("{id}"), X]` 里的花括号不算）。
+                    q @ (b'"' | b'\'') => {
+                        while k > floor && b[k - 1] != b'\n' {
+                            k -= 1;
+                            if b[k] == q && (k == 0 || b[k - 1] != b'\\') {
+                                break;
+                            }
+                        }
+                    }
                     b']' | b')' => depth += 1,
                     b'(' => {
                         if depth == 0 {
@@ -940,14 +949,20 @@ pub(crate) fn mark_defined_annotations(
 }
 
 /// TS 装饰器的处理用法：贴用（`@X`）、声明（`function X` / `const X`）、`import`/`export` 说明符之外，**代码里**
+/// （首字母大写的装饰器名要求原文大小写一致，局部变量 `roles` 不算 `Roles`）
 /// （不在字符串、注释里）对 `X` 的任何引用都算——元数据读取 `this.reflection.get(X, …)`、`X.KEY`、
 /// 组合 `applyDecorators(X, …)` / `X<T>(…)`、测试里直接调用等。宁宽：认漏了会把处理方当噪声过滤掉。
-fn decorator_reference(lc: &str, bare: &str) -> bool {
+fn decorator_reference(orig: &str, lc: &str, bare: &str, type_like: bool) -> bool {
     let b = lc.as_bytes();
+    let ob = orig.as_bytes();
     let code = std::cell::OnceCell::new();
     lc.match_indices(bare).any(|(at, _)| {
         let end = at + bare.len();
         if !starts_word(b, at) || !ends_word(b, end) || at_sign(b, at).is_some() {
+            return false;
+        }
+        // 装饰器名首字母大写（`Roles`）时，小写开头的 `roles` 是别的变量/参数，不是它。
+        if type_like && !ob[at].is_ascii_uppercase() {
             return false;
         }
         let before = &lc[..at];
@@ -984,10 +999,23 @@ fn in_import_export(b: &[u8], at: usize) -> bool {
     let floor = at.saturating_sub(400);
     let mut k = at;
     loop {
-        while k > floor
-            && (b[k - 1].is_ascii_whitespace() || matches!(b[k - 1], b',' | b'{' | b'*'))
-        {
-            k -= 1;
+        loop {
+            while k > floor
+                && (b[k - 1].is_ascii_whitespace() || matches!(b[k - 1], b',' | b'{' | b'*'))
+            {
+                k -= 1;
+            }
+            // 说明符之间的块注释 `/* … */`。
+            if k >= floor + 2 && &b[k - 2..k] == b"*/" {
+                match b[floor..k - 2].windows(2).rposition(|w| w == b"/*") {
+                    Some(start) => {
+                        k = floor + start;
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+            break;
         }
         let word_end = k;
         while k > floor && is_ident_byte(b[k - 1]) {
@@ -1059,7 +1087,7 @@ pub(crate) fn score_content(content: &str, needles: &[Needle]) -> Vec<IdentFeatu
             || (n.csharp && CSHARP_APIS.iter().any(|api| lc.contains(api)))
             || (n.decorator
                 && (DECORATOR_APIS.iter().any(|api| lc.contains(api))
-                    || decorator_reference(lc, b)));
+                    || decorator_reference(content, lc, b, n.type_like)));
         if n.annotation && api {
             handler += 20.0;
         }
@@ -1782,6 +1810,8 @@ mod tests {
         }
         // 只贴特性（含多个特性、带参数、写全名、带目标）不算。
         for usage in [
+            "[HttpGet(\"{id}\"), CestcIgnoreAttribute]",
+            "[Route('a}b'), CestcIgnoreAttribute]",
             "[CestcIgnoreAttribute<int>]",
             "[HttpGet, CestcIgnore<Foo<int>>(1)]",
             "[HttpGet][CestcIgnoreAttribute]",
@@ -1832,6 +1862,8 @@ mod tests {
             "import { Roles } from '../roles/roles.decorator';\n@Roles(RoleEnum.admin)\nfindAll() {}",
             "// 用 @Roles 或 Roles 都行\nconst s = 'Roles';",
             "@Auth.Roles('admin')\nfindAll() {}",
+            "import { /* 鉴权 */ Roles } from './roles';\n@Roles('admin')\nfindAll() {}",
+            "@Roles('admin')\nfindAll(@Body() roles: string[]) { return roles; }",
         ] {
             assert_eq!(score_content(text, &ts)[0].handler, 0.0, "{text}");
         }
