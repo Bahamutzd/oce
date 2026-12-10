@@ -15,9 +15,10 @@
 //! MCP 另有 `OCE_WORKSPACES`、`OCE_STATE_DIR`、`OCE_DEBOUNCE_MS`（500）、`OCE_INITIAL_SYNC`（background）、
 //! `OCE_READY_TIMEOUT`（3）、`OCE_LOG_LEVEL`（warning）。
 //!
-//! Rust 版为代理托管场景新增按需索引：`OCE_WORKSPACE_ROOTS`（按平台路径分隔符分隔的上级目录，对应 `--workspace-root`）
-//! 与 `OCE_MAX_WORKSPACES`（同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`），
-//! 以及 `OCE_ALLOW_ANY_WORKSPACE=1`（对应 `--allow-any-workspace`：任意项目根目录都可按需索引，默认关闭）。
+//! Rust 版的 MCP 没有配置固定工作区（`--workspace` / `OCE_WORKSPACE(S)`）时不回退到当前目录，而是按需索引
+//! 每次调用传入的 `workspace_folder`（代理托管时当前目录不是项目）。相关的新增项：`OCE_WORKSPACE_ROOTS`
+//! （按平台路径分隔符分隔，对应 `--workspace-root`，可选的范围限制）与 `OCE_MAX_WORKSPACES`
+//! （同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`）。
 //!
 //! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
@@ -201,13 +202,10 @@ pub struct McpConfiguration {
     pub ready_timeout: Duration,
     /// "debug" / "info" / "warning" / "error" / "critical"。
     pub log_level: String,
-    /// Rust 版新增：允许按需索引的上级目录（`--workspace-root` / `OCE_WORKSPACE_ROOTS`），已解析、去重。
+    /// Rust 版新增：按需索引的范围限制（`--workspace-root` / `OCE_WORKSPACE_ROOTS`），已解析、去重。
     pub ondemand_roots: Vec<PathBuf>,
     /// Rust 版新增：同时保持活动的按需工作区上限（`--max-workspaces` / `OCE_MAX_WORKSPACES`，默认 8）。
     pub max_workspaces: usize,
-    /// Rust 版新增：`workspace_folder` 不在任何根下时，只要是项目根目录也按需索引
-    /// （`--allow-any-workspace` / `OCE_ALLOW_ANY_WORKSPACE=1`，默认关闭）。
-    pub allow_any_workspace: bool,
 }
 
 /// `McpConfiguration::from_environment` 的显式参数（对应 `oce-client-mcp` 的命令行参数）。
@@ -226,7 +224,6 @@ pub struct McpOverrides {
     pub http_timeout: Option<Duration>,
     pub ondemand_roots: Option<Vec<PathBuf>>,
     pub max_workspaces: Option<usize>,
-    pub allow_any_workspace: Option<bool>,
 }
 
 impl McpConfiguration {
@@ -250,26 +247,7 @@ impl McpConfiguration {
                 "max-workspaces must be at least 1".into(),
             ));
         }
-        let allow_any_workspace = match overrides.allow_any_workspace {
-            Some(value) => value,
-            None => match env("OCE_ALLOW_ANY_WORKSPACE") {
-                None => false,
-                Some(raw) => match py_strip(&raw).to_lowercase().as_str() {
-                    "" | "0" | "false" | "no" | "off" => false,
-                    "1" | "true" | "yes" | "on" => true,
-                    _ => {
-                        return Err(ClientError::Configuration(
-                            "OCE_ALLOW_ANY_WORKSPACE must be 1/0 (true/false)".into(),
-                        ));
-                    }
-                },
-            },
-        };
-        let roots = resolve_mcp_roots(
-            overrides.workspace_roots,
-            !ondemand_roots.is_empty() || allow_any_workspace,
-            env,
-        )?;
+        let roots = resolve_mcp_roots(overrides.workspace_roots, env);
         let resolved_state_dir = resolve_path_option(
             overrides
                 .state_dir
@@ -279,7 +257,7 @@ impl McpConfiguration {
         );
         let client = ClientSettings::from_environment_with(
             ClientOverrides {
-                // 零个静态工作区时（只配了按需根），`client.root` 只是个占位，取第一个按需根。
+                // 零个固定工作区时 `client.root` 只是个占位（按需工作区各自替换），取第一个按需根或默认值。
                 root: roots.first().or_else(|| ondemand_roots.first()).cloned(),
                 api_url: overrides.api_url,
                 api_key: None,
@@ -360,7 +338,6 @@ impl McpConfiguration {
             log_level,
             ondemand_roots,
             max_workspaces,
-            allow_any_workspace,
         })
     }
 }
@@ -501,11 +478,9 @@ fn resolve_ondemand_roots(
     Ok(roots)
 }
 
-fn resolve_mcp_roots(
-    values: Option<Vec<PathBuf>>,
-    has_ondemand_roots: bool,
-    env: EnvLookup<'_>,
-) -> ClientResult<Vec<PathBuf>> {
+/// 固定工作区：`--workspace` > `OCE_WORKSPACES` > `OCE_WORKSPACE`，解析、去重。都没配置时返回空，
+/// 即零配置按需索引；不回退到当前目录（代理托管时当前目录不是项目）。
+fn resolve_mcp_roots(values: Option<Vec<PathBuf>>, env: EnvLookup<'_>) -> Vec<PathBuf> {
     let raw_values: Vec<String> = match values {
         Some(values) => values
             .into_iter()
@@ -529,24 +504,7 @@ fn resolve_mcp_roots(
             roots.push(resolved);
         }
     }
-    if !roots.is_empty() {
-        return Ok(roots);
-    }
-    // 配了按需根且没有静态工作区：零个静态工作区启动，不做 cwd 回退。
-    if has_ondemand_roots {
-        return Ok(roots);
-    }
-    // 零配置回退：MCP 宿主以项目目录为工作目录拉起本进程，未显式配置时把当前目录当作项目根。
-    let fallback = resolve_path(&std::env::current_dir()?);
-    if fallback.parent().is_none() {
-        return Err(ClientError::Configuration(
-            "MCP requires at least one workspace; pass --workspace or set \
-             OCE_WORKSPACE/OCE_WORKSPACES (refusing to index the filesystem \
-             root as an implicit fallback)"
-                .into(),
-        ));
-    }
-    Ok(vec![fallback])
+    roots
 }
 
 fn resolve_int_option(
