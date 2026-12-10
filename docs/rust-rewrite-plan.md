@@ -775,6 +775,19 @@ flask / cc-switch 两遍（无分组 / 分组）得分与逐题 top_paths 完全
 **注意**：数据库已应用迁移 0005，不含该迁移的旧二进制会因 sqlx `VersionMissing(5)` 启动失败；回退须先
 `DELETE FROM _sqlx_migrations WHERE version = 5`（新表与新列对旧版本无害）再换回旧二进制，或恢复部署前的数据库备份。
 
+### 9.14 嵌入渠道检索优先级：检索与建索引分开走（2026-12-10，已上线）
+
+动机：moark 免费但单请求慢，硅基流动按量收费但延迟低；查询向量量很小，费用可忽略。嵌入渠道新增可选 `query_priority`
+（面板「检索优先级」，留空 = 同 priority），检索路径（`embed_query`）按它分主备，建索引路径（`embed_documents`）仍按 `priority`，
+两条路径互为备用；重排只在检索时调用，不读该字段。迁移 `0006_query_priority`。渠道池为两条路径各建一套分层与轮询游标
+（codex 第 1 轮唯一的 P2：共用游标时交替调用会让检索总落在同层同一渠道，已修复并补回归测试；第 2 轮无问题）。
+workspace 820 个测试、clippy、fmt 通过；面板经 Playwright 对测试机后端联调（设置、回显、清空发 0、分组卡片显示）。
+**上线**：二进制 `93d61a37`；硅基流动 #6 priority 200 / query_priority 100，moark #1、#3 priority 100 / query_priority 200。
+16 道原题查询向量 16 次全部落在硅基流动、moark 0 次，平均 686 ms（此前 moark 算查询向量 839 ms），前 3 名与此前一致 14/16，0 告警；
+线上数据副本上传 6 个新文件建索引：moark 两渠道各 1 次、硅基流动 0 次，随后提问的查询向量走硅基流动。
+**注意**：数据库已应用迁移 0006，回退到 ec44758 须先 `DELETE FROM _sqlx_migrations WHERE version = 6`（新列对旧版本无害）
+再换回 `/opt/oce/bin/oce.ec44758.bak`，或恢复 `/var/lib/oce-backup/20261210-155520`。
+
 ## 10. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；
