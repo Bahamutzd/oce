@@ -1279,7 +1279,10 @@ async fn configured_embedder_rejects_group_without_a_query_channel() {
     };
     resolver.groups.lock().unwrap().insert(
         "embed".into(),
-        group("embed", vec![only_index(1, &base_a), only_index(2, &base_b)]),
+        group(
+            "embed",
+            vec![only_index(1, &base_a), only_index(2, &base_b)],
+        ),
     );
     let e = CredentialConfiguredEmbedder::new(resolver.clone(), embed_settings(), 4, None);
     let err = e.reload().await.unwrap_err();
