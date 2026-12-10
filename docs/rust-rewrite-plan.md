@@ -638,7 +638,7 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 验证：用户服务器线上数据副本，旧二进制 4 轮、新二进制 2 轮各跑 16 题：新版 32 次结果里 31 次的文件集与旧版某一轮完全相同，
 余下 1 次是「审计日志」题第 7 个文件在 3 个候选间轮换（旧版 4 轮里也在轮换，含弱线索 Elasticsearch，不经过新代码）；检索中位数 630–650 ms 对 611–638 ms。
 测试机真实模型抽查 CleanArchitecture（C#）与 nestjs-boilerplate（TS）各 5 题，开/关 rerank 得分与旧版一致，
-nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 11 轮（P1×1 越界 panic、P2×约 30），均已修复。
+nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 12 轮（P1×1 越界 panic、P2×约 32），均已修复。
 
 ## 10. 编译、测试与审阅流程
 

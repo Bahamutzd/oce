@@ -414,8 +414,8 @@ pub(crate) fn annotation_evidence(orig: &str, lc: &str, bare: &str) -> Annotatio
             continue;
         }
         // 贴用（必须是代码：字符串、注释里的 `@X`、`[X]` 示例不算）。
-        if at > 0 && b[at - 1] == b'@' {
-            ev.at_applied |= is_code(at - 1);
+        if let Some(sign) = at_sign(b, at) {
+            ev.at_applied |= is_code(sign);
             continue;
         }
         if bracket_applied(b, at, name_end) {
@@ -947,15 +947,35 @@ fn decorator_reference(lc: &str, bare: &str) -> bool {
     let code = std::cell::OnceCell::new();
     lc.match_indices(bare).any(|(at, _)| {
         let end = at + bare.len();
-        if !starts_word(b, at) || !ends_word(b, end) || (at > 0 && b[at - 1] == b'@') {
+        if !starts_word(b, at) || !ends_word(b, end) || at_sign(b, at).is_some() {
             return false;
         }
         let before = &lc[..at];
         let declared = ["function ", "const ", "let ", "var ", "class "]
             .iter()
             .any(|kw| before.ends_with(kw) && starts_word(b, at - kw.len()));
-        !declared && !in_import_export(b, at) && code.get_or_init(|| code_mask(b))[at]
+        if declared || !code.get_or_init(|| code_mask(b))[at] {
+            return false;
+        }
+        // import 说明符本身不算引用；但 `import { X as Y }` 起了别名时，本文件是用别名在引用它，算。
+        !in_import_export(b, at) || aliased(b, end)
     })
+}
+
+/// `X` 之后是 `as Y`（import/export 别名）。
+fn aliased(b: &[u8], end: usize) -> bool {
+    let k = skip_ws(b, end);
+    b[k.min(b.len())..].starts_with(b"as") && ends_word(b, k + 2) && k > end
+}
+
+/// 名字（可带限定名前缀，`@Auth.Roles`）前面紧挨着 `@`（贴用）时返回 `@` 的位置。
+fn at_sign(b: &[u8], at: usize) -> Option<usize> {
+    if at > 0 && b[at - 1] == b'@' {
+        return Some(at - 1);
+    }
+    let p = before_qualified(b, at);
+    (p < at && p > 0 && b[p - 1] == b'@' && b[p..at].iter().any(|c| matches!(c, b'.' | b':')))
+        .then(|| p - 1)
 }
 
 /// `at` 处的名字是不是 `import { A, X } from` / `import X from` / `export { X }` 里的说明符（可跨行）：
@@ -1652,6 +1672,7 @@ mod tests {
         // TS：定义 + `@X` 贴用。
         let deco = "export const Roles = (...r: string[]) => SetMetadata('roles', r);";
         assert!(evidence(&[deco, "@Roles('admin')\n@Get()\nfind() {}"], "roles").data_driven());
+        assert!(evidence(&[deco, "@Auth.Roles('admin')\nfind() {}"], "roles").data_driven());
         assert!(!evidence(&[deco], "roles").data_driven());
         // 词法边界没切准的普通常量（无分号语句、比较、正则）：就算误判成定义，也没人用 `@X` 贴它。
         for text in [
@@ -1791,6 +1812,8 @@ mod tests {
             "const v = this.reflection.get<string[]>(Roles.KEY, ctx.getHandler());",
             "return applyDecorators(Roles<string>('admin'), Get('/'));",
             "return applyDecorators(Roles, Get('/'));",
+            // import 别名：本文件用别名引用它。
+            "import { Roles as RequiredRoles } from './roles.decorator';\nconst v = this.reflection.get(RequiredRoles, h);",
         ] {
             assert!(score_content(guard, &ts)[0].handler > 0.0, "{guard}");
         }
@@ -1802,6 +1825,7 @@ mod tests {
             "@Roles('admin')\nfindAll() {}",
             "import { Roles } from '../roles/roles.decorator';\n@Roles(RoleEnum.admin)\nfindAll() {}",
             "// 用 @Roles 或 Roles 都行\nconst s = 'Roles';",
+            "@Auth.Roles('admin')\nfindAll() {}",
         ] {
             assert_eq!(score_content(text, &ts)[0].handler, 0.0, "{text}");
         }
