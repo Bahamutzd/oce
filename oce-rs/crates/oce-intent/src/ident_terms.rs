@@ -208,11 +208,15 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
                     // 裸写的 `[AllowAnonymous]`、`[CestcIgnore(...)]`：C# 特性，按注解处理；
                     // Markdown 链接 `[X](url)` 不算，只认首字母大写的名字（`arr[i]`、`[WIP]` 不算）。
                     // `[` 前紧跟接收者（`cache[CacheKey]`、`f()[Key]`）是下标，不是特性。
+                    // 接收者与 `[` 之间可以有空白（`cache [CacheKey]`）。
+                    let receiver = chars[..i.saturating_sub(1)]
+                        .iter()
+                        .rev()
+                        .find(|&&(_, ch)| !ch.is_whitespace())
+                        .is_some_and(|&(_, ch)| is_ident_char(ch) || matches!(ch, ')' | ']'));
                     let bracketed = i > 0
                         && chars[i - 1].1 == '['
-                        && (i < 2
-                            || !(is_ident_char(chars[i - 2].1)
-                                || matches!(chars[i - 2].1, ')' | ']')))
+                        && !receiver
                         && match chars.get(j).map(|&(_, ch)| ch) {
                             Some(']') => chars.get(j + 1).is_none_or(|&(_, ch)| ch != '('),
                             Some('(') => true,
@@ -375,6 +379,8 @@ mod tests {
         assert_eq!(terms("items[maxSize] 越界"), ["maxSize"]);
         assert_eq!(terms("cache[CacheKey] 如何读取缓存"), ["CacheKey"]);
         assert_eq!(terms("load()[CacheKey] 是什么"), ["CacheKey"]);
+        assert_eq!(terms("cache [CacheKey] 如何读取缓存"), ["CacheKey"]);
+        assert_eq!(terms("load() [CacheKey] 是什么"), ["CacheKey"]);
         assert!(terms("[WIP] fix login").is_empty());
         assert_eq!(terms("[Authorize] 是怎么校验角色的"), ["@Authorize"]);
         // 三个字母的特性名（`[Key]`、`[Log]`）同样认，全大写的 `[WIP]` 不认。

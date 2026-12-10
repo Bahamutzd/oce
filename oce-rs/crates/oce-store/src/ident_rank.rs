@@ -1112,13 +1112,26 @@ fn in_import_export(b: &[u8], code: &[bool], at: usize) -> bool {
     let floor = at.saturating_sub(400);
     let mut k = at;
     loop {
-        // 说明符之间的空白、分隔符与注释（行注释、块注释都按词法标记跳过）。
-        while k > floor
-            && (!code[k - 1]
-                || b[k - 1].is_ascii_whitespace()
-                || matches!(b[k - 1], b',' | b'{' | b'*'))
-        {
-            k -= 1;
+        // 说明符之间的空白、分隔符与注释（按词法标记跳过）；碰到字符串（上一条 import 的模块路径）就停。
+        loop {
+            while k > floor
+                && code[k - 1]
+                && (b[k - 1].is_ascii_whitespace() || matches!(b[k - 1], b',' | b'{' | b'*'))
+            {
+                k -= 1;
+            }
+            if k > floor && !code[k - 1] {
+                let mut start = k - 1;
+                while start > floor && !code[start - 1] {
+                    start -= 1;
+                }
+                if b[start] == b'/' {
+                    k = start;
+                    continue;
+                }
+                return false;
+            }
+            break;
         }
         let word_end = k;
         while k > floor && is_ident_byte(b[k - 1]) {
@@ -1131,8 +1144,9 @@ fn in_import_export(b: &[u8], code: &[bool], at: usize) -> bool {
         if word == b"import" || word == b"export" {
             return starts_word(b, k);
         }
-        // `export default X(...)` / `export default { X }` 是表达式里的运行时引用，不是说明符。
-        if word == b"default" {
+        // `export default X(...)` / `export default { X }` 是表达式里的运行时引用，不是说明符；
+        // 回扫到 `from` 说明已经越过了上一条 import 语句。
+        if word == b"default" || word == b"from" {
             return false;
         }
         if k <= floor {
@@ -1956,6 +1970,8 @@ mod tests {
             "const k = `a${`b${Roles.KEY}`}`;",
             "export default Roles('admin');",
             "export default { Roles };",
+            // 无分号的 import 之后紧跟调用：调用不是说明符。
+            "import Roles from './roles'\nRoles('admin')(target, key, descriptor)",
             // import 别名：本文件用别名引用它。
             "import { Roles as RequiredRoles } from './roles.decorator';\nconst v = this.reflection.get(RequiredRoles, h);",
         ] {
