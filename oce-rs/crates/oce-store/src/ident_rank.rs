@@ -323,6 +323,9 @@ fn skip_balanced(b: &[u8], i: usize, open: u8, close: u8, max: usize) -> Option<
 pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
     let b = lc.as_bytes();
     let ob = orig.as_bytes();
+    // 整个 chunk 的「是不是代码」标记：只在名字紧跟声明关键字时才需要，按需算一次。
+    let code = std::cell::OnceCell::new();
+    let is_code = |pos: usize| code.get_or_init(|| code_mask(b))[pos];
     lc.match_indices(bare).any(|(at, _)| {
         let end = at + bare.len();
         let before = &lc[..at];
@@ -335,11 +338,10 @@ pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
         {
             return true;
         }
-        let keyword = |kw: &str| before.ends_with(kw) && starts_word(b, at - kw.len());
-        // C#/TS 的声明必须是代码：同一行前面已有注释起始或未闭合的引号时，是注释或字符串里的示例文本。
-        if in_comment_or_string(b, at) {
-            return false;
-        }
+        // C#/TS 的声明关键字必须是代码（不在注释、字符串里的示例文本中）；先比关键字，命中了才看词法标记。
+        let keyword = |kw: &str| {
+            before.ends_with(kw) && starts_word(b, at - kw.len()) && is_code(at - kw.len())
+        };
         if keyword("class ") {
             // 类名是 `X` 本身或 `XAttribute`。
             let suffixed = !has_attribute_suffix(bare)
@@ -366,40 +368,47 @@ pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
     })
 }
 
-/// `at` 所在行里、`at` 之前是否已经进入注释（`//`、`/*`、文档注释行首的 `*`）或未闭合的字符串。
-/// 只看本行，跨行的块注释与模板字符串不处理（漏判只会退回不按注解处理）。
-fn in_comment_or_string(b: &[u8], at: usize) -> bool {
-    let line_start = b[..at]
-        .iter()
-        .rposition(|c| *c == b'\n')
-        .map_or(0, |p| p + 1);
-    let line = &b[line_start..at];
-    if line.trim_ascii_start().starts_with(b"*") {
-        return true;
-    }
-    let mut quote: Option<u8> = None;
-    let mut k = 0;
-    while k < line.len() {
-        let c = line[k];
-        match quote {
-            Some(q) => {
-                if c == b'\\' {
-                    k += 1;
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => {
-                if matches!(c, b'\'' | b'"' | b'`') {
-                    quote = Some(c);
-                } else if c == b'/' && matches!(line.get(k + 1), Some(b'/' | b'*')) {
-                    return true;
-                }
+/// 逐字节标记是不是代码（不在字符串、注释里）：C 系语法（Java/Kotlin/C#/TS/JS）的近似词法。
+/// 块注释与模板字符串可以跨行；单/双引号字符串遇换行即止；行首（缩进后）是 `* ` 的行按文档注释处理
+/// （chunk 可能从块注释中间切开）。
+fn code_mask(b: &[u8]) -> Vec<bool> {
+    let mut mask = vec![true; b.len()];
+    let mut i = 0;
+    let mut line_start = true;
+    while i < b.len() {
+        let c = b[i];
+        if line_start && !c.is_ascii_whitespace() {
+            line_start = false;
+            if c == b'*'
+                && matches!(
+                    b.get(i + 1),
+                    None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'*')
+                )
+            {
+                let end = b[i..]
+                    .iter()
+                    .position(|x| *x == b'\n')
+                    .map_or(b.len(), |p| i + p);
+                mask[i..end].fill(false);
+                i = end;
+                continue;
             }
         }
-        k += 1;
+        let end = if matches!(c, b'\'' | b'"' | b'`') {
+            skip_string(b, i, b.len())
+        } else if let Some(e) = skip_comment(b, i, b.len()) {
+            e
+        } else {
+            if c == b'\n' {
+                line_start = true;
+            }
+            i += 1;
+            continue;
+        };
+        mask[i..end].fill(false);
+        i = end;
     }
-    quote.is_some()
+    mask
 }
 
 /// C# 特性类的基类判定：类名之后（可有泛型参数 `<T>`、主构造函数 `(…)`）同一行的 `:` 后面，**第一个**类型
@@ -572,6 +581,26 @@ fn decorator_token(b: &[u8], s: usize, e: usize) -> bool {
     false
 }
 
+/// `b[i] == '<'` 是不是泛型参数/实参的开头（而不是小于号）：后面紧跟类型名（字母、`_`、`$`、`{`、`[`），
+/// 且前面紧挨着标识符（`Foo<T>`、`fn<T>(`），或前一个非空白字符是 `=`、`(`、`,`、`:`、`|`、`&`、`<`（`= <T, U>(x) =>`）。
+/// `1 < 2`、`a < b` 这类比较不算。
+fn generic_open(b: &[u8], i: usize) -> bool {
+    let type_follows = b
+        .get(i + 1)
+        .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'_' | b'$' | b'{' | b'['));
+    if !type_follows {
+        return false;
+    }
+    if i > 0 && is_ident_byte(b[i - 1]) {
+        return true;
+    }
+    let mut k = i;
+    while k > 0 && b[k - 1].is_ascii_whitespace() {
+        k -= 1;
+    }
+    k > 0 && matches!(b[k - 1], b'=' | b'(' | b',' | b':' | b'|' | b'&' | b'<')
+}
+
 /// 名称之后（`start`）的 TS/JS 声明里有没有装饰器特征（[`decorator_token`]），最多看 [`DECORATOR_BODY_MAX`] 字节。
 /// 按词法扫描：字符串与注释里的内容不算；只看**当前声明符**——到深度 0 的 `;` 或 `,`（下一个声明符）、
 /// 深度 0 下闭合了一对 `{}`（函数体/对象字面量结束）、多出来的右括号（外层块结束）、
@@ -612,11 +641,12 @@ fn decorator_body(b: &[u8], start: usize) -> bool {
             }
             b'}' => {
                 depth -= 1;
-                if depth <= 0 {
+                // 闭合了函数体/对象字面量；泛型约束里的 `{}`（`<T extends {}>`）不算。
+                if depth < 0 || (depth == 0 && angle == 0) {
                     return false;
                 }
             }
-            b'<' => angle += 1,
+            b'<' if generic_open(b, i) => angle += 1,
             b'>' if angle > 0 && b[i - 1] != b'=' => angle -= 1,
             b';' if depth == 0 => return false,
             b',' if depth == 0 && angle == 0 => return false,
@@ -1316,8 +1346,22 @@ mod tests {
             "export const Permission = <T, U>(x: T) => SetMetadata('perm', x);",
             "permission"
         ));
-        // 声明本身在字符串或注释里（示例文本）不算。
+        // 泛型约束里的对象类型 `{}` 不是函数体结束。
+        assert!(defines(
+            "export function Permission<T extends {}>(value: T) {\n  return SetMetadata('perm', value);\n}",
+            "permission"
+        ));
+        // 比较运算的 `<` 不是泛型：逗号仍是声明符分隔。
         for text in [
+            "export const Permission = 1 < 2, Public = () => SetMetadata('public', true);",
+            "export const Permission = a < b, Public = () => SetMetadata('public', true);",
+        ] {
+            assert!(!defines(text, "permission"), "{text}");
+        }
+        // 声明本身在字符串或注释里（示例文本，含跨行的模板字符串与块注释）不算。
+        for text in [
+            "const doc = `\nexport function Permission(): MethodDecorator {}\n`;",
+            "/**\n * 例：\n export const Permission = () => SetMetadata('perm', true);\n */",
             "const sample = \"function Permission(): MethodDecorator {}\";",
             "// function Permission(): MethodDecorator {}",
             " * export const Permission = () => SetMetadata('perm', true);",
@@ -1342,6 +1386,34 @@ mod tests {
         // 多行装饰器工厂：特征在函数体深处、中间有空行和注释。
         let factory = "export function Permission(code: string) {\n  // 记录权限码 (见 docs)\n  const k = `perm:${code}`;\n\n  return (target: object, key: string, descriptor: PropertyDescriptor) => {\n    Reflect.defineMetadata(k, true, descriptor.value);\n  };\n}";
         assert!(defines(factory, "permission"));
+    }
+
+    /// 同一行里大量普通引用：定义判定必须是线性的（只有紧跟声明关键字的命中才做词法分析）。
+    #[test]
+    fn definition_check_stays_linear_on_long_lines() {
+        let line = "useSM4(x); ".repeat(600);
+        let lc = line.to_ascii_lowercase();
+        let started = std::time::Instant::now();
+        for _ in 0..300 {
+            assert!(!defines_annotation(&line, &lc, "usesm4"));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        // 大量声明命中时，词法标记也只算一次。
+        let decls = "const QzX = 1;\n".repeat(400);
+        let lc = decls.to_ascii_lowercase();
+        let started = std::time::Instant::now();
+        for _ in 0..50 {
+            assert!(!defines_annotation(&decls, &lc, "qzx"));
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

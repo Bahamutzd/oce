@@ -139,6 +139,8 @@ docker compose up -d --build
   `EMBED_TPM_BURST_TOKENS=2000000`（openidea 建索引 429 从 972 降到 200，耗时不变）。
 - `RETRIEVAL_IDENT_ENABLED`（默认开启）：问题里有代码线索（`@注解`、`BCrypt`、`SM4`、snake_case、反引号等）时，按标识符在代码里出现的位置召回（含引用，
   grep 式，不受 2000 文件上限），并在最终结果里为每个标识符保底（不会被同一问题里其它目标的结果挤掉）。`RERANK_MIN_KEEP`（默认 0 = 不补足；设为 N 则幸存者不足 N 个时补足）：rerank 幸存者过少时补足。
+  注解按定义数据驱动识别（Java `@interface`、Kotlin `annotation class`、C# `class XAttribute : Attribute`、TS 装饰器工厂），
+  问句里写 `@X`、`[X]` 或只写 `X` 都一样；有定义/处理用法时，只贴注解的位置不进入通道输出。
   见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.11。
 - `RERANK_SCORE_PRECISION`（默认 3）/ `RERANK_CACHE_SIZE`（默认 512，0 关闭）/ `RERANK_CACHE_TTL_SECONDS`（默认 600）：结果确定性。
   远端 rerank 分数每次有细微波动，边界候选时有时无；分数先取整到 N 位小数再排序、比较 `RERANK_MIN_SCORE`，rerank 输出同分按路径、起始行、内容哈希排；
