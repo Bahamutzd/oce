@@ -532,11 +532,26 @@ fn map_group_write(err: sqlx::Error) -> OceError {
 #[derive(Clone)]
 pub struct SqlCredentialStore {
     pool: DbPool,
+    /// 嵌入默认值 `(默认窗口 max_input_chars, 默认预算 max_batch_chars)`，由装配层按环境变量注入。
+    /// 未注入时「渠道预算 ≥ 分组窗口」的交叉校验只在两边都有显式值时生效。
+    embed_defaults: Option<(i64, i64)>,
 }
 
 impl SqlCredentialStore {
     pub fn new(pool: DbPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            embed_defaults: None,
+        }
+    }
+
+    /// 注入嵌入默认值：分组有效窗口 = 分组 `max_input_chars`（>0）否则 `max_input_chars` 默认值；
+    /// 渠道有效预算 = 渠道 `max_batch_chars`（>0）否则 `max_batch_chars` 默认值。
+    /// 存储层在写事务内据此复验「嵌入分组内每个启用渠道：有效预算 ≥ 分组有效窗口」，
+    /// 兜住应用层按旧快照校验的并发竞态。
+    pub fn with_embed_defaults(mut self, max_input_chars: i64, max_batch_chars: i64) -> Self {
+        self.embed_defaults = Some((max_input_chars, max_batch_chars));
+        self
     }
 
     /// 方言占位符：SQLite `?`，PG `$n`（n 从 1 起）。
@@ -598,32 +613,135 @@ impl SqlCredentialStore {
         }
     }
 
-    /// 事务内读取并锁住凭据行：PG `FOR UPDATE`；SQLite 先做空写入拿写锁。
-    /// 读取、套用补丁、归属校验、写入都在持锁期间完成，并发 PATCH 因此串行。
-    async fn tx_get_row_locked(&self, tx: &mut Tx, id: i64) -> OceResult<Option<Row>> {
-        let lock = match self.pool {
-            DbPool::Sqlite(_) => {
-                let sql = format!(
-                    "UPDATE model_credentials SET id = id WHERE id = {}",
-                    self.ph(1)
-                );
-                tx.execute(&sql, vec![Arg::Int(Some(id))])
-                    .await
-                    .map_err(map_db)?;
-                ""
-            }
-            DbPool::Postgres(_) => " FOR UPDATE",
-        };
-        let sql = format!(
-            "SELECT * FROM model_credentials WHERE id = {}{lock}",
-            self.ph(1)
-        );
-        Ok(tx
-            .fetch::<Row>(&sql, vec![Arg::Int(Some(id))])
+    /// 事务内锁住凭据行并读出。统一加锁顺序「先分组、后凭据」，避免与分组写事务死锁：
+    /// - PG：先无锁读出凭据当前所属分组，把它与 `new_group`（本次要归入的分组）按 id 升序 `FOR SHARE`，
+    ///   再对凭据行 `FOR UPDATE` 重读；若期间归属被别人改了，按冲突返回让调用方重试。
+    /// - SQLite：先做空写入拿写锁，其后整个事务独占。
+    ///
+    /// 读取、套用补丁、归属与预算校验、写入都在持锁期间完成，并发写入因此串行。
+    async fn tx_get_row_locked(
+        &self,
+        tx: &mut Tx,
+        id: i64,
+        new_group: Option<i64>,
+    ) -> OceResult<Option<Row>> {
+        let select = format!("SELECT * FROM model_credentials WHERE id = {}", self.ph(1));
+        if matches!(self.pool, DbPool::Sqlite(_)) {
+            let sql = format!(
+                "UPDATE model_credentials SET id = id WHERE id = {}",
+                self.ph(1)
+            );
+            tx.execute(&sql, vec![Arg::Int(Some(id))])
+                .await
+                .map_err(map_db)?;
+            return Ok(tx
+                .fetch::<Row>(&select, vec![Arg::Int(Some(id))])
+                .await
+                .map_err(map_db)?
+                .into_iter()
+                .next());
+        }
+        let Some(pre) = tx
+            .fetch::<Row>(&select, vec![Arg::Int(Some(id))])
             .await
             .map_err(map_db)?
             .into_iter()
-            .next())
+            .next()
+        else {
+            return Ok(None);
+        };
+        let mut groups: Vec<i64> = pre.group_id.into_iter().chain(new_group).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let lock_group = format!(
+            "SELECT id FROM model_groups WHERE id = {} FOR SHARE",
+            self.ph(1)
+        );
+        for g in groups {
+            tx.fetch::<IdRow>(&lock_group, vec![Arg::Int(Some(g))])
+                .await
+                .map_err(map_db)?;
+        }
+        let row = tx
+            .fetch::<Row>(&format!("{select} FOR UPDATE"), vec![Arg::Int(Some(id))])
+            .await
+            .map_err(map_db)?
+            .into_iter()
+            .next();
+        match row {
+            Some(r) if r.group_id != pre.group_id => Err(OceError::CredentialConflict(
+                "凭据归属被并发修改，请重试".into(),
+            )),
+            other => Ok(other),
+        }
+    }
+
+    /// 嵌入预算交叉校验的纯函数：渠道有效预算（渠道 `max_batch_chars`>0，否则默认预算）
+    /// 必须 ≥ 分组有效窗口（分组 `max_input_chars`>0，否则默认窗口）；任一侧取不到值则不校验。
+    fn embed_budget_ok(&self, group_window: Option<i64>, channel_budget: Option<i64>) -> bool {
+        let window = group_window
+            .filter(|w| *w > 0)
+            .or(self.embed_defaults.map(|d| d.0));
+        let budget = channel_budget
+            .filter(|b| *b > 0)
+            .or(self.embed_defaults.map(|d| d.1));
+        match (window, budget) {
+            (Some(w), Some(b)) => b >= w,
+            _ => true,
+        }
+    }
+
+    /// 凭据写事务内（合并后的行值、提交前）校验：结果为 active 且属于嵌入分组时，
+    /// 渠道有效预算 ≥ 分组有效窗口。调用方已持有该分组的 `FOR SHARE`（PG）或写锁（SQLite），
+    /// 分组窗口在本事务提交前不会被并发改动。
+    async fn tx_check_channel_budget(&self, tx: &mut Tx, row: &Row) -> OceResult<()> {
+        let (Some(group_id), true) = (row.group_id, row.status == "active") else {
+            return Ok(());
+        };
+        let Some(group) = self.tx_get_group(tx, group_id).await? else {
+            return Ok(());
+        };
+        if group.kind != "embed" || self.embed_budget_ok(group.max_input_chars, row.max_batch_chars)
+        {
+            return Ok(());
+        }
+        Err(group_field_invalid(
+            "max_batch_chars",
+            format!(
+                "channel max_batch_chars ({:?}) is smaller than the group's max_input_chars ({:?})",
+                row.max_batch_chars, group.max_input_chars
+            ),
+        ))
+    }
+
+    /// 分组写事务内（改窗口后、提交前）校验：嵌入分组内每个启用渠道的有效预算 ≥ 分组有效窗口。
+    /// 凭据写事务都先持有分组 `FOR SHARE`，本事务的分组 UPDATE 持有排他锁，二者互斥，
+    /// 所以这里读到的渠道值是稳定的。
+    async fn tx_check_group_window(&self, tx: &mut Tx, group: &GroupRow) -> OceResult<()> {
+        if group.kind != "embed" {
+            return Ok(());
+        }
+        let sql = format!(
+            "SELECT * FROM model_credentials WHERE group_id = {} AND status = 'active'",
+            self.ph(1)
+        );
+        let channels = tx
+            .fetch::<Row>(&sql, vec![Arg::Int(Some(group.id))])
+            .await
+            .map_err(map_db)?;
+        match channels
+            .iter()
+            .find(|c| !self.embed_budget_ok(group.max_input_chars, c.max_batch_chars))
+        {
+            None => Ok(()),
+            Some(c) => Err(group_field_invalid(
+                "max_input_chars",
+                format!(
+                    "max_input_chars ({:?}) exceeds max_batch_chars ({:?}) of active channel {}",
+                    group.max_input_chars, c.max_batch_chars, c.id
+                ),
+            )),
+        }
     }
 
     async fn begin(&self) -> OceResult<Tx> {
@@ -752,6 +870,7 @@ impl CredentialAdminStore for SqlCredentialStore {
             self.tx_check_group_for(&mut tx, group_id, &row.kind)
                 .await?;
         }
+        self.tx_check_channel_budget(&mut tx, &row).await?;
         let record = self.tx_insert_row(&mut tx, &row).await?;
         tx.commit().await.map_err(map_write)?;
         Ok(record)
@@ -766,17 +885,29 @@ impl CredentialAdminStore for SqlCredentialStore {
             validate_kind(kind)?;
         }
         let mut tx = self.begin().await?;
-        let Some(mut row) = self.tx_get_row_locked(&mut tx, credential_id).await? else {
+        let new_group = changes.group_id.filter(|g| *g != 0);
+        let Some(mut row) = self
+            .tx_get_row_locked(&mut tx, credential_id, new_group)
+            .await?
+        else {
             return Ok(None);
         };
         let mut touched = Row::patched_columns(&changes);
         touched.push("updated_at");
         // 改 kind 或改归属时，用更新后的 kind 重新校验；其它补丁不碰历史数据。
         let regroup = changes.kind.is_some() || changes.group_id.is_some_and(|g| g != 0);
+        // 只在补丁碰到预算相关字段时复验，避免历史上已不合规的渠道被无关修改卡住。
+        let budget_touched = changes.max_batch_chars.is_some()
+            || changes.status.is_some()
+            || changes.group_id.is_some()
+            || changes.kind.is_some();
         row.apply_patch(changes);
         if let (true, Some(group_id)) = (regroup, row.group_id) {
             self.tx_check_group_for(&mut tx, group_id, &row.kind)
                 .await?;
+        }
+        if budget_touched {
+            self.tx_check_channel_budget(&mut tx, &row).await?;
         }
         row.updated_at = Utc::now();
 
@@ -835,7 +966,11 @@ impl CredentialAdminStore for SqlCredentialStore {
             validate_kind(kind)?;
         }
         let mut tx = self.begin().await?;
-        let Some(mut row) = self.tx_get_row_locked(&mut tx, credential_id).await? else {
+        let new_group = changes.group_id.filter(|g| *g != 0);
+        let Some(mut row) = self
+            .tx_get_row_locked(&mut tx, credential_id, new_group)
+            .await?
+        else {
             return Ok(None);
         };
         // 省略 api_key 即复用源 key：这正是「同一把 key 换用途」复制的关键。
@@ -844,6 +979,7 @@ impl CredentialAdminStore for SqlCredentialStore {
             self.tx_check_group_for(&mut tx, group_id, &row.kind)
                 .await?;
         }
+        self.tx_check_channel_budget(&mut tx, &row).await?;
         let now = Utc::now();
         row.created_at = now;
         row.updated_at = now;
@@ -1050,6 +1186,9 @@ impl ModelGroupAdminStore for SqlCredentialStore {
         };
         // 对事务内合并后的实际行值校验；失败则不提交（回滚含启用在内的全部改动）。
         validate_group_invariants(&row)?;
+        if changes.max_input_chars.is_some() {
+            self.tx_check_group_window(&mut tx, &row).await?;
+        }
         tx.commit().await.map_err(map_group_write)?;
         Ok(Some(row.to_record()))
     }
@@ -2100,6 +2239,7 @@ mod tests {
         race_group_write_vs_delete(&s, &sfx).await;
         race_activate_vs_delete(&s, "rerank", &sfx).await;
         race_group_param_patches(&s, &sfx).await;
+        race_window_vs_budget(&s, &sfx).await;
     }
 
     // ------------------------------------------------ 并发一致性（SQLite 与 PG 共用）
@@ -2384,6 +2524,199 @@ mod tests {
         assert_eq!(s.list_groups().await.unwrap().len(), 2);
     }
 
+    /// 嵌入分组窗口 vs 渠道预算：A 改窗口，B 改渠道预算，各自单独合法、合并非法。
+    /// 不变量：最终（窗口、预算）满足 预算 >= 窗口；被拒的一方返回 422 或 409。
+    async fn race_window_vs_budget(s: &std::sync::Arc<SqlCredentialStore>, sfx: &str) {
+        for round in 0..8 {
+            let g = s
+                .create_group(ModelGroupCreate {
+                    max_input_chars: Some(1000),
+                    ..group("embed", &format!("race-budget-{sfx}-{round}"))
+                })
+                .await
+                .unwrap();
+            let c = s
+                .create(CredentialCreate {
+                    max_batch_chars: Some(4000),
+                    ..channel(
+                        "embed",
+                        &format!("race-budget-{sfx}-{round}"),
+                        Some(g.id),
+                        1,
+                    )
+                })
+                .await
+                .unwrap();
+            let (s1, s2) = (s.clone(), s.clone());
+            let (gid, cid) = (g.id, c.id);
+            let a = tokio::spawn(async move {
+                s1.update_group(
+                    gid,
+                    ModelGroupPatch {
+                        max_input_chars: Some(3000),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+            });
+            let b = tokio::spawn(async move {
+                s2.update(
+                    cid,
+                    CredentialPatch {
+                        max_batch_chars: Some(2000),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+            });
+            let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
+            for r in [&ra, &rb] {
+                if let Err(e) = r {
+                    assert!(
+                        matches!(
+                            e,
+                            OceError::Validation { .. } | OceError::CredentialConflict(_)
+                        ),
+                        "{e:?}"
+                    );
+                }
+            }
+            assert!(ra.is_err() || rb.is_err(), "两个写入不应同时成功");
+            let window = s
+                .list_groups()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == gid)
+                .unwrap()
+                .max_input_chars
+                .unwrap();
+            let budget = s
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == cid)
+                .unwrap()
+                .max_batch_chars
+                .unwrap();
+            assert!(budget >= window, "预算 {budget} < 窗口 {window}");
+            assert!(s.delete(cid).await.unwrap());
+            assert!(s.delete_group(gid).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn embed_budget_cross_check_single_threaded() {
+        let s = std::sync::Arc::new(store().await.with_embed_defaults(8000, 16000));
+        let g = s
+            .create_group(ModelGroupCreate {
+                max_input_chars: Some(1000),
+                ..group("embed", "g")
+            })
+            .await
+            .unwrap();
+        let loc_is = |e: &OceError, f: &str| {
+            matches!(e, OceError::Validation { details, .. }
+                if details.get("loc") == Some(&serde_json::json!(["body", f])))
+        };
+        // 渠道预算 < 分组窗口：创建被拒
+        let err = s
+            .create(CredentialCreate {
+                max_batch_chars: Some(500),
+                ..channel("embed", "low", Some(g.id), 1)
+            })
+            .await
+            .unwrap_err();
+        assert!(loc_is(&err, "max_batch_chars"), "{err:?}");
+        // 未设预算 → 回落默认预算 16000，合法
+        let ok = s
+            .create(channel("embed", "dflt", Some(g.id), 1))
+            .await
+            .unwrap();
+        // 改窗口超过默认预算被拒（loc 指向 max_input_chars），且不落库
+        let err = s
+            .update_group(
+                g.id,
+                ModelGroupPatch {
+                    max_input_chars: Some(20000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(loc_is(&err, "max_input_chars"), "{err:?}");
+        assert_eq!(
+            s.list_groups().await.unwrap()[0].max_input_chars,
+            Some(1000)
+        );
+        // 停用的渠道不参与校验；重新启用时复验
+        let off = s
+            .create(CredentialCreate {
+                status: Some("disabled".into()),
+                max_batch_chars: Some(10),
+                ..channel("embed", "off", Some(g.id), 2)
+            })
+            .await
+            .unwrap();
+        let err = s
+            .update(
+                off.id,
+                CredentialPatch {
+                    status: Some("active".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(loc_is(&err, "max_batch_chars"), "{err:?}");
+        // 复制出预算过小的渠道被拒；无关字段的修改不被历史问题卡住
+        let err = s
+            .duplicate(
+                ok.id,
+                CredentialPatch {
+                    model: Some("m2".into()),
+                    max_batch_chars: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(loc_is(&err, "max_batch_chars"), "{err:?}");
+        s.update(
+            off.id,
+            CredentialPatch {
+                note: Some("n".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // 未注入默认值：只有两边都显式才校验
+        let bare = store().await;
+        let g2 = bare
+            .create_group(ModelGroupCreate {
+                max_input_chars: Some(1000),
+                ..group("embed", "g")
+            })
+            .await
+            .unwrap();
+        bare.create(channel("embed", "implicit", Some(g2.id), 1))
+            .await
+            .unwrap();
+        bare.update_group(
+            g2.id,
+            ModelGroupPatch {
+                max_input_chars: Some(99999),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn sqlite_concurrent_consistency() {
         let path = std::env::temp_dir().join(format!("oce-cred-race-{}.db", std::process::id()));
@@ -2392,8 +2725,9 @@ mod tests {
             oce_db::connect_and_migrate(&format!("sqlite+aiosqlite:///{}", path.display()), 4, 0)
                 .await
                 .unwrap();
-        let s = std::sync::Arc::new(SqlCredentialStore::new(pool));
+        let s = std::sync::Arc::new(SqlCredentialStore::new(pool).with_embed_defaults(8000, 16000));
         race_kind_change_vs_group_join(&s, "s").await;
+        race_window_vs_budget(&s, "s").await;
         race_group_write_vs_delete(&s, "s").await;
         race_activate_vs_delete(&s, "embed", "s").await;
         race_group_param_patches(&s, "s").await;
