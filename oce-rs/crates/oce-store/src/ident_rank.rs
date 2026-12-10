@@ -247,7 +247,20 @@ const DECLARATION_WORDS: [&str; 10] = [
 
 /// 正文（已小写）里是否含该标识符的注解定义：Java `@interface X`、Kotlin `annotation class X`。
 pub(crate) fn defines_annotation(lc: &str, bare: &str) -> bool {
-    lc.contains(&format!("@interface {bare}")) || lc.contains(&format!("annotation class {bare}"))
+    [
+        format!("@interface {bare}"),
+        format!("annotation class {bare}"),
+    ]
+    .iter()
+    .any(|pattern| {
+        // 名称末尾必须是标识符边界：`@interface TaskLockGuard` 不是 `TaskLock` 的定义。
+        lc.match_indices(pattern.as_str()).any(|(at, _)| {
+            lc[at + pattern.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        })
+    })
 }
 
 /// 数据驱动的注解判定：scope 内存在某标识符的注解定义，就按注解处理（与问句里有没有写 `@` 无关）；
@@ -742,6 +755,21 @@ mod tests {
             "cestcignore"
         ));
         assert!(!defines_annotation("class cestcignore {}", "cestcignore"));
+        // 名称末尾必须是标识符边界：TaskLockGuard 的定义不是 TaskLock 的定义。
+        assert!(!defines_annotation(
+            "public @interface tasklockguard {}",
+            "tasklock"
+        ));
+        assert!(!defines_annotation(
+            "annotation class tasklock_x",
+            "tasklock"
+        ));
+        assert!(!defines_annotation("@interface tasklock$1", "tasklock"));
+        assert!(defines_annotation(
+            "@interface tasklockguard {} @interface tasklock {}",
+            "tasklock"
+        ));
+        assert!(defines_annotation("@interface tasklock", "tasklock"));
         let n = needles(&["CestcIgnore", "SM4"]);
         let marked = mark_defined_annotations(&n, &[true, false]);
         assert!(marked[0].annotation && !marked[1].annotation);

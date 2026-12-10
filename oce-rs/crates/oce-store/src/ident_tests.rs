@@ -1156,3 +1156,39 @@ async fn no_annotation_definition_means_no_filtering() {
         .unwrap();
     assert_eq!(recall.hits.len(), 5, "{:?}", paths(&recall.hits));
 }
+
+/// 前缀冲突回归：普通类型 `TaskLock` 与注解 `@interface TaskLockGuard` 同在 scope 时，
+/// 查询 `TaskLock` 不能被误判为注解（否则真正的 TaskLock 定义与引用会被当作「只贴注解」剔除）。
+#[tokio::test]
+async fn annotation_definition_of_longer_name_does_not_mark_prefix_as_annotation() {
+    let pool = sqlite_pool().await;
+    let files: Vec<(String, String)> = vec![
+        (
+            "lock/TaskLock.java".into(),
+            "public class TaskLock { void lock() {} }".into(),
+        ),
+        (
+            "lock/UseA.java".into(),
+            "class UseA { TaskLock l = new TaskLock(); }".into(),
+        ),
+        ("lock/UseB.java".into(), "class UseB { TaskLock l; }".into()),
+        (
+            "anno/TaskLockGuard.java".into(),
+            "public @interface TaskLockGuard {}".into(),
+        ),
+    ];
+    let names = seed(&pool, "prefix", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["TaskLock"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let ranked: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+    assert!(
+        ["lock/TaskLock.java", "lock/UseA.java", "lock/UseB.java"]
+            .iter()
+            .all(|p| ranked.contains(p)),
+        "{ranked:?}"
+    );
+}
