@@ -673,6 +673,37 @@ fn render(
             return None;
         }
     }
+    // 删除处落在原文的一对括号、引号里时，删完后里面不能只剩空白、标点或连接词（`轮换密钥（）`、`（ / ）`）。
+    // 按原文位置判断：原文本来就空的括号（`getUser()`）里没有删除处，不受影响；整对括号随外壳一起删掉的也不算。
+    for pair in scan_brackets(raw).pairs {
+        let (open, inner, close) = (
+            clause.start + pair.open,
+            clause.start + pair.inner,
+            clause.start + pair.close,
+        );
+        let removed_with = |at: usize| regions.iter().any(|&(s, e)| s <= at && at < e);
+        if removed_with(open) || removed_with(close) {
+            continue;
+        }
+        let inside: Vec<(usize, usize)> = regions
+            .iter()
+            .copied()
+            .filter(|&(s, e)| s >= inner && e <= close)
+            .collect();
+        if inside.is_empty() {
+            continue;
+        }
+        let mut left = String::new();
+        let mut pos = inner;
+        for (s, e) in inside {
+            left.push_str(&text[pos..s]);
+            pos = e;
+        }
+        left.push_str(&text[pos..close]);
+        if blank(&left) {
+            return None;
+        }
+    }
     let mut out = String::with_capacity(raw.len());
     // 删除处两侧都是英文字母数字时留一个空格，免得把前后两个词粘在一起。
     let mut keep = |piece: &str| {
@@ -760,14 +791,10 @@ fn tidy(text: &str) -> String {
     out.strip_prefix('的').unwrap_or(&out).trim().to_owned()
 }
 
-/// 子问题是否完整：括号、引号配平；没有比原问题更多的空括号对（括号里只剩空白、标点或连接词，
-/// 如 `（）`、`( )`、`（ / ）`、`<>`；原问题里本来就有的 `getUser()` 不算新增）；不以悬空的标点、右括号、
-/// 运算符号或连接词开头（原问题本身就这样开头的除外）。
+/// 子问题是否完整：括号、引号配平；不以悬空的标点、右括号、运算符号或连接词开头（原问题本身就这样开头的除外）。
+/// 删除目标后新产生的空括号在 [`render`] 里按原文位置判断（原文本来就空的 `getUser()` 不受影响）。
 fn complete(sub: &str, original: &str) -> bool {
-    let Some(empty) = bracket_report(sub) else {
-        return false;
-    };
-    if empty > bracket_report(original).unwrap_or(0) {
+    if !scan_brackets(sub).balanced {
         return false;
     }
     let original = original.trim_start();
@@ -788,14 +815,30 @@ fn complete(sub: &str, original: &str) -> bool {
     !sub.trim().is_empty() && !bad_char && !bad_word
 }
 
-/// 括号与引号是否配平（跳过字符串里的括号与反斜杠转义）；配平时返回其中空括号对的个数。
-/// 两个英文字母之间的 `'` 是撇号（`What's`），不是引号。
-fn bracket_report(text: &str) -> Option<usize> {
+/// 一对配好的括号或引号（字节位置）：左括号起点、内容起点、右括号起点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BracketPair {
+    open: usize,
+    inner: usize,
+    close: usize,
+}
+
+/// 括号与引号的扫描结果。
+struct Brackets {
+    pairs: Vec<BracketPair>,
+    /// 全部配平：没有落单或错配的括号、没闭合的引号。
+    balanced: bool,
+}
+
+/// 扫描括号与引号：跳过字符串里的括号与反斜杠转义；两个英文字母之间的 `'` 是撇号（`What's`），不是引号。
+/// 错配或落单的括号只记为不配平，不影响其余括号对的识别。
+fn scan_brackets(text: &str) -> Brackets {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut stack: Vec<(char, usize, usize)> = Vec::new();
     let mut quote: Option<(char, usize)> = None;
     let mut escaped = false;
-    let mut empty = 0usize;
+    let mut pairs = Vec::new();
+    let mut balanced = true;
     for (k, &(b, c)) in chars.iter().enumerate() {
         if escaped {
             escaped = false;
@@ -805,9 +848,13 @@ fn bracket_report(text: &str) -> Option<usize> {
             escaped = true;
             continue;
         }
-        if let Some((q, start)) = quote {
+        if let Some((q, open)) = quote {
             if c == q {
-                empty += usize::from(blank(&text[start..b]));
+                pairs.push(BracketPair {
+                    open,
+                    inner: open + q.len_utf8(),
+                    close: b,
+                });
                 quote = None;
             }
             continue;
@@ -819,18 +866,27 @@ fn bracket_report(text: &str) -> Option<usize> {
                 .get(k + 1)
                 .is_some_and(|&(_, n)| n.is_ascii_alphabetic());
         if matches!(c, '"' | '`' | '\'') && !apostrophe {
-            quote = Some((c, b + 1));
+            quote = Some((c, b));
         } else if let Some(&(_, close)) = BRACKET_PAIRS.iter().find(|&&(o, _)| o == c) {
-            stack.push((close, b + c.len_utf8()));
+            stack.push((close, b, b + c.len_utf8()));
         } else if BRACKET_PAIRS.iter().any(|&(_, cl)| cl == c) {
-            let (expected, start) = stack.pop()?;
-            if expected != c {
-                return None;
+            match stack.last() {
+                Some(&(expected, open, inner)) if expected == c => {
+                    stack.pop();
+                    pairs.push(BracketPair {
+                        open,
+                        inner,
+                        close: b,
+                    });
+                }
+                _ => balanced = false,
             }
-            empty += usize::from(blank(&text[start..b]));
         }
     }
-    (stack.is_empty() && quote.is_none()).then_some(empty)
+    Brackets {
+        pairs,
+        balanced: balanced && stack.is_empty() && quote.is_none(),
+    }
 }
 
 /// 括号里只剩空白、标点或连接词（引号算内容：`(")")` 里有一个字符串）。
@@ -1298,16 +1354,17 @@ mod tests {
 
     #[test]
     fn sub_queries_must_be_complete() {
-        // 括号、引号配平；空括号对按「比原问题多出来的」计，原问题里的 `getUser()` 不算。
-        assert_eq!(bracket_report("SM4Utils(\")\") 的实现"), Some(1));
-        assert_eq!(bracket_report("a（ / ）b <> `x`"), Some(2));
-        assert_eq!(bracket_report("What's SM4"), Some(0));
-        assert_eq!(bracket_report("a（b"), None);
-        assert_eq!(bracket_report("a(b]"), None);
-        assert_eq!(bracket_report("`a"), None);
+        // 括号、引号配平（跳过字符串里的括号，撇号不算引号）。
+        assert!(scan_brackets("SM4Utils(\")\") 的实现").balanced);
+        assert_eq!(scan_brackets("SM4Utils(\")\")").pairs.len(), 2);
+        assert!(scan_brackets("a（ / ）b <> `x`").balanced);
+        assert!(scan_brackets("What's SM4").balanced);
+        assert!(!scan_brackets("a（b").balanced);
+        assert!(!scan_brackets("a(b]").balanced);
+        assert!(!scan_brackets("`a").balanced);
         assert!(complete("getUser() 的返回值", "getUser() 和 SM4 的返回值"));
         assert!(!complete(
-            "轮换密钥（）在哪里",
+            "轮换密钥（在哪里",
             "轮换密钥（SM4 / BCrypt）在哪里"
         ));
         // 不以悬空的标点、右括号、运算符号或连接词开头；原问题本身这样开头的不算。
@@ -1320,5 +1377,29 @@ mod tests {
         // 原问题含悬空关系符号时，带它的子问题在删除处被拒绝。
         assert_eq!(split("SM4 = BCrypt 吗"), None);
         assert_eq!(split("从 SM4Cipher 迁移到 BCryptHasher 要改哪些地方"), None);
+    }
+
+    #[test]
+    fn new_empty_brackets_are_judged_by_position() {
+        // 原文别处有 `getUser()` 也不能抵消删除目标后新产生的 `轮换密钥（）`。
+        assert_eq!(
+            split("轮换密钥（SECRET_KEY / SECRET_KEY_FALLBACKS），getUser() 怎么实现"),
+            None
+        );
+        // 原文本来就空的括号原样保留时照常拆分：作为目标的一部分（`getUser()`），或在通用子句里（`load()`）。
+        assert_eq!(
+            split("getUser() 和 BCrypt 的实现").unwrap(),
+            ["getUser() 的实现", "BCrypt 的实现"]
+        );
+        assert_eq!(
+            split("load() 返回空时，SM4 和 BCrypt 怎么处理").unwrap(),
+            [
+                "load() 返回空时",
+                "load() 返回空时，SM4 怎么处理",
+                "load() 返回空时，BCrypt 怎么处理",
+            ]
+        );
+        // 删除处落在引号里、删完只剩空白：同样拒绝。
+        assert_eq!(split("\"SM4 和 BCrypt\" 的实现在哪里"), None);
     }
 }
