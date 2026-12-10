@@ -1,0 +1,33 @@
+# 模型分组端到端验证用 profile：本地 oce-fake-model（端口 18990），开 rerank。
+# 无分组时嵌入/重排直连 fake-model；有分组时由 groups-e2e.sh 经管理接口把渠道指向各个 fault-proxy。
+[backend]
+db_path = "{data_dir}/oce_bench.db"
+milvus_path = "{data_dir}/oce_bench_milvus.db"
+
+[isolation]
+collection_prefix = "bench_e2e"
+queue_template = "oce:bench_e2e_{tag}"
+
+[service]
+worker_concurrency = 4
+
+[embedding]
+model = "fake-embed"
+endpoint = "http://127.0.0.1:18990/v1/embeddings"
+dimensions = 1024
+api_key_env = "EMBED_API_KEY"
+max_concurrency = 4
+max_batch_size = 32
+
+[rerank]
+enabled = true
+endpoint = "http://127.0.0.1:18990/v1/rerank"
+model = "fake-rerank"
+api_key_env = "RERANK_API_KEY"
+
+[pipeline]
+default_top_k = 30
+final_select_k = 10
+rrf_k = 60
+query_decomposition_enabled = false
+intent_classification_enabled = false
