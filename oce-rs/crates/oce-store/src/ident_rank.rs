@@ -1000,6 +1000,10 @@ fn in_import_export(b: &[u8], at: usize) -> bool {
         if word == b"import" || word == b"export" {
             return starts_word(b, k);
         }
+        // `export default X(...)` / `export default { X }` 是表达式里的运行时引用，不是说明符。
+        if word == b"default" {
+            return false;
+        }
         if k <= floor {
             return false;
         }
@@ -1812,6 +1816,8 @@ mod tests {
             "const v = this.reflection.get<string[]>(Roles.KEY, ctx.getHandler());",
             "return applyDecorators(Roles<string>('admin'), Get('/'));",
             "return applyDecorators(Roles, Get('/'));",
+            "export default Roles('admin');",
+            "export default { Roles };",
             // import 别名：本文件用别名引用它。
             "import { Roles as RequiredRoles } from './roles.decorator';\nconst v = this.reflection.get(RequiredRoles, h);",
         ] {

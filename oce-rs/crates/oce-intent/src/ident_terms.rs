@@ -219,9 +219,11 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
                             _ => false,
                         };
                     // 中文问句里的 `[Authorize]`（单个首字母大写词）同样按特性处理。
+                    let capitalized_word = w.chars().skip(1).all(|ch| ch.is_ascii_lowercase());
                     let attribute = bracketed
                         && first_upper(w)
-                        && (code_shaped(w) || (has_cjk && weak_library_name(w)));
+                        && (MIN_LEN..=MAX_LEN).contains(&w.chars().count())
+                        && (code_shaped(w) || (has_cjk && capitalized_word));
                     if attribute {
                         push_unique(&mut found, format!("@{w}"), false);
                     } else if code_shaped(w) {
@@ -375,6 +377,9 @@ mod tests {
         assert_eq!(terms("load()[CacheKey] 是什么"), ["CacheKey"]);
         assert!(terms("[WIP] fix login").is_empty());
         assert_eq!(terms("[Authorize] 是怎么校验角色的"), ["@Authorize"]);
+        // 三个字母的特性名（`[Key]`、`[Log]`）同样认，全大写的 `[WIP]` 不认。
+        assert_eq!(terms("[Key] 是怎样确定主键的"), ["@Key"]);
+        assert!(terms("[WIP] 登录修复").is_empty());
         // 英文问句里的 `[Feature]` 这类普通单词不算。
         assert!(terms("[Feature] add login page").is_empty());
         assert!(terms("`[1, 2, 3]` 是什么").is_empty());
