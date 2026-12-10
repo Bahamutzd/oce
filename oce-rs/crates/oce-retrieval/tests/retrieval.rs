@@ -1993,3 +1993,536 @@ async fn queries_without_code_clues_are_bit_identical_with_ident_channel_on_or_o
     assert_eq!(ident_on.calls(), 1);
     assert_ne!(a.hits, b.hits);
 }
+
+// ---------------------------------------------------------------------------
+// 多目标问题按子问题重排（RERANK_SPLIT_TARGETS / RERANK_SPLIT_RESERVE）
+// ---------------------------------------------------------------------------
+
+const MULTI_Q: &str = "用户密码支持哪些加密方式，SM4 和 BCrypt 的实现在哪里";
+
+/// `[通用子问题, SM4 子问题, BCrypt 子问题]`。
+fn multi_subs() -> Vec<String> {
+    let subs = oce_intent::split_target_queries(MULTI_Q).unwrap();
+    assert_eq!(
+        subs,
+        [
+            "用户密码支持哪些加密方式",
+            "用户密码支持哪些加密方式，SM4 的实现在哪里",
+            "用户密码支持哪些加密方式，BCrypt 的实现在哪里",
+        ]
+    );
+    subs
+}
+
+/// 按查询给分的假 API reranker：`scores[查询][路径]`，表里没有的候选、取整（3 位）后低于 `min_score` 的候选被淘汰；
+/// 输出按分数降序、截断到 `top_n`。`order` 非空时各次调用按其中的顺序依次完成（不依赖计时：排在后面的调用
+/// 等前面的完成后才返回，若调用不是并发执行就会卡住）；`failing` 里的查询返回错误；
+/// `passthrough` 里的查询原样返回候选（模拟请求失败降级为检索原顺序）；
+/// `flip = (查询, 路径, 奇数次分数, 偶数次分数)` 模拟远端分数在取整边界附近来回波动。
+#[derive(Default)]
+struct ScriptedReranker {
+    scores: HashMap<String, HashMap<String, f64>>,
+    order: Vec<String>,
+    /// 已完成的调用数（按 `order` 轮到谁）。
+    turn: Option<tokio::sync::watch::Sender<usize>>,
+    failing: Vec<String>,
+    passthrough: Vec<String>,
+    flip: Option<(String, String, f64, f64)>,
+    min_score: f64,
+    top_n: usize,
+    calls: Mutex<Vec<String>>,
+    finished: Mutex<Vec<String>>,
+}
+
+impl ScriptedReranker {
+    fn new(scores: Vec<(&str, Vec<(&str, f64)>)>) -> Self {
+        Self {
+            scores: scores
+                .into_iter()
+                .map(|(q, table)| {
+                    (
+                        q.to_owned(),
+                        table.into_iter().map(|(p, s)| (p.to_owned(), s)).collect(),
+                    )
+                })
+                .collect(),
+            min_score: 0.5,
+            top_n: 10,
+            ..Default::default()
+        }
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn sorted_calls(&self) -> Vec<String> {
+        let mut calls = self.calls();
+        calls.sort();
+        calls
+    }
+}
+
+#[async_trait]
+impl Reranker for ScriptedReranker {
+    async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        let nth = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push(query.to_owned());
+            calls.iter().filter(|q| *q == query).count()
+        };
+        let position = self.order.iter().position(|q| q == query);
+        if let (Some(position), Some(turn)) = (position, &self.turn) {
+            let mut rx = turn.subscribe();
+            rx.wait_for(|done| *done == position).await.unwrap();
+        }
+        self.finished.lock().unwrap().push(query.to_owned());
+        if let Some(turn) = &self.turn {
+            turn.send_modify(|done| *done += 1);
+        }
+        if self.failing.iter().any(|q| q == query) {
+            return Err(OceError::Infrastructure("rerank boom".to_owned()));
+        }
+        if self.passthrough.iter().any(|q| q == query) {
+            return Ok(hits.into_iter().take(self.top_n).collect());
+        }
+        let table = self.scores.get(query);
+        let mut out: Vec<SearchHit> = hits
+            .into_iter()
+            .filter_map(|h| {
+                let flipped = self
+                    .flip
+                    .as_ref()
+                    .filter(|(q, p, _, _)| q == query && *p == h.path)
+                    .map(|(_, _, odd, even)| if nth % 2 == 1 { *odd } else { *even });
+                let score = flipped.or_else(|| table.and_then(|t| t.get(&h.path)).copied())?;
+                ((score * 1000.0).round() / 1000.0 >= self.min_score)
+                    .then_some(SearchHit { score, ..h })
+            })
+            .collect();
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out.truncate(self.top_n);
+        Ok(out)
+    }
+}
+
+const SM4_UTIL: &str = "crypto/Sm4Util.java";
+const SM4_CONFIG: &str = "crypto/Sm4Config.java";
+const BCRYPT: &str = "crypto/BCryptEncoder.java";
+const ENCRYPT_DATA: &str = "crypto/EncryptDecryptData.java";
+const LOGIN: &str = "web/LoginController.java";
+const USER: &str = "web/UserController.java";
+
+fn split_candidates() -> Vec<SearchHit> {
+    [
+        SM4_UTIL,
+        SM4_CONFIG,
+        BCRYPT,
+        ENCRYPT_DATA,
+        LOGIN,
+        USER,
+        "util/StringUtil.java",
+        "util/DateUtil.java",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, p)| hit(p, 1, 20, 0.9 - 0.05 * i as f64))
+    .collect()
+}
+
+/// 原问题与三个子问题的打分表：EncryptDecryptData 只回答「支持哪些加密方式」，原问题给它 0.45（被淘汰），
+/// 通用子问题给它 0.91。
+fn split_reranker() -> ScriptedReranker {
+    let subs = multi_subs();
+    ScriptedReranker::new(vec![
+        (
+            MULTI_Q,
+            vec![
+                (SM4_UTIL, 0.92),
+                (SM4_CONFIG, 0.81),
+                (BCRYPT, 0.73),
+                (LOGIN, 0.55),
+                (ENCRYPT_DATA, 0.45),
+            ],
+        ),
+        (
+            subs[0].as_str(),
+            vec![
+                (ENCRYPT_DATA, 0.91),
+                (SM4_CONFIG, 0.62),
+                (BCRYPT, 0.58),
+                (USER, 0.52),
+            ],
+        ),
+        (
+            subs[1].as_str(),
+            vec![(SM4_UTIL, 0.95), (SM4_CONFIG, 0.88), (ENCRYPT_DATA, 0.57)],
+        ),
+        (
+            subs[2].as_str(),
+            vec![(BCRYPT, 0.93), (LOGIN, 0.66), (ENCRYPT_DATA, 0.54)],
+        ),
+    ])
+}
+
+async fn run_split(
+    reranker: Arc<dyn Reranker>,
+    candidates: Vec<SearchHit>,
+    settings: RetrievalSettings,
+    split: bool,
+    query: &str,
+) -> Vec<SearchHit> {
+    let blobs: Vec<String> = candidates.iter().map(|h| h.blob_name.clone()).collect();
+    let mut h = deps_with(
+        FakeStore {
+            default: candidates,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = reranker;
+    RetrievalPipeline::new(h.deps, settings, false)
+        .with_rerank_split_targets(split)
+        .search(query, &blobs)
+        .await
+        .unwrap()
+        .hits
+}
+
+#[tokio::test]
+async fn split_rerank_is_inert_without_multiple_strong_targets() {
+    for q in [
+        "数据字典的缓存刷新是怎么实现的",
+        "BCrypt 密码加密的实现在哪里",
+        "加了 @CestcIgnore 注解的接口是怎么被识别为免登录放行的",
+        "MinIO 文件上传是怎么实现的",
+        "Feign 调用下游服务时如何透传请求头里的 token",
+    ] {
+        let scores: Vec<(&str, f64)> = vec![
+            (SM4_UTIL, 0.71),
+            (BCRYPT, 0.9),
+            (ENCRYPT_DATA, 0.6),
+            (LOGIN, 0.6),
+            (USER, 0.52),
+        ];
+        let on = Arc::new(ScriptedReranker::new(vec![(q, scores.clone())]));
+        let off = Arc::new(ScriptedReranker::new(vec![(q, scores)]));
+        let a = run_split(on.clone(), split_candidates(), settings(), true, q).await;
+        let b = run_split(off.clone(), split_candidates(), settings(), false, q).await;
+        assert_eq!(on.calls(), [q], "只调用一次、查询是原问题: {q}");
+        assert_eq!(off.calls(), [q]);
+        assert_eq!(a, b, "{q}");
+        assert!(!a.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn split_rerank_merges_sub_queries_by_max_score() {
+    let subs = multi_subs();
+    let reranker = Arc::new(split_reranker());
+    let out = run_split(
+        reranker.clone(),
+        split_candidates(),
+        settings(),
+        true,
+        MULTI_Q,
+    )
+    .await;
+    // 每个子问题对全部候选各调用一次，原问题不再调用。
+    let mut expected = subs.clone();
+    expected.sort();
+    assert_eq!(reranker.sorted_calls(), expected);
+    // 幸存者取并集，每个候选取各子问题里的最高分；没有在任何子问题里幸存的（StringUtil、DateUtil）不出现。
+    assert_eq!(
+        paths(&out),
+        [SM4_UTIL, BCRYPT, ENCRYPT_DATA, SM4_CONFIG, LOGIN, USER]
+    );
+    let scores: Vec<f64> = out.iter().map(|h| h.score).collect();
+    assert_eq!(scores, [0.95, 0.93, 0.91, 0.88, 0.66, 0.52]);
+
+    // 关闭开关：只用原问题，EncryptDecryptData 被淘汰。
+    let reranker = Arc::new(split_reranker());
+    let off = run_split(
+        reranker.clone(),
+        split_candidates(),
+        settings(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    assert_eq!(reranker.calls(), [MULTI_Q]);
+    assert_eq!(paths(&off), [SM4_UTIL, SM4_CONFIG, BCRYPT, LOGIN]);
+}
+
+#[tokio::test]
+async fn split_rerank_does_not_depend_on_completion_or_input_order() {
+    let subs = multi_subs();
+    let base = run_split(
+        Arc::new(split_reranker()),
+        split_candidates(),
+        settings(),
+        true,
+        MULTI_Q,
+    )
+    .await;
+    for (round, order) in [[1, 2, 0], [0, 2, 1], [2, 1, 0]].into_iter().enumerate() {
+        let order: Vec<String> = order.iter().map(|&i| subs[i].clone()).collect();
+        let mut reranker = split_reranker();
+        reranker.order = order.clone();
+        reranker.turn = Some(tokio::sync::watch::channel(0).0);
+        let reranker = Arc::new(reranker);
+        let mut candidates = split_candidates();
+        if round % 2 == 0 {
+            candidates.reverse();
+        } else {
+            candidates.rotate_left(3);
+        }
+        // 调用若是一个个顺序执行，排在后面完成的调用会一直等下去：超时即说明没有并发。
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_split(reranker.clone(), candidates, settings(), true, MULTI_Q),
+        )
+        .await
+        .expect("子问题的 rerank 调用必须并发执行");
+        assert_eq!(out, base, "第 {round} 轮");
+        assert_eq!(*reranker.finished.lock().unwrap(), order, "第 {round} 轮");
+    }
+}
+
+#[tokio::test]
+async fn split_rerank_keeps_the_general_query_hit_stable() {
+    // 原问题给 EncryptDecryptData 的分数在取整边界两侧来回波动（0.4994 -> 0.499 淘汰，0.4996 -> 0.500 保留）：
+    // 不拆分时一会儿出现一会儿消失。
+    let flip = || {
+        let mut r = split_reranker();
+        r.flip = Some((MULTI_Q.to_owned(), ENCRYPT_DATA.to_owned(), 0.4994, 0.4996));
+        r
+    };
+    let mut h = deps_with(
+        FakeStore {
+            default: split_candidates(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = Arc::new(flip());
+    let blobs: Vec<String> = split_candidates()
+        .iter()
+        .map(|c| c.blob_name.clone())
+        .collect();
+    let off = RetrievalPipeline::new(h.deps, settings(), false).with_rerank_split_targets(false);
+    let first = off.search(MULTI_Q, &blobs).await.unwrap().hits;
+    let second = off.search(MULTI_Q, &blobs).await.unwrap().hits;
+    assert!(!paths(&first).contains(&ENCRYPT_DATA));
+    assert!(paths(&second).contains(&ENCRYPT_DATA));
+
+    // 拆分后它在通用子问题里拿到 0.91，每次都在，且结果逐位一致。
+    let mut h = deps_with(
+        FakeStore {
+            default: split_candidates(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = Arc::new(flip());
+    let on = RetrievalPipeline::new(h.deps, settings(), false);
+    let base = on.search(MULTI_Q, &blobs).await.unwrap().hits;
+    assert!(paths(&base).contains(&ENCRYPT_DATA), "{:?}", paths(&base));
+    for _ in 0..5 {
+        assert_eq!(on.search(MULTI_Q, &blobs).await.unwrap().hits, base);
+    }
+}
+
+async fn run_split_reserve(
+    reranker: Arc<dyn Reranker>,
+    candidates: Vec<SearchHit>,
+    final_select_k: usize,
+    reserve: usize,
+) -> Vec<SearchHit> {
+    let blobs: Vec<String> = candidates.iter().map(|h| h.blob_name.clone()).collect();
+    let mut h = deps_with(
+        FakeStore {
+            default: candidates,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = reranker;
+    let settings = RetrievalSettings {
+        final_select_k,
+        ..settings()
+    };
+    RetrievalPipeline::new(h.deps, settings, false)
+        .with_rerank_split_reserve(reserve)
+        .search(MULTI_Q, &blobs)
+        .await
+        .unwrap()
+        .hits
+}
+
+#[tokio::test]
+async fn split_rerank_reserves_each_sub_query_top_candidates() {
+    // 通用子问题有 5 个高分候选，SM4、BCrypt 子问题的候选分数都低：只按合并分数选 6 个时 BCrypt 一个都进不去。
+    let subs = multi_subs();
+    let general: Vec<String> = (1..=5).map(|i| format!("src/G{i}.java")).collect();
+    let [s1, s2, b1, b2] = ["S1", "S2", "B1", "B2"].map(|n| format!("src/{n}.java"));
+    let mut all: Vec<String> = general.clone();
+    all.extend([s1.clone(), s2.clone(), b1.clone(), b2.clone()]);
+    let candidates: Vec<SearchHit> = all.iter().map(|p| hit(p, 1, 20, 0.5)).collect();
+    let reranker = || -> Arc<dyn Reranker> {
+        let g: Vec<(&str, f64)> = general
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.as_str(), 0.95 - 0.01 * i as f64))
+            .collect();
+        Arc::new(ScriptedReranker::new(vec![
+            (subs[0].as_str(), g),
+            (
+                subs[1].as_str(),
+                vec![(s1.as_str(), 0.6), (s2.as_str(), 0.58)],
+            ),
+            (
+                subs[2].as_str(),
+                vec![(b1.as_str(), 0.55), (b2.as_str(), 0.52)],
+            ),
+        ]))
+    };
+    fn names<'a>(v: &[&'a String]) -> Vec<&'a str> {
+        v.iter().map(|s| s.as_str()).collect()
+    }
+
+    // RERANK_SPLIT_RESERVE=0：只合并分数，不保底。
+    let plain = run_split_reserve(reranker(), candidates.clone(), 6, 0).await;
+    assert_eq!(
+        paths(&plain),
+        names(&[
+            &general[0],
+            &general[1],
+            &general[2],
+            &general[3],
+            &general[4],
+            &s1
+        ])
+    );
+    // 默认 2：每个子问题的前 2 名都进入结果（补入 3 个 = 6 的一半），展示顺序保持合并排名。
+    let reserved = run_split_reserve(reranker(), candidates.clone(), 6, 2).await;
+    assert_eq!(
+        paths(&reserved),
+        names(&[&general[0], &general[1], &s1, &s2, &b1, &b2])
+    );
+    // 总上限 top_k/2 = 2：轮流分配，每个子问题至少保住第 1 名。
+    let capped = run_split_reserve(reranker(), candidates.clone(), 4, 2).await;
+    assert_eq!(paths(&capped), names(&[&general[0], &general[1], &s1, &b1]));
+}
+
+#[tokio::test]
+async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
+    let subs = multi_subs();
+    let off = run_split(
+        Arc::new(split_reranker()),
+        split_candidates(),
+        settings(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    for broken in [&subs[0], &subs[2]] {
+        // 调用失败
+        let mut failing = split_reranker();
+        failing.failing = vec![broken.clone()];
+        let failing = Arc::new(failing);
+        let out = run_split(
+            failing.clone(),
+            split_candidates(),
+            settings(),
+            true,
+            MULTI_Q,
+        )
+        .await;
+        assert_eq!(out, off, "{broken}");
+        let calls = failing.calls();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.last().map(String::as_str), Some(MULTI_Q));
+
+        // 降级为原样返回（未评分）：同样回退，不把融合分数与 rerank 分数混在一起。
+        let mut degraded = split_reranker();
+        degraded.passthrough = vec![broken.clone()];
+        let degraded = Arc::new(degraded);
+        let out = run_split(
+            degraded.clone(),
+            split_candidates(),
+            settings(),
+            true,
+            MULTI_Q,
+        )
+        .await;
+        assert_eq!(out, off, "{broken}");
+        assert_eq!(degraded.calls().last().map(String::as_str), Some(MULTI_Q));
+    }
+    // 不评分的 reranker（RERANK_ENABLED=false 时的 Noop）：与关闭开关逐位一致。
+    let noop_on = run_split(
+        Arc::new(NoopReranker),
+        split_candidates(),
+        settings(),
+        true,
+        MULTI_Q,
+    )
+    .await;
+    let noop_off = run_split(
+        Arc::new(NoopReranker),
+        split_candidates(),
+        settings(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    assert_eq!(noop_on, noop_off);
+}
+
+#[tokio::test]
+async fn split_rerank_is_skipped_for_llm_rerank_and_translate_mode() {
+    let blobs: Vec<String> = split_candidates()
+        .iter()
+        .map(|c| c.blob_name.clone())
+        .collect();
+    // LLM 重排：API rerank 只用原问题（可能有续评分轮次，查询都是原问题）。
+    let mut h = deps_with(
+        FakeStore {
+            default: split_candidates(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let reranker = Arc::new(split_reranker());
+    h.deps.reranker = reranker.clone();
+    h.deps.llm_reranker = Some(llm_reranker(FakeLlm::ok("1\n2")));
+    RetrievalPipeline::new(h.deps, settings(), true)
+        .search_with_intent(MULTI_Q, &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    let calls = reranker.calls();
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|q| q == MULTI_Q), "{calls:?}");
+
+    // 翻译模式：重排查询 = 原问题 + 英文译文，不拆分。
+    let mut h = deps_with(
+        FakeStore {
+            default: split_candidates(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let reranker = Arc::new(split_reranker());
+    h.deps.reranker = reranker.clone();
+    let hint = "where are SM4 and BCrypt implemented";
+    h.deps.rewriter = Some(QueryRewriter::new(FakeLlm::ok(hint), "m", 3).with_translate_only(true));
+    RetrievalPipeline::new(h.deps, settings(), false)
+        .search_with_intent(MULTI_Q, &blobs, QueryIntent::Feature)
+        .await
+        .unwrap();
+    assert_eq!(reranker.calls(), [format!("{MULTI_Q}\n{hint}")]);
+}

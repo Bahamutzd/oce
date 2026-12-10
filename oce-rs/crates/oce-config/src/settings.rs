@@ -136,6 +136,11 @@ pub struct RerankSettings {
     pub cache_size: usize,
     /// 缓存存活秒数（`RERANK_CACHE_TTL_SECONDS`）；0 = 关闭。
     pub cache_ttl_seconds: f64,
+    /// 多目标问题（2–4 个强代码线索）按子问题分别重排、每个候选取最高分（`RERANK_SPLIT_TARGETS`）：
+    /// 只与其中一个目标相关的片段不再因整句分数贴着截断线而时有时无。
+    pub split_targets: bool,
+    /// 每个子问题排名前几的候选保证进入最终结果（`RERANK_SPLIT_RESERVE`）；0 = 不保底。
+    pub split_reserve: usize,
     pub timeout_seconds: f64,
     /// Qwen3-Reranker 等指令感知模型的任务指令（请求体 `instruction` 字段）；空 = 不发送。
     pub instruct: Option<String>,
@@ -154,6 +159,8 @@ impl Default for RerankSettings {
             score_precision: 3,
             cache_size: 512,
             cache_ttl_seconds: 600.0,
+            split_targets: true,
+            split_reserve: 2,
             timeout_seconds: 60.0,
             instruct: None,
         }

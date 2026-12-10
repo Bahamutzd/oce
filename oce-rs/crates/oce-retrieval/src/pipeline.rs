@@ -1,9 +1,10 @@
 //! 检索管线编排（对应 Python `domain/services/retrieval.py::RetrievalPipeline`）。
 //!
 //! 流程：intent -> (路径分支 | rewrite -> clause split -> planner)
-//!   -> dense 与 exact 并发召回 -> 加权 RRF 融合 -> 合并 exact -> API rerank
+//!   -> dense 与 exact 并发召回 -> 加权 RRF 融合 -> 合并 exact -> API rerank（多目标问题按子问题）
 //!   -> source priority -> LLM rerank -> promote -> confidence floor -> CoverageSelector。
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use oce_core::ports::{
 use oce_core::search::{IdentRecall, IdentTerm, ReserveGroup, SearchHit};
 use oce_intent::{
     HeuristicQueryPlanner, IntentResolver, RetrievalStrategy, extract_ident_terms, extract_symbols,
-    get_strategy, should_use_path_index, split_independent_clauses,
+    get_strategy, should_use_path_index, split_independent_clauses, split_target_queries_with,
 };
 use oce_lexical::LexicalSearchStore;
 use tokio::sync::OnceCell;
@@ -72,6 +73,10 @@ pub struct RetrievalPipeline {
     rerank_min_keep: usize,
     /// rerank 分数取整的小数位数（`RERANK_SCORE_PRECISION`），默认 3。
     rerank_score_precision: usize,
+    /// 多目标问题按子问题分别重排（`RERANK_SPLIT_TARGETS`），默认开启。
+    rerank_split_targets: bool,
+    /// 每个子问题保证进入最终结果的前几名（`RERANK_SPLIT_RESERVE`），默认 2；0 = 只合并分数、不保底。
+    rerank_split_reserve: usize,
 }
 
 type EmbedCell = Arc<OnceCell<Arc<Vec<f32>>>>;
@@ -166,6 +171,8 @@ impl RetrievalPipeline {
             ident_extractor: extract_ident_terms,
             rerank_min_keep: 0,
             rerank_score_precision: 3,
+            rerank_split_targets: true,
+            rerank_split_reserve: 2,
         }
     }
 
@@ -186,6 +193,19 @@ impl RetrievalPipeline {
     /// 用 rerank 前融合顺序里未入选的候选补足（排在幸存者之后，不改变幸存者顺序与分数）。
     pub fn with_rerank_min_keep(mut self, min_keep: usize) -> Self {
         self.rerank_min_keep = min_keep;
+        self
+    }
+
+    /// 多目标问题（2–4 个强代码线索）按子问题分别重排，每个候选取各子问题里的最高分；
+    /// 关闭时与此前行为逐位一致。拆分规则见 `oce_intent::split_target_queries`。
+    pub fn with_rerank_split_targets(mut self, enabled: bool) -> Self {
+        self.rerank_split_targets = enabled;
+        self
+    }
+
+    /// 每个子问题排名前 `reserve` 的候选保证进入最终结果（与标识符保底共用总上限）；0 = 不保底。
+    pub fn with_rerank_split_reserve(mut self, reserve: usize) -> Self {
+        self.rerank_split_reserve = reserve;
         self
     }
 
@@ -454,22 +474,40 @@ impl RetrievalPipeline {
             None => query.to_owned(),
         };
 
+        // 多目标问题按子问题分别重排。LLM 重排要的是整句的连续评分、翻译模式的重排查询带着整句译文，都不拆分。
+        let split_queries = if self.rerank_split_targets && !use_llm && rerank_hint.is_none() {
+            split_target_queries_with(query, &(self.ident_extractor)(query))
+        } else {
+            None
+        };
+
         // API rerank 会同时「按 top_n 截断」和「按 min_score 淘汰」，而 `Reranker` 端口只返回幸存者，
         // 两种丢弃无法区分。要交给 LLM 重排时，在管线侧对「没出现在结果里的候选」继续追加 rerank：
         // 某一轮返回空即说明剩余候选全被 min_score 淘汰，不再恢复；仍有返回说明是 top_n 截断，
         // 继续评分。这样被明确淘汰的候选不会带着旧分数回流给 LLM。
         let t = Instant::now();
         let fused_order = hits.clone();
-        let (mut reranked, tail) = match self.rerank_scored(&rerank_query, hits.clone()).await {
-            Ok(first) if use_llm => {
-                self.rerank_until_exhausted(&rerank_query, hits, first)
-                    .await
+        let split = match &split_queries {
+            Some(queries) => self.rerank_split(queries, &hits).await,
+            None => None,
+        };
+        let mut split_survivors: Vec<Vec<SearchHit>> = Vec::new();
+        let (mut reranked, tail) = match split {
+            Some((merged, per_query)) => {
+                split_survivors = per_query;
+                (merged, Vec::new())
             }
-            Ok(first) => (first, Vec::new()),
-            Err(error) => {
-                warn!("Rerank failed: {error}, keeping fused order");
-                (hits, Vec::new())
-            }
+            None => match self.rerank_scored(&rerank_query, hits.clone()).await {
+                Ok(first) if use_llm => {
+                    self.rerank_until_exhausted(&rerank_query, hits, first)
+                        .await
+                }
+                Ok(first) => (first, Vec::new()),
+                Err(error) => {
+                    warn!("Rerank failed: {error}, keeping fused order");
+                    (hits, Vec::new())
+                }
+            },
         };
         // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
         if reranked.is_empty() && tail.is_empty() {
@@ -499,15 +537,127 @@ impl RetrievalPipeline {
         hits.retain(|h| h.score * factor(&h.path) >= floor);
         let selector = self.selector_for(strategy, applied_intent)?;
         let selected = selector.select(&hits, self.settings.final_select_k);
-        let selected = self.reserve_identifiers(&selector, &hits, selected, reserve);
+        // 子问题的保底分组排在标识符通道的分组之后，共用同一个总上限与轮流分配。
+        let split_groups = self.split_reserve_groups(&split_survivors, &hits, factor);
+        let selected = if split_groups.is_empty() {
+            self.reserve_identifiers(&selector, &hits, selected, reserve)
+        } else {
+            let mut groups = reserve.to_vec();
+            groups.extend(split_groups);
+            self.reserve_identifiers(&selector, &hits, selected, &groups)
+        };
         audit.add_stage("select", elapsed_ms(t));
         Ok(selected)
+    }
+
+    /// 每个子问题对全部候选各重排一次（并发）。合并：每个候选取它作为幸存者时的最高分，幸存者取并集、按全序排，
+    /// 与调用完成先后、候选输入顺序无关。返回 `(合并结果, 各子问题的幸存者)`。
+    /// 任一子问题失败、或原样返回候选（未评分：`NoopReranker`、请求失败降级）时返回 `None`，调用方回退到单查询路径：
+    /// 降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。
+    async fn rerank_split(
+        &self,
+        queries: &[String],
+        hits: &[SearchHit],
+    ) -> Option<(Vec<SearchHit>, Vec<Vec<SearchHit>>)> {
+        info!("Rerank split into {} sub-queries", queries.len());
+        let results = join_all(
+            queries
+                .iter()
+                .map(|q| self.rerank_scored_checked(q, hits.to_vec())),
+        )
+        .await;
+        let mut per_query: Vec<Vec<SearchHit>> = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok((survivors, false)) => per_query.push(survivors),
+                Ok((_, true)) => {
+                    debug!(
+                        "Rerank sub-query returned unscored candidates; using the original query"
+                    );
+                    return None;
+                }
+                Err(error) => {
+                    warn!("Rerank sub-query failed: {error}; using the original query");
+                    return None;
+                }
+            }
+        }
+        let mut best: HashMap<HitKey, SearchHit> = HashMap::new();
+        for h in per_query.iter().flatten() {
+            match best.entry(search_hit_key(h)) {
+                Entry::Occupied(mut slot) => {
+                    if h.score.total_cmp(&slot.get().score).is_gt() {
+                        slot.get_mut().score = h.score;
+                    }
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(h.clone());
+                }
+            }
+        }
+        let mut merged: Vec<SearchHit> = best.into_values().collect();
+        sort_rerank_output(&mut merged);
+        Some((merged, per_query))
+    }
+
+    /// 子问题轮流入选：每个子问题一个 `top_n` 保底分组，成员是它的幸存者里通过置信度下限（按该子问题自己的分数）、
+    /// 仍在候选列表 `hits` 里的，按「该子问题的分数 × 源码优先因子」降序（同分按全序）取前 `rerank_split_reserve` 个；
+    /// 分组里放的是候选列表里的副本（合并后的分数）。
+    fn split_reserve_groups(
+        &self,
+        survivors: &[Vec<SearchHit>],
+        hits: &[SearchHit],
+        factor: fn(&str) -> f64,
+    ) -> Vec<ReserveGroup> {
+        let target = self.rerank_split_reserve;
+        if target == 0 || survivors.is_empty() {
+            return Vec::new();
+        }
+        let floor = self.settings.confidence_floor;
+        let candidates: HashMap<HitKey, &SearchHit> =
+            hits.iter().map(|h| (search_hit_key(h), h)).collect();
+        survivors
+            .iter()
+            .filter_map(|list| {
+                let mut ranked: Vec<(&SearchHit, &SearchHit)> = list
+                    .iter()
+                    .filter(|h| h.score * factor(&h.path) >= floor)
+                    .filter_map(|h| candidates.get(&search_hit_key(h)).map(|c| (h, *c)))
+                    .collect();
+                ranked.sort_by(|(a, _), (b, _)| {
+                    (b.score * factor(&b.path))
+                        .total_cmp(&(a.score * factor(&a.path)))
+                        .then_with(|| tie_break(a, b))
+                });
+                let group: Vec<SearchHit> = ranked
+                    .into_iter()
+                    .take(target)
+                    .map(|(_, c)| c.clone())
+                    .collect();
+                (!group.is_empty()).then_some(ReserveGroup {
+                    hits: group,
+                    target,
+                    top_n: true,
+                })
+            })
+            .collect()
     }
 
     /// 调用 rerank 并让结果确定：分数取整后按全序重排（远端分数每次有细微波动）。
     /// 原样返回输入（`NoopReranker`、请求失败降级为检索原顺序）时分数没有被替换，不取整、不重排，
     /// 保持融合顺序。
     async fn rerank_scored(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        self.rerank_scored_checked(query, hits)
+            .await
+            .map(|(out, _)| out)
+    }
+
+    /// 同 `rerank_scored`，另返回「是否原样返回了候选」（非空且分数都没被替换）；全部被淘汰（空）不算。
+    async fn rerank_scored_checked(
+        &self,
+        query: &str,
+        hits: Vec<SearchHit>,
+    ) -> OceResult<(Vec<SearchHit>, bool)> {
         let input: HashMap<HitKey, f64> =
             hits.iter().map(|h| (search_hit_key(h), h.score)).collect();
         let mut out = self.deps.reranker.rerank(query, hits).await?;
@@ -520,7 +670,8 @@ impl RetrievalPipeline {
             }
             sort_rerank_output(&mut out);
         }
-        Ok(out)
+        let passthrough = !rescored && !out.is_empty();
+        Ok((out, passthrough))
     }
 
     /// 幸存者（含未评分的 tail）不足 `rerank_min_keep` 时，按 rerank 前的融合顺序补足。

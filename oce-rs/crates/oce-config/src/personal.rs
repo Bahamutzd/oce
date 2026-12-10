@@ -134,6 +134,10 @@ EMBED_API_KEY=your_embedding_api_key_here
 # 重排结果进程内缓存条数与存活秒数（候选不变时同一问题结果逐位一致）；0 = 关闭
 # RERANK_CACHE_SIZE=512
 # RERANK_CACHE_TTL_SECONDS=600
+# 多目标问题（如「SM4 和 BCrypt 的实现在哪里」）按子问题分别重排，每个片段取最高分
+# RERANK_SPLIT_TARGETS=true
+# 每个子问题保证进入结果的前几名；0 = 不保底
+# RERANK_SPLIT_RESERVE=2
 
 # ======================== LLM（可选：语义重排 / 查询改写 / 意图判定） ========================
 

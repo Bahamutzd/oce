@@ -185,7 +185,9 @@ pub(crate) fn build_stack(
     Ok(RetrievalStack {
         pipeline: RetrievalPipeline::new(pipeline_deps, retrieval.clone(), llm.rerank_enabled)
             .with_rerank_min_keep(settings.rerank.min_keep)
-            .with_rerank_score_precision(settings.rerank.score_precision),
+            .with_rerank_score_precision(settings.rerank.score_precision)
+            .with_rerank_split_targets(settings.rerank.split_targets)
+            .with_rerank_split_reserve(settings.rerank.split_reserve),
         reranker,
         search,
         llm_clients,
