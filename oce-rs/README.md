@@ -140,6 +140,9 @@ docker compose up -d --build
 - `RETRIEVAL_IDENT_ENABLED`（默认开启）：问题里有代码线索（`@注解`、`BCrypt`、`SM4`、snake_case、反引号等）时，按标识符在代码里出现的位置召回（含引用，
   grep 式，不受 2000 文件上限），并在最终结果里为每个标识符保底（不会被同一问题里其它目标的结果挤掉）。`RERANK_MIN_KEEP`（默认 0 = 不补足；设为 N 则幸存者不足 N 个时补足）：rerank 幸存者过少时补足。
   见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.11。
+- `RERANK_SCORE_PRECISION`（默认 3）/ `RERANK_CACHE_SIZE`（默认 512，0 关闭）/ `RERANK_CACHE_TTL_SECONDS`（默认 600）：结果确定性。
+  远端 rerank 分数每次有细微波动，边界候选时有时无；分数先取整到 N 位小数再排序、比较 `RERANK_MIN_SCORE`，同分按路径、起始行、内容哈希排；
+  再加进程内 LRU 缓存（键 = 查询 + 模型 + 按序候选内容哈希），候选不变时同一问题结果逐位一致（取整消不掉跨越取整边界/阈值的抖动，缓存补上）。
 - `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10，0 关闭）：Linux glibc 下，建索引之后按此间隔调用一次 `malloc_trim(0)`，
   把分配器留住的空闲堆内存还给系统（大仓库建完索引可少占约 200 MB）；其它平台无效。
 

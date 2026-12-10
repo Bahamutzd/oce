@@ -235,6 +235,13 @@ impl Embedder for CredentialConfiguredEmbedder {
 // Reranker
 // ---------------------------------------------------------------------------
 
+/// 取整精度与缓存不随凭据变化，一律取自启动配置。
+fn apply_determinism(config: &mut RerankerConfig, fb: &RerankSettings) {
+    config.score_precision = fb.score_precision;
+    config.cache_size = fb.cache_size;
+    config.cache_ttl_seconds = fb.cache_ttl_seconds;
+}
+
 pub struct CredentialConfiguredReranker {
     resolver: Arc<dyn CredentialResolver>,
     fallback: RerankSettings,
@@ -276,6 +283,7 @@ impl CredentialConfiguredReranker {
             config.timeout_seconds = positive_f64(c.timeout_seconds, fb.timeout_seconds);
             config.credential_id = c.id;
             config.instruct = fb.instruct.clone().filter(|i| !i.is_empty());
+            apply_determinism(&mut config, fb);
             config
         } else {
             let key = non_empty(&fb.api_key).or_else(|| non_empty(&self.fallback_embedding_key));
@@ -288,6 +296,7 @@ impl CredentialConfiguredReranker {
             config.min_score = fb.min_score;
             config.timeout_seconds = fb.timeout_seconds;
             config.instruct = fb.instruct.clone().filter(|i| !i.is_empty());
+            apply_determinism(&mut config, fb);
             config
         };
         let reranker: Arc<dyn Reranker> =

@@ -70,6 +70,8 @@ pub struct RetrievalPipeline {
     ident_extractor: fn(&str) -> Vec<IdentTerm>,
     /// API rerank 后至少保留的候选数（`RERANK_MIN_KEEP`）；0 = 不补足，与此前行为一致。
     rerank_min_keep: usize,
+    /// rerank 分数取整的小数位数（`RERANK_SCORE_PRECISION`），默认 3。
+    rerank_score_precision: usize,
 }
 
 type EmbedCell = Arc<OnceCell<Arc<Vec<f32>>>>;
@@ -107,13 +109,44 @@ fn elapsed_ms(start: Instant) -> i64 {
     i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
 }
 
+/// 同分时的确定全序：路径升序 -> 起始行升序 -> 内容哈希（无哈希时用正文）-> blob 名。
+/// 只用于 rerank 输出：其余环节同分按首次出现顺序（稳定排序），本来就确定，不能改，否则无线索问题的结果会与旧版不同。
+fn tie_break(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
+    let ident = |h: &SearchHit| -> String {
+        if h.content_hash.is_empty() {
+            h.content.clone()
+        } else {
+            h.content_hash.clone()
+        }
+    };
+    a.path
+        .cmp(&b.path)
+        .then(a.start_line.cmp(&b.start_line))
+        .then_with(|| ident(a).cmp(&ident(b)))
+        .then_with(|| a.blob_name.cmp(&b.blob_name))
+}
+
 fn sort_by_score_desc(hits: &mut [SearchHit]) {
-    // 稳定排序：同分保持原有相对顺序。
+    // 稳定排序：同分保持原有相对顺序（首次出现顺序）。
     hits.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+}
+
+/// rerank 输出专用：分数降序，同分按全序（路径 -> 起始行 -> 内容哈希 -> blob 名）。
+fn sort_rerank_output(hits: &mut [SearchHit]) {
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| tie_break(a, b)));
+}
+
+/// 取整幂等，已取整的值再取整不变。
+fn round_score(score: f64, precision: usize) -> f64 {
+    if !score.is_finite() {
+        return score;
+    }
+    let scale = 10f64.powi(precision.min(12) as i32);
+    (score * scale).round() / scale
 }
 
 impl RetrievalPipeline {
@@ -132,7 +165,15 @@ impl RetrievalPipeline {
             symbol_extractor: extract_symbols,
             ident_extractor: extract_ident_terms,
             rerank_min_keep: 0,
+            rerank_score_precision: 3,
         }
+    }
+
+    /// rerank 返回的分数先取整到 `precision` 位小数，再按全序排序：分数降序 -> 路径 -> 起始行 -> 内容哈希。
+    /// 远端模型分数有细微波动，取整后边界候选的相对顺序不再抖动。
+    pub fn with_rerank_score_precision(mut self, precision: usize) -> Self {
+        self.rerank_score_precision = precision;
+        self
     }
 
     /// 替换标识符提取函数（测试与评测使用）。
@@ -419,18 +460,17 @@ impl RetrievalPipeline {
         // 继续评分。这样被明确淘汰的候选不会带着旧分数回流给 LLM。
         let t = Instant::now();
         let fused_order = hits.clone();
-        let (mut reranked, tail) =
-            match self.deps.reranker.rerank(&rerank_query, hits.clone()).await {
-                Ok(first) if use_llm => {
-                    self.rerank_until_exhausted(&rerank_query, hits, first)
-                        .await
-                }
-                Ok(first) => (first, Vec::new()),
-                Err(error) => {
-                    warn!("Rerank failed: {error}, keeping fused order");
-                    (hits, Vec::new())
-                }
-            };
+        let (mut reranked, tail) = match self.rerank_scored(&rerank_query, hits.clone()).await {
+            Ok(first) if use_llm => {
+                self.rerank_until_exhausted(&rerank_query, hits, first)
+                    .await
+            }
+            Ok(first) => (first, Vec::new()),
+            Err(error) => {
+                warn!("Rerank failed: {error}, keeping fused order");
+                (hits, Vec::new())
+            }
+        };
         // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
         if reranked.is_empty() && tail.is_empty() {
             reranked = fused_order.clone();
@@ -462,6 +502,25 @@ impl RetrievalPipeline {
         let selected = self.reserve_identifiers(&selector, &hits, selected, reserve);
         audit.add_stage("select", elapsed_ms(t));
         Ok(selected)
+    }
+
+    /// 调用 rerank 并让结果确定：分数取整后按全序重排（远端分数每次有细微波动）。
+    /// 原样返回输入（`NoopReranker`、请求失败降级为检索原顺序）时分数没有被替换，不取整、不重排，
+    /// 保持融合顺序。
+    async fn rerank_scored(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        let input: HashMap<HitKey, f64> =
+            hits.iter().map(|h| (search_hit_key(h), h.score)).collect();
+        let mut out = self.deps.reranker.rerank(query, hits).await?;
+        let rescored = out
+            .iter()
+            .any(|h| input.get(&search_hit_key(h)).is_none_or(|s| *s != h.score));
+        if rescored {
+            for h in &mut out {
+                h.score = round_score(h.score, self.rerank_score_precision);
+            }
+            sort_rerank_output(&mut out);
+        }
+        Ok(out)
     }
 
     /// 幸存者（含未评分的 tail）不足 `rerank_min_keep` 时，按 rerank 前的融合顺序补足。
@@ -513,7 +572,7 @@ impl RetrievalPipeline {
             if residual.is_empty() || survivors.is_empty() {
                 return (survivors, Vec::new());
             }
-            let round = match self.deps.reranker.rerank(query, residual.clone()).await {
+            let round = match self.rerank_scored(query, residual.clone()).await {
                 Ok(round) => round,
                 Err(error) => {
                     warn!("Rerank continuation failed: {error}");

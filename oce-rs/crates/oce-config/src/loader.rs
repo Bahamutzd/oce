@@ -202,6 +202,9 @@ group!(RerankSettings, "RERANK_", {
     top_n: int(1, Some(100)),
     min_score: float(Bound::Ge(0.0), Some(1.0)),
     min_keep: int(0, Some(50)),
+    score_precision: int(0, Some(6)),
+    cache_size: int(0, Some(100_000)),
+    cache_ttl_seconds: float(Bound::Ge(0.0), None),
     timeout_seconds: float(Bound::Gt(0.0), None),
     instruct: opt_string,
 });
@@ -485,6 +488,19 @@ mod tests {
         assert!(s.worker.enabled);
         // RERANK_MIN_KEEP 默认关闭：无代码线索的问题结果不能因补足而变多。
         assert_eq!(s.rerank.min_keep, 0);
+        // 结果确定性：分数取整 3 位 + 进程内缓存默认开启。
+        assert_eq!(s.rerank.score_precision, 3);
+        assert_eq!(s.rerank.cache_size, 512);
+        assert_eq!(s.rerank.cache_ttl_seconds, 600.0);
+        let s = Settings::from_vars(&vars(&[
+            ("RERANK_SCORE_PRECISION", "2"),
+            ("RERANK_CACHE_SIZE", "0"),
+            ("RERANK_CACHE_TTL_SECONDS", "30"),
+        ]))
+        .unwrap();
+        assert_eq!(s.rerank.score_precision, 2);
+        assert_eq!(s.rerank.cache_size, 0);
+        assert_eq!(s.rerank.cache_ttl_seconds, 30.0);
     }
 
     #[test]

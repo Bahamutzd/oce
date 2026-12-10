@@ -1782,3 +1782,214 @@ async fn top_n_reserve_protects_counted_members_when_reselecting() {
         assert!(got.contains(&p), "{p} 不在 {got:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 结果确定性：rerank 分数取整 + 同分全序
+// ---------------------------------------------------------------------------
+
+/// 模拟远端 rerank：每次调用给每个候选的分数加 ±0.0004 的抖动（小于取整精度 0.001 的一半），
+/// 基础分都落在取整格子的中心，所以取整后每次结果一致；返回顺序按带抖动的分数。
+struct JitterReranker {
+    calls: Mutex<u64>,
+}
+
+impl JitterReranker {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(0),
+        }
+    }
+}
+
+#[async_trait]
+impl Reranker for JitterReranker {
+    async fn rerank(&self, _query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        let call = {
+            let mut c = self.calls.lock().unwrap();
+            *c += 1;
+            *c
+        };
+        let mut out: Vec<SearchHit> = hits
+            .into_iter()
+            .enumerate()
+            .map(|(i, h)| {
+                // 基础分：f1/f2/f3 同为 0.5（取整后并列），其余递减。
+                let base = match h.path.as_str() {
+                    "f1.rs" | "f2.rs" | "f3.rs" => 0.5,
+                    p => 0.4 - 0.01 * p.len() as f64,
+                };
+                // 伪随机抖动，范围 [-0.0004, 0.0004]。
+                let r = (call.wrapping_mul(2654435761).wrapping_add(i as u64 * 40503)) % 801;
+                let jitter = (r as f64 - 400.0) / 1_000_000.0;
+                SearchHit {
+                    score: base + jitter,
+                    ..h
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        Ok(out)
+    }
+}
+
+async fn run_with_reranker_on(
+    reranker: Arc<dyn Reranker>,
+    candidates: Vec<SearchHit>,
+) -> Vec<SearchHit> {
+    let blobs: Vec<String> = candidates.iter().map(|h| h.blob_name.clone()).collect();
+    let mut h = deps_with(
+        FakeStore {
+            default: candidates,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = reranker;
+    RetrievalPipeline::new(h.deps, settings(), false)
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap()
+        .hits
+}
+
+#[tokio::test]
+async fn jittery_rerank_scores_give_identical_results_twenty_times() {
+    let mut h = deps_with(
+        FakeStore {
+            default: eight_hits(),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = Arc::new(JitterReranker::new());
+    let blobs: Vec<String> = (1..=8).map(|i| format!("blob:f{i}.rs")).collect();
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), false);
+    let first = pipeline
+        .search_with_intent("q", &blobs, QueryIntent::Feature)
+        .await
+        .unwrap()
+        .hits;
+    // 取整后 f1/f2/f3 并列 0.5，按路径升序排在前面。
+    assert_eq!(&paths(&first)[..3], ["f1.rs", "f2.rs", "f3.rs"]);
+    assert!(first.iter().take(3).all(|h| h.score == 0.5));
+    for _ in 0..19 {
+        let again = pipeline
+            .search_with_intent("q", &blobs, QueryIntent::Feature)
+            .await
+            .unwrap()
+            .hits;
+        assert_eq!(again, first, "同一查询每次结果必须逐位一致");
+    }
+}
+
+#[tokio::test]
+async fn result_does_not_depend_on_candidate_input_order() {
+    let rerank = || -> Arc<dyn Reranker> {
+        Arc::new(MinScoreReranker {
+            top_n: 10,
+            rejected: vec!["f2.rs"],
+        })
+    };
+    let base = run_with_reranker_on(rerank(), eight_hits()).await;
+    // 分数相同（0.9）的幸存者按路径升序。
+    assert_eq!(
+        paths(&base),
+        vec![
+            "f1.rs", "f3.rs", "f4.rs", "f5.rs", "f6.rs", "f7.rs", "f8.rs"
+        ]
+    );
+    let mut reversed = eight_hits();
+    reversed.reverse();
+    assert_eq!(run_with_reranker_on(rerank(), reversed).await, base);
+    let mut rotated = eight_hits();
+    rotated.rotate_left(3);
+    assert_eq!(run_with_reranker_on(rerank(), rotated).await, base);
+}
+
+#[tokio::test]
+async fn passthrough_reranker_keeps_unrounded_scores() {
+    // NoopReranker 原样返回：分数没有被替换，不取整（0.12345 保持原样），同分保持融合顺序（稳定排序）。
+    let hits = vec![
+        hit("z.rs", 1, 2, 0.12345),
+        hit("a.rs", 1, 2, 0.12345),
+        hit("m.rs", 1, 2, 0.5),
+    ];
+    let out = run_with_reranker_on(Arc::new(NoopReranker), hits).await;
+    assert_eq!(paths(&out), vec!["m.rs", "z.rs", "a.rs"]);
+    assert_eq!(out[1].score, 0.12345);
+    assert_eq!(out[2].score, 0.12345);
+}
+
+// ---------------------------------------------------------------------------
+// 承诺固定成测试：无代码线索的问题，标识符通道开启与关闭输出逐位一致
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn queries_without_code_clues_are_bit_identical_with_ident_channel_on_or_off() {
+    // 通道（若被调用）会返回一个本不在稠密召回里的 chunk 与保底名单：只要无线索时通道真的被触发，结果必变。
+    let intruder = text_hit("auth/LockPolicy.java", "class LockPolicy {}", 0.5);
+    let build = |ident_enabled: bool| {
+        let ident = FakeIdent::new(IdentRecall {
+            hits: vec![intruder.clone()],
+            weight_scale: 1.0,
+            reserved: vec![ReserveGroup {
+                hits: vec![intruder.clone()],
+                target: 1,
+                top_n: false,
+            }],
+            ..Default::default()
+        });
+        let mut h = deps_with(
+            FakeStore {
+                default: eight_hits(),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        h.deps.ident_store = Some(ident.clone());
+        h.deps.reranker = Arc::new(MinScoreReranker {
+            top_n: 5,
+            rejected: vec!["f2.rs"],
+        });
+        // 默认的 extract_ident_terms，不注入替身。
+        let pipeline = RetrievalPipeline::new(
+            h.deps,
+            RetrievalSettings {
+                ident_enabled,
+                ..settings()
+            },
+            false,
+        );
+        (pipeline, ident)
+    };
+    let mut blobs: Vec<String> = (1..=8).map(|i| format!("blob:f{i}.rs")).collect();
+    blobs.push(intruder.blob_name.clone());
+    let queries = [
+        "登录密码输错锁定",
+        "用户登录失败次数过多后账号如何被锁定",
+        "how does the retry logic work",
+        "数据字典怎么缓存",
+        "where is the configuration loaded",
+    ];
+    for q in queries {
+        let (on, ident_on) = build(true);
+        let (off, ident_off) = build(false);
+        let a = on.search(q, &blobs).await.unwrap();
+        let b = off.search(q, &blobs).await.unwrap();
+        assert_eq!(a.hits, b.hits, "{q}");
+        assert_eq!(ident_on.calls(), 0, "无线索的问题不得触发标识符通道: {q}");
+        assert_eq!(ident_off.calls(), 0);
+        assert!(a.audit.stage_ms("ident").is_none(), "{q}");
+    }
+    // 对照：带代码线索的问题会触发通道，结果与关闭时不同（排除「两边都没跑」的假阳性）。
+    let (on, ident_on) = build(true);
+    let (off, _) = build(false);
+    let q = "@CestcIgnore 怎么放行 BCryptService";
+    let a = on.search(q, &blobs).await.unwrap();
+    let b = off.search(q, &blobs).await.unwrap();
+    assert_eq!(ident_on.calls(), 1);
+    assert_ne!(a.hits, b.hits);
+}

@@ -10,6 +10,7 @@ mod http;
 mod intent;
 mod llm_client;
 mod rate_limiter;
+mod rerank_cache;
 mod reranker;
 mod usage;
 

@@ -13,6 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::http::{client_for_proxy, truncate};
+use crate::rerank_cache::{RerankCache, cache_key, round_score};
 use crate::usage::UsageReporter;
 
 #[derive(Debug, Clone)]
@@ -28,6 +29,11 @@ pub struct RerankerConfig {
     /// 发送文档的总字符预算（远端 n_ctx=32768 tokens，CJK 最坏约 0.76 token/字）。
     pub char_budget: usize,
     pub credential_id: i64,
+    /// 分数保留的小数位数：先取整再比较 `min_score` 与排序，抹平远端模型的细微波动。
+    pub score_precision: usize,
+    /// 进程内结果缓存条数与存活秒数；任一为 0 = 关闭。
+    pub cache_size: usize,
+    pub cache_ttl_seconds: f64,
 }
 
 impl RerankerConfig {
@@ -42,6 +48,9 @@ impl RerankerConfig {
             instruct: None,
             char_budget: 32_000,
             credential_id: 0,
+            score_precision: 3,
+            cache_size: 512,
+            cache_ttl_seconds: 600.0,
         }
     }
 }
@@ -58,6 +67,7 @@ pub struct OpenAIReranker {
     client: Client,
     config: RerankerConfig,
     usage: UsageReporter,
+    cache: Option<RerankCache>,
 }
 
 impl OpenAIReranker {
@@ -68,10 +78,12 @@ impl OpenAIReranker {
         }
         let client = client_for_proxy(None)?;
         let usage = UsageReporter::new(metrics, config.credential_id);
+        let cache = RerankCache::new(config.cache_size, config.cache_ttl_seconds);
         Ok(Self {
             client,
             config,
             usage,
+            cache,
         })
     }
 
@@ -164,6 +176,21 @@ fn per_document_cap(lengths: &[usize], budget: usize) -> usize {
     usize::MAX
 }
 
+/// 同分时的确定顺序：路径升序 -> 起始行升序 -> 内容哈希（无哈希时用正文）。
+fn tie_break(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
+    let ident = |h: &SearchHit| -> String {
+        if h.content_hash.is_empty() {
+            h.content.clone()
+        } else {
+            h.content_hash.clone()
+        }
+    };
+    a.path
+        .cmp(&b.path)
+        .then(a.start_line.cmp(&b.start_line))
+        .then_with(|| ident(a).cmp(&ident(b)))
+}
+
 fn document_text(hit: &SearchHit) -> String {
     if hit.path.is_empty() {
         return hit.content.clone();
@@ -182,6 +209,28 @@ impl Reranker for OpenAIReranker {
             return Ok(hits);
         }
         let top_n = self.config.top_n;
+        // 缓存只存成功响应的结果：请求失败时降级为检索原顺序，不能被缓存下来。
+        let key = self.cache.as_ref().map(|_| {
+            cache_key(
+                query,
+                &self.config.model,
+                self.config.instruct.as_deref(),
+                &hits,
+            )
+        });
+        if let (Some(cache), Some(key)) = (&self.cache, &key) {
+            if let Some(cached) = cache.get(key) {
+                let mut slots: Vec<Option<SearchHit>> = hits.into_iter().map(Some).collect();
+                return Ok(cached
+                    .into_iter()
+                    .filter_map(|(index, score)| {
+                        let mut hit = slots.get_mut(index)?.take()?;
+                        hit.score = score;
+                        Some(hit)
+                    })
+                    .collect());
+            }
+        }
         let (documents, keep) = self.slim_documents(&hits);
         if documents.is_empty() {
             return Ok(hits.into_iter().take(top_n).collect());
@@ -202,29 +251,41 @@ impl Reranker for OpenAIReranker {
                     .iter()
                     .filter_map(|item| {
                         let index = usize::try_from(item.get("index")?.as_i64()?).ok()?;
-                        let score = item
-                            .get("relevance_score")
-                            .or_else(|| item.get("score"))
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0);
+                        // 先取整再与 min_score 比较：边界候选不因分数噪声时有时无。
+                        let score = round_score(
+                            item.get("relevance_score")
+                                .or_else(|| item.get("score"))
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                            self.config.score_precision,
+                        );
                         (index < keep.len() && score >= self.config.min_score)
                             .then(|| (keep[index], score))
                     })
                     .collect()
             })
             .unwrap_or_default();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // 全序：分数降序 -> 路径升序 -> 起始行升序 -> 内容哈希（与远端返回顺序无关）。
+        ranked.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| tie_break(&hits[a.0], &hits[b.0]))
+        });
 
         let mut slots: Vec<Option<SearchHit>> = hits.into_iter().map(Some).collect();
+        let mut survivors: Vec<(usize, f64)> = Vec::new();
         let output: Vec<SearchHit> = ranked
             .into_iter()
             .take(top_n)
             .filter_map(|(index, score)| {
                 let mut hit = slots.get_mut(index)?.take()?; // take 同时去重
                 hit.score = score;
+                survivors.push((index, score));
                 Some(hit)
             })
             .collect();
+        if let (Some(cache), Some(key)) = (&self.cache, key) {
+            cache.put(key, survivors);
+        }
 
         let tokens: u64 = ["input_tokens", "output_tokens", "image_tokens"]
             .iter()
@@ -389,5 +450,148 @@ mod tests {
         let (res, total) = oce_core::usage::collect_usage(r.rerank("q", vec![hit("a", "A")])).await;
         res.unwrap();
         assert_eq!(total, 12);
+    }
+
+    // ---- 取整 / 全序 / 缓存 ----
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 每次请求给分数加 ±0.004 的抖动（大于取整精度），模拟硅基流动的分数波动。
+    struct Jitter {
+        calls: AtomicU64,
+    }
+
+    async fn jitter_handler(State(m): State<Arc<Jitter>>, Json(body): Json<Value>) -> Json<Value> {
+        let call = m.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let n = body["documents"].as_array().map_or(0, Vec::len);
+        let results: Vec<Value> = (0..n)
+            .map(|i| {
+                let r = (call.wrapping_mul(2654435761).wrapping_add(i as u64 * 40503)) % 8001;
+                let jitter = (r as f64 - 4000.0) / 1_000_000.0;
+                // 基础分在 0.3 附近且彼此靠得很近：不取整时顺序会随抖动变化。
+                json!({"index": i, "relevance_score": 0.3 + 0.0005 * i as f64 + jitter})
+            })
+            .collect();
+        Json(json!({ "results": results }))
+    }
+
+    async fn start_jitter() -> (Arc<Jitter>, String) {
+        let m = Arc::new(Jitter {
+            calls: AtomicU64::new(0),
+        });
+        let addr = spawn(
+            Router::new()
+                .route("/rerank", post(jitter_handler))
+                .with_state(m.clone()),
+        )
+        .await;
+        (m, format!("http://{addr}/rerank"))
+    }
+
+    fn cfg(url: String, cache_size: usize, ttl: f64) -> OpenAIReranker {
+        let mut c = RerankerConfig::new(url, "k".into(), "rm".into());
+        c.top_n = 10;
+        c.min_score = 0.0;
+        c.cache_size = cache_size;
+        c.cache_ttl_seconds = ttl;
+        OpenAIReranker::new(c, None).unwrap()
+    }
+
+    fn cands() -> Vec<SearchHit> {
+        ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| hit(n, &format!("body {n}")))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cache_makes_jittery_scores_identical_twenty_times() {
+        let (mock, url) = start_jitter().await;
+        let r = cfg(url, 512, 600.0);
+        let first = r.rerank("q", cands()).await.unwrap();
+        assert_eq!(first.len(), 5);
+        for _ in 0..19 {
+            assert_eq!(r.rerank("q", cands()).await.unwrap(), first);
+        }
+        assert_eq!(
+            mock.calls.load(Ordering::SeqCst),
+            1,
+            "后 19 次命中缓存，不再请求"
+        );
+        // 查询或候选变化 = 新键，重新请求。
+        r.rerank("q2", cands()).await.unwrap();
+        r.rerank("q", cands().into_iter().take(4).collect())
+            .await
+            .unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn cache_disabled_requests_every_time_and_scores_are_rounded() {
+        let (mock, url) = start_jitter().await;
+        for r in [cfg(url.clone(), 0, 600.0), cfg(url, 512, 0.0)] {
+            let before = mock.calls.load(Ordering::SeqCst);
+            for _ in 0..3 {
+                let out = r.rerank("q", cands()).await.unwrap();
+                // 分数已取整到 3 位。
+                assert!(
+                    out.iter()
+                        .all(|h| (h.score * 1000.0).round() / 1000.0 == h.score)
+                );
+            }
+            assert_eq!(mock.calls.load(Ordering::SeqCst) - before, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_entry_expires_after_ttl() {
+        let (mock, url) = start_jitter().await;
+        let r = cfg(url, 8, 0.1);
+        r.rerank("q", cands()).await.unwrap();
+        r.rerank("q", cands()).await.unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        r.rerank("q", cands()).await.unwrap();
+        assert_eq!(mock.calls.load(Ordering::SeqCst), 2, "过期后重新请求");
+    }
+
+    #[tokio::test]
+    async fn failures_are_not_cached_and_ties_sort_by_path() {
+        // 失败降级的结果不进缓存：服务恢复后立即生效。
+        let (mock, url) = start(StatusCode::INTERNAL_SERVER_ERROR, json!({})).await;
+        let r = cfg(url, 8, 600.0);
+        assert_eq!(r.rerank("q", cands()).await.unwrap().len(), 5);
+        *mock.reply.lock().unwrap() = (
+            StatusCode::OK,
+            json!({"results": [
+                {"index": 3, "relevance_score": 0.5004},
+                {"index": 1, "relevance_score": 0.4996},
+                {"index": 2, "relevance_score": 0.5},
+            ]}),
+        );
+        let out = r.rerank("q", cands()).await.unwrap();
+        // 取整后三者并列 0.5，按路径升序：b、c、d。
+        let names: Vec<_> = out.iter().map(|h| h.blob_name.as_str()).collect();
+        assert_eq!(names, ["b", "c", "d"]);
+        assert!(out.iter().all(|h| h.score == 0.5));
+    }
+
+    #[tokio::test]
+    async fn min_score_compares_rounded_score() {
+        let (_m, url) = start(
+            StatusCode::OK,
+            json!({"results": [
+                {"index": 0, "relevance_score": 0.0496},
+                {"index": 1, "relevance_score": 0.0494},
+            ]}),
+        )
+        .await;
+        // 0.0496 取整为 0.050，达到阈值 0.05；0.0494 取整为 0.049，被淘汰。
+        let out = reranker(url, 5, 0.05)
+            .rerank("q", vec![hit("a", "A"), hit("b", "B")])
+            .await
+            .unwrap();
+        let names: Vec<_> = out.iter().map(|h| h.blob_name.as_str()).collect();
+        assert_eq!(names, ["a"]);
     }
 }

@@ -129,6 +129,11 @@ EMBED_API_KEY=your_embedding_api_key_here
 # RERANK_TOP_N=10
 # 最低重排分
 # RERANK_MIN_SCORE=0.05
+# 重排分数保留的小数位数（取整后再排序与比较最低重排分，消除远端模型分数的细微波动）
+# RERANK_SCORE_PRECISION=3
+# 重排结果进程内缓存条数与存活秒数（候选不变时同一问题结果逐位一致）；0 = 关闭
+# RERANK_CACHE_SIZE=512
+# RERANK_CACHE_TTL_SECONDS=600
 
 # ======================== LLM（可选：语义重排 / 查询改写 / 意图判定） ========================
 

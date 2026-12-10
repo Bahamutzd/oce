@@ -129,6 +129,13 @@ pub struct RerankSettings {
     pub min_score: f64,
     /// rerank 后至少保留的候选数：`min_score`/`top_n` 把结果砍得更少时，用 rerank 前融合顺序补足；0 = 不补足。
     pub min_keep: usize,
+    /// rerank 分数保留的小数位数（`RERANK_SCORE_PRECISION`）：远端模型每次调用分数有细微波动，
+    /// 取整后再排序与比较 `min_score`，边界候选不再因噪声时有时无。
+    pub score_precision: usize,
+    /// 进程内 rerank 结果缓存条数（`RERANK_CACHE_SIZE`）；0 = 关闭。
+    pub cache_size: usize,
+    /// 缓存存活秒数（`RERANK_CACHE_TTL_SECONDS`）；0 = 关闭。
+    pub cache_ttl_seconds: f64,
     pub timeout_seconds: f64,
     /// Qwen3-Reranker 等指令感知模型的任务指令（请求体 `instruction` 字段）；空 = 不发送。
     pub instruct: Option<String>,
@@ -144,6 +151,9 @@ impl Default for RerankSettings {
             top_n: 10,
             min_score: 0.05,
             min_keep: 0,
+            score_precision: 3,
+            cache_size: 512,
+            cache_ttl_seconds: 600.0,
             timeout_seconds: 60.0,
             instruct: None,
         }
