@@ -453,7 +453,15 @@ pub(crate) fn annotation_evidence(orig: &str, lc: &str, bare: &str) -> Annotatio
 /// C# 贴特性：名字（`b[at..end]`，可带限定名）前是 `[`（`[` 前不能紧跟接收者，`cache[X]` 是下标），
 /// 或是 `,` / `:` 且本行以 `[` 开头（`[HttpGet, X]`、`[method: X]`）；名字后是 `]`、`(` 或 `,`。
 fn bracket_applied(b: &[u8], at: usize, end: usize) -> bool {
-    if !matches!(b.get(skip_ws(b, end)), Some(b']' | b'(' | b',')) {
+    // C# 11 泛型特性 `[X<int>]`：先跳过配平的泛型实参。
+    let mut after = skip_ws(b, end);
+    if b.get(after) == Some(&b'<') {
+        match skip_balanced(b, after, b'<', b'>', 200) {
+            Some(next) => after = skip_ws(b, next),
+            None => return false,
+        }
+    }
+    if !matches!(b.get(after), Some(b']' | b'(' | b',')) {
         return false;
     }
     let p = before_qualified(b, at);
@@ -944,15 +952,13 @@ fn decorator_get_call(lc: &str, bare: &str) -> bool {
         let next = b.get(skip_ws(b, end)).copied();
         let mut k = before_qualified(b, at);
         if next == Some(b'(') {
-            // 组合调用：前面不是 `@`（贴用）、不是声明关键字。
+            // 组合调用：不是别的对象的成员（`obj.X(`）、前面不是 `@`（贴用）、不是声明关键字。
             let before = &lc[..k];
+            let qualified = b[k..at].iter().any(|c| matches!(c, b'.' | b':'));
             let declared = ["function", "const", "let", "var"]
                 .iter()
                 .any(|kw| before.ends_with(kw) && starts_word(b, k - kw.len()));
-            return k == at
-                && !(at > 0 && b[at - 1] == b'@')
-                && !declared
-                && !before.ends_with('.');
+            return !qualified && !(at > 0 && b[at - 1] == b'@') && !declared;
         }
         if next != Some(b',') || k == 0 || b[k - 1] != b'(' {
             return false;
@@ -1642,6 +1648,7 @@ mod tests {
         );
         assert!(evidence(&[def, "[HttpGet, CestcIgnore(\"x\")]"], "cestcignore").data_driven());
         assert!(evidence(&[def, "  [method: CestcIgnore]"], "cestcignore").data_driven());
+        assert!(evidence(&[def, "[CestcIgnore<int>]"], "cestcignore").data_driven());
         assert!(!evidence(&[def], "cestcignore").data_driven());
         assert!(!evidence(&[def, "var v = cache[CestcIgnore];"], "cestcignore").data_driven());
         let bare = "public class CestcIgnore : Attribute {}";
@@ -1755,6 +1762,8 @@ mod tests {
         }
         // 只贴特性（含多个特性、带参数、写全名、带目标）不算。
         for usage in [
+            "[CestcIgnoreAttribute<int>]",
+            "[HttpGet, CestcIgnore<Foo<int>>(1)]",
             "[HttpGet][CestcIgnoreAttribute]",
             "[\n    HttpGet,\n    CestcIgnoreAttribute\n]",
             "[\n    HttpGet,\n    CestcIgnore(\"x\")\n]",
@@ -1779,8 +1788,10 @@ mod tests {
             "const v = this.reflection.get(Roles, ctx.getHandler());",
             "const v = this.reflection.get<string[]>(Roles, ctx.getHandler());",
             "const v = this.reflection.get(Auth.Roles, ctx.getHandler());",
-            // 在别的工厂里组合调用。
+            // 在别的工厂里组合调用（前面有空白、换行、逗号）。
             "export function AdminOnly() {\n  return applyDecorators(Roles('admin'), UseGuards(RolesGuard));\n}",
+            "export function AdminOnly() { return Roles('admin'); }",
+            "return applyDecorators(\n    UseGuards(RolesGuard),\n    Roles('admin'),\n  );",
         ] {
             assert!(score_content(guard, &ts)[0].handler > 0.0, "{guard}");
         }
@@ -1790,6 +1801,7 @@ mod tests {
             "import { Roles } from './roles.decorator';",
             "@Roles('admin')\nfindAll() {}",
             "obj.Roles('x');",
+            "obj . Roles('x');",
         ] {
             assert_eq!(score_content(text, &ts)[0].handler, 0.0, "{text}");
         }

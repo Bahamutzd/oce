@@ -615,13 +615,30 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 会在 @CestcIgnore 题里把只贴注解的 Controller 带进融合、挤掉 LoginPluginController）；没有任何处理用法时不过滤。③ 无代码线索的问题通道不运行，
 由管线测试固定「通道开/关逐位一致」。
 
-**验证**（用户服务器上线上数据的一致性副本另起实例，真实模型，用户的 10 道原题 + 6 个变体，改前结果为基线）：两道目标题及其变体全部找全
-（BCrypt 两种问法含 JmsfBCryptServiceImpl，@CestcIgnore 两题含 GlobalConfigure）；「锁定账号」1→4 个文件；其余题原来找到的文件无实质丢失
-（个别差异经新旧版各重复测量属于硅基流动的结果波动）；重启 1.1 s 就绪后立即提问即正确；单次检索 0.58–0.70 s，与改前持平。
-真实模型基准（开 rerank，线上配置）：flask 86.37→86.92、cc-switch 76.97→78.45、RuoYi-Vue-Plus（新增的 29 题 Java 集）86.19→86.17；
-关 rerank 时 cc-switch −1.5、RuoYi −3.4（2 题 top1 被标识符命中顶下，ndcg 持平），后续可在关 rerank 时降低该通道权重。
-常驻内存（开 rerank）+5～9 MB，超过最初定的 5 MB 目标，可优化方向：合并 locate 与读正文的查询、缩小连接页缓存。
-过程：codex 审阅 2 轮（P1×2：PG 迟到提交与跨进程同步互相覆盖；P2×4），均已修复；用户数据上迭代验证 6 轮。
+**C# 特性与 TS 装饰器（2026-12-10 补）**：注解的数据驱动判定（scope 里有定义就按注解处理，问句写不写 `@` 都一样）原来只认 Java
+`@interface X` 与 Kotlin `annotation class X`，现在补上 C# 与 TS：
+- **定义**：C# `class XAttribute : Attribute`（基类列表**第一个**类型以 `Attribute` 结尾、不是接口；排除
+  `ProductAttribute : BaseEntity<ProductAttribute>`、`: IAttribute`、Kotlin `: Attribute()`、Python `class X(Base):`）。
+  TS/JS `function X` / `const|let|var X` 的**当前声明符**里有装饰器特征（`SetMetadata(`、`createParamDecorator(`、`applyDecorators(`、
+  `Reflector.createDecorator`、`Reflect.defineMetadata`、`…Decorator`/`…DecoratorContext` 类型、`descriptor: PropertyDescriptor`）。
+  按整块词法标记（跳过字符串、注释、模板字符串、C# 原始/逐字字符串）判断声明是不是代码，按括号深度找声明符结束（区分泛型 `<T, U>` 与比较）。
+- **贴用证据**：问句没写 `@` 时，C# 特性类还要在 scope 里有代码中的 `[X]` 贴用（`[A][X]`、跨行特性列表、`[method: X]` 都认，`cache[X]` 下标不算），
+  TS 装饰器还要有 `@X` 贴用，才按注解处理。装饰器工厂本质是普通函数，词法判定总有边界（无分号语句、正则等），
+  「没人贴用」兜住了误判：普通常量不会被升级为注解、其引用不会被当噪声过滤。不带后缀的 C# 特性类不做数据驱动判定。Java/Kotlin 不变。
+- **处理用法按定义所在语言启用**（只有 scope 里有对应定义才启用，Java 外部注解如 `@RequestAttribute` 的 `import` 不受影响）：
+  C# 认 `typeof(X)`、泛型实参、`is/is not/as X`、`GetCustomAttribute`/`GetMetadata`，以及类全名 `XAttribute` 在贴特性之外的任何位置
+  （变量类型、强转、继承）——C# 只有贴特性时能省后缀；TS 认 `Reflect.get/has(Own)Metadata`、`Reflector.get*`、任意变量名的
+  `x.get(X, …)`（含 `Auth.X` 限定名）、在别的工厂里组合调用 `X()`。
+- 问句里的 C# 写法 `[X]`、`` `[X(...)]` `` 与 `@X` 同义（下标、Markdown 链接、英文里的 `[Feature]` 不算）。
+- 跨语言预过滤分组排在 Java/Kotlin 分组之后，单组候选 ≤100、合计 ≤300（轮流取），不挤占普通分组的正文验证名额。
+- 原则：定义判定宁严（误判会把普通符号的引用当噪声过滤），处理用法宁宽（认漏了才会把处理方过滤掉）。
+- 已知限制：NestJS 守卫只引用元数据键（`SKIP_AUTH_KEY`）而不出现装饰器名时，通道找不到守卫，靠语义召回；小写开头的装饰器
+  （`@debounce`）不参与数据驱动判定；Python 装饰器未支持。
+
+验证：用户服务器线上数据副本，旧二进制 4 轮、新二进制 2 轮各跑 16 题：新版 32 次结果里 31 次的文件集与旧版某一轮完全相同，
+余下 1 次是「审计日志」题第 7 个文件在 3 个候选间轮换（旧版 4 轮里也在轮换，含弱线索 Elasticsearch，不经过新代码）；检索中位数 630–650 ms 对 611–638 ms。
+测试机真实模型抽查 CleanArchitecture（C#）与 nestjs-boilerplate（TS）各 5 题，开/关 rerank 得分与旧版一致，
+nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 10 轮（P1×1 越界 panic、P2×约 27），均已修复。
 
 ## 10. 编译、测试与审阅流程
 
