@@ -1,0 +1,5 @@
+{"id": "A01", "category": "architecture_understanding", "difficulty": 3, "query": "`[Authorize]` 特性是怎么校验角色和策略的", "expected_files": ["src/Application/Common/Security/AuthorizeAttribute.cs", "src/Application/Common/Behaviours/AuthorizationBehaviour.cs"]}
+{"id": "A02", "category": "code_location", "difficulty": 2, "query": "AuthorizeAttribute 在哪里被读取", "expected_files": ["src/Application/Common/Behaviours/AuthorizationBehaviour.cs", "src/Application/Common/Security/AuthorizeAttribute.cs"]}
+{"id": "A03", "category": "behavior", "difficulty": 3, "query": "[Authorize] 标注的请求没有登录时抛什么异常", "expected_files": ["src/Application/Common/Behaviours/AuthorizationBehaviour.cs"]}
+{"id": "A04", "category": "code_location", "difficulty": 2, "query": "ValidationBehaviour 是怎么校验请求的", "expected_files": ["src/Application/Common/Behaviours/ValidationBehaviour.cs"]}
+{"id": "A05", "category": "code_location", "difficulty": 2, "query": "IApplicationDbContext 定义了哪些 DbSet", "expected_files": ["src/Application/Common/Interfaces/IApplicationDbContext.cs"]}

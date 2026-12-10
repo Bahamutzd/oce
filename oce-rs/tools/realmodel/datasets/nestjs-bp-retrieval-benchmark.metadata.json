@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "benchmark": "nestjs-bp-retrieval-benchmark.jsonl",
+  "questions": 5,
+  "repository": {
+    "name": "nestjs-bp",
+    "remote": "https://github.com/brocoders/nestjs-boilerplate.git",
+    "commit": "9620f159eefe38f47747d02ab162852367c5472c",
+    "describe": "HEAD (shallow clone, 2026-12)"
+  },
+  "purpose": "C# 特性 / TS 装饰器的数据驱动注解判定抽查（非正式基准）"
+}

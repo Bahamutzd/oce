@@ -1,0 +1,5 @@
+{"id": "N01", "category": "architecture_understanding", "difficulty": 3, "query": "@Roles 装饰器是怎么做权限校验的", "expected_files": ["src/roles/roles.decorator.ts", "src/roles/roles.guard.ts"]}
+{"id": "N02", "category": "code_location", "difficulty": 2, "query": "`Roles` 装饰器的元数据在哪里被读取", "expected_files": ["src/roles/roles.guard.ts", "src/roles/roles.decorator.ts"]}
+{"id": "N03", "category": "code_location", "difficulty": 2, "query": "RolesGuard 是怎么判断用户角色的", "expected_files": ["src/roles/roles.guard.ts"]}
+{"id": "N04", "category": "code_location", "difficulty": 2, "query": "AuthGuard('jwt') 用的 jwt 策略在哪里定义", "expected_files": ["src/auth/strategies/jwt.strategy.ts"]}
+{"id": "N05", "category": "behavior", "difficulty": 2, "query": "UsersService 创建用户时怎么处理密码", "expected_files": ["src/users/users.service.ts"]}

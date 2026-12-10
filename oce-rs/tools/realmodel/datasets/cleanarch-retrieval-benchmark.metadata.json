@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "benchmark": "cleanarch-retrieval-benchmark.jsonl",
+  "questions": 5,
+  "repository": {
+    "name": "cleanarch",
+    "remote": "https://github.com/jasontaylordev/CleanArchitecture.git",
+    "commit": "daf46a6d250f85cf27e0489229f05cd3ccdde891",
+    "describe": "HEAD (shallow clone, 2026-12)"
+  },
+  "purpose": "C# 特性 / TS 装饰器的数据驱动注解判定抽查（非正式基准）"
+}

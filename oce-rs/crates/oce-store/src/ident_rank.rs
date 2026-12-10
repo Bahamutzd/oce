@@ -151,8 +151,8 @@ pub(crate) fn parse_needles(terms: &[IdentTerm]) -> Vec<Needle> {
 }
 
 /// 注解处理侧常见的反射/查询 API（小写）：Java/Kotlin 的注解反射、C# 的特性反射
-/// （`GetCustomAttribute(s)`、ASP.NET Core 终结点的 `GetMetadata<T>`）、TS 的 `Reflect.getMetadata` 与 NestJS `Reflector.get*`。
-const ANNOTATION_APIS: [&str; 9] = [
+/// （`GetCustomAttribute(s)`、ASP.NET Core 终结点的 `GetMetadata<T>`）、TS 的 `Reflect.get/has(Own)Metadata` 与 NestJS `Reflector.get*`。
+const ANNOTATION_APIS: [&str; 12] = [
     "getannotation",
     "isannotationpresent",
     "hasmethodannotation",
@@ -161,6 +161,9 @@ const ANNOTATION_APIS: [&str; 9] = [
     "annotatedwith",
     "getcustomattribute",
     "getmetadata",
+    "getownmetadata",
+    "hasmetadata",
+    "hasownmetadata",
     "reflector.get",
 ];
 
@@ -350,10 +353,10 @@ pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
         }
         let next = b.get(skip_ws(b, end)).copied();
         if keyword("function ") {
-            return matches!(next, Some(b'(' | b'<')) && decorator_body(lc, end);
+            return matches!(next, Some(b'(' | b'<')) && decorator_body(b, end);
         }
         if keyword("const ") || keyword("let ") || keyword("var ") {
-            return matches!(next, Some(b'=' | b':')) && decorator_body(lc, end);
+            return matches!(next, Some(b'=' | b':')) && decorator_body(b, end);
         }
         false
     })
@@ -410,7 +413,7 @@ fn csharp_attribute_base(orig: &[u8], b: &[u8], name_end: usize) -> bool {
     }
 }
 
-/// TS/JS 装饰器声明体最多看这么多字节（再截到当前声明结束，见 [`declaration_end`]）。
+/// TS/JS 装饰器声明体最多看这么多字节（再截到当前声明符结束，见 [`decorator_body`]）。
 const DECORATOR_BODY_MAX: usize = 800;
 /// 行首（缩进后）是这些词时，上一行深度为 0 的换行就是上一条声明的结束（不写分号的代码风格）。
 const STATEMENT_STARTS: [&str; 12] = [
@@ -443,73 +446,42 @@ fn skip_string(b: &[u8], i: usize, limit: usize) -> usize {
     limit
 }
 
-/// 从名称之后（`start`）找当前 TS/JS 声明的结束位置（最多 `max` 字节）：跳过字符串与注释，按括号深度判断——
-/// 深度 0 的 `;`、深度 0 下闭合了一对 `{}`（函数体/对象字面量结束）、多出来的右括号（外层块结束）、
-/// 或深度 0 的换行且下一行以声明关键字开头。同一行或缩进块里的下一个声明因此不会被算进来。
-fn declaration_end(b: &[u8], start: usize, max: usize) -> usize {
-    let limit = (start + max).min(b.len());
-    let mut depth = 0i32;
-    let mut i = start;
-    while i < limit {
-        match b[i] {
-            b'\'' | b'"' | b'`' => {
-                i = skip_string(b, i, limit);
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < limit && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = b[i + 2..limit]
-                    .windows(2)
-                    .position(|w| w == b"*/")
-                    .map_or(limit, |p| i + 2 + p + 2);
-                continue;
-            }
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return i;
-                }
-            }
-            b'}' => {
-                depth -= 1;
-                if depth <= 0 {
-                    return if depth < 0 { i } else { i + 1 };
-                }
-            }
-            b';' if depth == 0 => return i,
-            b'\n' if depth == 0 => {
-                let next = &b[skip_ws(b, i + 1).min(b.len())..];
-                if STATEMENT_STARTS
-                    .iter()
-                    .any(|w| next.starts_with(w.as_bytes()))
-                {
-                    return i;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+/// `i` 处是注释开头（`//`、`/*`，两个字符都在 `limit` 之内）时返回注释结束之后的位置。
+fn skip_comment(b: &[u8], i: usize, limit: usize) -> Option<usize> {
+    if b[i] != b'/' || i + 1 >= limit {
+        return None;
     }
-    limit
+    match b[i + 1] {
+        b'/' => Some(
+            b[i..limit]
+                .iter()
+                .position(|c| *c == b'\n')
+                .map_or(limit, |p| i + p),
+        ),
+        b'*' => Some(
+            b[i + 2..limit]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(limit, |p| i + 2 + p + 2),
+        ),
+        _ => None,
+    }
 }
 
-/// 装饰器工厂常调用的 API（小写，后面紧跟 `(` 或泛型 `<`）：NestJS 的 `SetMetadata`、`createParamDecorator`、
-/// `applyDecorators`、`Reflector.createDecorator`，reflect-metadata 的 `Reflect.defineMetadata`，Angular 的 `make*Decorator`。
-const DECORATOR_CALLS: [&str; 8] = [
+/// 装饰器工厂常调用的 API（小写，后面紧跟 `(` 或泛型 `<`，且不是别的对象的成员）：NestJS 的 `SetMetadata`、
+/// `createParamDecorator`、`applyDecorators`，Angular 的 `make*Decorator`。
+const DECORATOR_CALLS: [&str; 6] = [
     "setmetadata",
     "createparamdecorator",
     "applydecorators",
-    "reflector.createdecorator",
-    "reflect.definemetadata",
     "makedecorator",
     "makeparamdecorator",
     "makepropdecorator",
+];
+/// 必须带限定对象的装饰器 API：NestJS `Reflector.createDecorator`、reflect-metadata `Reflect.defineMetadata`。
+const QUALIFIED_DECORATOR_CALLS: [(&str, &str); 2] = [
+    ("reflector", "createdecorator"),
+    ("reflect", "definemetadata"),
 ];
 /// 装饰器的类型名后缀（小写）：`MethodDecorator`、`ClassDecorator`、NestJS `CustomDecorator`、TS 5 的 `…DecoratorContext`。
 const DECORATOR_TYPES: [&str; 6] = [
@@ -521,51 +493,100 @@ const DECORATOR_TYPES: [&str; 6] = [
     "decoratorcontext",
 ];
 
-/// 从名称之后（`start`）到当前声明结束的声明体里，有没有装饰器特征：调用 [`DECORATOR_CALLS`]、
-/// 类型名以 [`DECORATOR_TYPES`] 结尾，或 `descriptor: PropertyDescriptor` 这种类型标注
-/// （只认冒号后的类型，`Object.getOwnPropertyDescriptor` 不算）。
-fn decorator_body(lc: &str, start: usize) -> bool {
-    let b = lc.as_bytes();
-    let mut body_end = declaration_end(b, start, DECORATOR_BODY_MAX);
-    while !lc.is_char_boundary(body_end) {
-        body_end -= 1;
-    }
-    let body = &lc[start..body_end];
-    let call = DECORATOR_CALLS.iter().any(|m| {
-        body.match_indices(m).any(|(at, _)| {
-            let abs = start + at;
-            let qualified = abs > 0 && b[abs - 1] == b'.';
-            starts_word(b, abs)
-                && !qualified
-                && matches!(b.get(skip_ws(b, abs + m.len())), Some(b'(' | b'<'))
-        })
+/// 代码里的一个词 `b[s..e]` 是不是装饰器特征。
+fn decorator_token(b: &[u8], s: usize, e: usize) -> bool {
+    let tok = &b[s..e];
+    let call_follows = || matches!(b.get(skip_ws(b, e)), Some(b'(' | b'<'));
+    let qualifier = (s > 0 && b[s - 1] == b'.').then(|| {
+        let mut k = s - 1;
+        while k > 0 && is_ident_byte(b[k - 1]) {
+            k -= 1;
+        }
+        &b[k..s - 1]
     });
-    if call {
-        return true;
-    }
-    let mut i = start;
-    while i < body_end {
-        if !is_ident_byte(b[i]) {
-            i += 1;
-            continue;
-        }
-        let tok_start = i;
-        while i < body_end && is_ident_byte(b[i]) {
-            i += 1;
-        }
-        let tok = &lc[tok_start..i];
-        if DECORATOR_TYPES.iter().any(|t| tok.ends_with(t)) {
+    match qualifier {
+        None if DECORATOR_CALLS.iter().any(|c| tok == c.as_bytes()) && call_follows() => {
             return true;
         }
-        if tok == "propertydescriptor" || tok == "typedpropertydescriptor" {
-            let mut k = tok_start;
-            while k > 0 && b[k - 1].is_ascii_whitespace() {
-                k -= 1;
+        Some(q)
+            if QUALIFIED_DECORATOR_CALLS
+                .iter()
+                .any(|(o, m)| q == o.as_bytes() && tok == m.as_bytes())
+                && call_follows() =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    if DECORATOR_TYPES.iter().any(|t| tok.ends_with(t.as_bytes())) {
+        return true;
+    }
+    // `descriptor: PropertyDescriptor` 这种类型标注；`Object.getOwnPropertyDescriptor(...)` 不算。
+    if tok == b"propertydescriptor" || tok == b"typedpropertydescriptor" {
+        let mut k = s;
+        while k > 0 && b[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        return k > 0 && b[k - 1] == b':';
+    }
+    false
+}
+
+/// 名称之后（`start`）的 TS/JS 声明里有没有装饰器特征（[`decorator_token`]），最多看 [`DECORATOR_BODY_MAX`] 字节。
+/// 按词法扫描：字符串与注释里的内容不算；只看**当前声明符**——到深度 0 的 `;` 或 `,`（下一个声明符）、
+/// 深度 0 下闭合了一对 `{}`（函数体/对象字面量结束）、多出来的右括号（外层块结束）、
+/// 或深度 0 的换行且下一行以声明关键字开头为止。同一行、同一条声明或缩进块里的下一个声明因此不会被算进来。
+fn decorator_body(b: &[u8], start: usize) -> bool {
+    let limit = (start + DECORATOR_BODY_MAX).min(b.len());
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < limit {
+        let c = b[i];
+        if matches!(c, b'\'' | b'"' | b'`') {
+            i = skip_string(b, i, limit);
+            continue;
+        }
+        if let Some(next) = skip_comment(b, i, limit) {
+            i = next;
+            continue;
+        }
+        if is_ident_byte(c) {
+            let tok_start = i;
+            while i < limit && is_ident_byte(b[i]) {
+                i += 1;
             }
-            if k > 0 && b[k - 1] == b':' {
+            if decorator_token(b, tok_start, i) {
                 return true;
             }
+            continue;
         }
+        match c {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            b'}' => {
+                depth -= 1;
+                if depth <= 0 {
+                    return false;
+                }
+            }
+            b';' | b',' if depth == 0 => return false,
+            b'\n' if depth == 0 => {
+                let next = &b[skip_ws(b, i + 1).min(b.len())..];
+                if STATEMENT_STARTS
+                    .iter()
+                    .any(|w| next.starts_with(w.as_bytes()))
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
     false
 }
@@ -596,10 +617,14 @@ fn before_qualified(b: &[u8], at: usize) -> usize {
     q
 }
 
-/// C# 特性的处理用法：类型引用次数（`typeof(XAttribute)`、泛型实参 `GetCustomAttribute<XAttribute>()`、
-/// `OfType<X>()`、`List<XAttribute>`）与有没有类型判断（`is XAttribute`、`as XAttribute`）。
-/// 类名带不带 `Attribute` 后缀都认（`[X]` 的省略写法只用于贴特性），允许限定名（`typeof(Auth.XAttribute)`）与空白。
-/// 只贴特性的 `[X]`、`[X(...)]` 不算。宁可多认：处理用法只用来决定保留与优先，认漏了才会把处理方当噪声过滤掉。
+/// C# 特性的处理用法：类型引用次数与有没有类型判断。
+/// - 类型引用：`typeof(X)`、泛型实参（`GetCustomAttribute<X>()`、`OfType<X>()`、`List<X>`），类名带不带
+///   `Attribute` 后缀都认；带后缀的类全名在贴特性之外的任何位置（变量类型、强制转换、`new`、文档引用）也算——
+///   C# 只有贴特性时 `[X]` 才能省略后缀，写全名的地方都是在处理特性。
+/// - 类型判断：`is X`、`is not X`、`as X`。
+///
+/// 允许限定名（`typeof(Auth.XAttribute)`）与空白。只贴特性的 `[X]`、`[A, X(...)]`、`[method: X]` 与 `@X` 不算。
+/// 宁可多认：处理用法只用来决定保留与优先，认漏了才会把处理方当噪声过滤掉。
 fn csharp_attribute_usage(lc: &str, bare: &str) -> (usize, bool) {
     let b = lc.as_bytes();
     let mut refs = 0;
@@ -609,11 +634,13 @@ fn csharp_attribute_usage(lc: &str, bare: &str) -> (usize, bool) {
             continue;
         }
         let mut end = at + bare.len();
-        if !has_attribute_suffix(bare)
+        let mut suffixed = has_attribute_suffix(bare);
+        if !suffixed
             && lc[end..].starts_with(ATTRIBUTE_SUFFIX)
             && ends_word(b, end + ATTRIBUTE_SUFFIX.len())
         {
             end += ATTRIBUTE_SUFFIX.len();
+            suffixed = true;
         }
         if !ends_word(b, end) {
             continue;
@@ -621,16 +648,23 @@ fn csharp_attribute_usage(lc: &str, bare: &str) -> (usize, bool) {
         let p = before_qualified(b, at);
         let before = &lc[..p];
         let close = b.get(skip_ws(b, end)).copied();
+        let word_before = |w: &str| before.ends_with(w) && starts_word(b, p - w.len()) && p < at;
         let type_of = before.ends_with("typeof(") && close == Some(b')');
         let generic_arg = (before.ends_with('<') && matches!(close, Some(b'>' | b',')))
             || (before.ends_with(',') && close == Some(b'>'));
         if type_of || generic_arg {
             refs += 1;
-        } else if (before.ends_with("is") || before.ends_with("as"))
-            && starts_word(b, p - 2)
-            && p < at
-        {
+        } else if word_before("is") || word_before("as") || word_before("is not") {
             type_check = true;
+        } else if suffixed {
+            let applied = before.ends_with('[')
+                || before.ends_with('@')
+                || before.ends_with(':')
+                || (before.ends_with(',') && matches!(close, Some(b']' | b'(' | b',')))
+                || word_before("class");
+            if !applied {
+                refs += 1;
+            }
         }
     }
     (refs, type_check)
@@ -1220,11 +1254,28 @@ mod tests {
             assert!(!defines(text, "permission"), "{text}");
             assert!(defines(text, "public"), "{text}");
         }
-        // 一条声明多个声明符：对象字面量结束即截止。
-        assert!(!defines(
+        // 一条声明多个声明符：只看当前声明符。
+        for text in [
             "export const Permission = { a: 1 }, Public = () => SetMetadata('public', true);",
-            "permission"
-        ));
+            "export const Permission = 'perm', Public = () => SetMetadata('public', true);",
+            "export const Permission = make(1), Public = () => SetMetadata('public', true);",
+        ] {
+            assert!(!defines(text, "permission"), "{text}");
+        }
+        // 字符串与注释里的特征词不算。
+        for text in [
+            "export const Permission = \"SetMetadata(key, value)\";",
+            "export function Permission(code: string) {\n  // returns a MethodDecorator-like value\n  return code;\n}",
+            "export function Permission(code: string) {\n  /* descriptor: PropertyDescriptor */\n  return code;\n}",
+            "export const Permission = `applyDecorators(${x})`;",
+        ] {
+            assert!(!defines(text, "permission"), "{text}");
+        }
+        // 扫描窗口恰好截在 `/` 上、下一个字节是 `*`：不能越界。
+        let edge = format!("function Permission({}/* tail */)", "x".repeat(798));
+        assert!(!defines(&edge, "permission"));
+        let edge = format!("function Permission({}//", "x".repeat(798));
+        assert!(!defines(&edge, "permission"));
         // 多行装饰器工厂：特征在函数体深处、中间有空行和注释。
         let factory = "export function Permission(code: string) {\n  // 记录权限码 (见 docs)\n  const k = `perm:${code}`;\n\n  return (target: object, key: string, descriptor: PropertyDescriptor) => {\n    Reflect.defineMetadata(k, true, descriptor.value);\n  };\n}";
         assert!(defines(factory, "permission"));
@@ -1263,11 +1314,22 @@ mod tests {
         ] {
             assert!(score_content(handler, &n)[0].handler > 0.0, "{handler}");
         }
-        // 只贴特性（含多个特性、带参数）不算。
+        // 否定模式、强制转换、写全名的变量类型。
+        for handler in [
+            "if (metadata is not CestcIgnoreAttribute) continue;",
+            "var a = (CestcIgnoreAttribute)attr;",
+            "CestcIgnoreAttribute attr = Find(method);",
+        ] {
+            assert!(score_content(handler, &n)[0].handler > 0.0, "{handler}");
+        }
+        // 只贴特性（含多个特性、带参数、写全名、带目标）不算。
         for usage in [
             "[CestcIgnore, HttpGet]",
             "[HttpGet, CestcIgnore(\"x\")]",
             "[Auth.CestcIgnore]",
+            "[CestcIgnoreAttribute]",
+            "[HttpGet, CestcIgnoreAttribute]",
+            "[method: CestcIgnoreAttribute]",
             "// this method skips CestcIgnoreHelper",
         ] {
             assert_eq!(score_content(usage, &n)[0].handler, 0.0, "{usage}");
@@ -1277,6 +1339,8 @@ mod tests {
         let guard = "const roles = this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, [ctx.getHandler()]);";
         let usage = "@Roles(Role.Admin)\n@Get()\nfindAll() {}";
         assert!(score_content(guard, &ts)[0].handler > 0.0);
+        let own = "const v = Reflect.getOwnMetadata(Roles, target, key);";
+        assert!(score_content(own, &ts)[0].handler > 0.0);
         assert_eq!(score_content(usage, &ts)[0].handler, 0.0);
     }
 
