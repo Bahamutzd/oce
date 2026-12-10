@@ -1,0 +1,33 @@
+# 真实模型 profile（讯飞 MaaS 在线服务的 Qwen3-Embedding-8B；rerank 仍用硅基流动 Qwen3-Reranker-0.6B，只换嵌入模型），不开 rerank。
+# 端点/模型/维度是非密钥配置，写在这里（profile 对同名环境变量权威覆盖）；
+# 密钥只经 api_key_env 引用环境变量，由 run-realmodel.sh 从
+# /data/oce-bench/oce-secrets/{xfyun,siliconflow}.env 加载，本文件零密钥。
+# 模型名不含 qwen3-embedding，查询指令不会自动加，由同名 profile-xfyun-*.env 显式设置（与 0.6B 默认指令相同）。
+[backend]
+db_path = "{data_dir}/oce_bench.db"
+milvus_path = "{data_dir}/oce_bench_milvus.db"
+
+[isolation]
+collection_prefix = "bench_real"
+queue_template = "oce:bench_real_{tag}"
+
+[service]
+worker_concurrency = 4
+
+[embedding]
+model = "xop3qwen8bembedding"
+endpoint = "https://maas-api.cn-huabei-1.xf-yun.com/v2/embeddings"
+dimensions = 1024
+api_key_env = "XFYUN_API_KEY"
+max_concurrency = 4
+max_batch_size = 16
+
+[rerank]
+enabled = false
+
+[pipeline]
+default_top_k = 30
+final_select_k = 10
+rrf_k = 60
+query_decomposition_enabled = false
+intent_classification_enabled = false

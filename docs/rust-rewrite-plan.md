@@ -642,6 +642,53 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 测试机真实模型抽查 CleanArchitecture（C#）与 nestjs-boilerplate（TS）各 5 题，开/关 rerank 得分与旧版一致，
 nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 17 轮（P1×1 越界 panic、P2×约 45），除「全名问法」「跨 chunk 的 import 别名」两条记为已知限制外均已修复。
 
+### 9.12 嵌入平台与模型对比：讯飞 8B、moark 计费分档（2026-12-10）
+
+二进制均为 master `d46c5c4`（CI 产物），OCE 配置同 §9.5（嵌入并发 4，top_k=30，final_select_k=10）。工具见
+`oce-rs/tools/realmodel/README.md`（`profile-xfyun-*`、`profile-moark25-*`、`rerank-proxy.py`）。
+
+**讯飞 MaaS `xop3qwen8bembedding`（Qwen3-Embedding-8B，截到 1024 维）对硅基流动 Qwen3-Embedding-0.6B**，rerank 两边都用硅基流动
+Qwen3-Reranker-0.6B（只换嵌入模型）。讯飞的模型名不含 `qwen3-embedding`，OCE 不会自动加查询指令，评测里用 `EMBED_QUERY_INSTRUCTION`
+显式设成与 0.6B 相同的指令（接入时也必须这样配，否则查询侧不带指令）。
+
+| 基准 | rerank | 0.6B 得分 / Top-1 | 8B 得分 / Top-1 | 0.6B 建索引 | 8B 建索引 |
+|---|---|---|---|---:|---:|
+| openidea（30 题） | 关 | 42.90 / 9 | **57.38 / 13** | 1066 s | 1341 s |
+| openidea | 开 | 57.56 / 14 | **72.13 / 19** | | |
+| flask（100 题） | 关 | 80.13 / 76 | 82.25 / 78 | 7 s | 24 s |
+| flask | 开 | 86.27 / 83 | 84.83 / 81 | | |
+| cc-switch（100 题） | 关 | 68.69 / 62 | **75.61 / 71** | 53 s | 254 s |
+| cc-switch | 开 | 79.06 / 76 | 80.94 / 78 | | |
+
+8B 在大仓库和中文问英文代码的「组件在哪个文件」类题上提升明显（openidea 开 rerank +14.6 分），flask 持平（±1.5 分在波动内）；
+检索延迟持平（查询嵌入 p50 约 130–160 ms）。代价是建索引慢：8B 单请求延迟高（每批 16 条约 1.3 s），并发 4 时被延迟而非限额卡住。
+讯飞平台限流：约 20 QPS、20 并发、约 140 万 token/分（429 的 `error.code` 11202 / 11203 / 11210，无 `Retry-After`）；默认返回 768 维，
+需显式传 `dimensions`；单请求「条数 × 维度」受其内部 gRPC 4 MB 上限约束（1024 维约 180 条）。
+
+**moark 计费分档（实测，响应头 `x-inference-cost` 直接给出每笔费用）**：嵌入和重排都只看单个请求的条数（嵌入 `input` 条数、
+重排 `documents` 数），≤25 免费，≥26 整笔输入 token 计费（Qwen3-Embedding-0.6B/8B、bge-m3、Qwen3-Reranker-0.6B 为 ¥0.07/百万，
+Qwen3-Reranker-8B 为 ¥0.28/百万）；与 token 量无关（25 条 4.9 万 token 免费）；每个请求独立判定，无共享额度。
+
+**moark 每批 16 对 25（openidea）**：建索引 751 s → 697 s（−7%；接口压测吞吐 +29%，端到端受客户端串行上传与 `max_batch_chars=32000`
+限制），检索 p50 304 → 289 ms（查询只嵌入一条，与批大小无关），得分持平。对比硅基流动：建索引快 35%（无 429），检索慢约 115 ms
+（关 rerank p50 289 对 175 ms）/ 约 190 ms（开 rerank 810 对 621 ms）。
+
+**rerank 候选数 30 对 25（moark 嵌入 + moark 重排，代理逐条记录）**：
+
+| 基准 | 候选 30 得分 / Top-1 | 候选 25 得分 / Top-1 | 收费请求占比 30 → 25 | rerank 费用 30 → 25 |
+|---|---|---|---|---|
+| openidea | 56.84 / 14 | 59.22 / 15 | 30/30 → 5/30 | ¥0.0248 → ¥0.0045 |
+| flask | 86.30 / 83 | 86.95 / 84 | 100/100 → 14/100 | ¥0.0756 → ¥0.0112 |
+| cc-switch | 78.96 / 76 | 75.71 / 72 | 100/100 → 22/100 | ¥0.0874 → ¥0.0218 |
+
+候选 30 时每次检索约 1.1 万 token、约 ¥0.0008。`default_top_k` **不是送去重排的硬上限**：路径索引分支
+（`merge_path_and_content`）在截断后再回填内容召回没覆盖的文件首 chunk（`PATH_TOP_K=20`），所以候选 30 时实际 30–49 个、
+候选 25 时仍有 14–22% 的查询超过 25 个。要保证每次 ≤25 且不损失候选，需要在重排层把文档拆成多次请求再合并
+（Qwen3-Reranker 逐文档打分，拆分不改变分数）。
+
+**刚建完索引时的 p95**：大仓库建完索引的几十秒内标识符签名还在构建（日志「标识符签名未就绪」），这期间个别查询约 2 s，
+所以 openidea 关 rerank 组的 p95 都在 2 s 左右；重启复用索引后没有这个现象，与嵌入平台无关。
+
 ## 10. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；

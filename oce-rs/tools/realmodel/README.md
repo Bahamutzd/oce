@@ -13,10 +13,21 @@
   top_k=30、final_select_k=10、rrf_k=60、查询分解与意图分类关闭；另 `RETRIEVAL_INTENT_PROVIDER_ENABLED=false`，LLM 重排/改写默认关。
 - `profile-moark-embed.toml` / `profile-moark-rerank.toml`：moark，参数与上面完全相同（嵌入并发 4、每批 16）；
   `profile-moark8-embed.toml`：并发 8、每批 32，用来看 moark 的吞吐上限。
-- `run-realmodel.sh <python|rust> <repo> <mode> [out]`：单组评测（端口 19087），`mode` 取 `profile-<mode>.toml`。Python 走
+- `profile-xfyun-embed.toml` / `profile-xfyun-rerank.toml`：讯飞 MaaS 的 Qwen3-Embedding-8B（`xop3qwen8bembedding`，1024 维），
+  rerank 仍用硅基流动 `Qwen3-Reranker-0.6B`（只换嵌入模型），其余参数同上。凭据 `oce-secrets/xfyun.env`（变量 `XFYUN_API_KEY`）。
+  模型名不含 `qwen3-embedding`，OCE 不会自动加查询指令，由同名 `profile-xfyun-*.env` 显式设置 `EMBED_QUERY_INSTRUCTION`
+  （与 0.6B 的默认指令相同）。平台限流：约 20 QPS、20 并发、约 140 万 token/分（429 的 `error.code` 分别为 11202 / 11203 / 11210），
+  单请求「条数 × 维度」受其内部 4 MB 消息上限约束（1024 维约 180 条）。
+- `run-realmodel.sh <python|rust> <repo> <mode> [out]`：单组评测（端口 19087，`OCE_PORT` 可改，两组并行时错开），
+  `mode` 取 `profile-<mode>.toml`，同目录若有 `profile-<mode>.env` 会在启动服务前载入（profile 表达不了的环境变量）；
+  mode 可带 `@变体` 后缀（如 `moark25-rerank@top25`），只换 profile，索引按 `@` 前的部分复用。Python 走
   `oce bench serve --profile`，Rust 用 `bench-env.py` 生成同一组环境变量直接拉起（`OCE_BIN` 可指定二进制）；采样 RSS/CPU，
   bench 输出逐行带时间戳，summary 里分出建索引耗时/峰值内存与检索阶段。以 `embed` 结尾的 mode 清空数据目录重建索引
   （`/data/oce-bench/work/real-<impl>-<repo>[-<前缀>]`），以 `rerank` 结尾的 mode `--reuse-index` 复用同前缀的索引。
+- `profile-moark25-embed.toml` / `profile-moark25-rerank.toml`：moark 每批 25 条（moark 单请求 ≤25 条免费、≥26 条整笔计费，
+  重排的 documents 数同理）；`profile-moark25-rerank@top30.toml` / `@top25.toml`：候选数实验，rerank 经 `rerank-proxy.py` 转发。
+- `rerank-proxy.py <上游根地址> <端口> <日志.jsonl>`：记录型转发代理，逐条记下 OCE 实际送出的文档数/条数、计费量与
+  `x-inference-cost`，用来核对每次重排送了多少候选、按条数分档的平台收了多少钱。结果见 `docs/rust-rewrite-plan.md` §9.12。
 - `datasets/openidea-retrieval-benchmark.jsonl`：openidea 大仓库的 30 道中文抽查题（每题只标一个主文件，非正式基准），
   同步到测试机 `oce-py/bench/datasets/` 后即可 `run-realmodel.sh rust openidea embed`。
 - `probe-embed-limits.py <base_url> <model> <api_key_env>`：探测 OpenAI 兼容嵌入服务的单请求条数/长度上限，以及 4/8/16 并发

@@ -5,9 +5,11 @@
 # 用法: run-realmodel.sh <impl: python|rust> <repo> <mode> [out_dir]
 #   mode：取同目录 profile-<mode>.toml；以 embed 结尾时清空数据目录全新建索引，以 rerank 结尾时复用同前缀
 #   embed 模式建好的索引（例：embed / rerank 为硅基流动，moark-embed / moark-rerank 为 moark）。
+#   mode 可带「@变体」后缀（例 moark25-rerank@top25）：取 profile-moark25-rerank@top25.toml，索引仍按 @ 前的部分复用。
 #   repo：corpora/<repo> 下的语料，且 oce-py/bench/datasets 下有同名数据集（flask、cc-switch、openidea…）。
-#   环境变量 OCE_BIN 可指定 Rust 二进制（默认 bin/oce）。
-# profile 取同目录 profile-<mode>.toml（需已同步到测试机 $ROOT/realmodel/）。
+#   环境变量 OCE_BIN 可指定 Rust 二进制（默认 bin/oce），OCE_PORT 可指定端口（默认 19087，两组并行时错开）。
+# profile 取同目录 profile-<mode>.toml（需已同步到测试机 $ROOT/realmodel/）；若同目录还有 profile-<mode>.env，
+# 启动服务前会载入它，补充 profile 表达不了的环境变量（例如 EMBED_QUERY_INSTRUCTION）。
 #
 # 依赖（测试机 /data/oce-bench 布局）:
 #   oce-py/            Python 实现（.venv 已装），同时提供 `oce bench` 评测客户端
@@ -24,13 +26,15 @@ ROOT=/data/oce-bench
 MODE=${3:?mode: <前缀>embed|<前缀>rerank}
 OUT=${4:-$ROOT/results/real-$IMPL-$REPO-$MODE}
 PROFILE=$ROOT/realmodel/profile-$MODE.toml
-PORT=19087
+PORT=${OCE_PORT:-19087}
+PROFILE_ENV=$ROOT/realmodel/profile-$MODE.env
 BIN=${OCE_BIN:-$ROOT/bin/oce}
 # 数据目录持久化：embed 模式建索引，rerank 模式用 --reuse-index 复用同一份索引（省掉重复嵌入）。
-PREFIX=${MODE%embed}; PREFIX=${PREFIX%rerank}; PREFIX=${PREFIX%-}
+BASE_MODE=${MODE%%@*}
+PREFIX=${BASE_MODE%embed}; PREFIX=${PREFIX%rerank}; PREFIX=${PREFIX%-}
 DATA=$ROOT/work/real-$IMPL-$REPO${PREFIX:+-$PREFIX}
 REUSE=()
-if [[ $MODE == *embed ]]; then rm -rf "$DATA"; else REUSE=(--reuse-index); [[ -d $DATA ]] || { echo "缺少 embed 模式索引 $DATA" >&2; exit 3; }; fi
+if [[ $BASE_MODE == *embed ]]; then rm -rf "$DATA"; else REUSE=(--reuse-index); [[ -d $DATA ]] || { echo "缺少 embed 模式索引 $DATA" >&2; exit 3; }; fi
 mkdir -p "$DATA"
 mkdir -p "$OUT"
 
@@ -58,6 +62,7 @@ export API_KEY=sk-oce-baseline OCE_BENCH_API_KEY=sk-oce-baseline
 # 模型服务凭据（硅基流动、moark…）：只从文件加载进环境，脚本不回显（切勿开 set -x）。
 # profile 的 api_key_env 决定实际用哪把 key。
 for secrets in "$ROOT"/oce-secrets/*.env; do set -a; . "$secrets"; set +a; done
+if [[ -f $PROFILE_ENV ]]; then set -a; . "$PROFILE_ENV"; set +a; fi
 export LLM_API_KEY=sk-unused
 # 两种实现都关闭意图外呼：TypeSafe 是外部商业服务，基线只比较本地链路。
 # 脚本路径取绝对路径：下面会 cd 到 Python 仓库。
