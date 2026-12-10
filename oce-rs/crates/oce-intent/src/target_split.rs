@@ -11,7 +11,7 @@
 use oce_core::search::IdentTerm;
 
 use crate::ident_terms::extract_ident_terms;
-use crate::patterns::{BACKTICK, FILENAME_TOKEN, PATH_TOKEN};
+use crate::patterns::{BACKTICK, FILENAME_TOKEN, FLOW_ARROW, PATH_TOKEN};
 
 /// 目标数上限（合并限定名之后计数）：rerank 调用次数随子问题数成倍增加，目标再多时每个子问题也不再有区分度。
 pub const MAX_SPLIT_TARGETS: usize = 4;
@@ -267,16 +267,20 @@ pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec
     (queries.len() >= 2).then_some(queries)
 }
 
-/// 找出各目标在问题里的出现位置。按「代码 token」（`ident(.ident)*`）匹配：token 本身或其中一段与线索
-/// 大小写不敏感相等即算出现，整个 token 一起去掉（`BCrypt.encode`）。目标按「token 里命中的线索集合」区分：
-/// 一个限定名里的几段（`UserService.getUserById`）是一个目标；共享类名的不同限定名
+/// 找出各目标在问题里的出现位置。按「代码 token」（限定名 `ident((.|::)ident)*`，分隔符与
+/// `patterns::QUALIFIED_IDENTIFIER` 一致）匹配：token 本身或其中一段与线索大小写不敏感相等即算出现，
+/// 整个 token 一起去掉（`BCrypt.encode`）。目标按「token 里命中的线索集合」区分：一个限定名里的几段
+/// （`UserService.getUserById`、`UserService::get_user_by_id`）是一个目标；共享类名的不同限定名
 /// （`UserService.deleteUserById`）是另一个目标；`BCrypt.encode` 与单独的 `BCrypt` 是同一个目标。
 /// 路径、文件名里的同名片段不算。返回 `(出现位置, 目标数)`，目标按首次出现顺序编号。
-/// 出现次数超过 [`MAX_TARGET_OCCURRENCES`]、或某个出现位置的外壳包住了另一个目标（`SM4Utils(user_id)`）时返回 `None`。
+/// 去掉目标会留下残缺写法、或拆开会丢掉问题含义时返回 `None`：出现次数超过 [`MAX_TARGET_OCCURRENCES`]；
+/// 外壳包住了另一个目标（`SM4Utils(user_id)`）；目标挨着没能并入限定名的 `::`、`#`（`::SM4`、`SM4::<T>`、
+/// `Foo#bar`）；目标挨着调用链箭头（`A -> B`，问的是两者之间的关系）。
 fn find_occurrences(text: &str, names: &[String]) -> Option<(Vec<Occurrence>, usize)> {
     // 标识符字符都是 ASCII，按字节扫描即可（多字节字符的字节都 >= 0x80，不会被当成标识符）。
     let bytes = text.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
     let mut paths = PathSpans::default();
     let mut seen = 0usize;
     let mut targets: Vec<Vec<usize>> = Vec::new();
@@ -295,10 +299,13 @@ fn find_occurrences(text: &str, names: &[String]) -> Option<(Vec<Occurrence>, us
                 i += 1;
             }
             segments.push((seg_start, i));
-            if i + 1 < bytes.len() && bytes[i] == b'.' && ident(bytes[i + 1]) {
-                i += 1;
-            } else {
-                break;
+            let separator = [&b"::"[..], b"."]
+                .into_iter()
+                .find(|sep| bytes[i..].starts_with(sep))
+                .filter(|sep| bytes.get(i + sep.len()).is_some_and(|&b| ident_start(b)));
+            match separator {
+                Some(sep) => i += sep.len(),
+                None => break,
             }
         }
         let end = i;
@@ -323,6 +330,12 @@ fn find_occurrences(text: &str, names: &[String]) -> Option<(Vec<Occurrence>, us
         }
         if paths.covers(text, start, end) {
             continue;
+        }
+        let dangling = ["::", "#"]
+            .iter()
+            .any(|sep| text[..start].ends_with(sep) || text[end..].starts_with(sep));
+        if dangling || beside_flow_arrow(text, start, end) {
+            return None;
         }
         matched.sort_unstable();
         let target = match targets.iter().position(|t| *t == matched) {
@@ -377,6 +390,19 @@ impl PathSpans {
         }
         self.spans.iter().any(|&(s, e)| start >= s && start < e)
     }
+}
+
+/// 目标挨着（可隔空白）调用链箭头（`->`、`→`、`=>` …，与 `patterns::FLOW_ARROW` 一致）。
+fn beside_flow_arrow(text: &str, start: usize, end: usize) -> bool {
+    // 箭头至多 3 个字符：只看目标前后各 3 个字符，不扫描全文。
+    let head: Vec<char> = text[..start].trim_end().chars().rev().take(3).collect();
+    let head: String = head.into_iter().rev().collect();
+    let tail: String = text[end..].trim_start().chars().take(3).collect();
+    FLOW_ARROW
+        .spans(&head)
+        .iter()
+        .any(|&(_, e)| e == head.len())
+        || FLOW_ARROW.match_at(&tail, 0)
 }
 
 /// 把 token 区间扩展到写法外壳：紧随的参数表 `X(...)`、`@X`、`[X]`、反引号。
@@ -671,6 +697,9 @@ mod tests {
             "BCrypt 和 bcrypt 的区别",
             // 限定名里的两段是一个目标
             "UserService.getUserById 在哪里调用",
+            // Rust/C++ 限定名：`::` 连接的各段是一个目标
+            "UserService::get_user_by_id 的实现在哪里",
+            "std::collections::HashMap 怎么用",
             // 同一个限定名写两遍、或限定名与它命中的线索单独出现：仍是一个目标
             "UserService.getUserById 在哪里调用，UserService.getUserById 返回什么",
             "BCrypt.encode 和 BCrypt 的区别",
@@ -866,5 +895,49 @@ mod tests {
                 "`x;y` 里 BCrypt 的实现，`p;q` 怎么配置",
             ]
         );
+    }
+
+    #[test]
+    fn rust_and_cpp_qualified_names() {
+        // 两个 `::` 限定名是两个目标。`Foo`、`bar` 这类短普通词不是代码线索（真实提取器返回空），
+        // 这里用注入的线索验证拆分本身；下面再用真实提取器验证同样结构的问题。
+        let terms = ["Foo", "bar", "Baz", "qux"].map(IdentTerm::strong);
+        assert_eq!(
+            split_target_queries_with("Foo::bar 和 Baz::qux 的区别", &terms).unwrap(),
+            ["Foo::bar 的区别", "Baz::qux 的区别"]
+        );
+        assert_eq!(split("Foo::bar 和 Baz::qux 的区别"), None);
+        assert_eq!(
+            split("UserService::get_user_by_id 和 OrderService::get_order_by_id 的区别").unwrap(),
+            [
+                "UserService::get_user_by_id 的区别",
+                "OrderService::get_order_by_id 的区别",
+            ]
+        );
+        // `.` 与 `::` 混用的限定名同样是一个目标。
+        assert_eq!(
+            split("crate::auth::SM4Cipher.encrypt 和 BCrypt 的实现").unwrap(),
+            ["crate::auth::SM4Cipher.encrypt 的实现", "BCrypt 的实现"]
+        );
+    }
+
+    #[test]
+    fn unsafe_joiners_and_flow_arrows_are_not_split() {
+        // 没能并入限定名的 `::`、`#`：去掉目标会留下残缺写法。
+        for q in [
+            "::SM4Cipher 和 BCrypt 的实现",
+            "SM4Cipher::<Key> 和 BCrypt 的实现",
+            "SM4Cipher#encrypt 和 BCrypt 的实现",
+        ] {
+            assert_eq!(split(q), None, "{q}");
+        }
+        // 调用链箭头连着两个目标：问的是两者之间的关系，拆开就丢了这层意思。
+        for q in [
+            "SM4Cipher -> BCryptHasher 的调用链",
+            "SM4Cipher→BCryptHasher 是怎么调用的",
+            "从 SM4Cipher => BCryptHasher 经过哪些方法",
+        ] {
+            assert_eq!(split(q), None, "{q}");
+        }
     }
 }
