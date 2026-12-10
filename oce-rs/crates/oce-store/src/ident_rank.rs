@@ -383,6 +383,28 @@ pub(crate) struct Scored {
     pub score: f64,
 }
 
+/// 注解噪声过滤：对注解类标识符，只要 scope 里存在「定义/处理用法」的 chunk，
+/// 就把只贴了 `@X`、没有定义/处理用法的 chunk 从该标识符的命中里去掉（贴注解的业务代码常有几十上百个，
+/// 交给融合后会把真正的处理类挤出名额）；一个命中位都不剩的 chunk 整个丢弃，仍命中其它标识符的保留。
+/// 没有任何处理用法时（例如问「@Transactional 用在哪些地方」）不过滤，贴注解的 chunk 就是仅有的证据。
+pub(crate) fn drop_annotation_noise(scored: &mut Vec<Scored>, needles: &[Needle]) {
+    let mut strip = 0u32;
+    for (i, n) in needles.iter().enumerate() {
+        let bit = 1u32 << i;
+        if n.annotation && scored.iter().any(|s| s.handler_mask & bit != 0) {
+            strip |= bit;
+        }
+    }
+    if strip == 0 {
+        return;
+    }
+    for s in scored.iter_mut() {
+        // 只剥离「命中了但没有处理用法」的注解位。
+        s.mask &= !(strip & !s.handler_mask);
+    }
+    scored.retain(|s| s.mask != 0);
+}
+
 /// 通道内选择：
 /// 1. 选择性足够的标识符先各保底取一个得分最高的命中（防止命中多的标识符吃掉全部名额）；
 /// 2. 其余名额按得分降序补满；每个文件最多 `max_per_path` 条。
@@ -649,6 +671,38 @@ mod tests {
         // 名次分数严格递减且在 (0, 1]。
         assert!(out.windows(2).all(|w| w[0].score > w[1].score));
         assert!(out.iter().all(|h| h.score > 0.0 && h.score <= 1.0));
+    }
+
+    #[test]
+    fn annotation_noise_only_dropped_when_handlers_exist() {
+        let n = needles(&["@CestcIgnore", "SM4"]);
+        let mut noisy: Vec<Scored> = (0..80)
+            .map(|i| scored(&format!("c{i}.java"), 1, 0b01, 130.0))
+            .collect();
+        let mut handler = scored("h.java", 1, 0b01, 200.0);
+        handler.handler_mask = 0b01;
+        // 贴注解但同时命中 SM4 的 chunk 保留（只剥离注解位）。
+        noisy.push(scored("both.java", 1, 0b11, 220.0));
+        noisy.push(handler);
+        drop_annotation_noise(&mut noisy, &n);
+        let mut paths: Vec<&str> = noisy.iter().map(|s| s.hit.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["both.java", "h.java"]);
+        assert_eq!(
+            noisy
+                .iter()
+                .find(|s| s.hit.path == "both.java")
+                .unwrap()
+                .mask,
+            0b10
+        );
+
+        // 没有任何处理用法：不过滤。
+        let mut only_usage: Vec<Scored> = (0..5)
+            .map(|i| scored(&format!("c{i}.java"), 1, 0b01, 130.0))
+            .collect();
+        drop_annotation_noise(&mut only_usage, &n);
+        assert_eq!(only_usage.len(), 5);
     }
 
     #[test]

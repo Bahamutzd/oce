@@ -42,8 +42,8 @@ use tracing::{debug, warn};
 use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
     Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored, build_groups, chunk_score,
-    handler_mask, is_selective, parse_needles, reserve_picks, score_content, select,
-    selectivity_weight, signature,
+    drop_annotation_noise, handler_mask, is_selective, parse_needles, reserve_picks, score_content,
+    select, selectivity_weight, signature,
 };
 
 const SEGS: &str = "ident_sig_segs";
@@ -1392,6 +1392,8 @@ impl Inner {
                 });
             }
         }
+        // 注解噪声：有处理用法时，只贴注解的 chunk 不进入通道输出（也不进保底）。
+        drop_annotation_noise(&mut scored, needles);
         // 保底候选先于 select 取（select 会消耗 scored）：来自本通道自己的排序，不依赖 rerank 幸存者。
         let mut reserved = reserve_picks(&mut scored, &selective, needles);
         let mut hits = select(scored, &selective_idents, top_k, max_per_path);

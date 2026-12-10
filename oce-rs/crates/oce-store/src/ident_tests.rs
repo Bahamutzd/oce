@@ -176,7 +176,8 @@ async fn annotation_handlers_first(pool: DbPool, tag: &str, ann: &str) {
         .await
         .unwrap();
     let ranked = paths(&recall.hits);
-    assert_eq!(recall.hits.len(), 10, "{ranked:?}");
+    // 80 个只贴注解的 Controller 与文档都不进入通道输出，交给融合的只有定义/处理类。
+    assert_eq!(recall.hits.len(), 3, "{ranked:?}");
     let top3: BTreeSet<&str> = ranked[..3].iter().copied().collect();
     assert_eq!(
         top3,
@@ -203,12 +204,12 @@ async fn annotation_handlers_first(pool: DbPool, tag: &str, ann: &str) {
             .flat_map(|g| g.hits.iter())
             .all(|h| !h.content.is_empty())
     );
-    // 每个文件最多 2 个 chunk（这里每文件 1 个 chunk，路径不重复）。
     assert_eq!(ranked.iter().collect::<BTreeSet<_>>().len(), ranked.len());
-    // 文档排在业务代码之后（路径先验）。
-    if let Some(doc) = ranked.iter().position(|p| *p == "CLAUDE.md") {
-        assert!(doc >= 3);
-    }
+    assert!(
+        ranked
+            .iter()
+            .all(|p| !p.starts_with("web/") && *p != "CLAUDE.md")
+    );
 }
 
 #[tokio::test]
