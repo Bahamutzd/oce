@@ -211,7 +211,9 @@ impl ModelGroupService {
         let active_dims_edit = current.status == STATUS_ACTIVE && changes.dimensions.is_some();
         if becomes_active || active_dims_edit {
             let dimensions = changes.dimensions.or(current.dimensions);
-            self.validate_activation(&current, dimensions).await?;
+            let input = changes.max_input_chars.or(current.max_input_chars);
+            self.validate_activation(&current, dimensions, input)
+                .await?;
         }
         self.groups
             .update_group(group_id, changes)
@@ -230,7 +232,7 @@ impl ModelGroupService {
     /// 启用不自动热加载：面板启用后会再调用 `/admin/credentials/reload`。
     pub(crate) async fn activate(&self, group_id: i64) -> OceResult<ModelGroupRecord> {
         let current = self.find(group_id).await?.ok_or_else(not_found)?;
-        self.validate_activation(&current, current.dimensions)
+        self.validate_activation(&current, current.dimensions, current.max_input_chars)
             .await?;
         self.groups
             .activate_group(group_id)
@@ -243,9 +245,10 @@ impl ModelGroupService {
         &self,
         group: &ModelGroupRecord,
         dimensions: Option<i64>,
+        max_input_chars: Option<i64>,
     ) -> OceResult<()> {
         if group.kind == "embed" {
-            self.check_windows(group.max_input_chars, group.input_overlap_chars)?;
+            self.check_windows(max_input_chars, group.input_overlap_chars)?;
             match dimensions {
                 Some(d) if d == self.dense_dim => {}
                 Some(d) => {
@@ -257,16 +260,34 @@ impl ModelGroupService {
                 None => return Err(field_invalid("dimensions", "embed 分组缺少 dimensions")),
             }
         }
-        let usable = self
-            .credentials
-            .list()
-            .await?
-            .iter()
-            .any(|c| c.group_id == Some(group.id) && is_usable_channel(c));
-        if usable {
-            Ok(())
-        } else {
+        // 与运行时 build_pool 一致：active、endpoint 与 model 非空，嵌入还要求有效批预算 >= 分组窗口。
+        let mut excluded = Vec::new();
+        for c in self.credentials.list().await? {
+            if c.group_id != Some(group.id) || !is_usable_channel(&c) {
+                continue;
+            }
+            if group.kind == "embed"
+                && let Err(e) = self.check_batch_budget(max_input_chars, c.max_batch_chars)
+            {
+                let reason = match e {
+                    OceError::Validation { message, .. } => message,
+                    other => other.to_string(),
+                };
+                excluded.push(format!("渠道 {} ({}): {reason}", c.id, c.name));
+                continue;
+            }
+            return Ok(());
+        }
+        if excluded.is_empty() {
             Err(field_invalid("status", "分组没有可用渠道"))
+        } else {
+            Err(field_invalid(
+                "status",
+                format!(
+                    "分组没有可用渠道（以下渠道因字符预算被排除）：{}",
+                    excluded.join("；")
+                ),
+            ))
         }
     }
 
@@ -280,6 +301,7 @@ impl ModelGroupService {
         group_id: Option<i64>,
         dimensions: Option<i64>,
         max_batch_chars: Option<i64>,
+        active: bool,
     ) -> OceResult<()> {
         let group_id = match group_id {
             Some(0) => None,
@@ -304,6 +326,10 @@ impl ModelGroupService {
                 format!("凭据维度 {dimensions} 与分组维度 {group_dims} 不一致"),
             ));
         }
+        // 停用渠道不参与运行，不检查批预算；转为 active 时（含创建/复制即 active）再检查。
+        if !active {
+            return Ok(());
+        }
         self.check_batch_budget(
             group.max_input_chars,
             max_batch_chars.or(existing.and_then(|e| e.max_batch_chars)),
@@ -314,8 +340,14 @@ impl ModelGroupService {
         if data.group_id.is_none() {
             return Ok(());
         }
-        self.check_credential_dimensions(None, data.group_id, data.dimensions, data.max_batch_chars)
-            .await
+        self.check_credential_dimensions(
+            None,
+            data.group_id,
+            data.dimensions,
+            data.max_batch_chars,
+            data.status.as_deref().is_none_or(|s| s == STATUS_ACTIVE),
+        )
+        .await
     }
 
     /// 更新与复制共用；源行不存在时放行，由存储层返回 `None`（404）。
@@ -327,6 +359,7 @@ impl ModelGroupService {
         if changes.group_id.is_none()
             && changes.dimensions.is_none()
             && changes.max_batch_chars.is_none()
+            && changes.status.is_none()
         {
             return Ok(());
         }
@@ -344,6 +377,11 @@ impl ModelGroupService {
             changes.group_id,
             changes.dimensions,
             changes.max_batch_chars,
+            changes
+                .status
+                .as_deref()
+                .unwrap_or(existing.status.as_str())
+                == STATUS_ACTIVE,
         )
         .await
     }
@@ -665,5 +703,67 @@ mod tests {
             ..Default::default()
         };
         assert!(s.update(g.id, grow).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn reactivating_channel_and_group_activation_respect_batch_budget() {
+        let s = service().await;
+        let g = s.create(embed_group("g", Some(DIM))).await.unwrap();
+        // 渠道批预算 1500，分组窗口默认 1000：加入时通过；停用后分组窗口调到 2000（只查启用渠道，放行）
+        let mut small = channel(Some(g.id), Some("http://x"), Some("m"));
+        small.max_batch_chars = Some(1500);
+        let rec = s.credentials.create(small).await.unwrap();
+        let disable = CredentialPatch {
+            status: Some("disabled".into()),
+            ..Default::default()
+        };
+        // 停用本身不受批预算影响
+        s.check_patch(rec.id, &disable).await.unwrap();
+        s.credentials.update(rec.id, disable).await.unwrap();
+        let grow = ModelGroupPatch {
+            max_input_chars: Some(2000),
+            input_overlap_chars: Some(10),
+            ..Default::default()
+        };
+        s.update(g.id, grow).await.unwrap();
+        // 只改 status 为 active：重新检查批预算
+        let enable = CredentialPatch {
+            status: Some("active".into()),
+            ..Default::default()
+        };
+        let err = s.check_patch(rec.id, &enable).await.unwrap_err();
+        assert_eq!(
+            loc(&err),
+            Some(serde_json::json!(["body", "max_batch_chars"]))
+        );
+        // 创建即 active 同样检查；创建为 disabled 放行
+        let mut created = channel(Some(g.id), Some("http://x"), Some("m"));
+        created.max_batch_chars = Some(1500);
+        assert!(s.check_create(&created).await.is_err());
+        created.status = Some("disabled".into());
+        s.check_create(&created).await.unwrap();
+
+        // 分组启用：唯一渠道因字符预算被排除 -> 422 并说明原因
+        s.credentials
+            .update(
+                rec.id,
+                CredentialPatch {
+                    status: Some("active".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let err = s.activate(g.id).await.unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("没有可用渠道") && text.contains("字符预算"),
+            "{text}"
+        );
+        // 补一个预算足够的渠道后可启用
+        let mut ok = channel(Some(g.id), Some("http://x"), Some("m"));
+        ok.max_batch_chars = Some(3000);
+        s.credentials.create(ok).await.unwrap();
+        assert_eq!(s.activate(g.id).await.unwrap().status, "active");
     }
 }
