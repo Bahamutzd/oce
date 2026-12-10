@@ -8,7 +8,7 @@ use oce_app::api::{
     GcResult, QueueStatus, ReloadResult, RequeueStaleResult, ResetMode, ResetQueueResult,
     RetrievalConfigResult,
 };
-use oce_core::credentials::CredentialRecord;
+use oce_core::credentials::{CredentialRecord, ModelGroupRecord};
 use oce_core::reports::{
     ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, RetrievalReport,
     StorageReport, TokensReport,
@@ -19,9 +19,10 @@ use super::QueryParams;
 use crate::AppState;
 use crate::dto::{
     CredentialCreateRequest, CredentialDuplicateRequest, CredentialListResponse,
-    CredentialPatchRequest, GcRequest, QueueResetMode, QueueResetRequest, RequeueStaleRequest,
-    RetrievalConfigPatchRequest, RetrievalConfigResponse, RetrievalQueryListResponse,
-    normalize_effective,
+    CredentialPatchRequest, GcRequest, ModelGroupCreateRequest, ModelGroupListResponse,
+    ModelGroupPatchRequest, ModelGroupRuntimeResponse, QueueResetMode, QueueResetRequest,
+    RequeueStaleRequest, RetrievalConfigPatchRequest, RetrievalConfigResponse,
+    RetrievalQueryListResponse, normalize_effective,
 };
 use crate::errors::{ApiError, ApiJson, ApiResult, FieldError};
 
@@ -39,6 +40,20 @@ pub fn router() -> Router<AppState> {
         .route(
             "/admin/credentials/{credential_id}/duplicate",
             post(duplicate_credential),
+        )
+        .route(
+            "/admin/model-groups",
+            get(list_model_groups).post(create_model_group),
+        )
+        // 静态段 `runtime` 优先于 `{group_id}`（axum 路由器按具体度匹配，与注册顺序无关）。
+        .route("/admin/model-groups/runtime", get(model_group_runtime))
+        .route(
+            "/admin/model-groups/{group_id}",
+            patch(update_model_group).delete(delete_model_group),
+        )
+        .route(
+            "/admin/model-groups/{group_id}/activate",
+            post(activate_model_group),
         )
         .route(
             "/admin/bench/retrieval-config",
@@ -131,6 +146,69 @@ async fn duplicate_credential(
 
 async fn reload_credentials(State(state): State<AppState>) -> ApiResult<Json<ReloadResult>> {
     Ok(Json(state.admin.reload_credentials().await?))
+}
+
+// ---------------------------------------------------------------- 模型分组
+
+fn parse_group_id(raw: &str) -> Result<i64, ApiError> {
+    raw.parse::<i64>().map_err(|_| {
+        ApiError::validation(FieldError::new(
+            "int_parsing",
+            vec!["path".into(), "group_id".into()],
+            "Input should be a valid integer, unable to parse string as an integer",
+            Value::String(raw.to_string()),
+        ))
+    })
+}
+
+async fn list_model_groups(
+    State(state): State<AppState>,
+) -> ApiResult<Json<ModelGroupListResponse>> {
+    let groups = state.admin.list_model_groups().await?;
+    Ok(Json(ModelGroupListResponse { groups }))
+}
+
+async fn create_model_group(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<ModelGroupCreateRequest>,
+) -> ApiResult<(StatusCode, Json<ModelGroupRecord>)> {
+    let record = state.admin.create_model_group(request.into()).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+async fn update_model_group(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+    ApiJson(request): ApiJson<ModelGroupPatchRequest>,
+) -> ApiResult<Json<ModelGroupRecord>> {
+    let id = parse_group_id(&group_id)?;
+    Ok(Json(
+        state.admin.update_model_group(id, request.into()).await?,
+    ))
+}
+
+async fn delete_model_group(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let id = parse_group_id(&group_id)?;
+    state.admin.delete_model_group(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn activate_model_group(
+    State(state): State<AppState>,
+    Path(group_id): Path<String>,
+) -> ApiResult<Json<ModelGroupRecord>> {
+    let id = parse_group_id(&group_id)?;
+    Ok(Json(state.admin.activate_model_group(id).await?))
+}
+
+async fn model_group_runtime(
+    State(state): State<AppState>,
+) -> ApiResult<Json<ModelGroupRuntimeResponse>> {
+    let channels = state.admin.model_group_runtime().await?;
+    Ok(Json(ModelGroupRuntimeResponse { channels }))
 }
 
 // ---------------------------------------------------------------- 热改

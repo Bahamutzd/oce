@@ -3,7 +3,10 @@
 //! 请求：serde 默认值 + null 归一；多余字段忽略（serde 默认行为）。
 //! 响应：报表类直接序列化 `oce-core::reports` 读模型（字段名一致），时间为 UTC `Z`，None 输出 null。
 
-use oce_core::credentials::{CredentialCreate, CredentialPatch, CredentialRecord};
+use oce_core::credentials::{
+    ChannelRuntimeStats, CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate,
+    ModelGroupPatch, ModelGroupRecord,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
@@ -372,6 +375,124 @@ impl From<CredentialPatchRequest> for CredentialPatch {
 #[derive(Debug, Serialize)]
 pub struct CredentialListResponse {
     pub credentials: Vec<CredentialRecord>,
+}
+
+// ---------------------------------------------------------------- 运维面：模型分组
+
+/// 分组只支持嵌入与重排；其它取值（含 chat 三类）一律 422。
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelGroupKind {
+    Embed,
+    Rerank,
+}
+
+impl ModelGroupKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Embed => "embed",
+            Self::Rerank => "rerank",
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModelGroupCreateRequest {
+    pub kind: ModelGroupKind,
+    pub name: String,
+    pub model: String,
+    pub status: Option<CredentialStatus>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub dimensions: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub max_input_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub input_overlap_chars: Option<i64>,
+    pub query_instruction: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub top_n: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_float")]
+    pub min_score: Option<f64>,
+    pub note: Option<String>,
+}
+
+impl Validate for ModelGroupCreateRequest {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        for (field, value) in [("name", &self.name), ("model", &self.model)] {
+            if value.trim().is_empty() {
+                errors.push(too_short(vec!["body".into(), field.into()], value));
+            }
+        }
+    }
+}
+
+impl From<ModelGroupCreateRequest> for ModelGroupCreate {
+    fn from(r: ModelGroupCreateRequest) -> Self {
+        Self {
+            kind: r.kind.as_str().into(),
+            name: r.name,
+            model: r.model,
+            status: r.status.map(|s| s.as_str().into()),
+            dimensions: r.dimensions,
+            max_input_chars: r.max_input_chars,
+            input_overlap_chars: r.input_overlap_chars,
+            query_instruction: r.query_instruction,
+            top_n: r.top_n,
+            min_score: r.min_score,
+            note: r.note,
+        }
+    }
+}
+
+/// 部分更新：省略/null 的字段不改；`kind` 创建后不可改（不在请求里，多余字段被忽略）。
+#[derive(Debug, Default, Deserialize)]
+pub struct ModelGroupPatchRequest {
+    pub name: Option<String>,
+    pub model: Option<String>,
+    pub status: Option<CredentialStatus>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub dimensions: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub max_input_chars: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub input_overlap_chars: Option<i64>,
+    pub query_instruction: Option<String>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub top_n: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_float")]
+    pub min_score: Option<f64>,
+    pub note: Option<String>,
+}
+
+impl Validate for ModelGroupPatchRequest {
+    fn validate(&self, _: &mut Vec<FieldError>) {}
+}
+
+impl From<ModelGroupPatchRequest> for ModelGroupPatch {
+    fn from(r: ModelGroupPatchRequest) -> Self {
+        Self {
+            name: r.name,
+            model: r.model,
+            status: r.status.map(|s| s.as_str().into()),
+            dimensions: r.dimensions,
+            max_input_chars: r.max_input_chars,
+            input_overlap_chars: r.input_overlap_chars,
+            query_instruction: r.query_instruction,
+            top_n: r.top_n,
+            min_score: r.min_score,
+            note: r.note,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModelGroupListResponse {
+    pub groups: Vec<ModelGroupRecord>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModelGroupRuntimeResponse {
+    pub channels: Vec<ChannelRuntimeStats>,
 }
 
 // ---------------------------------------------------------------- 运维面：队列 / GC / 热改

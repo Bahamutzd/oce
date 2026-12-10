@@ -11,7 +11,10 @@ use chrono::{TimeZone, Utc};
 use http_body_util::BodyExt;
 use oce_app::api::*;
 use oce_config::Settings;
-use oce_core::credentials::{CredentialCreate, CredentialPatch, CredentialRecord};
+use oce_core::credentials::{
+    ChannelRuntimeStats, CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate,
+    ModelGroupPatch, ModelGroupRecord,
+};
 use oce_core::metrics::{ApiCallRecord, MetricsSink};
 use oce_core::reports::*;
 use oce_core::{OceError, OceResult};
@@ -100,6 +103,27 @@ impl RetrievalApi for StubRetrieval {
             nonindexed: vec![],
             checkpoint_not_found: true,
         })
+    }
+}
+
+fn sample_group(id: i64) -> ModelGroupRecord {
+    ModelGroupRecord {
+        id,
+        kind: "embed".into(),
+        name: "g".into(),
+        model: "m".into(),
+        status: "disabled".into(),
+        dimensions: Some(1024),
+        max_input_chars: None,
+        input_overlap_chars: None,
+        query_instruction: None,
+        top_n: None,
+        min_score: None,
+        note: None,
+        channel_count: 2,
+        active_channel_count: 1,
+        created_at: Some(Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap()),
+        updated_at: None,
     }
 }
 
@@ -196,6 +220,42 @@ impl AdminApi for StubAdmin {
             pool_size: 2,
             reason: None,
         })
+    }
+    async fn list_model_groups(&self) -> OceResult<Vec<ModelGroupRecord>> {
+        self.record("list_groups".into())?;
+        Ok(vec![sample_group(1)])
+    }
+    async fn create_model_group(&self, d: ModelGroupCreate) -> OceResult<ModelGroupRecord> {
+        self.record(format!(
+            "create_group {} {:?} {:?} {:?}",
+            d.kind, d.status, d.dimensions, d.query_instruction
+        ))?;
+        Ok(sample_group(3))
+    }
+    async fn update_model_group(&self, id: i64, c: ModelGroupPatch) -> OceResult<ModelGroupRecord> {
+        self.record(format!(
+            "update_group {id} {:?} {:?} {:?}",
+            c.name, c.status, c.query_instruction
+        ))?;
+        Ok(sample_group(id))
+    }
+    async fn delete_model_group(&self, id: i64) -> OceResult<()> {
+        self.record(format!("delete_group {id}"))
+    }
+    async fn activate_model_group(&self, id: i64) -> OceResult<ModelGroupRecord> {
+        self.record(format!("activate_group {id}"))?;
+        Ok(sample_group(id))
+    }
+    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeStats>> {
+        self.record("group_runtime".into())?;
+        Ok(vec![ChannelRuntimeStats {
+            credential_id: 5,
+            kind: "embed".into(),
+            group_id: 1,
+            name: "ch".into(),
+            requests: 3,
+            ..Default::default()
+        }])
     }
     async fn queue_status(&self) -> OceResult<QueueStatus> {
         self.record("queue".into())?;
@@ -1020,6 +1080,182 @@ async fn credential_not_found_and_conflict() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn model_groups_crud_and_runtime() {
+    let h = harness();
+    let (s, v) = admin_get(&h, "/admin/model-groups").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["groups"][0]["id"], 1);
+    assert_eq!(v["groups"][0]["channel_count"], 2);
+    assert_eq!(v["groups"][0]["created_at"], "2024-01-02T03:04:05Z");
+
+    // runtime 不能被当成 {group_id}
+    let (s, v) = admin_get(&h, "/admin/model-groups/runtime").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "group_runtime");
+    assert_eq!(v["channels"][0]["credential_id"], 5);
+    assert_eq!(v["channels"][0]["requests"], 3);
+
+    let (s, v) = admin_post(
+        &h,
+        "/admin/model-groups",
+        json!({"kind": "embed", "name": "g", "model": "m", "dimensions": "1024", "query_instruction": ""}),
+    )
+    .await;
+    assert_eq!((s, v["id"].clone()), (StatusCode::CREATED, json!(3)));
+    assert_eq!(
+        h.admin.last(),
+        "create_group embed None Some(1024) Some(\"\")"
+    );
+
+    let (s, _, v) = send(
+        &h,
+        Method::PATCH,
+        "/admin/model-groups/4",
+        Some(ADMIN_KEY),
+        Some(json!({"name": "x", "status": "active", "query_instruction": ""})),
+    )
+    .await;
+    assert_eq!((s, v["id"].clone()), (StatusCode::OK, json!(4)));
+    assert_eq!(
+        h.admin.last(),
+        "update_group 4 Some(\"x\") Some(\"active\") Some(\"\")"
+    );
+
+    let (s, v) = admin_post(&h, "/admin/model-groups/4/activate", json!(null)).await;
+    assert_eq!((s, v["id"].clone()), (StatusCode::OK, json!(4)));
+    assert_eq!(h.admin.last(), "activate_group 4");
+
+    let (s, _, v) = send(
+        &h,
+        Method::DELETE,
+        "/admin/model-groups/4",
+        Some(ADMIN_KEY),
+        None,
+    )
+    .await;
+    assert_eq!((s, v), (StatusCode::NO_CONTENT, Value::Null));
+}
+
+#[tokio::test]
+async fn model_groups_request_validation_422() {
+    let h = harness();
+    for body in [
+        json!({"kind": "llm_rerank", "name": "g", "model": "m"}),
+        json!({"kind": "bogus", "name": "g", "model": "m"}),
+        json!({"kind": "embed", "name": "", "model": "m"}),
+        json!({"kind": "embed", "name": "g", "model": ""}),
+        json!({"kind": "embed", "name": "g", "model": "m", "status": "paused"}),
+        json!({"name": "g", "model": "m"}),
+    ] {
+        let (s, v) = admin_post(&h, "/admin/model-groups", body.clone()).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(v["detail"].is_array());
+    }
+    let (s, _, _) = send(
+        &h,
+        Method::PATCH,
+        "/admin/model-groups/1",
+        Some(ADMIN_KEY),
+        Some(json!({"status": "paused"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _, v) = send(
+        &h,
+        Method::DELETE,
+        "/admin/model-groups/abc",
+        Some(ADMIN_KEY),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["detail"][0]["loc"], json!(["path", "group_id"]));
+}
+
+#[tokio::test]
+async fn model_groups_error_mapping_and_auth() {
+    let h = harness();
+    *h.admin.fail.lock().unwrap() = Some(|| OceError::NotFound("model group not found".into()));
+    let (s, _, v) = send(
+        &h,
+        Method::DELETE,
+        "/admin/model-groups/9",
+        Some(ADMIN_KEY),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v),
+        (
+            StatusCode::NOT_FOUND,
+            json!({"detail": "model group not found"})
+        )
+    );
+    let (s, _) = admin_post(&h, "/admin/model-groups/9/activate", json!(null)).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    *h.admin.fail.lock().unwrap() = Some(|| OceError::CredentialConflict("分组下还有渠道".into()));
+    let (s, _, _) = send(
+        &h,
+        Method::DELETE,
+        "/admin/model-groups/1",
+        Some(ADMIN_KEY),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = admin_post(
+        &h,
+        "/admin/model-groups",
+        json!({"kind": "rerank", "name": "g", "model": "m"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    *h.admin.fail.lock().unwrap() = Some(|| OceError::Validation {
+        message: "分组没有可用渠道".into(),
+        code: "VALIDATION_ERROR".into(),
+        details: Default::default(),
+    });
+    let (s, _) = admin_post(&h, "/admin/model-groups/1/activate", json!(null)).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 鉴权：缺 key 与数据面 key 都不能访问
+    *h.admin.fail.lock().unwrap() = None;
+    for (method, uri) in [
+        (Method::GET, "/admin/model-groups"),
+        (Method::POST, "/admin/model-groups"),
+        (Method::GET, "/admin/model-groups/runtime"),
+        (Method::PATCH, "/admin/model-groups/1"),
+        (Method::DELETE, "/admin/model-groups/1"),
+        (Method::POST, "/admin/model-groups/1/activate"),
+    ] {
+        for key in [None, Some(KEY)] {
+            let (s, _, _) = send(&h, method.clone(), uri, key, Some(json!({}))).await;
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn credential_group_fields_pass_through_and_serialize() {
+    let h = harness();
+    let (s, _, _) = send(
+        &h,
+        Method::PATCH,
+        "/admin/credentials/7",
+        Some(ADMIN_KEY),
+        Some(json!({"group_id": 0, "max_concurrency": 4, "tpm_limit": 100})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v) = admin_get(&h, "/admin/credentials").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["credentials"][0].get("group_id").is_some());
+    assert!(v["credentials"][0].get("max_concurrency").is_some());
 }
 
 #[tokio::test]

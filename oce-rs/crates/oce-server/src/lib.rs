@@ -86,7 +86,7 @@ fn cors_layer(cors_origins: &str) -> Option<CorsLayer> {
 }
 
 /// 已注册的路由模板（`{x}` 匹配任意单段）；仅用于尾斜杠重定向的判定，需与 `routes::*` 保持一致。
-const KNOWN_ROUTES: [&str; 25] = [
+const KNOWN_ROUTES: [&str; 29] = [
     "/health",
     "/version",
     "/find-missing",
@@ -103,6 +103,10 @@ const KNOWN_ROUTES: [&str; 25] = [
     "/admin/credentials/reload",
     "/admin/credentials/{credential_id}",
     "/admin/credentials/{credential_id}/duplicate",
+    "/admin/model-groups",
+    "/admin/model-groups/runtime",
+    "/admin/model-groups/{group_id}",
+    "/admin/model-groups/{group_id}/activate",
     "/admin/bench/retrieval-config",
     "/admin/reports/api-calls",
     "/admin/reports/index-inventory",

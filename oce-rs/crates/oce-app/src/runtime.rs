@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use oce_config::{Settings, apply_hot_patch, effective_snapshot};
-use oce_core::credentials::CredentialResolver;
+use oce_core::credentials::{ChannelRuntimeStats, CredentialResolver};
 use oce_core::metrics::MetricsSink;
 use oce_core::ports::{ChunkLookup, Embedder, IdentSearchStore, LLMClient, SearchStore};
 use oce_core::{OceError, OceResult};
@@ -249,6 +249,12 @@ impl RetrievalRuntime {
 
     pub(crate) fn snapshot(&self) -> RetrievalConfigResult {
         self.state.load().config_result(None)
+    }
+
+    /// 各渠道运行时统计（`GET /admin/model-groups/runtime`）。
+    // TODO: 待 oce-providers 提供 `channel_stats()` 后接入（embedder 与当前 reranker 的统计合并）；此前返回空列表。
+    pub(crate) fn channel_stats(&self) -> Vec<ChannelRuntimeStats> {
+        Vec::new()
     }
 
     /// 重新解析全部 kind 的生效凭据并原子替换（对应 Python `_CredentialRuntime.reload`）。

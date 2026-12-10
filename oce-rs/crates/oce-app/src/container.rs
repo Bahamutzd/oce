@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use oce_chunk::build_chunker;
 use oce_config::Settings;
-use oce_core::credentials::{CredentialAdminStore, CredentialResolver};
+use oce_core::credentials::{CredentialAdminStore, CredentialResolver, ModelGroupAdminStore};
 use oce_core::metrics::{MetricsSink, NoopMetricsSink};
 use oce_core::ports::{ChunkLookup, Embedder, Queue, UnitOfWorkFactory};
 use oce_core::reports::{MetricsWriter, ReportsReader};
@@ -117,7 +117,8 @@ impl Container {
 
         let credential_store = Arc::new(SqlCredentialStore::new(pool.clone()));
         let resolver: Arc<dyn CredentialResolver> = credential_store.clone();
-        let credential_admin: Arc<dyn CredentialAdminStore> = credential_store;
+        let credential_admin: Arc<dyn CredentialAdminStore> = credential_store.clone();
+        let group_admin: Arc<dyn ModelGroupAdminStore> = credential_store;
         let uow_factory: Arc<dyn UnitOfWorkFactory> =
             Arc::new(SqlUnitOfWorkFactory::new(pool.clone()));
         let chunk_lookup: Arc<dyn ChunkLookup> = Arc::new(SqlChunkLookup::new(pool.clone()));
@@ -225,6 +226,8 @@ impl Container {
             (!settings.milvus.is_remote()).then(|| PathBuf::from(&settings.milvus.endpoint));
         let admin = AdminService::new(AdminDeps {
             credentials: credential_admin,
+            groups: group_admin,
+            dense_dim: i64::try_from(settings.milvus.dense_dim).unwrap_or(i64::MAX),
             indexing,
             runtime,
             reports,

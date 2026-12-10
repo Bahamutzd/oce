@@ -11,7 +11,10 @@
 
 use async_trait::async_trait;
 use oce_core::OceResult;
-use oce_core::credentials::{CredentialCreate, CredentialPatch, CredentialRecord};
+use oce_core::credentials::{
+    ChannelRuntimeStats, CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate,
+    ModelGroupPatch, ModelGroupRecord,
+};
 use oce_core::reports::{
     ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, RetrievalQueryDetail,
     RetrievalReport, StorageReport, TokensReport,
@@ -178,6 +181,21 @@ pub trait AdminApi: Send + Sync {
     ) -> OceResult<CredentialRecord>;
     /// 重新解析全部 kind 的生效凭据并原子替换。
     async fn reload_credentials(&self) -> OceResult<ReloadResult>;
+
+    // ---- 模型分组（/admin/model-groups）。分组不存在 → `OceError::NotFound("model group not found")`。
+    async fn list_model_groups(&self) -> OceResult<Vec<ModelGroupRecord>>;
+    async fn create_model_group(&self, data: ModelGroupCreate) -> OceResult<ModelGroupRecord>;
+    async fn update_model_group(
+        &self,
+        group_id: i64,
+        changes: ModelGroupPatch,
+    ) -> OceResult<ModelGroupRecord>;
+    /// 组内还有渠道 → `OceError::CredentialConflict`。
+    async fn delete_model_group(&self, group_id: i64) -> OceResult<()>;
+    /// 校验失败 → `OceError::Validation`；不自动热加载。
+    async fn activate_model_group(&self, group_id: i64) -> OceResult<ModelGroupRecord>;
+    /// 各渠道的运行时统计（来自模型调用层）。
+    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeStats>>;
 
     async fn queue_status(&self) -> OceResult<QueueStatus>;
     async fn reset_queue(&self, mode: ResetMode, requeue: bool) -> OceResult<ResetQueueResult>;

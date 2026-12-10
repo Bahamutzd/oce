@@ -1,0 +1,457 @@
+//! 模型分组管理用例（设计文档 §6）：分组 CRUD、启用校验、凭据入组的维度校验。
+//!
+//! 存储层只保证 kind 一致、分组存在、同名/启用冲突；与「运行配置」相关的校验
+//! （嵌入维度等于向量库维度、组内有可用渠道）依赖应用层信息，放在这里。
+
+use std::sync::Arc;
+
+use oce_core::credentials::{
+    CredentialAdminStore, CredentialCreate, CredentialPatch, CredentialRecord,
+    ModelGroupAdminStore, ModelGroupCreate, ModelGroupPatch, ModelGroupRecord,
+};
+use oce_core::{OceError, OceResult};
+
+const STATUS_ACTIVE: &str = "active";
+
+pub(crate) struct ModelGroupService {
+    groups: Arc<dyn ModelGroupAdminStore>,
+    credentials: Arc<dyn CredentialAdminStore>,
+    /// 向量库稠密维度（`MILVUS_DENSE_DIM`）：嵌入分组启用时必须一致。
+    dense_dim: i64,
+}
+
+/// 请求体字段校验失败（422），路径形如 `["body", field]`。
+fn field_invalid(field: &str, message: impl Into<String>) -> OceError {
+    OceError::Validation {
+        message: message.into(),
+        code: "VALIDATION_ERROR".into(),
+        details: [("loc".to_string(), serde_json::json!(["body", field]))].into(),
+    }
+}
+
+fn not_found() -> OceError {
+    OceError::NotFound("model group not found".to_owned())
+}
+
+fn blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
+impl ModelGroupService {
+    pub(crate) fn new(
+        groups: Arc<dyn ModelGroupAdminStore>,
+        credentials: Arc<dyn CredentialAdminStore>,
+        dense_dim: i64,
+    ) -> Self {
+        Self {
+            groups,
+            credentials,
+            dense_dim,
+        }
+    }
+
+    pub(crate) async fn list(&self) -> OceResult<Vec<ModelGroupRecord>> {
+        self.groups.list_groups().await
+    }
+
+    async fn find(&self, group_id: i64) -> OceResult<Option<ModelGroupRecord>> {
+        Ok(self
+            .groups
+            .list_groups()
+            .await?
+            .into_iter()
+            .find(|g| g.id == group_id))
+    }
+
+    pub(crate) async fn create(&self, mut data: ModelGroupCreate) -> OceResult<ModelGroupRecord> {
+        if blank(&data.name) {
+            return Err(field_invalid("name", "name must not be empty"));
+        }
+        if blank(&data.model) {
+            return Err(field_invalid("model", "model must not be empty"));
+        }
+        if data.kind == "embed" {
+            match data.dimensions {
+                None => return Err(field_invalid("dimensions", "embed 分组必须指定 dimensions")),
+                Some(d) if d <= 0 => {
+                    return Err(field_invalid("dimensions", "dimensions 必须为正整数"));
+                }
+                _ => {}
+            }
+        }
+        // 新分组还没有渠道，不可能直接启用：先建后加渠道再启用。
+        if data.status.as_deref() == Some(STATUS_ACTIVE) {
+            return Err(field_invalid(
+                "status",
+                "分组没有可用渠道，请先创建分组并添加渠道后再启用",
+            ));
+        }
+        // 创建时空白查询指令存 NULL。
+        data.query_instruction = data.query_instruction.filter(|v| !blank(v));
+        self.groups.create_group(data).await
+    }
+
+    pub(crate) async fn update(
+        &self,
+        group_id: i64,
+        mut changes: ModelGroupPatch,
+    ) -> OceResult<ModelGroupRecord> {
+        let current = self.find(group_id).await?.ok_or_else(not_found)?;
+        for (field, value) in [("name", &changes.name), ("model", &changes.model)] {
+            if value.as_deref().is_some_and(blank) {
+                return Err(field_invalid(field, format!("{field} must not be empty")));
+            }
+        }
+        if changes.dimensions.is_some_and(|d| d <= 0) {
+            return Err(field_invalid("dimensions", "dimensions 必须为正整数"));
+        }
+        // 补丁里 `None` 表示不改，无法表达「清空」，所以空白统一写成空串；运行时把空串当作未设置。
+        if let Some(v) = changes.query_instruction.as_mut()
+            && blank(v)
+        {
+            v.clear();
+        }
+        let becomes_active = changes.status.as_deref() == Some(STATUS_ACTIVE);
+        let active_dims_edit = current.status == STATUS_ACTIVE && changes.dimensions.is_some();
+        if becomes_active || active_dims_edit {
+            let dimensions = changes.dimensions.or(current.dimensions);
+            self.validate_activation(&current, dimensions).await?;
+        }
+        self.groups
+            .update_group(group_id, changes)
+            .await?
+            .ok_or_else(not_found)
+    }
+
+    pub(crate) async fn delete(&self, group_id: i64) -> OceResult<()> {
+        if self.groups.delete_group(group_id).await? {
+            Ok(())
+        } else {
+            Err(not_found())
+        }
+    }
+
+    /// 启用不自动热加载：面板启用后会再调用 `/admin/credentials/reload`。
+    pub(crate) async fn activate(&self, group_id: i64) -> OceResult<ModelGroupRecord> {
+        let current = self.find(group_id).await?.ok_or_else(not_found)?;
+        self.validate_activation(&current, current.dimensions)
+            .await?;
+        self.groups
+            .activate_group(group_id)
+            .await?
+            .ok_or_else(not_found)
+    }
+
+    /// 启用前提：嵌入维度与向量库一致；组内至少一个 active 且 endpoint、model 都非空的渠道。
+    async fn validate_activation(
+        &self,
+        group: &ModelGroupRecord,
+        dimensions: Option<i64>,
+    ) -> OceResult<()> {
+        if group.kind == "embed" {
+            match dimensions {
+                Some(d) if d == self.dense_dim => {}
+                Some(d) => {
+                    return Err(field_invalid(
+                        "dimensions",
+                        format!("分组维度 {d} 与向量库维度 {} 不一致", self.dense_dim),
+                    ));
+                }
+                None => return Err(field_invalid("dimensions", "embed 分组缺少 dimensions")),
+            }
+        }
+        let usable = self
+            .credentials
+            .list()
+            .await?
+            .iter()
+            .any(|c| c.group_id == Some(group.id) && is_usable_channel(c));
+        if usable {
+            Ok(())
+        } else {
+            Err(field_invalid("status", "分组没有可用渠道"))
+        }
+    }
+
+    /// 凭据加入嵌入分组时：凭据填了 `dimensions` 必须等于分组维度。
+    ///
+    /// `existing` 为被更新/复制的源行（创建时为 `None`）；补丁里没给的字段按源行的有效值判断，
+    /// 所以「只改维度」「复制后继承分组」同样会被校验。分组不存在由存储层报错，这里放行。
+    async fn check_credential_dimensions(
+        &self,
+        existing: Option<&CredentialRecord>,
+        group_id: Option<i64>,
+        dimensions: Option<i64>,
+    ) -> OceResult<()> {
+        let group_id = match group_id {
+            Some(0) => None,
+            Some(id) => Some(id),
+            None => existing.and_then(|e| e.group_id),
+        };
+        let Some(group_id) = group_id else {
+            return Ok(());
+        };
+        let Some(dimensions) = dimensions.or(existing.and_then(|e| e.dimensions)) else {
+            return Ok(());
+        };
+        if let Some(group) = self.find(group_id).await?
+            && group.kind == "embed"
+            && let Some(group_dims) = group.dimensions
+            && group_dims != dimensions
+        {
+            return Err(field_invalid(
+                "dimensions",
+                format!("凭据维度 {dimensions} 与分组维度 {group_dims} 不一致"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_create(&self, data: &CredentialCreate) -> OceResult<()> {
+        if data.group_id.is_none() {
+            return Ok(());
+        }
+        self.check_credential_dimensions(None, data.group_id, data.dimensions)
+            .await
+    }
+
+    /// 更新与复制共用；源行不存在时放行，由存储层返回 `None`（404）。
+    pub(crate) async fn check_patch(
+        &self,
+        credential_id: i64,
+        changes: &CredentialPatch,
+    ) -> OceResult<()> {
+        if changes.group_id.is_none() && changes.dimensions.is_none() {
+            return Ok(());
+        }
+        let Some(existing) = self
+            .credentials
+            .list()
+            .await?
+            .into_iter()
+            .find(|c| c.id == credential_id)
+        else {
+            return Ok(());
+        };
+        self.check_credential_dimensions(Some(&existing), changes.group_id, changes.dimensions)
+            .await
+    }
+}
+
+fn is_usable_channel(c: &CredentialRecord) -> bool {
+    let set = |v: &Option<String>| v.as_deref().is_some_and(|s| !blank(s));
+    c.status == STATUS_ACTIVE && set(&c.endpoint) && set(&c.model)
+}
+
+#[cfg(test)]
+mod tests {
+    use oce_credentials::SqlCredentialStore;
+
+    use super::*;
+
+    const DIM: i64 = 8;
+    static NEXT_KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    async fn service() -> ModelGroupService {
+        let pool = oce_db::connect_and_migrate("sqlite+aiosqlite:///:memory:", 1, 0)
+            .await
+            .expect("sqlite memory db");
+        let store = Arc::new(SqlCredentialStore::new(pool));
+        ModelGroupService::new(store.clone(), store, DIM)
+    }
+
+    fn embed_group(name: &str, dimensions: Option<i64>) -> ModelGroupCreate {
+        ModelGroupCreate {
+            kind: "embed".into(),
+            name: name.into(),
+            model: "m".into(),
+            dimensions,
+            ..Default::default()
+        }
+    }
+
+    fn channel(
+        group_id: Option<i64>,
+        endpoint: Option<&str>,
+        model: Option<&str>,
+    ) -> CredentialCreate {
+        CredentialCreate {
+            kind: "embed".into(),
+            name: "c".into(),
+            // (kind, model, api_key) 唯一：每次生成不同的 key。
+            api_key: format!(
+                "sk-test-{}",
+                NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ),
+            endpoint: endpoint.map(Into::into),
+            model: model.map(Into::into),
+            group_id,
+            ..Default::default()
+        }
+    }
+
+    fn loc(err: &OceError) -> Option<serde_json::Value> {
+        match err {
+            OceError::Validation { details, .. } => details.get("loc").cloned(),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_validates_required_fields() {
+        let s = service().await;
+        let err = s.create(embed_group("g", None)).await.unwrap_err();
+        assert_eq!(loc(&err), Some(serde_json::json!(["body", "dimensions"])));
+        let err = s.create(embed_group("  ", Some(DIM))).await.unwrap_err();
+        assert_eq!(loc(&err), Some(serde_json::json!(["body", "name"])));
+        let mut data = embed_group("g", Some(DIM));
+        data.model = String::new();
+        assert!(matches!(
+            s.create(data).await,
+            Err(OceError::Validation { .. })
+        ));
+        // rerank 不需要 dimensions
+        let rerank = ModelGroupCreate {
+            kind: "rerank".into(),
+            name: "r".into(),
+            model: "rm".into(),
+            ..Default::default()
+        };
+        assert!(s.create(rerank).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn blank_query_instruction_is_normalized() {
+        let s = service().await;
+        let mut data = embed_group("g", Some(DIM));
+        data.query_instruction = Some("   ".into());
+        let g = s.create(data).await.unwrap();
+        assert_eq!(g.query_instruction, None);
+        let patch = ModelGroupPatch {
+            query_instruction: Some("Instruct: x".into()),
+            ..Default::default()
+        };
+        let g = s.update(g.id, patch).await.unwrap();
+        assert_eq!(g.query_instruction.as_deref(), Some("Instruct: x"));
+        let patch = ModelGroupPatch {
+            query_instruction: Some("  ".into()),
+            ..Default::default()
+        };
+        let g = s.update(g.id, patch).await.unwrap();
+        assert_eq!(g.query_instruction.as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn activate_requires_matching_dimensions_and_usable_channel() {
+        let s = service().await;
+        let bad = s.create(embed_group("bad", Some(DIM + 1))).await.unwrap();
+        let err = s.activate(bad.id).await.unwrap_err();
+        assert!(err.to_string().contains("不一致"), "{err}");
+
+        let g = s.create(embed_group("ok", Some(DIM))).await.unwrap();
+        let err = s.activate(g.id).await.unwrap_err();
+        assert!(err.to_string().contains("没有可用渠道"), "{err}");
+
+        // endpoint 或 model 为空的渠道不算可用
+        s.credentials
+            .create(channel(Some(g.id), None, Some("m")))
+            .await
+            .unwrap();
+        s.credentials
+            .create(channel(Some(g.id), Some("http://x"), Some(" ")))
+            .await
+            .unwrap();
+        assert!(s.activate(g.id).await.is_err());
+        s.credentials
+            .create(channel(Some(g.id), Some("http://x/v1"), Some("m")))
+            .await
+            .unwrap();
+        let active = s.activate(g.id).await.unwrap();
+        assert_eq!(active.status, "active");
+        assert!(matches!(s.activate(9999).await, Err(OceError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn patch_status_active_goes_through_activation_checks() {
+        let s = service().await;
+        let g = s.create(embed_group("g", Some(DIM))).await.unwrap();
+        let to_active = ModelGroupPatch {
+            status: Some("active".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            s.update(g.id, to_active.clone()).await,
+            Err(OceError::Validation { .. })
+        ));
+        s.credentials
+            .create(channel(Some(g.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        // 同一个补丁里把维度改错也要被拒绝
+        let wrong = ModelGroupPatch {
+            dimensions: Some(DIM + 2),
+            ..to_active.clone()
+        };
+        assert!(s.update(g.id, wrong).await.is_err());
+        assert_eq!(s.update(g.id, to_active).await.unwrap().status, "active");
+        assert!(matches!(
+            s.update(777, ModelGroupPatch::default()).await,
+            Err(OceError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn delete_maps_not_found_and_conflict() {
+        let s = service().await;
+        assert!(matches!(s.delete(5).await, Err(OceError::NotFound(_))));
+        let g = s.create(embed_group("g", Some(DIM))).await.unwrap();
+        let cred = s
+            .credentials
+            .create(channel(Some(g.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        assert!(matches!(
+            s.delete(g.id).await,
+            Err(OceError::CredentialConflict(_))
+        ));
+        s.credentials.delete(cred.id).await.unwrap();
+        s.delete(g.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_dimensions_must_match_group() {
+        let s = service().await;
+        let g = s.create(embed_group("g", Some(DIM))).await.unwrap();
+        let mut bad = channel(Some(g.id), Some("http://x"), Some("m"));
+        bad.dimensions = Some(DIM + 1);
+        let err = s.check_create(&bad).await.unwrap_err();
+        assert_eq!(loc(&err), Some(serde_json::json!(["body", "dimensions"])));
+        let mut good = bad.clone();
+        good.dimensions = Some(DIM);
+        s.check_create(&good).await.unwrap();
+
+        // 未入组、维度不符的凭据：以补丁加入组时按源行维度校验；group_id=0 不校验
+        let mut loose = channel(None, Some("http://x"), Some("m"));
+        loose.dimensions = Some(DIM + 1);
+        let rec = s.credentials.create(loose).await.unwrap();
+        let join = CredentialPatch {
+            group_id: Some(g.id),
+            ..Default::default()
+        };
+        assert!(s.check_patch(rec.id, &join).await.is_err());
+        let leave = CredentialPatch {
+            group_id: Some(0),
+            dimensions: Some(DIM + 1),
+            ..Default::default()
+        };
+        s.check_patch(rec.id, &leave).await.unwrap();
+        let fixed = CredentialPatch {
+            group_id: Some(g.id),
+            dimensions: Some(DIM),
+            ..Default::default()
+        };
+        s.check_patch(rec.id, &fixed).await.unwrap();
+        // 源不存在放行（由存储层返回 404）
+        s.check_patch(4242, &join).await.unwrap();
+    }
+}

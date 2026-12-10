@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oce_core::credentials::{
-    CredentialAdminStore, CredentialCreate, CredentialPatch, CredentialRecord,
+    ChannelRuntimeStats, CredentialAdminStore, CredentialCreate, CredentialPatch, CredentialRecord,
+    ModelGroupAdminStore, ModelGroupCreate, ModelGroupPatch, ModelGroupRecord,
 };
 use oce_core::ports::{Queue, VectorIndex};
 use oce_core::reports::{
@@ -23,6 +24,7 @@ use crate::api::{
     RetrievalConfigResult,
 };
 use crate::indexing::IndexingService;
+use crate::model_groups::ModelGroupService;
 use crate::runtime::RetrievalRuntime;
 use crate::worker::EmbedWorker;
 
@@ -55,6 +57,7 @@ impl HotConfigGate {
 
 pub struct AdminService {
     credentials: Arc<dyn CredentialAdminStore>,
+    model_groups: ModelGroupService,
     indexing: Arc<IndexingService>,
     runtime: Arc<RetrievalRuntime>,
     reports: Arc<dyn ReportsReader>,
@@ -69,6 +72,9 @@ pub struct AdminService {
 
 pub(crate) struct AdminDeps {
     pub credentials: Arc<dyn CredentialAdminStore>,
+    pub groups: Arc<dyn ModelGroupAdminStore>,
+    /// 向量库稠密维度（`milvus.dense_dim`）：嵌入分组启用时必须一致。
+    pub dense_dim: i64,
     pub indexing: Arc<IndexingService>,
     pub runtime: Arc<RetrievalRuntime>,
     pub reports: Arc<dyn ReportsReader>,
@@ -83,6 +89,11 @@ pub(crate) struct AdminDeps {
 impl AdminService {
     pub(crate) fn new(deps: AdminDeps) -> Self {
         Self {
+            model_groups: ModelGroupService::new(
+                deps.groups,
+                deps.credentials.clone(),
+                deps.dense_dim,
+            ),
             credentials: deps.credentials,
             indexing: deps.indexing,
             runtime: deps.runtime,
@@ -162,6 +173,7 @@ impl AdminApi for AdminService {
     }
 
     async fn create_credential(&self, data: CredentialCreate) -> OceResult<CredentialRecord> {
+        self.model_groups.check_create(&data).await?;
         self.credentials.create(data).await
     }
 
@@ -170,6 +182,9 @@ impl AdminApi for AdminService {
         credential_id: i64,
         changes: CredentialPatch,
     ) -> OceResult<CredentialRecord> {
+        self.model_groups
+            .check_patch(credential_id, &changes)
+            .await?;
         self.credentials
             .update(credential_id, changes)
             .await?
@@ -189,6 +204,9 @@ impl AdminApi for AdminService {
         credential_id: i64,
         changes: CredentialPatch,
     ) -> OceResult<CredentialRecord> {
+        self.model_groups
+            .check_patch(credential_id, &changes)
+            .await?;
         self.credentials
             .duplicate(credential_id, changes)
             .await?
@@ -197,6 +215,34 @@ impl AdminApi for AdminService {
 
     async fn reload_credentials(&self) -> OceResult<ReloadResult> {
         self.runtime.reload_credentials().await
+    }
+
+    async fn list_model_groups(&self) -> OceResult<Vec<ModelGroupRecord>> {
+        self.model_groups.list().await
+    }
+
+    async fn create_model_group(&self, data: ModelGroupCreate) -> OceResult<ModelGroupRecord> {
+        self.model_groups.create(data).await
+    }
+
+    async fn update_model_group(
+        &self,
+        group_id: i64,
+        changes: ModelGroupPatch,
+    ) -> OceResult<ModelGroupRecord> {
+        self.model_groups.update(group_id, changes).await
+    }
+
+    async fn delete_model_group(&self, group_id: i64) -> OceResult<()> {
+        self.model_groups.delete(group_id).await
+    }
+
+    async fn activate_model_group(&self, group_id: i64) -> OceResult<ModelGroupRecord> {
+        self.model_groups.activate(group_id).await
+    }
+
+    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeStats>> {
+        Ok(self.runtime.channel_stats())
     }
 
     async fn queue_status(&self) -> OceResult<QueueStatus> {
