@@ -40,6 +40,19 @@ setup_groups() {
   api POST /admin/model-groups/$gr/activate > "$OUT/activate-rerank.json"
   api POST /admin/credentials/reload > "$OUT/reload.json"
   api GET /admin/model-groups > "$OUT/groups.json"
+  # 分组必须真正生效，否则后面的评测会沿用单条委托、得出「两遍一致」的假阳性。
+  python3 - "$OUT" <<'PY' || return 1
+import json, sys
+out = sys.argv[1]
+for kind in ("embed", "rerank"):
+    d = json.load(open(f"{out}/activate-{kind}.json"))
+    if d.get("status") != "active":
+        sys.exit(f"启用 {kind} 分组失败: {json.dumps(d, ensure_ascii=False)}")
+r = json.load(open(f"{out}/reload.json"))
+if r.get("reloaded") is not True or r.get("pool_size") != 3:
+    sys.exit(f"热加载未生效或嵌入渠道数不是 3: {r}")
+print("分组已启用并热加载:", r)
+PY
 }
 cd "$ROOT/oce-py"
 run() {
@@ -58,7 +71,8 @@ run() {
   kill $spid; wait $spid 2>/dev/null
   rm -rf "$data"
 }
-run baseline && run groups
+run baseline || exit 1
+run groups || exit 1
 python3 - "$OUT" <<'PY'
 import collections, glob, json, os, sys
 out = sys.argv[1]
