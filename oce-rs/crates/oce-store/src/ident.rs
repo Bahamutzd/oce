@@ -60,6 +60,8 @@ const COL_STRIDE: i64 = SIG_BITS_N as i64;
 const HANDLER_GROUP_CAP: usize = 300;
 /// 其它语言（C#/TS）的定义/处理用法分组最多收集的候选 chunk（真命中通常只有个位数）。
 const AUX_GROUP_CAP: usize = 100;
+/// 全部辅助分组合计最多进入正文验证的候选数（各分组轮流取），给普通分组留足验证名额。
+const AUX_TOTAL_CAP: usize = 300;
 /// 每个普通分组最多收集的候选 chunk。
 const BASE_GROUP_CAP: usize = 250;
 /// 强注解标识符（`@X`）的普通分组验证上限：处理类可能排在候选很靠后的位置，
@@ -145,9 +147,37 @@ struct BaseList {
 }
 
 struct ScanOut {
-    /// 「处理/定义」分组的候选与按 scope 过滤后最多取的个数。
-    handler: Vec<(Vec<Hash>, usize)>,
+    handler: Vec<Vec<Hash>>,
+    /// 其它语言的定义/处理用法分组：排在 `handler` 之后，合计受 [`AUX_TOTAL_CAP`] 限制。
+    aux: Vec<Vec<Hash>>,
+    /// 收集深度（范围外命中多时加深），`union` 按它放大辅助分组的合计上限。
+    depth: usize,
     base: Vec<Option<BaseList>>,
+}
+
+/// 各列表轮流取（第 k 轮取每个列表的第 k 个），跳过已有的，新增至多 `budget` 个。
+fn round_robin<'a>(
+    lists: impl Iterator<Item = Vec<&'a Hash>>,
+    seen: &mut HashSet<Hash>,
+    out: &mut Vec<Hash>,
+    budget: usize,
+) {
+    let lists: Vec<Vec<&Hash>> = lists.collect();
+    let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+    let mut added = 0;
+    for k in 0..longest {
+        for list in &lists {
+            if added >= budget {
+                return;
+            }
+            if let Some(h) = list.get(k) {
+                if seen.insert(**h) {
+                    out.push(**h);
+                    added += 1;
+                }
+            }
+        }
+    }
 }
 
 impl ScanOut {
@@ -157,11 +187,17 @@ impl ScanOut {
     fn union(&self) -> Vec<Hash> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for h in self.handler.iter().flat_map(|(list, _)| list) {
+        for h in self.handler.iter().flatten() {
             if seen.insert(*h) {
                 out.push(*h);
             }
         }
+        round_robin(
+            self.aux.iter().map(|l| l.iter().collect()),
+            &mut seen,
+            &mut out,
+            AUX_TOTAL_CAP * self.depth,
+        );
         let longest = self
             .base
             .iter()
@@ -186,13 +222,28 @@ impl ScanOut {
     fn order(&self, in_scope: &HashSet<Hash>) -> (Vec<Hash>, Vec<usize>, Vec<usize>, bool) {
         let mut seen: HashSet<Hash> = HashSet::new();
         let mut ordered: Vec<Hash> = Vec::new();
-        for (list, limit) in &self.handler {
-            for h in list.iter().filter(|h| in_scope.contains(*h)).take(*limit) {
+        for list in &self.handler {
+            for h in list
+                .iter()
+                .filter(|h| in_scope.contains(*h))
+                .take(HANDLER_GROUP_CAP)
+            {
                 if seen.insert(*h) {
                     ordered.push(*h);
                 }
             }
         }
+        round_robin(
+            self.aux.iter().map(|l| {
+                l.iter()
+                    .filter(|h| in_scope.contains(*h))
+                    .take(AUX_GROUP_CAP)
+                    .collect()
+            }),
+            &mut seen,
+            &mut ordered,
+            AUX_TOTAL_CAP,
+        );
         let mut est_total = vec![0usize; self.base.len()];
         let mut taken = vec![0usize; self.base.len()];
         let mut shortfall = false;
@@ -1143,6 +1194,8 @@ impl Inner {
 
         let mut out = ScanOut {
             handler: Vec::new(),
+            aux: Vec::new(),
+            depth,
             base: (0..needle_count).map(|_| None).collect(),
         };
         for (gi, group) in groups.iter().enumerate() {
@@ -1150,8 +1203,10 @@ impl Inner {
                 .iter()
                 .filter_map(|(si, pos)| hash_at(*si, *pos))
                 .collect();
-            if group.handler {
-                out.handler.push((hashes, caps[gi] / depth));
+            if group.aux {
+                out.aux.push(hashes);
+            } else if group.handler {
+                out.handler.push(hashes);
             } else {
                 let limit = if totals[gi] > COMMON_THRESHOLD && !group.short && shallow[group.ident]
                 {
@@ -1540,6 +1595,8 @@ mod union_tests {
         };
         let scan = ScanOut {
             handler: Vec::new(),
+            aux: Vec::new(),
+            depth: 1,
             base: vec![
                 Some(list(0..8_000)),
                 Some(list(10_000..18_000)),
@@ -1551,5 +1608,34 @@ mod union_tests {
         assert_eq!(union.len(), 24_001);
         let kept: HashSet<Hash> = union.into_iter().take(LOCATE_MAX).collect();
         assert!(kept.contains(&h(30_000)), "第四个标识符的唯一候选被截掉了");
+    }
+
+    /// 7 个类型名各有 5 个满额的辅助分组（共 3500 个互不重叠的候选）：辅助候选合计不超过上限，
+    /// 第 7 个标识符唯一的普通候选仍在正文验证范围内，且每个辅助分组都轮到了。
+    #[test]
+    fn aux_groups_share_a_total_budget() {
+        let aux: Vec<Vec<Hash>> = (0..35u32)
+            .map(|g| (g * 1_000..g * 1_000 + 100).map(h).collect())
+            .collect();
+        let base_only = BaseList {
+            total: 1,
+            limit: 250,
+            hashes: vec![h(99_999)],
+        };
+        let scan = ScanOut {
+            handler: Vec::new(),
+            aux,
+            depth: 1,
+            base: vec![Some(base_only)],
+        };
+        let union = scan.union();
+        assert_eq!(union.len(), AUX_TOTAL_CAP + 1);
+        let in_scope: HashSet<Hash> = union.iter().copied().collect();
+        let (ordered, ..) = scan.order(&in_scope);
+        assert_eq!(ordered.len(), AUX_TOTAL_CAP + 1);
+        assert!(ordered[..MAX_VERIFY.min(ordered.len())].contains(&h(99_999)));
+        for g in 0..35u32 {
+            assert!(ordered.contains(&h(g * 1_000)), "辅助分组 {g} 没轮到");
+        }
     }
 }

@@ -206,7 +206,7 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
                 let w = words[0];
                 if w.chars().count() <= MAX_LEN && !NON_SYMBOL_TERMS.contains(&w) {
                     // 裸写的 `[AllowAnonymous]`、`[CestcIgnore(...)]`：C# 特性，按注解处理；
-                    // Markdown 链接 `[X](url)` 不算，只认首字母大写的驼峰名（`arr[i]`、`[WIP]` 不算）。
+                    // Markdown 链接 `[X](url)` 不算，只认首字母大写的名字（`arr[i]`、`[WIP]` 不算）。
                     let bracketed = i > 0
                         && chars[i - 1].1 == '['
                         && match chars.get(j).map(|&(_, ch)| ch) {
@@ -214,7 +214,11 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
                             Some('(') => true,
                             _ => false,
                         };
-                    if code_shaped(w) && bracketed && first_upper(w) {
+                    // 中文问句里的 `[Authorize]`（单个首字母大写词）同样按特性处理。
+                    let attribute = bracketed
+                        && first_upper(w)
+                        && (code_shaped(w) || (has_cjk && weak_library_name(w)));
+                    if attribute {
                         push_unique(&mut found, format!("@{w}"), false);
                     } else if code_shaped(w) {
                         push_unique(&mut found, w.to_owned(), false);
@@ -364,6 +368,9 @@ mod tests {
         assert_eq!(terms("见 [CestcIgnore](docs/a.md)"), ["CestcIgnore"]);
         assert_eq!(terms("items[maxSize] 越界"), ["maxSize"]);
         assert!(terms("[WIP] fix login").is_empty());
+        assert_eq!(terms("[Authorize] 是怎么校验角色的"), ["@Authorize"]);
+        // 英文问句里的 `[Feature]` 这类普通单词不算。
+        assert!(terms("[Feature] add login page").is_empty());
         assert!(terms("`[1, 2, 3]` 是什么").is_empty());
     }
 
