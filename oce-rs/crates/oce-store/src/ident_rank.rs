@@ -336,6 +336,10 @@ pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
             return true;
         }
         let keyword = |kw: &str| before.ends_with(kw) && starts_word(b, at - kw.len());
+        // C#/TS 的声明必须是代码：同一行前面已有注释起始或未闭合的引号时，是注释或字符串里的示例文本。
+        if in_comment_or_string(b, at) {
+            return false;
+        }
         if keyword("class ") {
             // 类名是 `X` 本身或 `XAttribute`。
             let suffixed = !has_attribute_suffix(bare)
@@ -360,6 +364,42 @@ pub(crate) fn defines_annotation(orig: &str, lc: &str, bare: &str) -> bool {
         }
         false
     })
+}
+
+/// `at` 所在行里、`at` 之前是否已经进入注释（`//`、`/*`、文档注释行首的 `*`）或未闭合的字符串。
+/// 只看本行，跨行的块注释与模板字符串不处理（漏判只会退回不按注解处理）。
+fn in_comment_or_string(b: &[u8], at: usize) -> bool {
+    let line_start = b[..at]
+        .iter()
+        .rposition(|c| *c == b'\n')
+        .map_or(0, |p| p + 1);
+    let line = &b[line_start..at];
+    if line.trim_ascii_start().starts_with(b"*") {
+        return true;
+    }
+    let mut quote: Option<u8> = None;
+    let mut k = 0;
+    while k < line.len() {
+        let c = line[k];
+        match quote {
+            Some(q) => {
+                if c == b'\\' {
+                    k += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if matches!(c, b'\'' | b'"' | b'`') {
+                    quote = Some(c);
+                } else if c == b'/' && matches!(line.get(k + 1), Some(b'/' | b'*')) {
+                    return true;
+                }
+            }
+        }
+        k += 1;
+    }
+    quote.is_some()
 }
 
 /// C# 特性类的基类判定：类名之后（可有泛型参数 `<T>`、主构造函数 `(…)`）同一行的 `:` 后面，**第一个**类型
@@ -539,6 +579,8 @@ fn decorator_token(b: &[u8], s: usize, e: usize) -> bool {
 fn decorator_body(b: &[u8], start: usize) -> bool {
     let limit = (start + DECORATOR_BODY_MAX).min(b.len());
     let mut depth = 0i32;
+    // 泛型参数/实参 `<T, U>` 里的逗号不是声明符分隔（`=>` 的 `>` 不算闭合）。
+    let mut angle = 0i32;
     let mut i = start;
     while i < limit {
         let c = b[i];
@@ -574,7 +616,10 @@ fn decorator_body(b: &[u8], start: usize) -> bool {
                     return false;
                 }
             }
-            b';' | b',' if depth == 0 => return false,
+            b'<' => angle += 1,
+            b'>' if angle > 0 && b[i - 1] != b'=' => angle -= 1,
+            b';' if depth == 0 => return false,
+            b',' if depth == 0 && angle == 0 => return false,
             b'\n' if depth == 0 => {
                 let next = &b[skip_ws(b, i + 1).min(b.len())..];
                 if STATEMENT_STARTS
@@ -1259,6 +1304,24 @@ mod tests {
             "export const Permission = { a: 1 }, Public = () => SetMetadata('public', true);",
             "export const Permission = 'perm', Public = () => SetMetadata('public', true);",
             "export const Permission = make(1), Public = () => SetMetadata('public', true);",
+        ] {
+            assert!(!defines(text, "permission"), "{text}");
+        }
+        // 多个泛型参数的装饰器工厂。
+        assert!(defines(
+            "export function Permission<T, U>(x: T, y: U): MethodDecorator {\n  return () => {};\n}",
+            "permission"
+        ));
+        assert!(defines(
+            "export const Permission = <T, U>(x: T) => SetMetadata('perm', x);",
+            "permission"
+        ));
+        // 声明本身在字符串或注释里（示例文本）不算。
+        for text in [
+            "const sample = \"function Permission(): MethodDecorator {}\";",
+            "// function Permission(): MethodDecorator {}",
+            " * export const Permission = () => SetMetadata('perm', true);",
+            "/* class PermissionAttribute : Attribute {} */",
         ] {
             assert!(!defines(text, "permission"), "{text}");
         }

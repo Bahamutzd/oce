@@ -207,8 +207,12 @@ pub fn extract_ident_terms(text: &str) -> Vec<IdentTerm> {
                 if w.chars().count() <= MAX_LEN && !NON_SYMBOL_TERMS.contains(&w) {
                     // 裸写的 `[AllowAnonymous]`、`[CestcIgnore(...)]`：C# 特性，按注解处理；
                     // Markdown 链接 `[X](url)` 不算，只认首字母大写的名字（`arr[i]`、`[WIP]` 不算）。
+                    // `[` 前紧跟接收者（`cache[CacheKey]`、`f()[Key]`）是下标，不是特性。
                     let bracketed = i > 0
                         && chars[i - 1].1 == '['
+                        && (i < 2
+                            || !(is_ident_char(chars[i - 2].1)
+                                || matches!(chars[i - 2].1, ')' | ']')))
                         && match chars.get(j).map(|&(_, ch)| ch) {
                             Some(']') => chars.get(j + 1).is_none_or(|&(_, ch)| ch != '('),
                             Some('(') => true,
@@ -367,6 +371,8 @@ mod tests {
         // Markdown 链接、下标、普通单词不算特性。
         assert_eq!(terms("见 [CestcIgnore](docs/a.md)"), ["CestcIgnore"]);
         assert_eq!(terms("items[maxSize] 越界"), ["maxSize"]);
+        assert_eq!(terms("cache[CacheKey] 如何读取缓存"), ["CacheKey"]);
+        assert_eq!(terms("load()[CacheKey] 是什么"), ["CacheKey"]);
         assert!(terms("[WIP] fix login").is_empty());
         assert_eq!(terms("[Authorize] 是怎么校验角色的"), ["@Authorize"]);
         // 英文问句里的 `[Feature]` 这类普通单词不算。
