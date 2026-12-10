@@ -214,14 +214,9 @@ impl SlidingWindow {
         id
     }
 
-    /// 修正最近一条用量恰为 `reserved` 的记录（调用方只知道估算值、不知道编号时用）。
-    fn settle_latest(&mut self, reserved: f64, actual: f64) {
-        if let Some(event) = self
-            .events
-            .iter_mut()
-            .rev()
-            .find(|e| (e.2 - reserved).abs() < 1e-9)
-        {
+    /// 按实际用量修正编号为 `id` 的那一条；已滑出窗口（找不到）就什么都不改，绝不碰别的记录。
+    fn settle(&mut self, id: u64, actual: f64) {
+        if let Some(event) = self.events.iter_mut().find(|e| e.0 == id) {
             self.sum += actual - event.2;
             event.2 = actual;
         }
@@ -432,16 +427,6 @@ impl Channel {
         })
     }
 
-    /// 重排 TPM 桶按响应里的实际 token 数结算（`actual == 0` 表示没有用量，保持估算）。
-    pub(crate) fn settle_tpm_bucket(&self, estimate: u64, actual: u64) {
-        if actual == 0 {
-            return;
-        }
-        if let Some(tpm) = self.lock().tpm.as_mut() {
-            tpm.settle_latest(estimate.max(1) as f64, actual as f64);
-        }
-    }
-
     pub(crate) fn record_success(&self, tokens: u64) {
         self.successes.fetch_add(1, Ordering::Relaxed);
         self.tokens.fetch_add(tokens, Ordering::Relaxed);
@@ -538,6 +523,18 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// 重排 TPM 按响应里的实际 token 数结算**本次预留的那条事件**（`actual == 0` 表示没有用量，保持估算）。
+    fn settle_tpm(&self, actual: u64) {
+        if actual == 0 {
+            return;
+        }
+        if let Some(id) = self.tpm_taken {
+            if let Some(tpm) = self.channel.lock().tpm.as_mut() {
+                tpm.settle(id, actual as f64);
+            }
+        }
+    }
+
     /// 即将发出 HTTP 请求：此后额度视为已消耗，并计一次请求。
     fn begin(&mut self) {
         self.started = true;
@@ -861,13 +858,30 @@ async fn execute<W: BatchWork>(
     mut lease: Lease,
     index: usize,
     batch: Vec<usize>,
+    attempt_limit: Option<Duration>,
 ) -> Completed {
     // 第一次被 poll 才真正开始 HTTP 尝试：之前被丢弃的 Lease 会退回预留的额度。
     lease.begin();
     let channel = lease.channel.clone();
-    let result = work.send(&channel, &batch, lease.ticket).await;
+    let result = match attempt_limit {
+        // 检索路径：单次尝试只能用总预算的一份。超时按超时故障走失败记账与冷却，再切下一个渠道，
+        // 而不是等外层整体超时把整轮取消（那样挂起的渠道既没有失败计数也没有冷却）。
+        Some(limit) => {
+            match tokio::time::timeout(limit, work.send(&channel, &batch, lease.ticket)).await {
+                Ok(result) => result,
+                Err(_) => Err(AttemptFailure::Transient(format!(
+                    "request timed out after {:.1}s (retrieval budget)",
+                    limit.as_secs_f64()
+                ))),
+            }
+        }
+        None => work.send(&channel, &batch, lease.ticket).await,
+    };
     match &result {
-        Ok(tokens) => channel.record_success(*tokens),
+        Ok(tokens) => {
+            lease.settle_tpm(*tokens);
+            channel.record_success(*tokens);
+        }
         Err(failure) => channel.record_failure(failure, &policy),
     }
     drop(lease);
@@ -940,6 +954,8 @@ async fn run_inner<W: BatchWork>(
         },
     };
     let base = work.base_tokens();
+    // 检索路径的总预算截止时间（与外层 `run_batches` 的整体超时一致）。
+    let deadline = Instant::now() + set.max_timeout();
     let mut inflight: FuturesUnordered<BoxFuture<'_, Completed>> = FuturesUnordered::new();
     let mut idle_waited = Duration::ZERO;
 
@@ -975,8 +991,28 @@ async fn run_inner<W: BatchWork>(
                         &state.tried,
                         retrieval_exclusive,
                     );
+                    // 检索路径：单次尝试时限 = 剩余预算 ÷ 剩余可尝试渠道数（含本次），且不超过该渠道自己的 timeout，
+                    // 保证后面的渠道还有时间；建索引路径不受影响（仍按渠道 timeout）。
+                    let attempt_limit = (mode == DispatchMode::Retrieval).then(|| {
+                        let head_tried: &[u64] = &state.tried[state.queue[0]];
+                        let candidates = (0..n)
+                            .filter(|&i| !(retrieval_exclusive && bit_is_set(head_tried, i)))
+                            .count()
+                            .max(1);
+                        let share = deadline
+                            .saturating_duration_since(Instant::now())
+                            .div_f64(candidates as f64);
+                        share.min(channel.timeout).max(Duration::from_millis(1))
+                    });
                     let batch: Vec<usize> = state.queue.drain(..count).collect();
-                    inflight.push(Box::pin(execute(work, policy, lease, index, batch)));
+                    inflight.push(Box::pin(execute(
+                        work,
+                        policy,
+                        lease,
+                        index,
+                        batch,
+                        attempt_limit,
+                    )));
                 }
                 Selection::Wait { hint, busy } => {
                     wait_hint = hint;
@@ -1122,6 +1158,45 @@ mod tests {
     }
 
     #[test]
+    fn settle_by_id_does_not_touch_other_events_even_with_equal_estimates() {
+        // 同估算值的并发请求乱序完成、跨窗口边界：A(0ms) B(400ms) 都预留 100，A 实际 20、B 实际 200。
+        let base = Instant::now();
+        let at = |ms: u64| base + Duration::from_millis(ms);
+        let mut w = SlidingWindow::new(1000, Duration::from_millis(1000));
+        let a = w.take(at(0), 100.0);
+        let b = w.take(at(400), 100.0);
+        w.settle(b, 200.0); // 先完成的是 B
+        w.settle(a, 20.0);
+        assert_eq!(w.sum, 220.0);
+        // 1100ms：A 已滑出窗口，窗口里只剩 B 的 200（不是 20）。
+        w.prune(at(1100));
+        assert_eq!(w.sum, 200.0);
+        assert_eq!(w.events.len(), 1);
+        // 迟到的 A 结算：事件已滑出，不能改动别的记录。
+        w.settle(a, 999.0);
+        assert_eq!(w.sum, 200.0);
+        assert!(
+            w.wait_for(850.0, 1000.0, at(1100)) > Duration::ZERO,
+            "B 的真实用量必须仍计入"
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_settles_its_own_tpm_event() {
+        let set = ChannelSet::new(vec![spec(None, Some(1000), None)], PoolPolicy::default());
+        let (mut first, mut second) = match (pick(&set, 100), pick(&set, 100)) {
+            (Selection::Acquired { lease: a, .. }, Selection::Acquired { lease: b, .. }) => (a, b),
+            _ => panic!("应放行"),
+        };
+        first.begin();
+        second.begin();
+        second.settle_tpm(300); // 后拿到的先完成
+        first.settle_tpm(50);
+        let sum = set.channels[0].lock().tpm.as_ref().unwrap().sum;
+        assert_eq!(sum, 350.0);
+    }
+
+    #[test]
     fn window_reserves_share_for_retrieval_and_settles_by_actual() {
         let now = Instant::now();
         let mut w = SlidingWindow::new(100, Duration::from_secs(60));
@@ -1134,7 +1209,7 @@ mod tests {
         assert_eq!(w.wait_for(1000.0, 100.0, now), Duration::from_secs(60));
         assert_eq!(w.wait_for(1.0, 100.0, now), Duration::from_secs(60));
         // 实际只用了 30：修正后窗口里合计 30，小请求可立即放行。
-        w.settle_latest(1000.0, 30.0);
+        w.settle(id, 30.0);
         assert_eq!(w.wait_for(60.0, 100.0, now), Duration::ZERO);
         w.remove(id);
         assert_eq!(w.sum, 0.0);

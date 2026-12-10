@@ -1574,3 +1574,35 @@ async fn rerank_split_with_remote_over_return_matches_single_credential() {
     assert_eq!(pool.rerank("q", candidates).await.unwrap(), expected);
     assert_eq!(m2.calls(), 2, "确实拆成了两个请求");
 }
+
+#[tokio::test]
+async fn retrieval_hung_primary_gets_a_share_of_budget_and_is_cooled_down() {
+    // 主、备渠道超时相同（2 秒）：主渠道挂起时单次尝试只能用预算的一半（约 1 秒），
+    // 备用渠道仍有时间完成；挂起的渠道按超时故障计数并进入冷却，而不是被外层整体超时静默取消。
+    let (a, b) = (Mock::with_mode(1, Mode::Hang), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 1, &base_a, "m");
+    let mut cb = embed_channel(2, 2, &base_b, "m");
+    ca.timeout_seconds = 2.0;
+    cb.timeout_seconds = 2.0;
+    let pool = embed_pool(vec![ca, cb]).with_policy(PoolPolicy {
+        failure_cooldown_base: Duration::from_secs(30),
+        failure_cooldown_max: Duration::from_secs(30),
+        ..fast_policy()
+    });
+    let started = Instant::now();
+    pool.embed_query("hello").await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(1800),
+        "{:?}",
+        started.elapsed()
+    );
+    let stats = pool.channel_stats();
+    assert_eq!(stats[0].failures, 1, "挂起算超时故障");
+    assert!(stats[0].cooldown_seconds > 20.0, "主渠道应进入冷却");
+    // 之后的检索直接走备用，不再被挂起的主渠道拖住。
+    let again = Instant::now();
+    pool.embed_query("another").await.unwrap();
+    assert!(again.elapsed() < Duration::from_millis(500));
+    assert_eq!(a.calls(), 1);
+}

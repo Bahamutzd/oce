@@ -185,7 +185,6 @@ impl BatchWork for RerankWork<'_> {
         Box::pin(async move {
             let client = &self.pool.clients[channel.index];
             let docs: Vec<String> = batch.iter().map(|&i| self.documents[i].clone()).collect();
-            let estimate = self.query_tokens + batch.iter().map(|&i| self.tokens[i]).sum::<u64>();
             // 每个子请求都要求返回自己的全部文档（不超过 top_n）：全局 top_n 必然是各子请求 top_n 的并集的子集。
             let payload = post_rerank(
                 &client.client,
@@ -207,7 +206,6 @@ impl BatchWork for RerankWork<'_> {
             let tokens = meta_tokens(&payload);
             // rerank 无 prompt/completion 之分：总量记入 prompt，并按该渠道的 credential_id 记账。
             client.usage.report("rerank", &client.model, tokens, 0);
-            channel.settle_tpm_bucket(estimate, tokens);
             if parsed.len() > expected {
                 self.over_returned.store(true, Ordering::Relaxed);
             }
