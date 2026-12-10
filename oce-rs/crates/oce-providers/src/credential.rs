@@ -16,7 +16,7 @@ use oce_core::credentials::{
 };
 use oce_core::intent::{IntentPrediction, IntentProvider, IntentProviderError};
 use oce_core::metrics::MetricsSink;
-use oce_core::ports::{ChatMessage, Embedder, LLMClient, NoopReranker, Reranker};
+use oce_core::ports::{ChatMessage, Embedder, LLMClient, NoopReranker, RerankOutcome, Reranker};
 use oce_core::{OceError, OceResult, SearchHit};
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -588,6 +588,11 @@ impl CredentialConfiguredReranker {
             .and_then(|d| d.pool.as_ref().map(|pool| pool.channel_stats()))
             .unwrap_or_default()
     }
+
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        let delegate = self.delegate.get_or_init(|| self.build()).await?;
+        delegate.reranker.rerank_checked(query, hits).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,10 +1147,16 @@ mod tests {
             min_score: 0.0,
             ..RerankSettings::default()
         };
-        // 无 key：Noop，原样返回，不发请求
+        // 无 key：Noop，原样返回，不发请求；委托如实报告「未评分」。
         let r = CredentialConfiguredReranker::new(resolver.clone(), settings.clone(), None, None);
         let out = r.rerank("q", vec![hit("a"), hit("b")]).await.unwrap();
         assert_eq!(out.len(), 2);
+        let checked = r
+            .rerank_checked("q", vec![hit("a"), hit("b")])
+            .await
+            .unwrap();
+        assert!(!checked.scored);
+        assert_eq!(checked.hits.len(), 2);
         assert_eq!(hits.rerank.load(Ordering::SeqCst), 0);
 
         // 复用 embed key

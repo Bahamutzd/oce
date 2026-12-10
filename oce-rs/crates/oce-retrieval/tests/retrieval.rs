@@ -11,7 +11,7 @@ use oce_core::errors::{OceError, OceResult};
 use oce_core::intent::QueryIntent;
 use oce_core::ports::{
     ChatMessage, ChunkLookup, Embedder, ExactSearchStore, IdentSearchStore, LLMClient,
-    NoopReranker, PathSearchStore, Reranker, SearchStore,
+    NoopReranker, PathSearchStore, RerankOutcome, Reranker, SearchStore,
 };
 use oce_core::search::{IdentRecall, IdentTerm, PathSearchResult, ReserveGroup, SearchHit};
 use oce_retrieval::selector::CoverageSelector;
@@ -2479,6 +2479,85 @@ async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
     )
     .await;
     assert_eq!(noop_on, noop_off);
+}
+
+/// 像 `OpenAIReranker` 一样显式报告是否评分：`passthrough` 里的查询报告「未评分」，其余都是「已评分」，
+/// 不看分数是否与输入相同。
+struct ExplicitReporting(Arc<ScriptedReranker>);
+
+#[async_trait]
+impl Reranker for ExplicitReporting {
+    async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        self.0.rerank(query, hits).await
+    }
+
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        let scored = !self.0.passthrough.iter().any(|q| q == query);
+        let hits = self.0.rerank(query, hits).await?;
+        Ok(RerankOutcome { hits, scored })
+    }
+}
+
+#[tokio::test]
+async fn split_rerank_keeps_sub_results_whose_scores_equal_the_input() {
+    // 精确召回候选 Sm4Util 原分数 1.0；SM4 子问题只留下它，重排分数取整后也是 1.0：
+    // 这个子问题的全部幸存者分数都与输入相同，但它是真实的评分结果，拆分必须有效。
+    let subs = multi_subs();
+    let scripted = || {
+        let mut r = split_reranker();
+        r.scores
+            .insert(subs[1].clone(), [(SM4_UTIL.to_owned(), 1.0)].into());
+        Arc::new(r)
+    };
+    let run = |reranker: Arc<dyn Reranker>| async move {
+        let blobs: Vec<String> = split_candidates()
+            .iter()
+            .map(|c| c.blob_name.clone())
+            .collect();
+        let mut h = deps_with(
+            FakeStore {
+                default: split_candidates(),
+                ..Default::default()
+            },
+            Some(FakeExact {
+                hits: vec![hit(SM4_UTIL, 1, 20, 1.0)],
+                ..Default::default()
+            }),
+            None,
+        );
+        h.deps.reranker = reranker;
+        RetrievalPipeline::new(h.deps, settings(), false)
+            .with_symbol_extractor(foo_symbols)
+            .search(MULTI_Q, &blobs)
+            .await
+            .unwrap()
+            .hits
+    };
+
+    let explicit = scripted();
+    let out = run(Arc::new(ExplicitReporting(explicit.clone())) as Arc<dyn Reranker>).await;
+    let mut expected = subs.clone();
+    expected.sort();
+    assert_eq!(explicit.sorted_calls(), expected, "不得回退到原问题");
+    let got = paths(&out);
+    assert_eq!(got[0], SM4_UTIL);
+    assert_eq!(out[0].score, 1.0);
+    assert!(got.contains(&ENCRYPT_DATA), "{got:?}");
+
+    // 对照：只凭分数推断（端口的默认实现）会把这个子问题误判成降级，整个拆分被丢弃、回退到原问题。
+    let inferred = scripted();
+    run(inferred.clone() as Arc<dyn Reranker>).await;
+    assert_eq!(inferred.calls().last().map(String::as_str), Some(MULTI_Q));
+
+    // 显式报告「未评分」（降级）时照常回退。
+    let degraded = {
+        let mut r = split_reranker();
+        r.passthrough = vec![subs[2].clone()];
+        Arc::new(r)
+    };
+    run(Arc::new(ExplicitReporting(degraded.clone())) as Arc<dyn Reranker>).await;
+    assert_eq!(degraded.calls().len(), 4);
+    assert_eq!(degraded.calls().last().map(String::as_str), Some(MULTI_Q));
 }
 
 #[tokio::test]

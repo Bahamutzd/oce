@@ -552,8 +552,8 @@ impl RetrievalPipeline {
 
     /// 每个子问题对全部候选各重排一次（并发）。合并：每个候选取它作为幸存者时的最高分，幸存者取并集、按全序排，
     /// 与调用完成先后、候选输入顺序无关。返回 `(合并结果, 各子问题的幸存者)`。
-    /// 任一子问题失败、或原样返回候选（未评分：`NoopReranker`、请求失败降级）时返回 `None`，调用方回退到单查询路径：
-    /// 降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。
+    /// 任一子问题失败、或 reranker 报告原样返回了候选（未评分：`NoopReranker`、请求失败降级）时返回 `None`，
+    /// 调用方回退到单查询路径：降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。
     async fn rerank_split(
         &self,
         queries: &[String],
@@ -563,14 +563,14 @@ impl RetrievalPipeline {
         let results = join_all(
             queries
                 .iter()
-                .map(|q| self.rerank_scored_checked(q, hits.to_vec())),
+                .map(|q| self.rerank_sub_query(q, hits.to_vec())),
         )
         .await;
         let mut per_query: Vec<Vec<SearchHit>> = Vec::with_capacity(results.len());
         for result in results {
             match result {
-                Ok((survivors, false)) => per_query.push(survivors),
-                Ok((_, true)) => {
+                Ok(Some(survivors)) => per_query.push(survivors),
+                Ok(None) => {
                     debug!(
                         "Rerank sub-query returned unscored candidates; using the original query"
                     );
@@ -647,17 +647,6 @@ impl RetrievalPipeline {
     /// 原样返回输入（`NoopReranker`、请求失败降级为检索原顺序）时分数没有被替换，不取整、不重排，
     /// 保持融合顺序。
     async fn rerank_scored(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
-        self.rerank_scored_checked(query, hits)
-            .await
-            .map(|(out, _)| out)
-    }
-
-    /// 同 `rerank_scored`，另返回「是否原样返回了候选」（非空且分数都没被替换）；全部被淘汰（空）不算。
-    async fn rerank_scored_checked(
-        &self,
-        query: &str,
-        hits: Vec<SearchHit>,
-    ) -> OceResult<(Vec<SearchHit>, bool)> {
         let input: HashMap<HitKey, f64> =
             hits.iter().map(|h| (search_hit_key(h), h.score)).collect();
         let mut out = self.deps.reranker.rerank(query, hits).await?;
@@ -670,8 +659,27 @@ impl RetrievalPipeline {
             }
             sort_rerank_output(&mut out);
         }
-        let passthrough = !rescored && !out.is_empty();
-        Ok((out, passthrough))
+        Ok(out)
+    }
+
+    /// 拆分路径的一个子问题：分数来自重排模型时取整、按全序排；原样返回候选（降级）时返回 `None`。
+    /// 依据 reranker 显式报告的状态区分，不凭「分数与输入相同」推断：精确召回候选原分数 1.0、
+    /// 重排分数取整后也是 1.0 时，那样会把有效结果误判成降级。
+    async fn rerank_sub_query(
+        &self,
+        query: &str,
+        hits: Vec<SearchHit>,
+    ) -> OceResult<Option<Vec<SearchHit>>> {
+        let outcome = self.deps.reranker.rerank_checked(query, hits).await?;
+        if !outcome.scored {
+            return Ok(None);
+        }
+        let mut out = outcome.hits;
+        for h in &mut out {
+            h.score = round_score(h.score, self.rerank_score_precision);
+        }
+        sort_rerank_output(&mut out);
+        Ok(Some(out))
     }
 
     /// 幸存者（含未评分的 tail）不足 `rerank_min_keep` 时，按 rerank 前的融合顺序补足。

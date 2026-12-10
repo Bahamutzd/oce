@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use oce_core::OceResult;
 use oce_core::SearchHit;
 use oce_core::metrics::MetricsSink;
-use oce_core::ports::Reranker;
+use oce_core::ports::{RerankOutcome, Reranker};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -358,8 +358,24 @@ fn document_text(hit: &SearchHit) -> String {
 impl Reranker for OpenAIReranker {
     /// 失败一律降级为检索原顺序的前 `top_n`，不向上抛错。
     async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        self.run(query, hits).await.map(|outcome| outcome.hits)
+    }
+
+    /// 显式报告降级：降级结果与「重排分数恰好等于召回分数」无法从分数上区分。
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        self.run(query, hits).await
+    }
+}
+
+impl OpenAIReranker {
+    /// 重排一次；`scored = false` 表示没有拿到模型分数、原样返回了候选（降级）。
+    async fn run(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        let passthrough = |hits: Vec<SearchHit>| RerankOutcome {
+            hits,
+            scored: false,
+        };
         if hits.is_empty() {
-            return Ok(hits);
+            return Ok(passthrough(hits));
         }
         let top_n = self.config.top_n;
         // 缓存只存成功响应的结果：请求失败时降级为检索原顺序，不能被缓存下来。
@@ -373,18 +389,21 @@ impl Reranker for OpenAIReranker {
         });
         if let (Some(cache), Some(key)) = (&self.cache, &key) {
             if let Some(cached) = cache.get(key) {
-                return Ok(hits_from_cache(hits, cached));
+                return Ok(RerankOutcome {
+                    hits: hits_from_cache(hits, cached),
+                    scored: true,
+                });
             }
         }
         let (documents, keep) = self.slim_documents(&hits);
         if documents.is_empty() {
-            return Ok(hits.into_iter().take(top_n).collect());
+            return Ok(passthrough(hits.into_iter().take(top_n).collect()));
         }
         let payload = match self.request(query, &documents).await {
             Ok(payload) => payload,
             Err(error) => {
                 tracing::warn!("Rerank 请求失败，沿用检索顺序: {error}");
-                return Ok(hits.into_iter().take(top_n).collect());
+                return Ok(passthrough(hits.into_iter().take(top_n).collect()));
             }
         };
 
@@ -401,7 +420,10 @@ impl Reranker for OpenAIReranker {
         let tokens = meta_tokens(&payload);
         // rerank 无 prompt/completion 之分：总量记入 prompt。
         self.usage.report("rerank", &self.config.model, tokens, 0);
-        Ok(output)
+        Ok(RerankOutcome {
+            hits: output,
+            scored: true,
+        })
     }
 }
 
@@ -534,6 +556,34 @@ mod tests {
             .await
             .unwrap();
         let names: Vec<_> = out.iter().map(|h| h.blob_name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn reports_degrade_explicitly_even_when_scores_match_the_input() {
+        // 模型给的分数恰好等于召回分数（`hit` 的 0.0）：分数上与降级无法区分，仍要报告「已评分」。
+        let (_m, url) = start(
+            StatusCode::OK,
+            json!({"results": [{"index": 1, "relevance_score": 0.0}]}),
+        )
+        .await;
+        let out = reranker(url, 5, 0.0)
+            .rerank_checked("q", vec![hit("a", "A"), hit("b", "B")])
+            .await
+            .unwrap();
+        assert!(out.scored);
+        assert_eq!(out.hits.len(), 1);
+        assert_eq!(out.hits[0].blob_name, "b");
+        assert_eq!(out.hits[0].score, 0.0);
+
+        // 请求失败降级为检索原顺序：报告「未评分」。
+        let (_m, url) = start(StatusCode::INTERNAL_SERVER_ERROR, json!({})).await;
+        let out = reranker(url, 2, 0.05)
+            .rerank_checked("q", vec![hit("a", "A"), hit("b", "B"), hit("c", "C")])
+            .await
+            .unwrap();
+        assert!(!out.scored);
+        let names: Vec<_> = out.hits.iter().map(|h| h.blob_name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
     }
 

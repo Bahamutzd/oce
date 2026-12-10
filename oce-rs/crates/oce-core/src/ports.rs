@@ -7,7 +7,7 @@
 //! - 所有 trait 都是 `Send + Sync`，以 `Arc<dyn Trait>` 方式注入，由 `oce-app` 的装配层统一组装。
 //! - `allowed_blob_names`：`None` = 不过滤；`Some(&[])` = 没有可搜索内容（实现必须返回空，不得退化为全库）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -343,10 +343,42 @@ pub trait Embedder: Send + Sync {
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>>;
 }
 
+/// 一次重排的结果，以及分数是否来自重排模型。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerankOutcome {
+    pub hits: Vec<SearchHit>,
+    /// `true`：分数来自重排模型（候选全部被淘汰的空结果也算）；`false`：原样返回了候选
+    /// （未启用、请求失败降级为检索原顺序），分数仍是召回分数，不能与重排分数放在一起比较。
+    pub scored: bool,
+}
+
 #[async_trait]
 pub trait Reranker: Send + Sync {
     /// 对召回结果精排，返回重排后的列表。
     async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>>;
+
+    /// 同 [`Reranker::rerank`]，另报告分数是否来自重排模型。只凭「分数与输入相同」分不清降级与恰好同分
+    /// （精确召回候选原分数 1.0，重排分数取整后也是 1.0），所以生产实现（`OpenAIReranker`、`NoopReranker`、
+    /// 凭据委托）都显式报告；默认实现按「没有任何分数被替换」推断，只供不区分两者的简单实现使用。
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        let owned = |h: &SearchHit| {
+            let (blob, path, start, end, discriminator) = h.key();
+            (
+                blob.to_owned(),
+                path.to_owned(),
+                start,
+                end,
+                discriminator.to_owned(),
+            )
+        };
+        let input: HashMap<_, f64> = hits.iter().map(|h| (owned(h), h.score)).collect();
+        let hits = self.rerank(query, hits).await?;
+        let scored = hits.is_empty()
+            || hits
+                .iter()
+                .any(|h| input.get(&owned(h)).is_none_or(|s| *s != h.score));
+        Ok(RerankOutcome { hits, scored })
+    }
 }
 
 /// 不重排（原样返回）。
@@ -357,6 +389,13 @@ pub struct NoopReranker;
 impl Reranker for NoopReranker {
     async fn rerank(&self, _query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
         Ok(hits)
+    }
+
+    async fn rerank_checked(&self, _query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        Ok(RerankOutcome {
+            hits,
+            scored: false,
+        })
     }
 }
 
@@ -428,4 +467,64 @@ pub trait Queue: Send + Sync {
     async fn purge(&self) -> OceResult<usize>;
     /// 只保留给定 blob_name，其余全部剔除，返回剔除条数。
     async fn retain(&self, blob_names: &BTreeSet<String>) -> OceResult<usize>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(path: &str, score: f64) -> SearchHit {
+        SearchHit {
+            blob_name: format!("blob:{path}"),
+            path: path.to_owned(),
+            content: String::new(),
+            score,
+            content_hash: format!("h-{path}"),
+            start_line: 1,
+            end_line: 2,
+        }
+    }
+
+    /// 只实现 `rerank`：给第一个候选打 `score` 分，其余淘汰。
+    struct FirstOnly(f64);
+
+    #[async_trait]
+    impl Reranker for FirstOnly {
+        async fn rerank(&self, _query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+            Ok(hits
+                .into_iter()
+                .take(1)
+                .map(|h| SearchHit { score: self.0, ..h })
+                .collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_rerank_checked_infers_from_replaced_scores() {
+        let input = || vec![hit("a", 0.5), hit("b", 0.4)];
+        // 分数被替换：已评分。
+        let out = FirstOnly(0.9).rerank_checked("q", input()).await.unwrap();
+        assert!(out.scored);
+        assert_eq!(out.hits.len(), 1);
+        // 分数与输入相同：默认实现只能推断为原样返回（生产实现显式报告，不走这里）。
+        assert!(
+            !FirstOnly(0.5)
+                .rerank_checked("q", input())
+                .await
+                .unwrap()
+                .scored
+        );
+        // 全部被淘汰的空结果算已评分。
+        assert!(
+            FirstOnly(0.9)
+                .rerank_checked("q", vec![])
+                .await
+                .unwrap()
+                .scored
+        );
+        // Noop 显式报告未评分。
+        let out = NoopReranker.rerank_checked("q", input()).await.unwrap();
+        assert!(!out.scored);
+        assert_eq!(out.hits, input());
+    }
 }
