@@ -543,18 +543,12 @@ impl RetrievalPipeline {
         }
         audit.add_stage("rerank", elapsed_ms(t));
 
-        // 拆分与 LLM 续评分互斥（拆分时 tail 为空）：只在子问题里幸存的候选当作尾部计入补足。
-        let survivors_tail = if split_extra.is_empty() {
-            &tail
-        } else {
-            &split_extra
-        };
-        let filled = self.fill_to_min_keep(&fused_order, &reranked, survivors_tail);
+        // 拆分时 `hits` 只含原问题的幸存者（源码优先重排、补足、下限都与不拆分时相同），
+        // 只在子问题里幸存的候选另放在 `split_extra`，到选择阶段再按「原问题的选择尽量不动」接上。
+        let filled = self.fill_to_min_keep(&fused_order, &reranked, &tail);
         let mut hits = apply_source_priority(reranked, factor);
         hits.extend(apply_source_priority(tail, factor));
-        // 只在子问题里幸存的候选（分数已封顶）排在原问题的幸存者之后，不参与源码优先重排，
-        // 以免源码优先因子把它们排到原问题幸存者前面。补足项再排在其后，同样不参与。
-        hits.extend(split_extra);
+        // 补足项排在所有幸存者之后，不参与源码优先重排。
         hits.extend(filled);
 
         if use_llm {
@@ -570,38 +564,89 @@ impl RetrievalPipeline {
 
         let t = Instant::now();
         let floor = self.settings.confidence_floor;
-        if split_real_scores.is_empty() {
-            hits.retain(|h| h.score * factor(&h.path) >= floor);
-        } else {
-            // 只在子问题里幸存的候选按真实分数（封顶前）判断下限：封顶只为排在原问题幸存者之后，
-            // 不能让子问题里的高分候选（通用子问题 0.91、封顶成 0.55）被下限误删。
-            hits.retain(|h| {
-                let real = split_real_scores
-                    .get(&search_hit_key(h))
-                    .copied()
-                    .unwrap_or(h.score);
-                real * factor(&h.path) >= floor
-            });
-        }
+        hits.retain(|h| h.score * factor(&h.path) >= floor);
         let selector = self.selector_for(strategy, applied_intent)?;
         let selected = selector.select(&hits, self.settings.final_select_k);
-        // 子问题的保底分组排在标识符通道的分组之后，共用同一个总上限与轮流分配。
-        let split_groups = self.split_reserve_groups(&split_survivors, &hits, factor);
-        let selected = if split_groups.is_empty() {
+        let selected = if split_survivors.is_empty() {
             self.reserve_identifiers(&selector, &hits, selected, reserve)
         } else {
-            let mut groups = reserve.to_vec();
-            groups.extend(split_groups);
-            self.reserve_identifiers(&selector, &hits, selected, &groups)
-        };
-        // 拆分时保底补进来的片段不往前顶：按合并后的候选顺序摆放。没有拆分时逐位不变。
-        let selected = if split_survivors.is_empty() {
-            selected
-        } else {
-            order_like_candidates(selected, &hits)
+            // 只在子问题里幸存的候选按真实分数（封顶前）判断下限：封顶只为维持原问题定的顺序，
+            // 不能让子问题里的高分候选（通用子问题 0.91、封顶成 0.55）被下限误删。与补足项重复的不再计入。
+            let present: HashSet<HitKey> = hits.iter().map(search_hit_key).collect();
+            split_extra.retain(|h| {
+                let key = search_hit_key(h);
+                let real = split_real_scores.get(&key).copied().unwrap_or(h.score);
+                !present.contains(&key) && real * factor(&h.path) >= floor
+            });
+            self.select_with_split(
+                &selector,
+                &hits,
+                &split_extra,
+                selected,
+                reserve,
+                &split_survivors,
+                factor,
+            )
         };
         audit.add_stage("select", elapsed_ms(t));
         Ok(selected)
+    }
+
+    /// 拆分时的最终选择，原则是「原问题的选择结果尽量不动」：
+    /// 1. 只用原问题的幸存者 `hits` 选择（`plain` = `selector.select(hits)`）并做标识符保底，结果与不拆分时一致；
+    /// 2. 名额没满时，用只在子问题里幸存的候选 `extra` 按同样规则（单文件上限、重叠、字符预算）补选，已选的不动；
+    /// 3. 各子问题（含原问题）的保底按「最小改动插入」补进来，不重新跑选择器（见 `insert_split_reserves`）；
+    /// 4. 有改动时，出现在合并候选列表（`hits` 后接 `extra`）里的片段按合并顺序稳定排序，不在列表里的
+    ///    （标识符通道补入、没经过重排的）保持原位；没有改动时原样返回，与不拆分时逐位一致。
+    #[allow(clippy::too_many_arguments)] // 选择器、两段候选、已选结果、两类保底来源与源码因子缺一不可
+    fn select_with_split(
+        &self,
+        selector: &CoverageSelector,
+        hits: &[SearchHit],
+        extra: &[SearchHit],
+        plain: Vec<SearchHit>,
+        reserve: &[ReserveGroup],
+        per_query: &[Vec<SearchHit>],
+        factor: fn(&str) -> f64,
+    ) -> Vec<SearchHit> {
+        let top_k = self.settings.final_select_k;
+        let plain_keys: HashSet<HitKey> = plain.iter().map(search_hit_key).collect();
+        let base = self.reserve_identifiers(selector, hits, plain, reserve);
+        let ident_forced: HashSet<HitKey> = base
+            .iter()
+            .map(search_hit_key)
+            .filter(|key| !plain_keys.contains(key))
+            .collect();
+        let mut result = if base.len() < top_k && !extra.is_empty() {
+            selector.select_after(&base, extra, top_k)
+        } else {
+            base.clone()
+        };
+        let candidates: Vec<SearchHit> = hits.iter().chain(extra).cloned().collect();
+        // 子问题保底与标识符保底共用「不超过总名额一半」的上限。
+        let budget = (top_k / 2).max(1).saturating_sub(ident_forced.len());
+        if budget > 0 {
+            let groups = self.split_reserve_groups(per_query, &candidates, factor);
+            if !groups.is_empty() {
+                let mut position: HashMap<HitKey, usize> = HashMap::with_capacity(candidates.len());
+                for (i, h) in candidates.iter().enumerate() {
+                    position.entry(search_hit_key(h)).or_insert(i);
+                }
+                insert_split_reserves(
+                    selector,
+                    &mut result,
+                    &groups,
+                    ident_forced,
+                    &position,
+                    budget,
+                    top_k,
+                );
+            }
+        }
+        if result == base {
+            return base;
+        }
+        order_like_candidates(result, &candidates)
     }
 
     /// 每个子问题（含排在最前的原问题）对全部候选各重排一次（并发），按「原问题定顺序」合并：
@@ -680,9 +725,9 @@ impl RetrievalPipeline {
         })
     }
 
-    /// 子问题轮流入选：每个子问题一个 `top_n` 保底分组，成员是它的幸存者里通过置信度下限（按该子问题自己的分数）、
-    /// 仍在候选列表 `hits` 里的，按「该子问题的分数 × 源码优先因子」降序（同分按全序）取前 `rerank_split_reserve` 个；
-    /// 分组里放的是候选列表里的副本（合并后的分数）。
+    /// 子问题保底分组：每个子问题（含原问题）一组，成员是它的幸存者里通过置信度下限（按该子问题自己的分数）、
+    /// 仍在候选列表 `hits` 里的，按「该子问题的分数 × 源码优先因子」降序（同分按全序）排出完整名次，
+    /// 目标是凑够 `rerank_split_reserve` 个已在结果里或已插入的成员；分组里放的是候选列表里的副本（合并后的分数）。
     fn split_reserve_groups(
         &self,
         survivors: &[Vec<SearchHit>],
@@ -709,11 +754,7 @@ impl RetrievalPipeline {
                         .total_cmp(&(a.score * factor(&a.path)))
                         .then_with(|| tie_break(a, b))
                 });
-                let group: Vec<SearchHit> = ranked
-                    .into_iter()
-                    .take(target)
-                    .map(|(_, c)| c.clone())
-                    .collect();
+                let group: Vec<SearchHit> = ranked.into_iter().map(|(_, c)| c.clone()).collect();
                 (!group.is_empty()).then_some(ReserveGroup {
                     hits: group,
                     target,
@@ -1405,6 +1446,114 @@ impl RetrievalPipeline {
         sort_by_score_desc(&mut merged);
         merged
     }
+}
+
+/// 子问题保底的「最小改动插入」：各组轮流，每组沿自己的名次往下走，直到凑够 `target` 个已在结果里或已插入的成员。
+/// 与已选片段相同、或同文件且重叠达到阈值的算已在。需要插入时挤掉一个未受保护的片段：插入片段所在文件已达单文件上限，
+/// 挤掉该文件里按合并顺序最靠后的；否则名额已满时，挤掉全局按合并顺序最靠后的。插入后超出字符预算就继续从末尾挤，
+/// 挤不动（只剩受保护的）就放弃这次插入、试本组的下一名。受保护的：`protected` 初值（标识符保底强制补入的），
+/// 以及本次各组已计数或已插入的。插入总数不超过 `budget`。
+fn insert_split_reserves(
+    selector: &CoverageSelector,
+    result: &mut Vec<SearchHit>,
+    groups: &[ReserveGroup],
+    mut protected: HashSet<HitKey>,
+    position: &HashMap<HitKey, usize>,
+    budget: usize,
+    top_k: usize,
+) {
+    let mut cursor = vec![0usize; groups.len()];
+    let mut count = vec![0usize; groups.len()];
+    let mut inserted = 0usize;
+    let mut progressed = true;
+    while progressed && inserted < budget {
+        progressed = false;
+        for (gi, g) in groups.iter().enumerate() {
+            if inserted >= budget {
+                break;
+            }
+            while count[gi] < g.target && cursor[gi] < g.hits.len() {
+                let h = &g.hits[cursor[gi]];
+                cursor[gi] += 1;
+                let key = search_hit_key(h);
+                let present = result.iter().find(|x| {
+                    search_hit_key(x) == key
+                        || (x.path == h.path
+                            && selector.overlaps_selected(h, std::slice::from_ref(x)))
+                });
+                if let Some(present) = present {
+                    protected.insert(search_hit_key(present));
+                    count[gi] += 1;
+                    continue;
+                }
+                if try_insert(selector, result, h, &protected, position, top_k) {
+                    protected.insert(key);
+                    count[gi] += 1;
+                    inserted += 1;
+                    progressed = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// 把 `h` 插入 `result`（规则见 `insert_split_reserves`）；挤掉的片段由插入片段占住它的位置。插不进去时 `result` 不变。
+fn try_insert(
+    selector: &CoverageSelector,
+    result: &mut Vec<SearchHit>,
+    h: &SearchHit,
+    protected: &HashSet<HitKey>,
+    position: &HashMap<HitKey, usize>,
+    top_k: usize,
+) -> bool {
+    let rank = |x: &SearchHit| {
+        position
+            .get(&search_hit_key(x))
+            .copied()
+            .unwrap_or(usize::MAX)
+    };
+    let latest = |result: &[SearchHit], pick: &dyn Fn(&SearchHit) -> bool| {
+        result
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| pick(x) && !protected.contains(&search_hit_key(x)))
+            .max_by_key(|(_, x)| rank(x))
+            .map(|(i, _)| i)
+    };
+    let snapshot = result.clone();
+    let same_path = result.iter().filter(|x| x.path == h.path).count();
+    let victim = if same_path >= selector.max_per_path {
+        match latest(result, &|x| x.path == h.path) {
+            Some(i) => Some(i),
+            None => return false,
+        }
+    } else if result.len() >= top_k {
+        match latest(result, &|_| true) {
+            Some(i) => Some(i),
+            None => return false,
+        }
+    } else {
+        None
+    };
+    match victim {
+        Some(i) => result[i] = h.clone(),
+        None => result.push(h.clone()),
+    }
+    let key = search_hit_key(h);
+    let chars = |r: &[SearchHit]| r.iter().map(|x| x.content.chars().count()).sum::<usize>();
+    while result.len() > 1 && chars(result) > selector.max_chars {
+        match latest(result, &|x| search_hit_key(x) != key) {
+            Some(i) => {
+                result.remove(i);
+            }
+            None => {
+                *result = snapshot;
+                return false;
+            }
+        }
+    }
+    true
 }
 
 /// 最终列表里出现在候选列表 `hits` 中的片段，按它们在 `hits` 里的位置稳定重排、放回它们原来占的位置；

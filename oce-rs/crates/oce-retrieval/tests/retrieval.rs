@@ -2457,7 +2457,8 @@ fn scripted_with(tables: [Vec<(&str, f64)>; 4]) -> ScriptedReranker {
 #[tokio::test]
 async fn split_reserve_fills_in_at_its_merged_position() {
     // 原问题留下 O1..O5；X 只在通用子问题里幸存（0.95），合并后排在原问题幸存者之后。
-    // 只选 4 个时 X 靠保底进入结果，但位置按合并顺序在最后，不顶到第 1 位，分数也不超过原问题最后一个幸存者。
+    // 只选 4 个时 X 靠保底插入：挤掉的是按合并顺序最靠后的未受保护片段 O4（O1、O2 受原问题分组保护，
+    // O3 受 SM4 子问题保护），O1 仍在第 1 位；X 按合并顺序在最后，分数不超过原问题最后一个幸存者。
     let names: Vec<String> = ["O1", "O2", "O3", "O4", "O5", "X"]
         .iter()
         .map(|n| format!("src/{n}.java"))
@@ -2497,9 +2498,171 @@ async fn split_reserve_fills_in_at_its_merged_position() {
     assert_eq!(paths(&plain), [n(0), n(1), n(2), n(3)]);
 }
 
+/// 片段路径 `src/<file>.java`，起始行 `start`（同一文件的不同片段用不同起始行）。
+fn chunk(file: &str, start: u32) -> SearchHit {
+    hit(&format!("src/{file}.java"), start, start + 20, 0.5)
+}
+
+fn label(h: &SearchHit) -> String {
+    format!(
+        "{}:{}",
+        h.path.trim_start_matches("src/").trim_end_matches(".java"),
+        h.start_line
+    )
+}
+
+/// 片段级的打分表：`(文件, 起始行, 分数)`。
+fn chunk_scores(rows: &[(&str, u32, f64)]) -> Vec<(String, u32, f64)> {
+    rows.iter().map(|&(f, s, v)| (f.to_owned(), s, v)).collect()
+}
+
+/// 按「路径 + 起始行」打分的假 reranker（同一文件的不同片段分数不同）；表里没有的候选淘汰。
+struct ChunkReranker {
+    tables: HashMap<String, Vec<(String, u32, f64)>>,
+}
+
+#[async_trait]
+impl Reranker for ChunkReranker {
+    async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        let table = self.tables.get(query).cloned().unwrap_or_default();
+        let mut out: Vec<SearchHit> = hits
+            .into_iter()
+            .filter_map(|h| {
+                let file = h
+                    .path
+                    .trim_start_matches("src/")
+                    .trim_end_matches(".java")
+                    .to_owned();
+                table
+                    .iter()
+                    .find(|(f, s, _)| *f == file && *s == h.start_line)
+                    .map(|&(_, _, score)| SearchHit { score, ..h })
+            })
+            .collect();
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        Ok(out)
+    }
+
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        Ok(RerankOutcome {
+            hits: self.rerank(query, hits).await?,
+            scored: true,
+        })
+    }
+}
+
+async fn run_chunks(
+    candidates: Vec<SearchHit>,
+    tables: [Vec<(String, u32, f64)>; 4],
+    final_select_k: usize,
+    split: bool,
+) -> Vec<String> {
+    let subs = multi_subs();
+    let [original, general, sm4, bcrypt] = tables;
+    let reranker = ChunkReranker {
+        tables: [
+            (MULTI_Q.to_owned(), original),
+            (subs[0].clone(), general),
+            (subs[1].clone(), sm4),
+            (subs[2].clone(), bcrypt),
+        ]
+        .into(),
+    };
+    let blobs: Vec<String> = candidates.iter().map(|h| h.blob_name.clone()).collect();
+    let mut h = deps_with(
+        FakeStore {
+            default: candidates,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    h.deps.reranker = Arc::new(reranker);
+    let settings = RetrievalSettings {
+        final_select_k,
+        ..settings()
+    };
+    RetrievalPipeline::new(h.deps, settings, false)
+        .with_rerank_split_targets(split)
+        .search(MULTI_Q, &blobs)
+        .await
+        .unwrap()
+        .hits
+        .iter()
+        .map(label)
+        .collect()
+}
+
+#[tokio::test]
+async fn split_keeps_the_original_selection_when_sub_query_tops_are_already_in() {
+    // 复现 flask teardown 题的结构：原问题排序 A1、B、C1、D，同文件的 A2、C2 排在后面（第二轮入选）；
+    // 子问题的第 1 名正好是 A2、C2（已在结果里），另有一个只在通用子问题里幸存的 Q。
+    // 旧做法把已入选的 A2、C2 当作受保护成员顶到最前面重新选择，第一轮每文件只取一段，A1、C1 被挤掉。
+    let candidates: Vec<SearchHit> = [
+        ("A", 1),
+        ("B", 1),
+        ("C", 1),
+        ("D", 1),
+        ("A", 100),
+        ("C", 100),
+        ("Q", 1),
+    ]
+    .iter()
+    .map(|&(f, s)| chunk(f, s))
+    .collect();
+    let tables = || {
+        [
+            chunk_scores(&[
+                ("A", 1, 0.95),
+                ("B", 1, 0.9),
+                ("C", 1, 0.85),
+                ("D", 1, 0.8),
+                ("A", 100, 0.7),
+                ("C", 100, 0.65),
+            ]),
+            chunk_scores(&[("A", 100, 0.95), ("B", 1, 0.9), ("Q", 1, 0.85)]),
+            chunk_scores(&[("C", 100, 0.95), ("D", 1, 0.9)]),
+            chunk_scores(&[("A", 1, 0.9), ("C", 1, 0.85)]),
+        ]
+    };
+    let off = run_chunks(candidates.clone(), tables(), 6, false).await;
+    assert_eq!(off, ["A:1", "B:1", "C:1", "D:1", "A:100", "C:100"]);
+    let on = run_chunks(candidates, tables(), 6, true).await;
+    assert_eq!(on, off);
+}
+
+#[tokio::test]
+async fn split_reserve_evicts_the_latest_chunk_of_a_full_file() {
+    // A 文件已有 A1、A2 两段（单文件上限 2）；通用子问题的第 1 名 A3 不在结果里：
+    // 插入时挤掉 A 文件里按合并顺序最靠后的未受保护片段 A2，而不是全局最靠后的 C。
+    let candidates: Vec<SearchHit> = [("A", 1), ("B", 1), ("C", 1), ("A", 100), ("A", 200)]
+        .iter()
+        .map(|&(f, s)| chunk(f, s))
+        .collect();
+    let tables = || {
+        [
+            chunk_scores(&[
+                ("A", 1, 0.95),
+                ("B", 1, 0.9),
+                ("C", 1, 0.85),
+                ("A", 100, 0.8),
+                ("A", 200, 0.7),
+            ]),
+            chunk_scores(&[("A", 200, 0.95)]),
+            chunk_scores(&[("C", 1, 0.9)]),
+            chunk_scores(&[("B", 1, 0.9)]),
+        ]
+    };
+    let off = run_chunks(candidates.clone(), tables(), 6, false).await;
+    assert_eq!(off, ["A:1", "B:1", "C:1", "A:100"]);
+    let on = run_chunks(candidates, tables(), 6, true).await;
+    assert_eq!(on, ["A:1", "B:1", "C:1", "A:200"]);
+}
+
 #[tokio::test]
 async fn identifier_and_split_reserves_share_the_cap() {
-    // 标识符通道保底 3 个不在候选里的片段，子问题也各有没入选的前几名：强制补入的总数不超过 final_select_k / 2。
+    // 标识符通道保底 2 个不在候选里的片段，子问题也各有没入选的前几名：标识符保底先补，子问题保底只用剩下的名额，
+    // 强制补入的总数不超过 final_select_k / 2。
     let names: Vec<String> = (1..=8)
         .map(|i| format!("src/O{i}.java"))
         .chain(["X", "Y", "Z"].map(|n| format!("src/{n}.java")))
@@ -2528,7 +2691,7 @@ async fn identifier_and_split_reserves_share_the_cap() {
             reserved: if ident_reserved {
                 vec![ReserveGroup {
                     hits: ident_only.clone(),
-                    target: 3,
+                    target: 2,
                     top_n: false,
                 }]
             } else {
@@ -2571,10 +2734,15 @@ async fn identifier_and_split_reserves_share_the_cap() {
         .collect();
     assert_eq!(both.len(), 6);
     assert!(forced.len() <= 6 / 2, "{forced:?}");
-    // 两类保底都分到了名额（轮流分配）。
-    assert!(forced.iter().any(|p| p.starts_with("ident/")), "{forced:?}");
-    assert!(
-        forced.iter().any(|p| !p.starts_with("ident/")),
+    // 两类保底都分到了名额：标识符 2 个，子问题 1 个（3 - 2）。
+    assert_eq!(
+        forced.iter().filter(|p| p.starts_with("ident/")).count(),
+        2,
+        "{forced:?}"
+    );
+    assert_eq!(
+        forced.iter().filter(|p| !p.starts_with("ident/")).count(),
+        1,
         "{forced:?}"
     );
 }

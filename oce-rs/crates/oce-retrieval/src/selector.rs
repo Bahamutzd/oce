@@ -50,13 +50,29 @@ impl CoverageSelector {
     /// 字符预算是硬限制（放不下的大片段跳过，继续尝试后面的小片段；首段除外，保证非空）；
     /// `top_k` 是软上限，实际数量受预算与文件数约束。
     pub fn select(&self, hits: &[SearchHit], top_k: usize) -> Vec<SearchHit> {
+        self.select_after(&[], hits, top_k)
+    }
+
+    /// 在已选结果 `kept` 之后，按与 [`CoverageSelector::select`] 相同的规则（两轮、单文件上限、重叠、字符预算、
+    /// `top_k`）继续从 `hits` 里补选；`kept` 原样保留在最前面，不会被挤掉。`kept` 为空时等同 `select`。
+    pub fn select_after(
+        &self,
+        kept: &[SearchHit],
+        hits: &[SearchHit],
+        top_k: usize,
+    ) -> Vec<SearchHit> {
         if top_k == 0 || hits.is_empty() {
-            return Vec::new();
+            return kept.to_vec();
         }
-        let mut selected: Vec<SearchHit> = Vec::new();
+        let mut selected: Vec<SearchHit> = kept.to_vec();
         let mut path_counts: HashMap<&str, usize> = HashMap::new();
         let mut seen: HashSet<HitKey> = HashSet::new();
         let mut used_chars = 0usize;
+        for hit in kept {
+            *path_counts.entry(hit.path.as_str()).or_insert(0) += 1;
+            seen.insert(search_hit_key(hit));
+            used_chars += hit.content.chars().count();
+        }
 
         for prefer_new_path in [true, false] {
             for hit in hits {
@@ -84,7 +100,8 @@ impl CoverageSelector {
         selected
     }
 
-    fn overlaps_selected(&self, candidate: &SearchHit, selected: &[SearchHit]) -> bool {
+    /// `candidate` 与 `selected` 里同文件的某段重叠比例达到 `overlap_threshold`。
+    pub fn overlaps_selected(&self, candidate: &SearchHit, selected: &[SearchHit]) -> bool {
         selected
             .iter()
             .filter(|hit| hit.path == candidate.path)
