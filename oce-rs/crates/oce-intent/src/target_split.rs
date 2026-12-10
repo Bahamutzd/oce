@@ -28,6 +28,41 @@ const CONNECTORS: &[&str] = &[
     "以及", "或者", "还有", "and", "or", "&", "和", "与", "及", "跟", "或", "、", "/", "，", ",",
 ];
 
+/// 删掉目标后，删除处左侧文本不能以这些运算、关系符号结尾，右侧（[`DANGLING_AFTER`]）不能以它们开头：
+/// 留下「用 + 让全局对象…」「到的注册链路…」这类残缺查询。`/`、`&` 作为并列连接词时已随目标一并去掉，
+/// 这里剩下的是没能去掉的。
+const DANGLING_BEFORE: &[&str] = &[
+    "->", "=>", "→", "⇒", "+", "/", "|", "&", "=", "<", ">", "*", "^", "~", "-", "从", "到", "至",
+];
+const DANGLING_AFTER: &[&str] = &[
+    "->", "=>", "→", "⇒", "+", "/", "|", "&", "=", "<", ">", "*", "^", "~", "-", "到", "至",
+];
+
+/// 子问题开头不能是这些（原问题本身就这样开头的除外）：右括号、分隔标点、运算符号与连接词。
+const BAD_START_CHARS: &[char] = &[
+    ')', '）', ']', '】', '>', '}', '》', '」', '』', '”', '’', '，', '。', '、', '；', '：', '？',
+    '！', ',', '.', ';', ':', '?', '!', '…', '—', '～', '·', '+', '/', '|', '&', '=', '*', '^',
+    '~', '-',
+];
+const BAD_START_WORDS: &[&str] = &[
+    "以及", "或者", "还有", "和", "与", "及", "跟", "或", "到", "至", "and", "or", "->", "=>", "→",
+];
+
+/// 括号对（左、右不同的字符）；`"`、`'`、`` ` `` 另按引号处理。
+const BRACKET_PAIRS: &[(char, char)] = &[
+    ('(', ')'),
+    ('（', '）'),
+    ('[', ']'),
+    ('【', '】'),
+    ('<', '>'),
+    ('{', '}'),
+    ('《', '》'),
+    ('「', '」'),
+    ('『', '』'),
+    ('“', '”'),
+    ('‘', '’'),
+];
+
 /// 判断「有没有实质内容」时忽略的疑问词、泛指词与虚词（长的在前）：
 /// 去掉目标后只剩「的实现在哪里」「怎么实现的」「是什么」的子问题对重排没有区分度。
 const CJK_FILLERS: &[&str] = &[
@@ -240,13 +275,13 @@ pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec
             .iter()
             .zip(&targets_in)
             .filter(|(_, targets)| targets.is_empty())
-            .map(|(c, _)| (render(query, c, &occurrences, |_| true), c.delimiter))
-            .collect()
+            .map(|(c, _)| Some((render(query, c, &occurrences, |_| true)?, c.delimiter)))
+            .collect::<Option<_>>()?
     } else {
         // 没有通用子句：从各子句里去掉全部目标（连同悬空的连接词），只留有实质内容的部分。
         let mut parts: Vec<(String, Option<char>)> = Vec::new();
         for c in &clauses {
-            let text = render(query, c, &occurrences, |_| true);
+            let text = render(query, c, &occurrences, |_| true)?;
             if substantive(&text) && !parts.iter().any(|(p, _)| *p == text) {
                 parts.push((text, c.delimiter));
             }
@@ -262,14 +297,23 @@ pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec
             .iter()
             .zip(&targets_in)
             .filter(|(_, targets)| targets.is_empty() || targets.contains(&target))
-            .map(|(c, _)| (render(query, c, &occurrences, |t| t != target), c.delimiter))
-            .collect();
+            .map(|(c, _)| {
+                Some((
+                    render(query, c, &occurrences, |t| t != target)?,
+                    c.delimiter,
+                ))
+            })
+            .collect::<Option<_>>()?;
         let sub = join(&parts, cjk);
         if !sub.is_empty() && !queries.contains(&sub) {
             queries.push(sub);
         }
     }
-    (queries.len() >= 2).then_some(queries)
+    // 总兜底：宁可不拆，也不把残缺的查询送去重排。
+    if queries.len() < 2 || !queries.iter().all(|q| complete(q, query)) {
+        return None;
+    }
+    Some(queries)
 }
 
 /// 找出各目标在问题里的出现位置。按「代码 token」（限定名 `ident((.|::)ident)*`，分隔符与
@@ -406,7 +450,7 @@ fn glued(text: &str, start: usize, end: usize, shelled: bool) -> bool {
     let joiner_before = before.ends_with("::") || before.ends_with('#') || before.ends_with('.');
     let joiner_after = after.starts_with("::") || after.starts_with('#');
     let continued = shelled
-        && (after.starts_with(['(', '['])
+        && (after.starts_with(['(', '[', '（'])
             || after.chars().next().is_some_and(is_ident_char)
             || after
                 .strip_prefix('.')
@@ -415,7 +459,35 @@ fn glued(text: &str, start: usize, end: usize, shelled: bool) -> bool {
                 .chars()
                 .next_back()
                 .is_some_and(|c| is_ident_char(c) || matches!(c, ')' | ']')));
-    joiner_before || joiner_after || continued || beside_flow_arrow(text, start, end)
+    joiner_before
+        || joiner_after
+        || continued
+        || beside_flow_arrow(text, start, end)
+        || in_generics(text, start, end)
+}
+
+/// 目标挨着泛型尖括号或位于 `<…>` 里（`SM4Cipher<KeyType>`、`HashMap<UserId, UserData>`、
+/// `Map<String, SM4Cipher>`）：拆开会留下 `SM4Cipher<>`、`<KeyType>`，保守地不拆。
+/// 往两侧跨过空白、逗号、标识符等类型表达式里的字符（各至多 120 个），先碰到 `<`（左侧）或 `>`（右侧）即算。
+fn in_generics(text: &str, start: usize, end: usize) -> bool {
+    let type_char = |c: &char| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '_' | '$' | '.' | ':' | ',' | ' ' | '\t' | '?' | '&' | '*' | '[' | ']'
+            )
+    };
+    let after = text[end..].trim_start_matches([' ', '\t']);
+    let before = text[..start].trim_end_matches([' ', '\t']);
+    after.starts_with('<')
+        || before.ends_with(['<', '>'])
+        || text[..start]
+            .chars()
+            .rev()
+            .take(120)
+            .find(|c| !type_char(c))
+            == Some('<')
+        || text[end..].chars().take(120).find(|c| !type_char(c)) == Some('>')
 }
 
 /// 目标挨着（可隔空白）调用链箭头（`->`、`→`、`=>` …，与 `patterns::FLOW_ARROW` 一致）。
@@ -431,10 +503,18 @@ fn beside_flow_arrow(text: &str, start: usize, end: usize) -> bool {
         || FLOW_ARROW.match_at(&tail, 0)
 }
 
-/// 把 token 区间扩展到写法外壳：紧随的参数表 `X(...)`、`@X`、`[X]`、反引号。参数表认不出来时返回 `None`。
+/// 把 token 区间扩展到写法外壳：紧随的参数表 `X(...)`（名字与括号之间可以有空白，全角括号同样认，
+/// 如 `SM4Utils (user_id)`、`SM4（国密）`）、`@X`、`[X]`、反引号。参数表认不出来时返回 `None`。
 fn with_shell(text: &str, mut start: usize, mut end: usize) -> Option<(usize, usize)> {
-    if text[end..].starts_with('(') {
-        end = matching_paren(text, end)? + 1;
+    let rest = &text[end..];
+    let open = end + rest.len() - rest.trim_start_matches([' ', '\t', '\u{3000}']).len();
+    if let Some(c) = text[open..]
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '(' | '（'))
+    {
+        let close = if c == '(' { ')' } else { '）' };
+        end = matching_paren(text, open, c, close)? + close.len_utf8();
     }
     if text[..start].ends_with('@') {
         start -= 1;
@@ -450,9 +530,9 @@ fn with_shell(text: &str, mut start: usize, mut end: usize) -> Option<(usize, us
     Some((start, end))
 }
 
-/// `open` 处的 `(` 对应的 `)`：跳过字符串（`"…"`、`'…'`）里的括号与反斜杠转义的字符。
+/// `open` 处的左括号 `left` 对应的右括号 `right`：跳过字符串（`"…"`、`'…'`）里的括号与反斜杠转义的字符。
 /// 跨行、过长（> 160 字符）、括号或字符串没闭合时不认。
-fn matching_paren(text: &str, open: usize) -> Option<usize> {
+fn matching_paren(text: &str, open: usize, left: char, right: char) -> Option<usize> {
     let mut depth = 0usize;
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -474,16 +554,15 @@ fn matching_paren(text: &str, open: usize) -> Option<usize> {
             }
             continue;
         }
-        match c {
-            '"' | '\'' => quote = Some(c),
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(open + offset);
-                }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c == left {
+            depth += 1;
+        } else if c == right {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(open + offset);
             }
-            _ => {}
         }
     }
     None
@@ -546,7 +625,7 @@ fn render(
     clause: &Clause,
     occurrences: &[Occurrence],
     drop: impl Fn(usize) -> bool,
-) -> String {
+) -> Option<String> {
     let mut cuts: Vec<(usize, usize)> = Vec::new();
     for o in occurrences
         .iter()
@@ -565,9 +644,35 @@ fn render(
     }
     let raw = &text[clause.start..clause.end];
     if cuts.is_empty() {
-        return raw.trim().to_owned();
+        return Some(raw.trim().to_owned());
     }
     cuts.sort_unstable();
+    // 重叠或只隔空白的删除区间合并成一处。
+    let mut regions: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in cuts {
+        match regions.last_mut() {
+            Some(last) if s <= last.1 || text[last.1..s].trim().is_empty() => {
+                last.1 = last.1.max(e)
+            }
+            _ => regions.push((s, e)),
+        }
+    }
+    // 删除处两侧不能留下悬空的运算、关系符号（`用 + 让…`、`到的注册链路…`）。
+    for (k, &(s, e)) in regions.iter().enumerate() {
+        let lo = if k == 0 {
+            clause.start
+        } else {
+            regions[k - 1].1
+        };
+        let hi = regions.get(k + 1).map_or(clause.end, |r| r.0);
+        let left = text[lo..s].trim_end();
+        let right = text[e..hi].trim_start();
+        if DANGLING_BEFORE.iter().any(|op| left.ends_with(op))
+            || DANGLING_AFTER.iter().any(|op| right.starts_with(op))
+        {
+            return None;
+        }
+    }
     let mut out = String::with_capacity(raw.len());
     // 删除处两侧都是英文字母数字时留一个空格，免得把前后两个词粘在一起。
     let mut keep = |piece: &str| {
@@ -585,14 +690,14 @@ fn render(
         out.push_str(piece);
     };
     let mut pos = clause.start;
-    for (s, e) in cuts {
+    for (s, e) in regions {
         if s > pos {
             keep(&text[pos..s]);
         }
         pos = pos.max(e);
     }
     keep(&text[pos..clause.end]);
-    tidy(&out)
+    Some(tidy(&out))
 }
 
 /// 位置 `at` 之前（跳过空白）紧挨着的连接词区间。英文连接词要求整词。
@@ -641,15 +746,104 @@ fn tidy(text: &str) -> String {
         .collect();
     let mut out = String::with_capacity(text.len());
     for (k, &c) in collapsed.iter().enumerate() {
-        let between_wide = c == ' '
-            && k > 0
-            && !collapsed[k - 1].is_ascii()
-            && collapsed.get(k + 1).is_some_and(|n| !n.is_ascii());
-        if !between_wide {
+        let prev = k.checked_sub(1).map(|p| collapsed[p]);
+        let next = collapsed.get(k + 1).copied();
+        let between_wide =
+            prev.is_some_and(|p| !p.is_ascii()) && next.is_some_and(|n| !n.is_ascii());
+        // 删除后贴着括号内侧的空格（`（ FlaskClient ）`）一并去掉。
+        let inside_bracket = prev.is_some_and(|p| BRACKET_PAIRS.iter().any(|&(o, _)| o == p))
+            || next.is_some_and(|n| BRACKET_PAIRS.iter().any(|&(_, cl)| cl == n));
+        if !(c == ' ' && (between_wide || inside_bracket)) {
             out.push(c);
         }
     }
     out.strip_prefix('的').unwrap_or(&out).trim().to_owned()
+}
+
+/// 子问题是否完整：括号、引号配平；没有比原问题更多的空括号对（括号里只剩空白、标点或连接词，
+/// 如 `（）`、`( )`、`（ / ）`、`<>`；原问题里本来就有的 `getUser()` 不算新增）；不以悬空的标点、右括号、
+/// 运算符号或连接词开头（原问题本身就这样开头的除外）。
+fn complete(sub: &str, original: &str) -> bool {
+    let Some(empty) = bracket_report(sub) else {
+        return false;
+    };
+    if empty > bracket_report(original).unwrap_or(0) {
+        return false;
+    }
+    let original = original.trim_start();
+    let bad_char = sub
+        .chars()
+        .next()
+        .is_some_and(|c| BAD_START_CHARS.contains(&c) && !original.starts_with(c));
+    let bad_word = BAD_START_WORDS.iter().any(|w| {
+        let word = w.starts_with(|c: char| c.is_ascii_alphabetic());
+        sub.starts_with(w)
+            && !(word
+                && sub[w.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric()))
+            && !original.starts_with(w)
+    });
+    !sub.trim().is_empty() && !bad_char && !bad_word
+}
+
+/// 括号与引号是否配平（跳过字符串里的括号与反斜杠转义）；配平时返回其中空括号对的个数。
+/// 两个英文字母之间的 `'` 是撇号（`What's`），不是引号。
+fn bracket_report(text: &str) -> Option<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut quote: Option<(char, usize)> = None;
+    let mut escaped = false;
+    let mut empty = 0usize;
+    for (k, &(b, c)) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if let Some((q, start)) = quote {
+            if c == q {
+                empty += usize::from(blank(&text[start..b]));
+                quote = None;
+            }
+            continue;
+        }
+        let apostrophe = c == '\''
+            && k > 0
+            && chars[k - 1].1.is_ascii_alphabetic()
+            && chars
+                .get(k + 1)
+                .is_some_and(|&(_, n)| n.is_ascii_alphabetic());
+        if matches!(c, '"' | '`' | '\'') && !apostrophe {
+            quote = Some((c, b + 1));
+        } else if let Some(&(_, close)) = BRACKET_PAIRS.iter().find(|&&(o, _)| o == c) {
+            stack.push((close, b + c.len_utf8()));
+        } else if BRACKET_PAIRS.iter().any(|&(_, cl)| cl == c) {
+            let (expected, start) = stack.pop()?;
+            if expected != c {
+                return None;
+            }
+            empty += usize::from(blank(&text[start..b]));
+        }
+    }
+    (stack.is_empty() && quote.is_none()).then_some(empty)
+}
+
+/// 括号里只剩空白、标点或连接词（引号算内容：`(")")` 里有一个字符串）。
+fn blank(inner: &str) -> bool {
+    let mut rest = inner.to_owned();
+    for conn in CONNECTORS {
+        rest = rest.replace(conn, " ");
+    }
+    rest.chars().all(|c| {
+        c.is_whitespace()
+            || (c.is_ascii_punctuation() && !matches!(c, '"' | '\'' | '`'))
+            || matches!(c, '\u{2010}'..='\u{205e}' | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ff0f}' | '\u{ff1a}'..='\u{ff20}' | '\u{ff3b}'..='\u{ff40}' | '\u{ff5b}'..='\u{ff65}')
+    })
 }
 
 /// 子句按原顺序拼接，子句之间沿用原分隔符（原文最后一个子句没有分隔符时用逗号）。
@@ -1044,5 +1238,87 @@ mod tests {
             split("UserService.getUserById、OrderService.getOrderById 和 BCrypt 的实现在哪里")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn spaced_parameter_lists_and_generics() {
+        for q in [
+            // 名字与参数表之间有空白：参数表照样算外壳，包住了另一个目标 `user_id`。
+            "SM4Utils (user_id) 和 BCrypt 的实现在哪里",
+            // 泛型：目标挨着 `<` 或位于 `<…>` 里。
+            "SM4Cipher<KeyType> 和 BCrypt 的实现在哪里",
+            "SM4Cipher <KeyType> 和 BCrypt 的实现在哪里",
+            "HashMap<UserId, UserData> 和 BCrypt 的实现在哪里",
+            "Map<String, SM4Cipher> 和 BCrypt 的实现在哪里",
+            "`SM4Cipher`<Key> 和 BCrypt 的实现在哪里",
+        ] {
+            assert_eq!(split(q), None, "{q}");
+        }
+        // 带空白或全角括号的说明照样随目标一起去掉，不留半截括号。
+        assert_eq!(
+            split("SM4 (国密) 和 BCrypt 的实现在哪里").unwrap(),
+            ["SM4 (国密) 的实现在哪里", "BCrypt 的实现在哪里"]
+        );
+        assert_eq!(
+            split("SM4（国密）和 BCrypt 的实现在哪里").unwrap(),
+            ["SM4（国密）的实现在哪里", "BCrypt 的实现在哪里"]
+        );
+    }
+
+    #[test]
+    fn flask_benchmark_questions() {
+        // 去掉全部目标后括号里什么都不剩（`轮换密钥（）…`、`测试客户端（）…`）：通用子问题残缺，整体不拆。
+        assert_eq!(
+            split("轮换密钥（SECRET_KEY / SECRET_KEY_FALLBACKS）在哪里读取并用于签名？"),
+            None
+        );
+        assert_eq!(
+            split("测试客户端（test_client / FlaskClient / session_transaction）的实现在哪里？"),
+            None
+        );
+        // `A 到 B`、`A + B`：去掉一个目标会留下悬空的「到」「+」。
+        assert_eq!(
+            split("register_blueprint 到 blueprint.register 的注册链路是怎么走的？"),
+            None
+        );
+        assert_eq!(
+            split("用 ContextVar + LocalProxy 让全局对象在多线程/异步下隔离的机制在哪里？"),
+            None
+        );
+        // 普通并列：照常拆分。
+        assert_eq!(
+            split("请求结束时 teardown_request 和 teardown_appcontext 的清理流程？").unwrap(),
+            [
+                "请求结束时的清理流程",
+                "请求结束时 teardown_request 的清理流程",
+                "请求结束时 teardown_appcontext 的清理流程",
+            ]
+        );
+    }
+
+    #[test]
+    fn sub_queries_must_be_complete() {
+        // 括号、引号配平；空括号对按「比原问题多出来的」计，原问题里的 `getUser()` 不算。
+        assert_eq!(bracket_report("SM4Utils(\")\") 的实现"), Some(1));
+        assert_eq!(bracket_report("a（ / ）b <> `x`"), Some(2));
+        assert_eq!(bracket_report("What's SM4"), Some(0));
+        assert_eq!(bracket_report("a（b"), None);
+        assert_eq!(bracket_report("a(b]"), None);
+        assert_eq!(bracket_report("`a"), None);
+        assert!(complete("getUser() 的返回值", "getUser() 和 SM4 的返回值"));
+        assert!(!complete(
+            "轮换密钥（）在哪里",
+            "轮换密钥（SM4 / BCrypt）在哪里"
+        ));
+        // 不以悬空的标点、右括号、运算符号或连接词开头；原问题本身这样开头的不算。
+        assert!(!complete("到的注册链路", "A 到 B 的注册链路"));
+        assert!(!complete("）的实现", "（A）的实现"));
+        assert!(!complete("+ B 的实现", "A + B 的实现"));
+        assert!(!complete("and BCrypt", "SM4 and BCrypt"));
+        assert!(complete("android 的实现", "SM4 和 android 的实现"));
+        assert!(complete("与 SM4 相关的配置", "与 SM4 和 BCrypt 相关的配置"));
+        // 原问题含悬空关系符号时，带它的子问题在删除处被拒绝。
+        assert_eq!(split("SM4 = BCrypt 吗"), None);
+        assert_eq!(split("从 SM4Cipher 迁移到 BCryptHasher 要改哪些地方"), None);
     }
 }
