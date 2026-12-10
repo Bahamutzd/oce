@@ -42,8 +42,9 @@ use tracing::{debug, warn};
 use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
     Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored, build_groups, chunk_score,
-    drop_annotation_noise, handler_mask, is_selective, parse_needles, reserve_picks, score_content,
-    select, selectivity_weight, signature,
+    defines_annotation, drop_annotation_noise, handler_mask, is_selective,
+    mark_defined_annotations, parse_needles, reserve_picks, score_content, select,
+    selectivity_weight, signature,
 };
 
 const SEGS: &str = "ident_sig_segs";
@@ -1300,6 +1301,28 @@ impl Inner {
 
         // 先验证并提取特征，同时统计每个标识符命中的文件数（选择性）；得分要等选择性算出来才能定。
         // 正文验证完就丢弃：只有最终入选的几条才会再读一次正文，避免上千条正文同时占内存。
+        // 数据驱动的注解判定：问句没写 `@`（`CestcIgnore` 注解在哪被引用），但 scope 里存在它的注解定义时，
+        // 同样按注解处理（处理用法优先、只贴注解的 chunk 不进融合候选与保底）。
+        let candidates: Vec<usize> = needles
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.annotation && !n.weak && n.type_like)
+            .map(|(i, _)| i)
+            .collect();
+        let mut defined = vec![false; needles.len()];
+        if !candidates.is_empty() {
+            for (_, content) in &contents {
+                let lc = content.to_ascii_lowercase();
+                for &i in &candidates {
+                    if !defined[i] && defines_annotation(&lc, &needles[i].bare) {
+                        defined[i] = true;
+                    }
+                }
+            }
+        }
+        let needles_owned = mark_defined_annotations(needles, &defined);
+        let needles: &[Needle] = &needles_owned;
+
         let mut verified: Vec<(String, Vec<IdentFeature>)> = Vec::new();
         let mut files: Vec<HashSet<&str>> = vec![HashSet::new(); needles.len()];
         let mut verified_chunks = vec![0usize; needles.len()];

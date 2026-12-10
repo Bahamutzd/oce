@@ -1068,3 +1068,91 @@ async fn postgres_concurrent_syncs_end_consistent_when_configured() {
     concurrent_syncs_end_consistent(pool, &format!("pg-conc-{pid}"), &format!("QzConcPg{pid}x"))
         .await;
 }
+
+/// 问句不带 `@`：scope 里有 `@interface X` 就按注解处理，只贴注解的 Controller 不进通道输出与保底。
+#[tokio::test]
+async fn annotation_detected_from_definition_without_at_sign() {
+    let pool = sqlite_pool().await;
+    let mut files: Vec<(String, String)> = (0..80)
+        .map(|i| {
+            (
+                format!("web/Ctl{i}.java"),
+                format!("@RestController\npublic class Ctl{i} {{\n  @QzNoAt\n  String x() {{ return \"\"; }}\n}}"),
+            )
+        })
+        .collect();
+    files.push((
+        "anno/QzNoAt.java".to_owned(),
+        "public @interface QzNoAt {}".to_owned(),
+    ));
+    files.push((
+        "cfg/GlobalConfigure.java".to_owned(),
+        "class GlobalConfigure { boolean skip(Method m) { return m.isAnnotationPresent(QzNoAt.class); } }"
+            .to_owned(),
+    ));
+    files.push((
+        "kt/KtAnno.kt".to_owned(),
+        "annotation class QzKtAnno\nclass KtCtl { @QzKtAnno fun a() {} }".to_owned(),
+    ));
+    files.push((
+        "kt/KtUse.kt".to_owned(),
+        "class KtUse { @QzKtAnno fun b() {} }".to_owned(),
+    ));
+    let names = seed(&pool, "noat", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+
+    let recall = store
+        .search_ident(&terms(&["QzNoAt"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let ranked: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+    assert_eq!(
+        ranked,
+        BTreeSet::from(["anno/QzNoAt.java", "cfg/GlobalConfigure.java"]),
+        "{ranked:?}"
+    );
+    let reserved: Vec<&str> = recall
+        .reserved
+        .iter()
+        .flat_map(|g| g.hits.iter())
+        .map(|h| h.path.as_str())
+        .collect();
+    assert!(
+        reserved.iter().all(|p| !p.starts_with("web/")),
+        "{reserved:?}"
+    );
+
+    // Kotlin：`annotation class` 同样算定义，只贴注解的 KtUse 被过滤。
+    let recall = store
+        .search_ident(&terms(&["QzKtAnno"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let ranked: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+    assert!(
+        ranked.contains("kt/KtAnno.kt") && !ranked.contains("kt/KtUse.kt"),
+        "{ranked:?}"
+    );
+}
+
+/// 库里没有注解定义：不过滤（贴注解的 chunk 是仅有的证据）。
+#[tokio::test]
+async fn no_annotation_definition_means_no_filtering() {
+    let pool = sqlite_pool().await;
+    let files: Vec<(String, String)> = (0..5)
+        .map(|i| {
+            (
+                format!("web/Ctl{i}.java"),
+                format!("class Ctl{i} {{\n  @QzPlain\n  String x() {{ return \"\"; }}\n}}"),
+            )
+        })
+        .collect();
+    let names = seed(&pool, "nodef", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["QzPlain"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(recall.hits.len(), 5, "{:?}", paths(&recall.hits));
+}

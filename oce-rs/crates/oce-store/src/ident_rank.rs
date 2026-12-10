@@ -197,7 +197,15 @@ pub(crate) fn build_groups(needles: &[Needle]) -> Vec<Group> {
         } else if n.type_like {
             let class_ref = format!("{b}.class");
             let instance = format!("instanceof {b}");
-            for texts in [vec![class_ref.as_str()], vec![instance.as_str()]] {
+            // 问句没写 `@` 时也要能找到注解定义（数据驱动判定要靠它）。
+            let interface = format!("@interface {b}");
+            let kotlin = format!("annotation class {b}");
+            for texts in [
+                vec![class_ref.as_str()],
+                vec![instance.as_str()],
+                vec![interface.as_str()],
+                vec![kotlin.as_str()],
+            ] {
                 if let Some(mask) = mask_of(&texts) {
                     groups.push(Group {
                         ident: i,
@@ -237,6 +245,24 @@ const DECLARATION_WORDS: [&str; 10] = [
     "function ",
 ];
 
+/// 正文（已小写）里是否含该标识符的注解定义：Java `@interface X`、Kotlin `annotation class X`。
+pub(crate) fn defines_annotation(lc: &str, bare: &str) -> bool {
+    lc.contains(&format!("@interface {bare}")) || lc.contains(&format!("annotation class {bare}"))
+}
+
+/// 数据驱动的注解判定：scope 内存在某标识符的注解定义，就按注解处理（与问句里有没有写 `@` 无关）；
+/// 弱线索不判定。返回判定后的查询词副本。
+pub(crate) fn mark_defined_annotations(needles: &[Needle], defined: &[bool]) -> Vec<Needle> {
+    needles
+        .iter()
+        .zip(defined)
+        .map(|(n, d)| Needle {
+            annotation: n.annotation || (*d && !n.weak),
+            ..n.clone()
+        })
+        .collect()
+}
+
 /// 某个标识符在一个 chunk 里的命中特征。
 #[derive(Debug, Clone)]
 pub(crate) struct IdentFeature {
@@ -259,7 +285,7 @@ pub(crate) fn score_content(lc: &str, needles: &[Needle]) -> Vec<IdentFeature> {
         }
         let mut plain = occ.min(5) as f64;
         let mut handler = 0.0;
-        if n.annotation && lc.contains(&format!("@interface {b}")) {
+        if n.annotation && defines_annotation(lc, b) {
             handler += 40.0;
         }
         if n.annotation || n.type_like {
@@ -703,6 +729,24 @@ mod tests {
             .collect();
         drop_annotation_noise(&mut only_usage, &n);
         assert_eq!(only_usage.len(), 5);
+    }
+
+    #[test]
+    fn annotation_is_data_driven_when_defined_in_scope() {
+        assert!(defines_annotation(
+            "public @interface cestcignore {}",
+            "cestcignore"
+        ));
+        assert!(defines_annotation(
+            "annotation class cestcignore",
+            "cestcignore"
+        ));
+        assert!(!defines_annotation("class cestcignore {}", "cestcignore"));
+        let n = needles(&["CestcIgnore", "SM4"]);
+        let marked = mark_defined_annotations(&n, &[true, false]);
+        assert!(marked[0].annotation && !marked[1].annotation);
+        // 没有定义时保持原样。
+        assert!(!mark_defined_annotations(&n, &[false, false])[0].annotation);
     }
 
     #[test]
