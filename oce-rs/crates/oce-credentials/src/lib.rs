@@ -535,6 +535,9 @@ pub struct SqlCredentialStore {
     /// 嵌入默认值 `(默认窗口 max_input_chars, 默认预算 max_batch_chars)`，由装配层按环境变量注入。
     /// 未注入时「渠道预算 ≥ 分组窗口」的交叉校验只在两边都有显式值时生效。
     embed_defaults: Option<(i64, i64)>,
+    /// 向量库稠密向量维度（`MILVUS_DENSE_DIM`）。注入后，嵌入分组在事务结束时处于启用状态
+    /// 就必须满足 `dimensions == dense_dim` 且至少有一个可用渠道；未注入则跳过这项校验。
+    dense_dim: Option<i64>,
 }
 
 impl SqlCredentialStore {
@@ -542,7 +545,16 @@ impl SqlCredentialStore {
         Self {
             pool,
             embed_defaults: None,
+            dense_dim: None,
         }
+    }
+
+    /// 注入向量库稠密维度：启用嵌入分组（`activate_group`、`update_group` 最终为启用、
+    /// 以 `active` 创建）时，在持锁后的事务内复验分组维度等于它，且至少有一个可用渠道
+    /// （active、endpoint 与 model 非空、有效预算 ≥ 有效窗口）；不满足返回 `Validation` 并回滚。
+    pub fn with_dense_dim(mut self, dense_dim: i64) -> Self {
+        self.dense_dim = Some(dense_dim);
+        self
     }
 
     /// 注入嵌入默认值：分组有效窗口 = 分组 `max_input_chars`（>0）否则 `max_input_chars` 默认值；
@@ -712,6 +724,48 @@ impl SqlCredentialStore {
                 row.max_batch_chars, group.max_input_chars
             ),
         ))
+    }
+
+    /// 嵌入分组在事务结束时处于启用状态的复验（需已注入 `dense_dim`，否则跳过）：
+    /// 维度必须等于向量库维度，且至少有一个可用渠道。基于事务内合并后的实际行值，
+    /// 此时已持有同 kind 全部分组行锁（PG）/ 写锁（SQLite），并发的维度 PATCH 要么已提交且在本次读到，
+    /// 要么被挡在后面并在它自己的复验里被拒，因此不会出现「启用 + 维度不符」。
+    async fn tx_check_group_activatable(&self, tx: &mut Tx, group: &GroupRow) -> OceResult<()> {
+        let Some(dense_dim) = self.dense_dim else {
+            return Ok(());
+        };
+        if group.kind != "embed" {
+            return Ok(());
+        }
+        if group.dimensions != Some(dense_dim) {
+            return Err(group_field_invalid(
+                "dimensions",
+                format!(
+                    "active embed group dimensions must equal the vector store dimension {dense_dim}, got {:?}",
+                    group.dimensions
+                ),
+            ));
+        }
+        let sql = format!(
+            "SELECT * FROM model_credentials WHERE group_id = {} AND status = 'active' \
+             AND endpoint IS NOT NULL AND model IS NOT NULL",
+            self.ph(1)
+        );
+        let channels = tx
+            .fetch::<Row>(&sql, vec![Arg::Int(Some(group.id))])
+            .await
+            .map_err(map_db)?;
+        if channels
+            .iter()
+            .any(|c| self.embed_budget_ok(group.max_input_chars, c.max_batch_chars))
+        {
+            Ok(())
+        } else {
+            Err(group_field_invalid(
+                "status",
+                "an active embed group needs at least one usable channel (active, endpoint and model set, batch budget >= window)".into(),
+            ))
+        }
     }
 
     /// 分组写事务内（改窗口后、提交前）校验：嵌入分组内每个启用渠道的有效预算 ≥ 分组有效窗口。
@@ -1119,6 +1173,9 @@ impl ModelGroupAdminStore for SqlCredentialStore {
             .ok_or_else(|| OceError::infra("model group vanished after insert"))?;
         // 校验失败直接返回，事务随 drop 回滚（含已做的启用）。
         validate_group_invariants(&row)?;
+        if want_active {
+            self.tx_check_group_activatable(&mut tx, &row).await?;
+        }
         tx.commit().await.map_err(map_group_write)?;
         Ok(row.to_record())
     }
@@ -1188,6 +1245,12 @@ impl ModelGroupAdminStore for SqlCredentialStore {
         validate_group_invariants(&row)?;
         if changes.max_input_chars.is_some() {
             self.tx_check_group_window(&mut tx, &row).await?;
+        }
+        // 事务结束时该分组为启用：启用本身或改维度都要复验（只改备注等不碰历史数据）。
+        if row.status == GROUP_STATUS_ACTIVE
+            && (changes.status.is_some() || changes.dimensions.is_some())
+        {
+            self.tx_check_group_activatable(&mut tx, &row).await?;
         }
         tx.commit().await.map_err(map_group_write)?;
         Ok(Some(row.to_record()))
@@ -2240,6 +2303,8 @@ mod tests {
         race_activate_vs_delete(&s, "rerank", &sfx).await;
         race_group_param_patches(&s, &sfx).await;
         race_window_vs_budget(&s, &sfx).await;
+        let strict = std::sync::Arc::new(SqlCredentialStore::new(s.pool.clone()).with_dense_dim(8));
+        race_dimensions_vs_activation(&strict, &sfx).await;
     }
 
     // ------------------------------------------------ 并发一致性（SQLite 与 PG 共用）
@@ -2285,6 +2350,8 @@ mod tests {
             for r in [a.await.unwrap(), b.await.unwrap()] {
                 match r {
                     Ok(_) => {}
+                    // 归属被并发修改时 PG 返回冲突让调用方重试，也是合法结果
+                    Err(OceError::CredentialConflict(_)) => {}
                     Err(e) => assert!(is_group_id_validation(&e), "{e:?}"),
                 }
             }
@@ -2717,6 +2784,179 @@ mod tests {
         .unwrap();
     }
 
+    /// 改维度 vs 启用：停用分组 b（维度 8 = dense_dim）上，A 把维度改成 16，B 启用它。
+    /// 不变量：不会出现「启用且维度 != dense_dim」；启用被拒时原启用分组 a 保持启用。
+    async fn race_dimensions_vs_activation(s: &std::sync::Arc<SqlCredentialStore>, sfx: &str) {
+        let mk = |name: String, dims: i64| ModelGroupCreate {
+            dimensions: Some(dims),
+            ..group("embed", &name)
+        };
+        for round in 0..8 {
+            let a = s
+                .create_group(mk(format!("race-dim-a-{sfx}-{round}"), 8))
+                .await
+                .unwrap();
+            let ca = s
+                .create(channel(
+                    "embed",
+                    &format!("race-dim-a-{sfx}-{round}"),
+                    Some(a.id),
+                    1,
+                ))
+                .await
+                .unwrap();
+            s.activate_group(a.id).await.unwrap().unwrap();
+            let b = s
+                .create_group(mk(format!("race-dim-b-{sfx}-{round}"), 8))
+                .await
+                .unwrap();
+            let cb = s
+                .create(channel(
+                    "embed",
+                    &format!("race-dim-b-{sfx}-{round}"),
+                    Some(b.id),
+                    1,
+                ))
+                .await
+                .unwrap();
+            let (s1, s2) = (s.clone(), s.clone());
+            let bid = b.id;
+            let patch = tokio::spawn(async move {
+                s1.update_group(
+                    bid,
+                    ModelGroupPatch {
+                        dimensions: Some(16),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+            });
+            let act = tokio::spawn(async move { s2.activate_group(bid).await.map(|_| ()) });
+            let (rp, ra) = (patch.await.unwrap(), act.await.unwrap());
+            for r in [&rp, &ra] {
+                if let Err(e) = r {
+                    assert!(
+                        matches!(
+                            e,
+                            OceError::Validation { .. } | OceError::CredentialConflict(_)
+                        ),
+                        "{e:?}"
+                    );
+                }
+            }
+            let groups = s.list_groups().await.unwrap();
+            for g in groups
+                .iter()
+                .filter(|g| g.status == "active" && g.kind == "embed")
+            {
+                assert_eq!(g.dimensions, Some(8), "启用分组 {} 的维度不符", g.name);
+            }
+            let a_now = groups.iter().find(|g| g.id == a.id).unwrap();
+            let b_now = groups.iter().find(|g| g.id == bid).unwrap();
+            if b_now.status != "active" {
+                assert_eq!(a_now.status, "active", "启用被拒却停用了原分组");
+            }
+            assert!(rp.is_err() || ra.is_err() || b_now.dimensions == Some(8));
+            assert!(s.delete(ca.id).await.unwrap());
+            assert!(s.delete(cb.id).await.unwrap());
+            assert!(s.delete_group(a.id).await.unwrap());
+            assert!(s.delete_group(bid).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn dense_dim_activation_checks() {
+        let s = store().await.with_dense_dim(8);
+        let mk = |name: &str, dims: Option<i64>| ModelGroupCreate {
+            dimensions: dims,
+            ..group("embed", name)
+        };
+        let loc_is = |e: &OceError, f: &str| {
+            matches!(e, OceError::Validation { details, .. }
+                if details.get("loc") == Some(&serde_json::json!(["body", f])))
+        };
+        let g = s.create_group(mk("g", Some(16))).await.unwrap();
+        s.create(channel("embed", "c", Some(g.id), 1))
+            .await
+            .unwrap();
+        // 维度不符
+        let err = s.activate_group(g.id).await.unwrap_err();
+        assert!(loc_is(&err, "dimensions"), "{err:?}");
+        // 维度符合但无渠道 / 渠道不可用
+        let g2 = s.create_group(mk("g2", Some(8))).await.unwrap();
+        let err = s.activate_group(g2.id).await.unwrap_err();
+        assert!(loc_is(&err, "status"), "{err:?}");
+        s.create(CredentialCreate {
+            endpoint: None,
+            ..channel("embed", "noep", Some(g2.id), 1)
+        })
+        .await
+        .unwrap();
+        assert!(s.activate_group(g2.id).await.is_err());
+        let ok = s
+            .create(channel("embed", "ok", Some(g2.id), 2))
+            .await
+            .unwrap();
+        assert_eq!(
+            s.activate_group(g2.id).await.unwrap().unwrap().status,
+            "active"
+        );
+        // 启用分组改维度被拒且不落库；改备注不受影响
+        let err = s
+            .update_group(
+                g2.id,
+                ModelGroupPatch {
+                    dimensions: Some(16),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(loc_is(&err, "dimensions"), "{err:?}");
+        s.update_group(
+            g2.id,
+            ModelGroupPatch {
+                note: Some("n".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // 启用另一个失败时，不能停用 g2
+        assert!(s.activate_group(g.id).await.is_err());
+        let by_name: std::collections::HashMap<_, _> = s
+            .list_groups()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|g| (g.name, (g.status, g.dimensions)))
+            .collect();
+        assert_eq!(by_name["g2"], ("active".into(), Some(8)));
+        assert_eq!(by_name["g"].0, "disabled");
+        // 以 active 创建：无渠道必然失败，且不留行
+        let n = s.list_groups().await.unwrap().len();
+        let err = s
+            .create_group(ModelGroupCreate {
+                status: Some("active".into()),
+                ..mk("born", Some(8))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OceError::Validation { .. }));
+        assert_eq!(s.list_groups().await.unwrap().len(), n);
+        // rerank 分组不受影响
+        let r = s
+            .create_group(ModelGroupCreate {
+                status: Some("active".into()),
+                ..group("rerank", "r")
+            })
+            .await
+            .unwrap();
+        assert_eq!(r.status, "active");
+        assert!(s.delete(ok.id).await.unwrap());
+    }
+
     #[tokio::test]
     async fn sqlite_concurrent_consistency() {
         let path = std::env::temp_dir().join(format!("oce-cred-race-{}.db", std::process::id()));
@@ -2731,6 +2971,8 @@ mod tests {
         race_group_write_vs_delete(&s, "s").await;
         race_activate_vs_delete(&s, "embed", "s").await;
         race_group_param_patches(&s, "s").await;
+        let strict = std::sync::Arc::new(SqlCredentialStore::new(s.pool.clone()).with_dense_dim(8));
+        race_dimensions_vs_activation(&strict, "s").await;
         let _ = std::fs::remove_file(path);
     }
 
