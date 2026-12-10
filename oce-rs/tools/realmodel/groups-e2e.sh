@@ -105,12 +105,27 @@ for f in sorted(glob.glob(f"{out}/proxy-groups/*.jsonl")):
     st = collections.Counter(r["status"] for r in rows)
     items = [r["items"] for r in rows]
     print(f"  {os.path.basename(f)[:-6]:<9} 请求 {len(rows):>5}  状态 {dict(st)}  条数 最多 {max(items) if items else 0}  合计 {sum(items)}")
-try:
-    rt = json.load(open(f"{out}/runtime-groups.json"))
-    for c in rt.get("channels", []):
-        print("  运行时:", {k: c[k] for k in ("name", "requests", "successes", "rate_limited", "failures", "in_flight", "cooldown_seconds", "tokens")})
-except Exception as e:
-    print("运行时统计读取失败:", e); problems.append("运行时统计读取失败")
+# 运行时统计必须是 {"channels": [...]}：无分组那一遍为空，分组那一遍恰好是脚本建的 3 个嵌入 + 2 个重排渠道，且确有请求。
+EXPECTED = {"嵌入A（额度大）", "嵌入B（额度小、偶发500）", "嵌入C（宕机）", "重排A（≤25 文档）", "重排B（RPM 120）"}
+for label in ("baseline", "groups"):
+    try:
+        rt = json.load(open(f"{out}/runtime-{label}.json"))
+        channels = rt["channels"]
+        if not isinstance(channels, list):
+            raise ValueError(f"channels 不是列表: {rt}")
+    except Exception as e:
+        print(f"{label} 运行时统计无效:", e); problems.append(f"{label} 运行时统计无效"); continue
+    names = {c.get("name") for c in channels}
+    if label == "baseline":
+        if channels:
+            problems.append(f"无分组时运行时统计应为空，实际 {sorted(names)}")
+        continue
+    for c in channels:
+        print("  运行时:", {k: c.get(k) for k in ("name", "requests", "successes", "rate_limited", "failures", "in_flight", "cooldown_seconds", "tokens")})
+    if names != EXPECTED:
+        problems.append(f"运行时统计的渠道集合不符：{sorted(names)}")
+    if sum(c.get("successes", 0) for c in channels) == 0:
+        problems.append("运行时统计里没有任何成功请求")
 if problems:
     sys.exit("端到端验证失败：" + "；".join(problems))
 print("端到端验证通过")
