@@ -2335,9 +2335,13 @@ mod tests {
         ));
 
         let c2 = s
-            .create(channel("embed", &nm("c2"), Some(a.id), 2))
+            .create(CredentialCreate {
+                purpose: Some("query".into()),
+                ..channel("embed", &nm("c2"), Some(a.id), 2)
+            })
             .await
             .unwrap();
+        assert_eq!(c2.purpose, "query");
         let c1 = s
             .create(CredentialCreate {
                 max_concurrency: Some(2),
@@ -2375,6 +2379,13 @@ mod tests {
                 got.channels[1].query_priority
             ),
             (Some(9), None)
+        );
+        assert_eq!(
+            (
+                got.channels[0].purpose.as_str(),
+                got.channels[1].purpose.as_str()
+            ),
+            ("all", "query")
         );
         let groups = s.list_groups().await.unwrap();
         let ga = groups.iter().find(|g| g.id == a.id).unwrap();
