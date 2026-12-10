@@ -251,10 +251,12 @@ impl RetrievalRuntime {
         self.state.load().config_result(None)
     }
 
-    /// 各渠道运行时统计（`GET /admin/model-groups/runtime`）。
-    // TODO: 待 oce-providers 提供 `channel_stats()` 后接入（embedder 与当前 reranker 的统计合并）；此前返回空列表。
+    /// 各渠道运行时统计（`GET /admin/model-groups/runtime`）：嵌入池 + 当前快照里的重排池；
+    /// 单条凭据模式下两者都返回空。
     pub(crate) fn channel_stats(&self) -> Vec<ChannelRuntimeStats> {
-        Vec::new()
+        let mut stats = self.deps.embedder.channel_stats();
+        stats.extend(self.state.load().reranker.channel_stats());
+        stats
     }
 
     /// 重新解析全部 kind 的生效凭据并原子替换（对应 Python `_CredentialRuntime.reload`）。
@@ -295,9 +297,10 @@ impl RetrievalRuntime {
         if let (Some(provider), Some(prepared)) = (&snapshot.intent_provider, intent) {
             provider.activate(prepared);
         }
+        // 激活之后再读：分组模式 = 嵌入渠道数，单条凭据模式 = 1。
         Ok(ReloadResult {
             reloaded: true,
-            pool_size: 1,
+            pool_size: i64::try_from(self.deps.embedder.pool_size()).unwrap_or(i64::MAX),
             reason: None,
         })
     }
