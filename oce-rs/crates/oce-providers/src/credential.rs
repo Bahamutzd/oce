@@ -577,6 +577,12 @@ impl Reranker for CredentialConfiguredReranker {
         let delegate = self.delegate.get_or_init(|| self.build()).await?;
         delegate.reranker.rerank(query, hits).await
     }
+
+    /// 原样转发委托（单条凭据重排器、分组渠道池或 Noop）显式报告的评分状态。
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        let delegate = self.delegate.get_or_init(|| self.build()).await?;
+        delegate.reranker.rerank_checked(query, hits).await
+    }
 }
 
 impl CredentialConfiguredReranker {
@@ -587,11 +593,6 @@ impl CredentialConfiguredReranker {
             .load_full()
             .and_then(|d| d.pool.as_ref().map(|pool| pool.channel_stats()))
             .unwrap_or_default()
-    }
-
-    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
-        let delegate = self.delegate.get_or_init(|| self.build()).await?;
-        delegate.reranker.rerank_checked(query, hits).await
     }
 }
 
