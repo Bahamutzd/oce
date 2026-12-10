@@ -627,8 +627,8 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
   「没人贴用」兜住了误判：普通常量不会被升级为注解、其引用不会被当噪声过滤。不带后缀的 C# 特性类不做数据驱动判定。Java/Kotlin 不变。
 - **处理用法按定义所在语言启用**（只有 scope 里有对应定义才启用，Java 外部注解如 `@RequestAttribute` 的 `import` 不受影响）：
   C# 认 `typeof(X)`、泛型实参、`is/is not/as X`、`GetCustomAttribute`/`GetMetadata`，以及类全名 `XAttribute` 在贴特性之外的任何位置
-  （变量类型、强转、继承）——C# 只有贴特性时能省后缀；TS 认 `Reflect.get/has(Own)Metadata`、`Reflector.get*`、任意变量名的
-  `x.get(X, …)`（含 `Auth.X` 限定名）、在别的工厂里组合调用 `X()`。
+  （变量类型、强转、继承）——C# 只有贴特性时能省后缀；TS 认 `Reflect.get/has(Own)Metadata`、`Reflector.get*`，以及贴用 `@X`、
+  声明、`import`/`export` 说明符之外代码里对 `X` 的任何引用（`this.reflection.get(X, …)`、`X.KEY`、`applyDecorators(X, …)`、`X<T>(…)`）。
 - 问句里的 C# 写法 `[X]`、`` `[X(...)]` `` 与 `@X` 同义（下标、Markdown 链接、英文里的 `[Feature]` 不算）。
 - 跨语言预过滤分组排在 Java/Kotlin 分组之后，单组候选 ≤100、合计 ≤300（轮流取），不挤占普通分组的正文验证名额。
 - 原则：定义判定宁严（误判会把普通符号的引用当噪声过滤），处理用法宁宽（认漏了才会把处理方过滤掉）。
@@ -638,7 +638,7 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 验证：用户服务器线上数据副本，旧二进制 4 轮、新二进制 2 轮各跑 16 题：新版 32 次结果里 31 次的文件集与旧版某一轮完全相同，
 余下 1 次是「审计日志」题第 7 个文件在 3 个候选间轮换（旧版 4 轮里也在轮换，含弱线索 Elasticsearch，不经过新代码）；检索中位数 630–650 ms 对 611–638 ms。
 测试机真实模型抽查 CleanArchitecture（C#）与 nestjs-boilerplate（TS）各 5 题，开/关 rerank 得分与旧版一致，
-nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 10 轮（P1×1 越界 panic、P2×约 27），均已修复。
+nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 11 轮（P1×1 越界 panic、P2×约 30），均已修复。
 
 ## 10. 编译、测试与审阅流程
 

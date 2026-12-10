@@ -939,56 +939,51 @@ pub(crate) fn mark_defined_annotations(
         .collect()
 }
 
-/// TS 装饰器的处理用法：元数据读取 `x.get(X, …)`、`x.get<T>(X, …)`（NestJS `Reflector` 注入成任意变量名、
-/// 实参带命名空间前缀 `Auth.X` 都认），以及在别的工厂里组合调用 `X()`（`applyDecorators(X(), Get('/'))`）。
-/// 贴用 `@X(...)` 与声明 `function X(` 不算。
-fn decorator_get_call(lc: &str, bare: &str) -> bool {
+/// TS 装饰器的处理用法：贴用（`@X`）、声明（`function X` / `const X`）、`import`/`export` 说明符之外，**代码里**
+/// （不在字符串、注释里）对 `X` 的任何引用都算——元数据读取 `this.reflection.get(X, …)`、`X.KEY`、
+/// 组合 `applyDecorators(X, …)` / `X<T>(…)`、测试里直接调用等。宁宽：认漏了会把处理方当噪声过滤掉。
+fn decorator_reference(lc: &str, bare: &str) -> bool {
     let b = lc.as_bytes();
+    let code = std::cell::OnceCell::new();
     lc.match_indices(bare).any(|(at, _)| {
         let end = at + bare.len();
-        if !starts_word(b, at) || !ends_word(b, end) {
+        if !starts_word(b, at) || !ends_word(b, end) || (at > 0 && b[at - 1] == b'@') {
             return false;
         }
-        let next = b.get(skip_ws(b, end)).copied();
-        let mut k = before_qualified(b, at);
-        if next == Some(b'(') {
-            // 组合调用：不是别的对象的成员（`obj.X(`）、前面不是 `@`（贴用）、不是声明关键字。
-            let before = &lc[..k];
-            let qualified = b[k..at].iter().any(|c| matches!(c, b'.' | b':'));
-            let declared = ["function", "const", "let", "var"]
-                .iter()
-                .any(|kw| before.ends_with(kw) && starts_word(b, k - kw.len()));
-            return !qualified && !(at > 0 && b[at - 1] == b'@') && !declared;
-        }
-        if next != Some(b',') || k == 0 || b[k - 1] != b'(' {
-            return false;
-        }
-        k -= 1;
-        // 可选的泛型实参 `<…>`。
-        if k > 0 && b[k - 1] == b'>' {
-            let mut depth = 0usize;
-            let mut m = k;
-            while m > 0 {
-                m -= 1;
-                match b[m] {
-                    b'>' => depth += 1,
-                    b'<' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                    b'\n' => return false,
-                    _ => {}
-                }
-            }
-            if depth != 0 {
-                return false;
-            }
-            k = m;
-        }
-        lc[..k].ends_with(".get")
+        let before = &lc[..at];
+        let declared = ["function ", "const ", "let ", "var ", "class "]
+            .iter()
+            .any(|kw| before.ends_with(kw) && starts_word(b, at - kw.len()));
+        !declared && !in_import_export(b, at) && code.get_or_init(|| code_mask(b))[at]
     })
+}
+
+/// `at` 处的名字是不是 `import { A, X } from` / `import X from` / `export { X }` 里的说明符（可跨行）：
+/// 往回只经过标识符、空白、`,`、`{`、`*`，最先遇到的词是 `import` 或 `export`。
+fn in_import_export(b: &[u8], at: usize) -> bool {
+    let floor = at.saturating_sub(400);
+    let mut k = at;
+    loop {
+        while k > floor
+            && (b[k - 1].is_ascii_whitespace() || matches!(b[k - 1], b',' | b'{' | b'*'))
+        {
+            k -= 1;
+        }
+        let word_end = k;
+        while k > floor && is_ident_byte(b[k - 1]) {
+            k -= 1;
+        }
+        if k == word_end {
+            return false;
+        }
+        let word = &b[k..word_end];
+        if word == b"import" || word == b"export" {
+            return starts_word(b, k);
+        }
+        if k <= floor {
+            return false;
+        }
+    }
 }
 
 /// 某个标识符在一个 chunk 里的命中特征。
@@ -1040,7 +1035,7 @@ pub(crate) fn score_content(content: &str, needles: &[Needle]) -> Vec<IdentFeatu
             || (n.csharp && CSHARP_APIS.iter().any(|api| lc.contains(api)))
             || (n.decorator
                 && (DECORATOR_APIS.iter().any(|api| lc.contains(api))
-                    || decorator_get_call(lc, b)));
+                    || decorator_reference(lc, b)));
         if n.annotation && api {
             handler += 20.0;
         }
@@ -1792,16 +1787,21 @@ mod tests {
             "export function AdminOnly() {\n  return applyDecorators(Roles('admin'), UseGuards(RolesGuard));\n}",
             "export function AdminOnly() { return Roles('admin'); }",
             "return applyDecorators(\n    UseGuards(RolesGuard),\n    Roles('admin'),\n  );",
+            // 元数据键、泛型工厂、直接传装饰器值。
+            "const v = this.reflection.get<string[]>(Roles.KEY, ctx.getHandler());",
+            "return applyDecorators(Roles<string>('admin'), Get('/'));",
+            "return applyDecorators(Roles, Get('/'));",
         ] {
             assert!(score_content(guard, &ts)[0].handler > 0.0, "{guard}");
         }
         assert_eq!(score_content(usage, &ts)[0].handler, 0.0);
         for text in [
-            "const m = new Map(); m.get(key, Roles);",
             "import { Roles } from './roles.decorator';",
+            "import {\n  Public,\n  Roles,\n} from '../auth';",
+            "export { Roles } from './roles.decorator';",
             "@Roles('admin')\nfindAll() {}",
-            "obj.Roles('x');",
-            "obj . Roles('x');",
+            "import { Roles } from '../roles/roles.decorator';\n@Roles(RoleEnum.admin)\nfindAll() {}",
+            "// 用 @Roles 或 Roles 都行\nconst s = 'Roles';",
         ] {
             assert_eq!(score_content(text, &ts)[0].handler, 0.0, "{text}");
         }
