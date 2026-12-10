@@ -13,8 +13,12 @@ use oce_core::search::IdentTerm;
 use crate::ident_terms::extract_ident_terms;
 use crate::patterns::{BACKTICK, FILENAME_TOKEN, PATH_TOKEN};
 
-/// 目标数上限：rerank 调用次数随子问题数成倍增加，目标再多时每个子问题也不再有区分度。
+/// 目标数上限（合并限定名之后计数）：rerank 调用次数随子问题数成倍增加，目标再多时每个子问题也不再有区分度。
 pub const MAX_SPLIT_TARGETS: usize = 4;
+
+/// 目标在问题里出现的总次数上限（含路径里的）：正常问题每个目标只写一两次；超过即不拆分，
+/// 同一目标重复成千上万次的长输入不会在拆分上耗时（扫描到第 33 次就停）。
+pub const MAX_TARGET_OCCURRENCES: usize = 32;
 
 /// 子句分隔符；代码 token、反引号内、两个目标之间的逗号不算分隔。
 const CLAUSE_DELIMITERS: &[char] = &['，', '。', '；', ';', ',', '.', '!', '?', '！', '？', '\n'];
@@ -187,7 +191,8 @@ impl Clause {
 }
 
 /// 多目标问题拆成重排子问题：通用子问题（若有实质内容）在前，其后每个目标一个，去重。
-/// 目标少于 2 个或多于 [`MAX_SPLIT_TARGETS`] 个、不同的子问题少于 2 个时返回 `None`。
+/// 目标少于 2 个或多于 [`MAX_SPLIT_TARGETS`] 个、出现次数超过 [`MAX_TARGET_OCCURRENCES`]、
+/// 一个目标的写法外壳包住了另一个目标、不同的子问题少于 2 个时返回 `None`。
 pub fn split_target_queries(query: &str) -> Option<Vec<String>> {
     split_target_queries_with(query, &extract_ident_terms(query))
 }
@@ -201,11 +206,11 @@ pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec
             names.push(bare);
         }
     }
-    if !(2..=MAX_SPLIT_TARGETS).contains(&names.len()) {
+    if names.len() < 2 {
         return None;
     }
-    let (occurrences, target_count) = find_occurrences(query, &names);
-    if target_count < 2 {
+    let (occurrences, target_count) = find_occurrences(query, &names)?;
+    if !(2..=MAX_SPLIT_TARGETS).contains(&target_count) {
         return None;
     }
     let clauses = split_clauses(query, &occurrences);
@@ -262,47 +267,43 @@ pub fn split_target_queries_with(query: &str, terms: &[IdentTerm]) -> Option<Vec
     (queries.len() >= 2).then_some(queries)
 }
 
-/// 找出各目标在问题里的出现位置。按「代码 token」（`ident(.ident)*`）匹配：token 本身或其中一段与目标
-/// 大小写不敏感相等即算出现，整个 token 一起去掉（`BCrypt.encode`）；同一 token 里的几个目标
-/// （`UserService.getUserById`）是一个限定名，合并为一个目标。路径、文件名里的同名片段不算。
-/// 返回 `(出现位置, 目标数)`，目标按首次出现顺序编号。
-fn find_occurrences(text: &str, names: &[String]) -> (Vec<Occurrence>, usize) {
-    let protected: Vec<(usize, usize)> = PATH_TOKEN
-        .spans(text)
-        .into_iter()
-        .chain(FILENAME_TOKEN.spans(text))
-        .collect();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let byte_at = |idx: usize| chars.get(idx).map_or(text.len(), |&(b, _)| b);
-    let mut tokens: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+/// 找出各目标在问题里的出现位置。按「代码 token」（`ident(.ident)*`）匹配：token 本身或其中一段与线索
+/// 大小写不敏感相等即算出现，整个 token 一起去掉（`BCrypt.encode`）。目标按「token 里命中的线索集合」区分：
+/// 一个限定名里的几段（`UserService.getUserById`）是一个目标；共享类名的不同限定名
+/// （`UserService.deleteUserById`）是另一个目标；`BCrypt.encode` 与单独的 `BCrypt` 是同一个目标。
+/// 路径、文件名里的同名片段不算。返回 `(出现位置, 目标数)`，目标按首次出现顺序编号。
+/// 出现次数超过 [`MAX_TARGET_OCCURRENCES`]、或某个出现位置的外壳包住了另一个目标（`SM4Utils(user_id)`）时返回 `None`。
+fn find_occurrences(text: &str, names: &[String]) -> Option<(Vec<Occurrence>, usize)> {
+    // 标识符字符都是 ASCII，按字节扫描即可（多字节字符的字节都 >= 0x80，不会被当成标识符）。
+    let bytes = text.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut paths = PathSpans::default();
+    let mut seen = 0usize;
+    let mut targets: Vec<Vec<usize>> = Vec::new();
+    let mut occurrences: Vec<Occurrence> = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        if !is_ident_char(chars[i].1) || (i > 0 && is_ident_char(chars[i - 1].1)) {
+    while i < bytes.len() {
+        if !ident(bytes[i]) || (i > 0 && ident(bytes[i - 1])) {
             i += 1;
             continue;
         }
-        let mut j = i;
+        let start = i;
         let mut segments: Vec<(usize, usize)> = Vec::new();
         loop {
-            let seg_start = j;
-            while j < chars.len() && is_ident_char(chars[j].1) {
-                j += 1;
+            let seg_start = i;
+            while i < bytes.len() && ident(bytes[i]) {
+                i += 1;
             }
-            segments.push((byte_at(seg_start), byte_at(j)));
-            let continues =
-                j + 1 < chars.len() && chars[j].1 == '.' && is_ident_char(chars[j + 1].1);
-            if !continues {
+            segments.push((seg_start, i));
+            if i + 1 < bytes.len() && bytes[i] == b'.' && ident(bytes[i + 1]) {
+                i += 1;
+            } else {
                 break;
             }
-            j += 1;
         }
-        let (start, end) = (byte_at(i), byte_at(j));
-        i = j;
-        if protected.iter().any(|&(s, e)| start >= s && start < e) {
-            continue;
-        }
+        let end = i;
         let whole = &text[start..end];
-        let matched: Vec<usize> = names
+        let mut matched: Vec<usize> = names
             .iter()
             .enumerate()
             .filter(|(_, name)| {
@@ -313,39 +314,69 @@ fn find_occurrences(text: &str, names: &[String]) -> (Vec<Occurrence>, usize) {
             })
             .map(|(k, _)| k)
             .collect();
-        if !matched.is_empty() {
-            tokens.push((start, end, matched));
+        if matched.is_empty() {
+            continue;
         }
-    }
-
-    // 同一 token 里的目标合并（并查集）。
-    let mut parent: Vec<usize> = (0..names.len()).collect();
-    fn root(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
+        seen += 1;
+        if seen > MAX_TARGET_OCCURRENCES {
+            return None;
         }
-        x
-    }
-    for (_, _, matched) in &tokens {
-        for pair in matched.windows(2) {
-            let (a, b) = (root(&mut parent, pair[0]), root(&mut parent, pair[1]));
-            parent[b] = a;
+        if paths.covers(text, start, end) {
+            continue;
         }
-    }
-    let mut ids: Vec<Option<usize>> = vec![None; names.len()];
-    let mut count = 0;
-    let mut occurrences = Vec::with_capacity(tokens.len());
-    for (start, end, matched) in tokens {
-        let r = root(&mut parent, matched[0]);
-        let target = *ids[r].get_or_insert_with(|| {
-            count += 1;
-            count - 1
-        });
+        matched.sort_unstable();
+        let target = match targets.iter().position(|t| *t == matched) {
+            Some(k) => k,
+            None => {
+                targets.push(matched);
+                targets.len() - 1
+            }
+        };
         let (start, end) = with_shell(text, start, end);
+        // 外壳（参数表）包住了后面的目标：去掉外层目标会连带去掉里面的目标，不拆分。
+        if occurrences.last().is_some_and(|prev| start < prev.end) {
+            return None;
+        }
         occurrences.push(Occurrence { start, end, target });
     }
-    (occurrences, count)
+    Some((occurrences, targets.len()))
+}
+
+/// 判断 token 是否在路径或文件名里（`src/SM4/BCrypt.java`）。路径、文件名只由 `[A-Za-z0-9_.-/\]` 组成，
+/// 只需在 token 所在的这类字符的最长连续段里匹配，不扫描全文；相邻 token 落在同一段时复用结果。
+#[derive(Default)]
+struct PathSpans {
+    window: (usize, usize),
+    spans: Vec<(usize, usize)>,
+}
+
+impl PathSpans {
+    fn covers(&mut self, text: &str, start: usize, end: usize) -> bool {
+        // `$` 不会出现在路径里，但它是标识符字符：纳入段内，边界判断才与全文扫描一致。
+        let path_char = |b: u8| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/' | b'\\' | b'$')
+        };
+        let bytes = text.as_bytes();
+        if !(self.window.0 <= start && end <= self.window.1 && self.window.0 < self.window.1) {
+            let mut lo = start;
+            while lo > 0 && path_char(bytes[lo - 1]) {
+                lo -= 1;
+            }
+            let mut hi = end;
+            while hi < bytes.len() && path_char(bytes[hi]) {
+                hi += 1;
+            }
+            let window = &text[lo..hi];
+            self.window = (lo, hi);
+            self.spans = PATH_TOKEN
+                .spans(window)
+                .into_iter()
+                .chain(FILENAME_TOKEN.spans(window))
+                .map(|(s, e)| (lo + s, lo + e))
+                .collect();
+        }
+        self.spans.iter().any(|&(s, e)| start >= s && start < e)
+    }
 }
 
 /// 把 token 区间扩展到写法外壳：紧随的参数表 `X(...)`、`@X`、`[X]`、反引号。
@@ -391,7 +422,9 @@ fn matching_paren(text: &str, open: usize) -> Option<usize> {
 /// 按标点切子句。目标（含外壳）、反引号内、标识符之间的点号（`v1.2`）不切；
 /// 两个目标之间只隔一个逗号（`SM4，BCrypt 的实现`）时逗号是并列连接，也不切。
 fn split_clauses(text: &str, occurrences: &[Occurrence]) -> Vec<Clause> {
+    // 反引号区间有序且不重叠，按游标前进（分隔符很多时不逐个比较全部区间）。
     let ticks = BACKTICK.spans(text);
+    let mut tick = 0;
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut clauses = Vec::new();
     let mut start = 0;
@@ -399,8 +432,11 @@ fn split_clauses(text: &str, occurrences: &[Occurrence]) -> Vec<Clause> {
         if !CLAUSE_DELIMITERS.contains(&c) {
             continue;
         }
+        while tick < ticks.len() && ticks[tick].1 <= b {
+            tick += 1;
+        }
         let in_target = occurrences.iter().any(|o| b >= o.start && b < o.end);
-        let in_ticks = ticks.iter().any(|&(s, e)| b > s && b < e);
+        let in_ticks = ticks.get(tick).is_some_and(|&(s, e)| b > s && b < e);
         let dotted = c == '.'
             && k > 0
             && is_ident_char(chars[k - 1].1)
@@ -635,6 +671,9 @@ mod tests {
             "BCrypt 和 bcrypt 的区别",
             // 限定名里的两段是一个目标
             "UserService.getUserById 在哪里调用",
+            // 同一个限定名写两遍、或限定名与它命中的线索单独出现：仍是一个目标
+            "UserService.getUserById 在哪里调用，UserService.getUserById 返回什么",
+            "BCrypt.encode 和 BCrypt 的区别",
         ] {
             assert_eq!(split(q), None, "{q}");
         }
@@ -752,6 +791,80 @@ mod tests {
                 &[IdentTerm::strong("SM4"), IdentTerm::strong("BCrypt")]
             ),
             None
+        );
+    }
+
+    #[test]
+    fn qualified_names_merge_per_occurrence() {
+        // 共享类名的两个限定名是两个目标。
+        assert_eq!(
+            split("UserService.getUserById 和 UserService.deleteUserById 的实现在哪里").unwrap(),
+            [
+                "UserService.getUserById 的实现在哪里",
+                "UserService.deleteUserById 的实现在哪里",
+            ]
+        );
+        // 目标数按合并限定名之后计：5 个线索、3 个目标，照常拆分。
+        assert_eq!(
+            split("UserService.getUserById、OrderService.getOrderById 和 BCrypt 的实现在哪里")
+                .unwrap(),
+            [
+                "UserService.getUserById 的实现在哪里",
+                "OrderService.getOrderById 的实现在哪里",
+                "BCrypt 的实现在哪里",
+            ]
+        );
+    }
+
+    #[test]
+    fn shell_enclosing_another_target_is_not_split() {
+        // `SM4Utils(user_id)` 的参数表包住了另一个目标 `user_id`：去掉任何一个都会连带损坏另一个，不拆分。
+        assert_eq!(split("SM4Utils(user_id) 和 BCrypt 的实现在哪里"), None);
+        assert_eq!(split("SM4.encrypt(BCrypt) 和 user_id 是什么关系"), None);
+        // 参数表里不是目标时照常拆分。
+        assert_eq!(
+            split("SM4Utils(pwd) 和 BCrypt 的实现在哪里").unwrap(),
+            ["SM4Utils(pwd) 的实现在哪里", "BCrypt 的实现在哪里"]
+        );
+    }
+
+    #[test]
+    fn long_inputs_are_handled_in_linear_time() {
+        use std::time::{Duration, Instant};
+
+        // 同一目标重复几万次：数到第 33 次出现就放弃拆分。
+        let q = "SM4;BCrypt;".repeat(50_000);
+        let terms = extract_ident_terms(&q);
+        let started = Instant::now();
+        assert_eq!(split_target_queries_with(&q, &terms), None);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+
+        // 出现次数刚好在上限内仍照常拆分。
+        let q = "SM4，BCrypt；".repeat(MAX_TARGET_OCCURRENCES / 2);
+        assert!(split(&q).is_some());
+
+        // 目标很少、分隔符与反引号很多的长输入照常拆分（反引号区间按游标扫描）。
+        let q = format!("SM4 和 BCrypt 的实现{}", "；`a`".repeat(5_000));
+        let subs = split(&q).unwrap();
+        assert_eq!(subs.len(), 2);
+        assert!(
+            subs[0].starts_with("SM4 的实现；`a`；`a`"),
+            "{}",
+            subs[0].chars().take(20).collect::<String>()
+        );
+    }
+
+    #[test]
+    fn delimiters_inside_backticks_do_not_split() {
+        // 游标经过前一个反引号区间后，后面区间里的分隔符同样不切子句。
+        assert_eq!(
+            split("`x;y` 里 SM4 和 BCrypt 的实现，`p;q` 怎么配置").unwrap(),
+            [
+                "`p;q` 怎么配置",
+                "`x;y` 里 SM4 的实现，`p;q` 怎么配置",
+                "`x;y` 里 BCrypt 的实现，`p;q` 怎么配置",
+            ]
         );
     }
 }
