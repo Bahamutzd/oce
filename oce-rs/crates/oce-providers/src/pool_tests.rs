@@ -661,6 +661,27 @@ async fn query_priority_ties_balance_retrieval_only() {
 }
 
 #[tokio::test]
+async fn interleaved_index_and_query_keep_their_own_round_robin() {
+    // 建索引与检索交替：建索引只有 A 一个候选，不能让检索的轮询总落在同一个渠道上。
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut first = embed_channel(1, 1, &base_a, "m");
+    first.query_priority = Some(5);
+    let mut second = embed_channel(2, 2, &base_b, "m");
+    second.query_priority = Some(5);
+    let pool = embed_pool(vec![first, second]).with_query_cache_capacity(0);
+    for i in 0..4 {
+        pool.embed_documents(&texts(1)).await.unwrap();
+        pool.embed_query(&format!("q{i}")).await.unwrap();
+    }
+    assert_eq!(
+        (a.calls(), b.calls()),
+        (6, 2),
+        "检索在 A、B 间均分，建索引只走 A"
+    );
+}
+
+#[tokio::test]
 async fn embed_result_order_is_independent_of_channels() {
     let (a, b, c) = (Mock::new(3), Mock::new(25), Mock::new(10));
     let (base_a, base_b, base_c) = (serve(&a).await, serve(&b).await, serve(&c).await);
@@ -1179,7 +1200,10 @@ async fn configured_embedder_passes_channel_query_priority() {
     assert!(a.calls() >= 1, "建索引走 priority 小的渠道 1");
     assert_eq!(b.calls(), 1, "检索走检索优先级小的渠道 2");
     let stats = e.channel_stats();
-    assert_eq!(stats.iter().map(|s| s.requests).sum::<u64>(), a.calls() as u64 + 1);
+    assert_eq!(
+        stats.iter().map(|s| s.requests).sum::<u64>(),
+        a.calls() as u64 + 1
+    );
 }
 
 #[tokio::test]

@@ -2334,7 +2334,10 @@ mod tests {
         assert_eq!(ids, [c1.id, c2.id]);
         assert_eq!(got.channels[0].max_concurrency, Some(2));
         assert_eq!(
-            (got.channels[0].query_priority, got.channels[1].query_priority),
+            (
+                got.channels[0].query_priority,
+                got.channels[1].query_priority
+            ),
             (Some(9), None)
         );
         let groups = s.list_groups().await.unwrap();

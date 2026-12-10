@@ -597,7 +597,10 @@ pub(crate) struct ChannelSet {
     /// 检索路径的分层：同上，但按检索优先级（`query_priority`，未设置时同 priority）。
     query_tiers: Vec<Vec<usize>>,
     notify: Arc<Notify>,
+    /// 同层并列时的轮询游标，两条路径各一个：共用时交替的建索引与检索调用会互相错开相位，
+    /// 让某一路径总落在同一个渠道上。
     rr: AtomicUsize,
+    query_rr: AtomicUsize,
     pub(crate) policy: PoolPolicy,
 }
 
@@ -617,6 +620,7 @@ impl ChannelSet {
             query_tiers,
             notify: Arc::new(Notify::new()),
             rr: AtomicUsize::new(0),
+            query_rr: AtomicUsize::new(0),
             policy,
         }
     }
@@ -690,10 +694,10 @@ impl ChannelSet {
             let mut any_candidate = false;
             let mut busy_any = false;
             let mut picked = None;
-            let tiers = if options.query_tiers {
-                &self.query_tiers
+            let (tiers, rr) = if options.query_tiers {
+                (&self.query_tiers, &self.query_rr)
             } else {
-                &self.tiers
+                (&self.tiers, &self.rr)
             };
             'tiers: for tier in tiers {
                 let mut tier_busy = false;
@@ -728,7 +732,11 @@ impl ChannelSet {
                     .filter(|(_, s)| *s >= best - 1e-9)
                     .map(|(i, _)| *i)
                     .collect();
-                let pick = tied[self.rr.fetch_add(1, Ordering::Relaxed) % tied.len()];
+                // 只有并列时才推进游标：单个候选的选择不应改变其它渠道轮到的次序。
+                let pick = match tied.len() {
+                    1 => tied[0],
+                    n => tied[rr.fetch_add(1, Ordering::Relaxed) % n],
+                };
                 picked = Some(pick);
                 break 'tiers;
             }
@@ -1199,7 +1207,12 @@ mod tests {
         };
         // specs 按 (priority, id) 升序传入
         let set = ChannelSet::new(
-            vec![mk(1, 1, Some(3)), mk(2, 1, None), mk(3, 2, None), mk(4, 2, Some(1))],
+            vec![
+                mk(1, 1, Some(3)),
+                mk(2, 1, None),
+                mk(3, 2, None),
+                mk(4, 2, Some(1)),
+            ],
             PoolPolicy::default(),
         );
         assert_eq!(set.tiers, vec![vec![0, 1], vec![2, 3]]);
