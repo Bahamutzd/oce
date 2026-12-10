@@ -123,6 +123,39 @@ fn validate_group_status(status: &str) -> OceResult<()> {
     }
 }
 
+/// 分组行内数值的不变量校验：在写事务里对「套用补丁之后的行内实际值」执行，
+/// 防止并发 PATCH 各自按旧快照校验通过、却合并出非法组合（如窗口 200、重叠 500）。
+/// 只管行内两列都有值的情况；环境变量回落的组合由应用层校验。
+fn validate_group_invariants(row: &GroupRow) -> OceResult<()> {
+    if let Some(d) = row.dimensions.filter(|d| *d <= 0) {
+        return Err(group_field_invalid(
+            "dimensions",
+            format!("dimensions must be > 0, got {d}"),
+        ));
+    }
+    if let Some(m) = row.max_input_chars.filter(|m| *m <= 0) {
+        return Err(group_field_invalid(
+            "max_input_chars",
+            format!("max_input_chars must be > 0, got {m}"),
+        ));
+    }
+    if let Some(o) = row.input_overlap_chars.filter(|o| *o < 0) {
+        return Err(group_field_invalid(
+            "input_overlap_chars",
+            format!("input_overlap_chars must be >= 0, got {o}"),
+        ));
+    }
+    if let (Some(m), Some(o)) = (row.max_input_chars, row.input_overlap_chars)
+        && o >= m
+    {
+        return Err(group_field_invalid(
+            "input_overlap_chars",
+            format!("input_overlap_chars ({o}) must be < max_input_chars ({m})"),
+        ));
+    }
+    Ok(())
+}
+
 /// `model_groups` 行；`channel_count` / `active_channel_count` 由查询里的子查询给出。
 #[derive(Debug, Clone, FromRow)]
 struct GroupRow {
@@ -948,6 +981,8 @@ impl ModelGroupAdminStore for SqlCredentialStore {
             .tx_get_group(&mut tx, id)
             .await?
             .ok_or_else(|| OceError::infra("model group vanished after insert"))?;
+        // 校验失败直接返回，事务随 drop 回滚（含已做的启用）。
+        validate_group_invariants(&row)?;
         tx.commit().await.map_err(map_group_write)?;
         Ok(row.to_record())
     }
@@ -1013,6 +1048,8 @@ impl ModelGroupAdminStore for SqlCredentialStore {
             // 目标不存在：不提交（连同可能已做的停用一并回滚）。
             return Ok(None);
         };
+        // 对事务内合并后的实际行值校验；失败则不提交（回滚含启用在内的全部改动）。
+        validate_group_invariants(&row)?;
         tx.commit().await.map_err(map_group_write)?;
         Ok(Some(row.to_record()))
     }
@@ -2062,6 +2099,7 @@ mod tests {
         race_kind_change_vs_group_join(&s, &sfx).await;
         race_group_write_vs_delete(&s, &sfx).await;
         race_activate_vs_delete(&s, "rerank", &sfx).await;
+        race_group_param_patches(&s, &sfx).await;
     }
 
     // ------------------------------------------------ 并发一致性（SQLite 与 PG 共用）
@@ -2189,6 +2227,163 @@ mod tests {
         }
     }
 
+    /// 并发 PATCH：一个改窗口、一个改重叠，各自单独合法、合并后非法。
+    /// 不变量：最终行满足 overlap < max；被拒的一方返回 422（loc 指向对应字段）。
+    async fn race_group_param_patches(s: &std::sync::Arc<SqlCredentialStore>, sfx: &str) {
+        for round in 0..8 {
+            let g = s
+                .create_group(ModelGroupCreate {
+                    max_input_chars: Some(1000),
+                    input_overlap_chars: Some(100),
+                    ..group("embed", &format!("race-param-{sfx}-{round}"))
+                })
+                .await
+                .unwrap();
+            let (s1, s2) = (s.clone(), s.clone());
+            let gid = g.id;
+            let a = tokio::spawn(async move {
+                s1.update_group(
+                    gid,
+                    ModelGroupPatch {
+                        max_input_chars: Some(200),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            let b = tokio::spawn(async move {
+                s2.update_group(
+                    gid,
+                    ModelGroupPatch {
+                        input_overlap_chars: Some(500),
+                        ..Default::default()
+                    },
+                )
+                .await
+            });
+            let (ra, rb) = (a.await.unwrap(), b.await.unwrap());
+            for r in [&ra, &rb] {
+                if let Err(e) = r {
+                    assert!(
+                        matches!(e, OceError::Validation { details, .. }
+                            if details.contains_key("loc")),
+                        "{e:?}"
+                    );
+                }
+            }
+            let now = s
+                .list_groups()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.id == gid)
+                .unwrap();
+            let (m, o) = (
+                now.max_input_chars.unwrap(),
+                now.input_overlap_chars.unwrap(),
+            );
+            assert!(o < m, "行内值违反不变量: max={m} overlap={o}");
+            // 两个补丁不可能都成功
+            assert!(ra.is_err() || rb.is_err());
+            assert!(s.delete_group(gid).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn group_row_invariants_enforced_and_rolled_back() {
+        let s = store().await;
+        let g = s
+            .create_group(ModelGroupCreate {
+                max_input_chars: Some(1000),
+                input_overlap_chars: Some(100),
+                dimensions: Some(8),
+                ..group("embed", "g")
+            })
+            .await
+            .unwrap();
+        let loc_of = |e: &OceError| match e {
+            OceError::Validation { details, .. } => details["loc"].clone(),
+            other => panic!("unexpected: {other:?}"),
+        };
+        for (patch, field) in [
+            (
+                ModelGroupPatch {
+                    input_overlap_chars: Some(1000),
+                    ..Default::default()
+                },
+                "input_overlap_chars",
+            ),
+            (
+                ModelGroupPatch {
+                    max_input_chars: Some(50),
+                    ..Default::default()
+                },
+                "input_overlap_chars",
+            ),
+            (
+                ModelGroupPatch {
+                    max_input_chars: Some(0),
+                    ..Default::default()
+                },
+                "max_input_chars",
+            ),
+            (
+                ModelGroupPatch {
+                    input_overlap_chars: Some(-1),
+                    ..Default::default()
+                },
+                "input_overlap_chars",
+            ),
+            (
+                ModelGroupPatch {
+                    dimensions: Some(0),
+                    ..Default::default()
+                },
+                "dimensions",
+            ),
+        ] {
+            let err = s.update_group(g.id, patch).await.unwrap_err();
+            assert_eq!(loc_of(&err), serde_json::json!(["body", field]));
+        }
+        // 失败的更新整体回滚：值不变
+        let now = &s.list_groups().await.unwrap()[0];
+        assert_eq!(
+            (now.max_input_chars, now.input_overlap_chars, now.dimensions),
+            (Some(1000), Some(100), Some(8))
+        );
+        // 失败的「启用 + 非法参数」不能留下启用副作用
+        let err = s
+            .update_group(
+                g.id,
+                ModelGroupPatch {
+                    status: Some("active".into()),
+                    input_overlap_chars: Some(2000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OceError::Validation { .. }));
+        assert_eq!(s.list_groups().await.unwrap()[0].status, "disabled");
+        // 只有一列有值时不校验组合；创建时同样校验且不留行
+        s.create_group(ModelGroupCreate {
+            input_overlap_chars: Some(5000),
+            ..group("embed", "only-overlap")
+        })
+        .await
+        .unwrap();
+        let err = s
+            .create_group(ModelGroupCreate {
+                max_input_chars: Some(10),
+                input_overlap_chars: Some(10),
+                ..group("embed", "bad")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OceError::Validation { .. }));
+        assert_eq!(s.list_groups().await.unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn sqlite_concurrent_consistency() {
         let path = std::env::temp_dir().join(format!("oce-cred-race-{}.db", std::process::id()));
@@ -2201,6 +2396,7 @@ mod tests {
         race_kind_change_vs_group_join(&s, "s").await;
         race_group_write_vs_delete(&s, "s").await;
         race_activate_vs_delete(&s, "embed", "s").await;
+        race_group_param_patches(&s, "s").await;
         let _ = std::fs::remove_file(path);
     }
 
