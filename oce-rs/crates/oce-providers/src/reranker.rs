@@ -12,7 +12,8 @@ use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::http::{client_for_proxy, truncate};
+use crate::channel_pool::AttemptFailure;
+use crate::http::{client_for_proxy, retry_after, truncate};
 use crate::rerank_cache::{RerankCache, cache_key, round_score};
 use crate::usage::UsageReporter;
 
@@ -63,6 +64,155 @@ pub fn default_rerank_instruction(model: &str) -> Option<&'static str> {
     )
 }
 
+/// 按总字符预算削减发送候选，返回 (文档文本, 对应的原始下标)（单条凭据重排器与渠道池共用）。
+/// 预算超限时给每个候选按「水位线」均分：短文档原样保留，省下的额度让给长文档，
+/// 每个候选截断时保留开头（含 `File:` 头），保证全部候选都能被评分，而不是只发前几个。
+/// 远端 `results[].index` 相对【发送列表】，必须经下标映射回原 hit，否则会静默取错文档。
+pub(crate) fn slim_hits(hits: &[SearchHit], char_budget: usize) -> (Vec<String>, Vec<usize>) {
+    let texts: Vec<String> = hits.iter().map(document_text).collect();
+    let lengths: Vec<usize> = texts.iter().map(|t| t.chars().count()).collect();
+    let cap = per_document_cap(&lengths, char_budget);
+    let mut documents = Vec::new();
+    let mut keep = Vec::new();
+    for (i, text) in texts.into_iter().enumerate() {
+        if cap == 0 {
+            break;
+        }
+        documents.push(if lengths[i] > cap {
+            truncate(&text, cap)
+        } else {
+            text
+        });
+        keep.push(i);
+    }
+    if documents.len() < hits.len() {
+        tracing::warn!(
+            budget = char_budget,
+            sent = documents.len(),
+            total = hits.len(),
+            "Rerank 字符预算过小，只发送部分候选"
+        );
+    }
+    (documents, keep)
+}
+
+/// 发一次重排请求（不重试）：失败按渠道故障语义分类，供渠道池决定冷却与切换；
+/// 单条凭据重排器的 `request` 也走它，行为保持不变（任何失败都降级为融合顺序）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn post_rerank(
+    client: &Client,
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+    timeout: Duration,
+    query: &str,
+    documents: &[String],
+    top_n: usize,
+    instruction: Option<&str>,
+) -> Result<Value, AttemptFailure> {
+    // 借用型请求体：不把候选文档克隆进 `Value` DOM。
+    let body = RerankRequest {
+        model,
+        query,
+        documents,
+        top_n: top_n.min(documents.len()),
+        return_documents: false,
+        instruction,
+    };
+    let response = client
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .timeout(timeout)
+        .json(&body)
+        .send()
+        .await
+        .map_err(AttemptFailure::from_reqwest)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(AttemptFailure::from_status(
+            status.as_u16(),
+            retry_after(&response),
+            "",
+        ));
+    }
+    response
+        .json::<Value>()
+        .await
+        .map_err(|e| AttemptFailure::Transient(e.to_string()))
+}
+
+/// 从响应里取出 (发送列表下标, 已取整的分数)；不做 `min_score` 过滤与下标范围检查。
+/// 先取整再比较：边界候选不因分数噪声时有时无。
+pub(crate) fn parse_scores(payload: &Value, precision: usize) -> Vec<(usize, f64)> {
+    payload
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let index = usize::try_from(item.get("index")?.as_i64()?).ok()?;
+                    let score = round_score(
+                        item.get("relevance_score")
+                            .or_else(|| item.get("score"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0),
+                        precision,
+                    );
+                    Some((index, score))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 响应里的 token 用量（`meta.tokens` 三项之和）。
+pub(crate) fn meta_tokens(payload: &Value) -> u64 {
+    ["input_tokens", "output_tokens", "image_tokens"]
+        .iter()
+        .filter_map(|key| payload.pointer(&format!("/meta/tokens/{key}"))?.as_u64())
+        .sum()
+}
+
+/// 全序：分数降序 -> 路径升序 -> 起始行升序 -> 内容哈希（与远端返回顺序无关），截 `top_n` 并去重。
+/// 返回 (输出命中, 幸存者下标与分数)。
+pub(crate) fn select_top(
+    hits: Vec<SearchHit>,
+    mut ranked: Vec<(usize, f64)>,
+    top_n: usize,
+) -> (Vec<SearchHit>, Vec<(usize, f64)>) {
+    ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| tie_break(&hits[a.0], &hits[b.0]))
+    });
+    let mut slots: Vec<Option<SearchHit>> = hits.into_iter().map(Some).collect();
+    let mut survivors: Vec<(usize, f64)> = Vec::new();
+    let output: Vec<SearchHit> = ranked
+        .into_iter()
+        .take(top_n)
+        .filter_map(|(index, score)| {
+            let mut hit = slots.get_mut(index)?.take()?; // take 同时去重
+            hit.score = score;
+            survivors.push((index, score));
+            Some(hit)
+        })
+        .collect();
+    (output, survivors)
+}
+
+/// 命中缓存时按缓存的 (下标, 分数) 还原结果。
+pub(crate) fn hits_from_cache(hits: Vec<SearchHit>, cached: Vec<(usize, f64)>) -> Vec<SearchHit> {
+    let mut slots: Vec<Option<SearchHit>> = hits.into_iter().map(Some).collect();
+    cached
+        .into_iter()
+        .filter_map(|(index, score)| {
+            let mut hit = slots.get_mut(index)?.take()?;
+            hit.score = score;
+            Some(hit)
+        })
+        .collect()
+}
+
 pub struct OpenAIReranker {
     client: Client,
     config: RerankerConfig,
@@ -88,62 +238,24 @@ impl OpenAIReranker {
     }
 
     /// 按总字符预算削减发送候选，返回 (文档文本, 对应的原始下标)。
-    /// 预算超限时给每个候选按「水位线」均分：短文档原样保留，省下的额度让给长文档，
-    /// 每个候选截断时保留开头（含 `File:` 头），保证全部候选都能被评分，而不是只发前几个。
-    /// 远端 `results[].index` 相对【发送列表】，必须经下标映射回原 hit，否则会静默取错文档。
     fn slim_documents(&self, hits: &[SearchHit]) -> (Vec<String>, Vec<usize>) {
-        let texts: Vec<String> = hits.iter().map(document_text).collect();
-        let lengths: Vec<usize> = texts.iter().map(|t| t.chars().count()).collect();
-        let cap = per_document_cap(&lengths, self.config.char_budget);
-        let mut documents = Vec::new();
-        let mut keep = Vec::new();
-        for (i, text) in texts.into_iter().enumerate() {
-            if cap == 0 {
-                break;
-            }
-            documents.push(if lengths[i] > cap {
-                truncate(&text, cap)
-            } else {
-                text
-            });
-            keep.push(i);
-        }
-        if documents.len() < hits.len() {
-            tracing::warn!(
-                budget = self.config.char_budget,
-                sent = documents.len(),
-                total = hits.len(),
-                "Rerank 字符预算过小，只发送部分候选"
-            );
-        }
-        (documents, keep)
+        slim_hits(hits, self.config.char_budget)
     }
 
     async fn request(&self, query: &str, documents: &[String]) -> Result<Value, String> {
-        // 借用型请求体：不把候选文档克隆进 `Value` DOM。
-        let body = RerankRequest {
-            model: &self.config.model,
+        post_rerank(
+            &self.client,
+            &self.config.endpoint,
+            &self.config.api_key,
+            &self.config.model,
+            Duration::from_secs_f64(self.config.timeout_seconds.max(0.001)),
             query,
             documents,
-            top_n: self.config.top_n.min(documents.len()),
-            return_documents: false,
-            instruction: self.config.instruct.as_deref(),
-        };
-        let response = self
-            .client
-            .post(&self.config.endpoint)
-            .bearer_auth(&self.config.api_key)
-            .timeout(Duration::from_secs_f64(
-                self.config.timeout_seconds.max(0.001),
-            ))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| e.without_url().to_string())?;
-        if !response.status().is_success() {
-            return Err(format!("HTTP {}", response.status().as_u16()));
-        }
-        response.json::<Value>().await.map_err(|e| e.to_string())
+            self.config.top_n,
+            self.config.instruct.as_deref(),
+        )
+        .await
+        .map_err(|failure| failure.message())
     }
 }
 
@@ -220,15 +332,7 @@ impl Reranker for OpenAIReranker {
         });
         if let (Some(cache), Some(key)) = (&self.cache, &key) {
             if let Some(cached) = cache.get(key) {
-                let mut slots: Vec<Option<SearchHit>> = hits.into_iter().map(Some).collect();
-                return Ok(cached
-                    .into_iter()
-                    .filter_map(|(index, score)| {
-                        let mut hit = slots.get_mut(index)?.take()?;
-                        hit.score = score;
-                        Some(hit)
-                    })
-                    .collect());
+                return Ok(hits_from_cache(hits, cached));
             }
         }
         let (documents, keep) = self.slim_documents(&hits);
@@ -243,54 +347,17 @@ impl Reranker for OpenAIReranker {
             }
         };
 
-        let mut ranked: Vec<(usize, f64)> = payload
-            .get("results")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let index = usize::try_from(item.get("index")?.as_i64()?).ok()?;
-                        // 先取整再与 min_score 比较：边界候选不因分数噪声时有时无。
-                        let score = round_score(
-                            item.get("relevance_score")
-                                .or_else(|| item.get("score"))
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0),
-                            self.config.score_precision,
-                        );
-                        (index < keep.len() && score >= self.config.min_score)
-                            .then(|| (keep[index], score))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        // 全序：分数降序 -> 路径升序 -> 起始行升序 -> 内容哈希（与远端返回顺序无关）。
-        ranked.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| tie_break(&hits[a.0], &hits[b.0]))
-        });
-
-        let mut slots: Vec<Option<SearchHit>> = hits.into_iter().map(Some).collect();
-        let mut survivors: Vec<(usize, f64)> = Vec::new();
-        let output: Vec<SearchHit> = ranked
+        let ranked: Vec<(usize, f64)> = parse_scores(&payload, self.config.score_precision)
             .into_iter()
-            .take(top_n)
-            .filter_map(|(index, score)| {
-                let mut hit = slots.get_mut(index)?.take()?; // take 同时去重
-                hit.score = score;
-                survivors.push((index, score));
-                Some(hit)
-            })
+            .filter(|&(index, score)| index < keep.len() && score >= self.config.min_score)
+            .map(|(index, score)| (keep[index], score))
             .collect();
+        let (output, survivors) = select_top(hits, ranked, top_n);
         if let (Some(cache), Some(key)) = (&self.cache, key) {
             cache.put(key, survivors);
         }
 
-        let tokens: u64 = ["input_tokens", "output_tokens", "image_tokens"]
-            .iter()
-            .filter_map(|key| payload.pointer(&format!("/meta/tokens/{key}"))?.as_u64())
-            .sum();
+        let tokens = meta_tokens(&payload);
         // rerank 无 prompt/completion 之分：总量记入 prompt。
         self.usage.report("rerank", &self.config.model, tokens, 0);
         Ok(output)

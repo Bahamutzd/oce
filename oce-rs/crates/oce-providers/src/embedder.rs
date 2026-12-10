@@ -50,31 +50,31 @@ pub struct EmbedderConfig {
 }
 
 /// 查询 single-flight 表的容量上限；满了就绕过合并直接请求（只失去合并，不影响正确性）。
-const MAX_QUERY_FLIGHTS: usize = 256;
+pub(crate) const MAX_QUERY_FLIGHTS: usize = 256;
 
 /// 一次进行中的查询请求的状态，等待者通过 watch 订阅。
 #[derive(Clone)]
-enum FlightState {
+pub(crate) enum FlightState {
     Pending,
     Done(Result<Arc<Vec<f32>>, String>),
     /// leader 被取消（future 被丢弃）：等待者重新竞争，由其中一个接手重试。
     Abandoned,
 }
 
-struct Flight {
-    tx: watch::Sender<FlightState>,
+pub(crate) struct Flight {
+    pub(crate) tx: watch::Sender<FlightState>,
 }
 
 /// leader 的 RAII：无论正常结束还是被取消，都会摘掉表项并唤醒等待者。
-struct LeaderGuard<'a> {
-    flights: &'a Mutex<HashMap<String, Arc<Flight>>>,
-    key: String,
-    flight: Arc<Flight>,
-    finished: bool,
+pub(crate) struct LeaderGuard<'a> {
+    pub(crate) flights: &'a Mutex<HashMap<String, Arc<Flight>>>,
+    pub(crate) key: String,
+    pub(crate) flight: Arc<Flight>,
+    pub(crate) finished: bool,
 }
 
 impl LeaderGuard<'_> {
-    fn finish(mut self, outcome: Result<Arc<Vec<f32>>, String>) {
+    pub(crate) fn finish(mut self, outcome: Result<Arc<Vec<f32>>, String>) {
         self.publish(FlightState::Done(outcome));
     }
 
@@ -97,7 +97,7 @@ impl Drop for LeaderGuard<'_> {
     }
 }
 
-enum FlightRole<'a> {
+pub(crate) enum FlightRole<'a> {
     Lead(LeaderGuard<'a>),
     Wait(watch::Receiver<FlightState>),
     /// 表已满：不合并，直接请求。
@@ -105,18 +105,18 @@ enum FlightRole<'a> {
 }
 
 /// 查询向量缓存默认容量（1024 维约 4MB）。
-const QUERY_CACHE_CAPACITY: usize = 1024;
+pub(crate) const QUERY_CACHE_CAPACITY: usize = 1024;
 
 /// 极简 LRU：用单调递增的「使用序号」代替链表，淘汰时线性找最旧项。
 /// 容量只有上千，淘汰只发生在缓存已满的 miss 路径（此时已经付出了一次网络调用），线性扫描可忽略。
-struct QueryCache {
+pub(crate) struct QueryCache {
     capacity: usize,
     tick: u64,
     entries: HashMap<String, (u64, Arc<Vec<f32>>)>,
 }
 
 impl QueryCache {
-    fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
             tick: 0,
@@ -124,7 +124,7 @@ impl QueryCache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Arc<Vec<f32>>> {
+    pub(crate) fn get(&mut self, key: &str) -> Option<Arc<Vec<f32>>> {
         self.tick += 1;
         let tick = self.tick;
         self.entries.get_mut(key).map(|(used, vector)| {
@@ -133,7 +133,7 @@ impl QueryCache {
         })
     }
 
-    fn put(&mut self, key: String, vector: Arc<Vec<f32>>) {
+    pub(crate) fn put(&mut self, key: String, vector: Arc<Vec<f32>>) {
         if self.capacity == 0 {
             return;
         }
@@ -150,6 +150,142 @@ impl QueryCache {
         }
         self.entries.insert(key, (self.tick, vector));
     }
+}
+
+/// 加入或发起同一 key 的 in-flight 请求（渠道池嵌入器共用）。
+pub(crate) fn join_flight<'a>(
+    flights_map: &'a Mutex<HashMap<String, Arc<Flight>>>,
+    key: &str,
+) -> FlightRole<'a> {
+    let mut flights = flights_map.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(flight) = flights.get(key) {
+        return FlightRole::Wait(flight.tx.subscribe());
+    }
+    if flights.len() >= MAX_QUERY_FLIGHTS {
+        return FlightRole::Direct;
+    }
+    let (tx, _) = watch::channel(FlightState::Pending);
+    let flight = Arc::new(Flight { tx });
+    flights.insert(key.to_owned(), flight.clone());
+    FlightRole::Lead(LeaderGuard {
+        flights: flights_map,
+        key: key.to_owned(),
+        flight,
+        finished: false,
+    })
+}
+
+/// 超长输入按窗口分段（单条凭据嵌入器与渠道池共用，保证同一分组参数下切段结果完全一致）。
+pub(crate) fn split_text(text: &str, max: usize, overlap: usize) -> Vec<Cow<'_, str>> {
+    // 短输入（绝大多数）只数到 max+1 个字符，不构造 Vec<char>（4 字节/字符）。
+    if text.chars().take(max + 1).count() <= max {
+        return vec![Cow::Borrowed(text)];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut segments = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let hard_end = (start + max).min(chars.len());
+        let mut end = hard_end;
+        if hard_end < chars.len() {
+            let search_start = start + max / 2;
+            let boundary = (search_start..hard_end)
+                .rev()
+                .find(|&i| chars[i] == '\n' || chars[i] == ' ');
+            if let Some(boundary) = boundary {
+                end = boundary + 1;
+            }
+        }
+        segments.push(Cow::Owned(chars[start..end].iter().collect()));
+        if end >= chars.len() {
+            break;
+        }
+        start = (start + 1).max(end.saturating_sub(overlap));
+    }
+    segments
+}
+
+/// 多段向量按段长加权平均后 L2 归一化（单条凭据嵌入器与渠道池共用）。
+pub(crate) fn pool_weighted(
+    vectors: &[Vec<f32>],
+    weights: &[usize],
+    dimensions: usize,
+) -> OceResult<Vec<f32>> {
+    if vectors.len() != weights.len() || vectors.len() < 2 {
+        return Err(OceError::infra("Embedding segment count mismatch"));
+    }
+    let weights: Vec<f64> = weights.iter().map(|w| *w as f64).collect();
+    let total: f64 = weights.iter().sum();
+    let mut pooled = vec![0f64; dimensions];
+    for (vector, weight) in vectors.iter().zip(&weights) {
+        for (slot, value) in pooled.iter_mut().zip(vector) {
+            *slot += f64::from(*value) * weight / total;
+        }
+    }
+    let norm = pooled.iter().map(|v| v * v).sum::<f64>().sqrt();
+    Ok(pooled
+        .into_iter()
+        .map(|v| {
+            if norm > 0.0 {
+                (v / norm) as f32
+            } else {
+                v as f32
+            }
+        })
+        .collect())
+}
+
+/// 解析并校验一次嵌入响应：按 `index` 排序、条数与维度必须吻合；返回 (向量, `usage.total_tokens`)。
+/// 单条凭据嵌入器与渠道池共用；错误文案保持不变。
+pub(crate) fn parse_embedding_response(
+    raw: &[u8],
+    expected_count: usize,
+    dimensions: usize,
+) -> OceResult<(Vec<Vec<f32>>, u64)> {
+    let payload: EmbeddingResponse = serde_json::from_slice(raw).map_err(|e| {
+        if e.is_data() {
+            OceError::infra(format!("Embedding response is malformed: {e}"))
+        } else {
+            OceError::infra(format!("Embedding response is not valid JSON: {e}"))
+        }
+    })?;
+    let mut items: Vec<(i64, Vec<f32>)> = payload
+        .data
+        .ok_or_else(|| OceError::infra("Embedding response missing `data`"))?
+        .into_iter()
+        .enumerate()
+        .map(|(position, item)| {
+            let index = item
+                .index
+                .as_ref()
+                .and_then(Value::as_i64)
+                .unwrap_or(position as i64);
+            let embedding = item
+                .embedding
+                .ok_or_else(|| OceError::infra("Embedding response item missing `embedding`"))?
+                .0;
+            Ok((index, embedding))
+        })
+        .collect::<OceResult<_>>()?;
+    items.sort_by_key(|(index, _)| *index);
+    let vectors: Vec<Vec<f32>> = items.into_iter().map(|(_, v)| v).collect();
+    if vectors.len() != expected_count {
+        return Err(OceError::infra(format!(
+            "Embedding response count mismatch: expected {}, got {}",
+            expected_count,
+            vectors.len()
+        )));
+    }
+    if vectors.iter().any(|v| v.len() != dimensions) {
+        return Err(OceError::infra("Embedding response dimension mismatch"));
+    }
+    let tokens = payload
+        .usage
+        .as_ref()
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Ok((vectors, tokens))
 }
 
 /// 非对称嵌入模型的默认 `input_type`（查询侧, 文档侧）。NVIDIA API Catalog / NIM 的检索嵌入模型
@@ -193,13 +329,13 @@ pub struct OpenAIEmbedder {
 
 /// 请求体：借用输入文本，避免先把整批文本包成 `serde_json::Value` 再序列化。
 #[derive(Serialize)]
-struct EmbeddingRequest<'a> {
-    model: &'a str,
-    input: &'a [Cow<'a, str>],
-    dimensions: usize,
-    encoding_format: &'static str,
+pub(crate) struct EmbeddingRequest<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) input: &'a [Cow<'a, str>],
+    pub(crate) dimensions: usize,
+    pub(crate) encoding_format: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
-    input_type: &'a str,
+    pub(crate) input_type: &'a str,
 }
 
 /// 响应：只抽取需要的字段，不构造完整 `Value` DOM。
@@ -415,59 +551,16 @@ impl OpenAIEmbedder {
 
     /// 超长输入按窗口分段，尽量在换行/空格处断开（只在窗口后半段找断点），相邻段重叠。
     fn split_input<'t>(&self, text: &'t str) -> Vec<Cow<'t, str>> {
-        let max = self.config.max_input_chars;
-        // 短输入（绝大多数）只数到 max+1 个字符，不构造 Vec<char>（4 字节/字符）。
-        if text.chars().take(max + 1).count() <= max {
-            return vec![Cow::Borrowed(text)];
-        }
-        let chars: Vec<char> = text.chars().collect();
-        let mut segments = Vec::new();
-        let mut start = 0;
-        while start < chars.len() {
-            let hard_end = (start + max).min(chars.len());
-            let mut end = hard_end;
-            if hard_end < chars.len() {
-                let search_start = start + max / 2;
-                let boundary = (search_start..hard_end)
-                    .rev()
-                    .find(|&i| chars[i] == '\n' || chars[i] == ' ');
-                if let Some(boundary) = boundary {
-                    end = boundary + 1;
-                }
-            }
-            segments.push(Cow::Owned(chars[start..end].iter().collect()));
-            if end >= chars.len() {
-                break;
-            }
-            start = (start + 1).max(end.saturating_sub(self.config.input_overlap_chars));
-        }
-        segments
+        split_text(
+            text,
+            self.config.max_input_chars,
+            self.config.input_overlap_chars,
+        )
     }
 
     /// 多段向量按段长（字符数）加权平均后 L2 归一化。`weights` 与 `vectors` 一一对应。
     fn pool_vectors(&self, vectors: &[Vec<f32>], weights: &[usize]) -> OceResult<Vec<f32>> {
-        if vectors.len() != weights.len() || vectors.len() < 2 {
-            return Err(OceError::infra("Embedding segment count mismatch"));
-        }
-        let weights: Vec<f64> = weights.iter().map(|w| *w as f64).collect();
-        let total: f64 = weights.iter().sum();
-        let mut pooled = vec![0f64; self.config.dimensions];
-        for (vector, weight) in vectors.iter().zip(&weights) {
-            for (slot, value) in pooled.iter_mut().zip(vector) {
-                *slot += f64::from(*value) * weight / total;
-            }
-        }
-        let norm = pooled.iter().map(|v| v * v).sum::<f64>().sqrt();
-        Ok(pooled
-            .into_iter()
-            .map(|v| {
-                if norm > 0.0 {
-                    (v / norm) as f32
-                } else {
-                    v as f32
-                }
-            })
-            .collect())
+        pool_weighted(vectors, weights, self.config.dimensions)
     }
 
     async fn embed_batch<'t>(
@@ -522,51 +615,9 @@ impl OpenAIEmbedder {
         )
         .await?;
         drop(permit);
-        let payload: EmbeddingResponse = serde_json::from_slice(&raw).map_err(|e| {
-            if e.is_data() {
-                OceError::infra(format!("Embedding response is malformed: {e}"))
-            } else {
-                OceError::infra(format!("Embedding response is not valid JSON: {e}"))
-            }
-        })?;
+        let (vectors, tokens) =
+            parse_embedding_response(&raw, texts.len(), self.config.dimensions)?;
         drop(raw);
-
-        let mut items: Vec<(i64, Vec<f32>)> = payload
-            .data
-            .ok_or_else(|| OceError::infra("Embedding response missing `data`"))?
-            .into_iter()
-            .enumerate()
-            .map(|(position, item)| {
-                let index = item
-                    .index
-                    .as_ref()
-                    .and_then(Value::as_i64)
-                    .unwrap_or(position as i64);
-                let embedding = item
-                    .embedding
-                    .ok_or_else(|| OceError::infra("Embedding response item missing `embedding`"))?
-                    .0;
-                Ok((index, embedding))
-            })
-            .collect::<OceResult<_>>()?;
-        items.sort_by_key(|(index, _)| *index);
-        let vectors: Vec<Vec<f32>> = items.into_iter().map(|(_, v)| v).collect();
-        if vectors.len() != texts.len() {
-            return Err(OceError::infra(format!(
-                "Embedding response count mismatch: expected {}, got {}",
-                texts.len(),
-                vectors.len()
-            )));
-        }
-        if vectors.iter().any(|v| v.len() != self.config.dimensions) {
-            return Err(OceError::infra("Embedding response dimension mismatch"));
-        }
-        let tokens = payload
-            .usage
-            .as_ref()
-            .and_then(|u| u.get("total_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
         // embed 无 prompt/completion 之分：总量记入 prompt。
         self.usage.report("embed", &self.config.model, tokens, 0);
         if let Some(throttle) = &self.throttle {
@@ -640,22 +691,7 @@ impl Embedder for OpenAIEmbedder {
 impl OpenAIEmbedder {
     /// 加入或发起同一 key 的 in-flight 请求。
     fn join_flight(&self, key: &str) -> FlightRole<'_> {
-        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(flight) = flights.get(key) {
-            return FlightRole::Wait(flight.tx.subscribe());
-        }
-        if flights.len() >= MAX_QUERY_FLIGHTS {
-            return FlightRole::Direct;
-        }
-        let (tx, _) = watch::channel(FlightState::Pending);
-        let flight = Arc::new(Flight { tx });
-        flights.insert(key.to_owned(), flight.clone());
-        FlightRole::Lead(LeaderGuard {
-            flights: &self.flights,
-            key: key.to_owned(),
-            flight,
-            finished: false,
-        })
+        join_flight(&self.flights, key)
     }
 
     /// leader 的执行体。取得 leader 身份后必须再查一次 LRU：多线程运行时里，请求可能在第一次未命中之后、

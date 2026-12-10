@@ -159,6 +159,59 @@ impl EmbedThrottle {
         texts.iter().map(|t| estimate_tokens(t.as_ref())).sum()
     }
 
+    /// 渠道池选渠道用的只读探测：不预留、不等待，返回（现在放行这一批还需等待多久，剩余额度比例 0..=1）。
+    /// 与 [`Self::admit`] 的等待公式一致；探测之后真正发请求仍要走 `admit`（并发竞争时可能还要等一小会儿）。
+    pub(crate) fn probe(&self, raw_estimate: u64) -> (Duration, f64) {
+        let mut state = self.lock();
+        let now = Instant::now();
+        self.refill(&mut state, now);
+        let ratio = (state.tokens / self.capacity).clamp(0.0, 1.0);
+        if state.optimistic {
+            return (Duration::ZERO, ratio);
+        }
+        let need = ((raw_estimate.max(1) as f64) * state.calibration)
+            .ceil()
+            .max(1.0);
+        let threshold = need.min(self.capacity);
+        let rate_wait = if state.tokens >= threshold {
+            0.0
+        } else {
+            (threshold - state.tokens) / self.rate_per_sec
+        };
+        let delay = Duration::from_secs_f64(rate_wait)
+            .max(state.cooldown_until.saturating_duration_since(now));
+        (delay, ratio)
+    }
+
+    /// 不等待的 [`Self::admit`]：现在就能放行才预留额度并返回凭据，否则返回 `None`（什么都不改）。
+    /// 渠道池选渠道时用它在选中的同一刻预留 token，避免一批请求同时被派给同一个渠道、
+    /// 各自到发送时才发现额度不够。`wait == false`（查询路径）只记账、永远放行。
+    pub(crate) fn try_reserve(&self, raw_estimate: u64, wait: bool) -> Option<Ticket> {
+        let mut state = self.lock();
+        let now = Instant::now();
+        self.refill(&mut state, now);
+        let need = ((raw_estimate.max(1) as f64) * state.calibration)
+            .ceil()
+            .max(1.0);
+        if wait && !state.optimistic {
+            let threshold = need.min(self.capacity);
+            let rate_wait = if state.tokens >= threshold {
+                0.0
+            } else {
+                (threshold - state.tokens) / self.rate_per_sec
+            };
+            if rate_wait > 0.0 || state.cooldown_until > now {
+                return None;
+            }
+        }
+        state.tokens -= need;
+        self.admissions.fetch_add(1, Ordering::Relaxed);
+        Some(Ticket {
+            epoch: state.epoch,
+            reserved: need as u64,
+        })
+    }
+
     /// 在一次真实 HTTP 尝试之前申请额度。
     ///
     /// `wait == false`（查询路径）只记账不等待：检索不能排在建索引的额度后面，但它的 token 要进共享账本。

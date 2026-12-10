@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use oce_config::settings::{EmbeddingSettings, LLMSettings, RerankSettings, RetrievalSettings};
-use oce_core::credentials::{ActiveCredential, CredentialResolver};
+use oce_core::credentials::{
+    ActiveCredential, ActiveGroup, ChannelRuntimeStats, CredentialResolver,
+};
 use oce_core::intent::{IntentPrediction, IntentProvider, IntentProviderError};
 use oce_core::metrics::MetricsSink;
 use oce_core::ports::{ChatMessage, Embedder, LLMClient, NoopReranker, Reranker};
@@ -20,18 +22,22 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::embedder::{EmbedderConfig, OpenAIEmbedder};
+use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
+use crate::embedder::{
+    EmbedderConfig, OpenAIEmbedder, default_input_types, default_query_instruction,
+};
 use crate::intent::{OpenAIIntentProvider, TypeSafeIntentConfig, TypeSafeIntentProvider};
 use crate::llm_client::{LLMClientConfig, OpenAICompatibleLLMClient};
-use crate::reranker::{OpenAIReranker, RerankerConfig};
+use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
+use crate::reranker::{OpenAIReranker, RerankerConfig, default_rerank_instruction};
 
 type Metrics = Option<Arc<dyn MetricsSink>>;
 
 /// `prepare_reload()` 的产物：已构造好但尚未生效的委托。`activate` 才会发布；丢弃它不改变任何状态。
 pub struct PreparedReload<T>(Arc<T>);
 
-pub type PreparedEmbedderReload = PreparedReload<OpenAIEmbedder>;
-pub type PreparedRerankerReload = PreparedReload<Arc<dyn Reranker>>;
+pub type PreparedEmbedderReload = PreparedReload<EmbedderDelegate>;
+pub type PreparedRerankerReload = PreparedReload<RerankerDelegate>;
 pub type PreparedLLMClientReload = PreparedReload<LlmDelegate>;
 pub type PreparedIntentProviderReload = PreparedReload<Arc<dyn IntentProvider>>;
 
@@ -106,7 +112,35 @@ pub struct CredentialConfiguredEmbedder {
     fallback: EmbeddingSettings,
     expected_dimensions: usize,
     metrics: Metrics,
-    delegate: Lazy<OpenAIEmbedder>,
+    delegate: Lazy<EmbedderDelegate>,
+}
+
+/// 嵌入委托：有启用分组走渠道池，否则是原来的单条凭据嵌入器。
+pub enum EmbedderDelegate {
+    Single(Box<OpenAIEmbedder>),
+    Pool(Box<ChannelPoolEmbedder>),
+}
+
+#[async_trait]
+impl Embedder for EmbedderDelegate {
+    async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
+        match self {
+            Self::Single(embedder) => embedder.embed_documents(texts).await,
+            Self::Pool(pool) => pool.embed_documents(texts).await,
+        }
+    }
+
+    async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
+        match self {
+            Self::Single(embedder) => embedder.embed_query(text).await,
+            Self::Pool(pool) => pool.embed_query(text).await,
+        }
+    }
+}
+
+/// 凭据整数列：仅正数有效，否则 `None`（分组渠道的限制里空或 0 = 不限）。
+fn positive_u64(value: Option<i64>) -> Option<u64> {
+    value.and_then(|v| u64::try_from(v).ok()).filter(|v| *v > 0)
 }
 
 impl CredentialConfiguredEmbedder {
@@ -125,7 +159,102 @@ impl CredentialConfiguredEmbedder {
         }
     }
 
-    async fn build(&self) -> OceResult<Arc<OpenAIEmbedder>> {
+    /// 分组模式：组级参数决定结果（维度、切段、查询指令），渠道级参数决定怎么调用。
+    fn build_pool(&self, group: ActiveGroup) -> OceResult<ChannelPoolEmbedder> {
+        let fb = &self.fallback;
+        let name = group.name.clone();
+        let not_ready =
+            |reason: String| OceError::ServiceNotReady(format!("分组「{name}」{reason}"));
+        let dimensions = positive_usize(group.dimensions, 0);
+        if dimensions == 0 {
+            return Err(not_ready("没有配置向量维度".into()));
+        }
+        if dimensions != self.expected_dimensions {
+            return Err(not_ready(format!(
+                "的向量维度 {dimensions} 与 MILVUS_DENSE_DIM（{}）不一致",
+                self.expected_dimensions
+            )));
+        }
+        let max_input_chars = positive_usize(group.max_input_chars, fb.max_input_chars);
+        let input_overlap_chars = group
+            .input_overlap_chars
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(fb.input_overlap_chars);
+        if input_overlap_chars >= max_input_chars {
+            return Err(not_ready("的切段重叠字符数必须小于最大输入字符数".into()));
+        }
+        // 查询指令：分组 → 环境变量 → 按分组 model 推导的默认值。
+        // 空串 / 全空白视为未设置；生效的指令保持原样（结尾的空格是指令的一部分，不能 trim）。
+        let query_instruction = group
+            .query_instruction
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or(Some(fb.query_instruction.as_str()).filter(|v| !v.trim().is_empty()))
+            .map_or_else(
+                || default_query_instruction(&group.model).to_owned(),
+                str::to_owned,
+            );
+        // 非对称 input_type：环境变量 → 按分组 model 推导的默认值。
+        let (mut query_input_type, mut document_input_type) =
+            (fb.query_input_type.clone(), fb.document_input_type.clone());
+        if query_input_type.is_empty() && document_input_type.is_empty() {
+            if let Some((query, document)) = default_input_types(&group.model) {
+                query_input_type = query.to_owned();
+                document_input_type = document.to_owned();
+            }
+        }
+        let mut channels = Vec::with_capacity(group.channels.len());
+        for c in &group.channels {
+            let (Some(endpoint), Some(model)) = (non_empty(&c.endpoint), non_empty(&c.model))
+            else {
+                tracing::warn!(channel = %c.name, "分组渠道缺少 endpoint 或 model，已跳过");
+                continue;
+            };
+            channels.push(EmbedChannelConfig {
+                credential_id: c.id,
+                group_id: group.id,
+                name: c.name.clone(),
+                priority: c.priority,
+                endpoint: endpoint.to_owned(),
+                api_key: c.api_key.clone(),
+                model: model.to_owned(),
+                timeout_seconds: positive_f64(c.timeout_seconds, fb.timeout_seconds),
+                max_batch_size: positive_usize(c.max_batch_size, fb.max_batch_size),
+                max_batch_chars: positive_usize(c.max_batch_chars, fb.max_batch_chars),
+                max_concurrency: positive_usize(c.max_concurrency, fb.max_concurrency),
+                // 限制空或 0 = 不限：不回落环境变量（环境变量的限额是给环境变量那个渠道配的）。
+                rpm: positive_u64(c.rate_limit),
+                tpm: positive_u64(c.tpm_limit),
+                tpm_burst_tokens: fb.tpm_burst_tokens,
+                tpm_optimistic_start: fb.tpm_optimistic_start,
+                proxy: fb.proxy.clone(),
+            });
+        }
+        if channels.is_empty() {
+            return Err(not_ready("没有可用渠道".into()));
+        }
+        ChannelPoolEmbedder::new(
+            EmbedPoolConfig {
+                model: group.model.clone(),
+                dimensions,
+                max_input_chars,
+                input_overlap_chars,
+                query_instruction,
+                query_input_type,
+                document_input_type,
+                channels,
+            },
+            self.metrics.clone(),
+        )
+        .map_err(|e| OceError::ServiceNotReady(format!("Invalid embedding group: {e}")))
+    }
+
+    async fn build(&self) -> OceResult<Arc<EmbedderDelegate>> {
+        if let Some(group) = self.resolver.resolve_active_group("embed").await? {
+            return Ok(Arc::new(EmbedderDelegate::Pool(Box::new(
+                self.build_pool(group)?,
+            ))));
+        }
         let fb = &self.fallback;
         let config = match self.resolver.resolve_active("embed", true).await? {
             None => {
@@ -195,16 +324,16 @@ impl CredentialConfiguredEmbedder {
         let embedder = OpenAIEmbedder::new(config, self.metrics.clone()).map_err(|e| {
             OceError::ServiceNotReady(format!("Invalid embedding configuration: {e}"))
         })?;
-        Ok(Arc::new(embedder))
+        Ok(Arc::new(EmbedderDelegate::Single(Box::new(embedder))))
     }
 
     /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
-    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<OpenAIEmbedder>> {
+    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<EmbedderDelegate>> {
         self.build().await.map(PreparedReload)
     }
 
     /// 激活阶段：发布 `prepare_reload` 的产物（无 I/O、不会失败）。
-    pub fn activate(&self, prepared: PreparedReload<OpenAIEmbedder>) {
+    pub fn activate(&self, prepared: PreparedReload<EmbedderDelegate>) {
         self.delegate.replace(prepared.0);
     }
 
@@ -215,8 +344,24 @@ impl CredentialConfiguredEmbedder {
         Ok(())
     }
 
-    async fn delegate(&self) -> OceResult<Arc<OpenAIEmbedder>> {
+    async fn delegate(&self) -> OceResult<Arc<EmbedderDelegate>> {
         self.delegate.get_or_init(|| self.build()).await
+    }
+
+    /// 嵌入渠道池的运行时统计；单条模式（或尚未初始化）返回空。
+    pub fn channel_stats(&self) -> Vec<ChannelRuntimeStats> {
+        match self.delegate.slot.load_full().as_deref() {
+            Some(EmbedderDelegate::Pool(pool)) => pool.channel_stats(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 当前生效的并发池大小：分组模式 = 渠道数，单条模式 = 1。
+    pub fn pool_size(&self) -> usize {
+        match self.delegate.slot.load_full().as_deref() {
+            Some(EmbedderDelegate::Pool(pool)) => pool.channel_count(),
+            _ => 1,
+        }
     }
 }
 
@@ -248,7 +393,22 @@ pub struct CredentialConfiguredReranker {
     /// RERANK 未单独配 key 时复用 EMBED key。
     fallback_embedding_key: Option<String>,
     metrics: Metrics,
-    delegate: Lazy<Arc<dyn Reranker>>,
+    delegate: Lazy<RerankerDelegate>,
+}
+
+/// 重排委托：`reranker` 是实际调用的对象；分组模式下 `pool` 同时持有渠道池，供读取运行时统计。
+pub struct RerankerDelegate {
+    reranker: Arc<dyn Reranker>,
+    pool: Option<Arc<ChannelPoolReranker>>,
+}
+
+impl RerankerDelegate {
+    fn single(reranker: Arc<dyn Reranker>) -> Arc<Self> {
+        Arc::new(Self {
+            reranker,
+            pool: None,
+        })
+    }
 }
 
 impl CredentialConfiguredReranker {
@@ -267,10 +427,79 @@ impl CredentialConfiguredReranker {
         }
     }
 
-    async fn build(&self) -> OceResult<Arc<Arc<dyn Reranker>>> {
+    /// 分组模式：组级参数（top_n、min_score、模型类）整组一致，渠道级参数决定怎么调用。
+    fn build_pool(&self, group: ActiveGroup) -> OceResult<Arc<RerankerDelegate>> {
+        let fb = &self.fallback;
+        let name = group.name.clone();
+        let mut channels = Vec::with_capacity(group.channels.len());
+        for c in &group.channels {
+            let (Some(endpoint), Some(model)) = (non_empty(&c.endpoint), non_empty(&c.model))
+            else {
+                tracing::warn!(channel = %c.name, "分组渠道缺少 endpoint 或 model，已跳过");
+                continue;
+            };
+            channels.push(RerankChannelConfig {
+                credential_id: c.id,
+                group_id: group.id,
+                name: c.name.clone(),
+                priority: c.priority,
+                endpoint: endpoint.to_owned(),
+                api_key: c.api_key.clone(),
+                model: model.to_owned(),
+                timeout_seconds: positive_f64(c.timeout_seconds, fb.timeout_seconds),
+                // 空 = 不拆分；并发、RPM、TPM 空或 0 = 不限（不回落环境变量）。
+                max_batch_size: c
+                    .max_batch_size
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|v| *v > 0),
+                max_concurrency: c
+                    .max_concurrency
+                    .and_then(|v| usize::try_from(v).ok())
+                    .filter(|v| *v > 0),
+                rpm: positive_u64(c.rate_limit),
+                tpm: positive_u64(c.tpm_limit),
+            });
+        }
+        if channels.is_empty() {
+            return Err(OceError::ServiceNotReady(format!(
+                "分组「{name}」没有可用渠道"
+            )));
+        }
+        // 重排指令：环境变量 → 按分组 model 推导的默认值。
+        let instruct = non_empty(&fb.instruct)
+            .map(str::to_owned)
+            .or_else(|| default_rerank_instruction(&group.model).map(str::to_owned));
+        let defaults = RerankerConfig::new(String::new(), String::new(), group.model.clone());
+        let pool = Arc::new(
+            ChannelPoolReranker::new(
+                RerankPoolConfig {
+                    model: group.model.clone(),
+                    top_n: positive_usize(group.top_n, fb.top_n),
+                    min_score: group.min_score.unwrap_or(fb.min_score),
+                    instruct,
+                    char_budget: defaults.char_budget,
+                    score_precision: fb.score_precision,
+                    cache_size: fb.cache_size,
+                    cache_ttl_seconds: fb.cache_ttl_seconds,
+                    channels,
+                },
+                self.metrics.clone(),
+            )
+            .map_err(|e| OceError::ServiceNotReady(format!("Invalid rerank group: {e}")))?,
+        );
+        Ok(Arc::new(RerankerDelegate {
+            reranker: pool.clone(),
+            pool: Some(pool),
+        }))
+    }
+
+    async fn build(&self) -> OceResult<Arc<RerankerDelegate>> {
         let fb = &self.fallback;
         if !fb.enabled {
-            return Ok(Arc::new(Arc::new(NoopReranker)));
+            return Ok(RerankerDelegate::single(Arc::new(NoopReranker)));
+        }
+        if let Some(group) = self.resolver.resolve_active_group("rerank").await? {
+            return self.build_pool(group);
         }
         let config = if let Some(c) = self.resolver.resolve_active("rerank", true).await? {
             let mut config = RerankerConfig::new(
@@ -288,7 +517,7 @@ impl CredentialConfiguredReranker {
         } else {
             let key = non_empty(&fb.api_key).or_else(|| non_empty(&self.fallback_embedding_key));
             let Some(key) = key else {
-                return Ok(Arc::new(Arc::new(NoopReranker)));
+                return Ok(RerankerDelegate::single(Arc::new(NoopReranker)));
             };
             let mut config =
                 RerankerConfig::new(fb.endpoint.clone(), key.to_owned(), fb.model.clone());
@@ -301,16 +530,16 @@ impl CredentialConfiguredReranker {
         };
         let reranker: Arc<dyn Reranker> =
             Arc::new(OpenAIReranker::new(config, self.metrics.clone())?);
-        Ok(Arc::new(reranker))
+        Ok(RerankerDelegate::single(reranker))
     }
 
     /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
-    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<Arc<dyn Reranker>>> {
+    pub async fn prepare_reload(&self) -> OceResult<PreparedReload<RerankerDelegate>> {
         self.build().await.map(PreparedReload)
     }
 
     /// 激活阶段：发布 `prepare_reload` 的产物（无 I/O、不会失败）。
-    pub fn activate(&self, prepared: PreparedReload<Arc<dyn Reranker>>) {
+    pub fn activate(&self, prepared: PreparedReload<RerankerDelegate>) {
         self.delegate.replace(prepared.0);
     }
 
@@ -326,7 +555,18 @@ impl CredentialConfiguredReranker {
 impl Reranker for CredentialConfiguredReranker {
     async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
         let delegate = self.delegate.get_or_init(|| self.build()).await?;
-        delegate.rerank(query, hits).await
+        delegate.reranker.rerank(query, hits).await
+    }
+}
+
+impl CredentialConfiguredReranker {
+    /// 重排渠道池的运行时统计；单条模式（或尚未初始化）返回空。
+    pub fn channel_stats(&self) -> Vec<ChannelRuntimeStats> {
+        self.delegate
+            .slot
+            .load_full()
+            .and_then(|d| d.pool.as_ref().map(|pool| pool.channel_stats()))
+            .unwrap_or_default()
     }
 }
 

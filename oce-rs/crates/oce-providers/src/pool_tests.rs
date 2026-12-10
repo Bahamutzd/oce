@@ -1,0 +1,1173 @@
+//! 模型分组渠道池的集成测试：本地 mock HTTP 服务模拟各渠道（限流、故障、超时、不同模型名）。
+//! 冷却与等待时长用毫秒级的 `PoolPolicy`，不依赖真实的几十秒等待。
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::post;
+use axum::{Json, Router};
+use oce_config::settings::{EmbeddingSettings, RerankSettings};
+use oce_core::credentials::{ActiveCredential, ActiveGroup, CredentialResolver};
+use oce_core::ports::{Embedder, Reranker};
+use oce_core::{OceError, OceResult, SearchHit};
+use serde_json::{Value, json};
+use tokio::time::Instant;
+
+use crate::channel_pool::PoolPolicy;
+use crate::credential::{CredentialConfiguredEmbedder, CredentialConfiguredReranker};
+use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
+use crate::embedder::{EmbedderConfig, OpenAIEmbedder};
+use crate::rate_limiter::estimate_tokens;
+use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
+use crate::reranker::{OpenAIReranker, RerankerConfig};
+use crate::test_util::spawn;
+
+// ---------------------------------------------------------------------------
+// mock 渠道
+// ---------------------------------------------------------------------------
+
+/// mock 渠道当前的行为。
+#[derive(Clone)]
+enum Mode {
+    Ok,
+    /// 返回指定状态码（可带 `Retry-After`）。
+    Status(u16, Option<&'static str>),
+    /// 挂住不返回（用于超时）。
+    Hang,
+    /// 嵌入向量维度错误。
+    WrongDim,
+    /// 少返回一条。
+    DropLast,
+}
+
+struct Mock {
+    mode: Mutex<Mode>,
+    /// 前 N 次请求按 `fail_first_status` 失败，之后恢复 `mode`。
+    fail_first: AtomicUsize,
+    fail_first_status: u16,
+    latency: Duration,
+    calls: AtomicUsize,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
+    models: Mutex<Vec<String>>,
+    auth: Mutex<Vec<String>>,
+    batch_sizes: Mutex<Vec<usize>>,
+    bodies: Mutex<Vec<Value>>,
+}
+
+impl Mock {
+    fn new(latency_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            mode: Mutex::new(Mode::Ok),
+            fail_first: AtomicUsize::new(0),
+            fail_first_status: 429,
+            latency: Duration::from_millis(latency_ms),
+            calls: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            models: Mutex::new(Vec::new()),
+            auth: Mutex::new(Vec::new()),
+            batch_sizes: Mutex::new(Vec::new()),
+            bodies: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn with_mode(latency_ms: u64, mode: Mode) -> Arc<Self> {
+        let mock = Self::new(latency_ms);
+        mock.set_mode(mode);
+        mock
+    }
+
+    fn failing_first(latency_ms: u64, n: usize, status: u16) -> Arc<Self> {
+        let mut mock = Arc::try_unwrap(Self::new(latency_ms)).ok().unwrap();
+        mock.fail_first = AtomicUsize::new(n);
+        mock.fail_first_status = status;
+        Arc::new(mock)
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        *self.mode.lock().unwrap() = mode;
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(Ordering::SeqCst)
+    }
+}
+
+fn status_response(code: u16, retry_after: Option<&'static str>) -> axum::response::Response {
+    let status = StatusCode::from_u16(code).unwrap();
+    match retry_after {
+        Some(v) => (status, [("retry-after", v)], "busy").into_response(),
+        None => (status, "busy").into_response(),
+    }
+}
+
+/// 进入请求：记账并按行为决定是否直接失败 / 挂住；返回 `Some(响应)` 表示已处理。
+async fn enter(
+    mock: &Mock,
+    headers: &HeaderMap,
+    body: &Value,
+    batch: usize,
+) -> Option<axum::response::Response> {
+    mock.calls.fetch_add(1, Ordering::SeqCst);
+    mock.models
+        .lock()
+        .unwrap()
+        .push(body["model"].as_str().unwrap_or("").to_owned());
+    mock.auth.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned(),
+    );
+    mock.batch_sizes.lock().unwrap().push(batch);
+    mock.bodies.lock().unwrap().push(body.clone());
+    let remaining = mock.fail_first.load(Ordering::SeqCst);
+    if remaining > 0 {
+        mock.fail_first.fetch_sub(1, Ordering::SeqCst);
+        return Some(status_response(mock.fail_first_status, None));
+    }
+    let mode = mock.mode.lock().unwrap().clone();
+    match mode {
+        Mode::Status(code, retry) => return Some(status_response(code, retry)),
+        Mode::Hang => {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            return Some(status_response(500, None));
+        }
+        _ => {}
+    }
+    let cur = mock.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    mock.max_in_flight.fetch_max(cur, Ordering::SeqCst);
+    tokio::time::sleep(mock.latency).await;
+    mock.in_flight.fetch_sub(1, Ordering::SeqCst);
+    None
+}
+
+/// 向量 = [字符数, 1, 0, 0]；乱序返回，验证按 index 排序。usage 与客户端估算同口径。
+async fn embed_handler(
+    State(mock): State<Arc<Mock>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let inputs = body["input"].as_array().unwrap().clone();
+    if let Some(response) = enter(&mock, &headers, &body, inputs.len()).await {
+        return response;
+    }
+    let mode = mock.mode.lock().unwrap().clone();
+    let dims = if matches!(mode, Mode::WrongDim) { 3 } else { 4 };
+    let mut tokens = 0u64;
+    let mut data: Vec<Value> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let text = t.as_str().unwrap();
+            tokens += estimate_tokens(text);
+            let mut v = vec![0.0; dims];
+            v[0] = text.chars().count() as f64;
+            v[1] = 1.0;
+            json!({"index": i, "embedding": v})
+        })
+        .collect();
+    data.reverse();
+    if matches!(mode, Mode::DropLast) {
+        data.pop();
+    }
+    Json(json!({"data": data, "usage": {"total_tokens": tokens}})).into_response()
+}
+
+/// 分数只取决于文档文本本身（与批次组成无关）；服务端按 `top_n` 截断。
+fn doc_score(doc: &str) -> f64 {
+    let sum: u64 = doc.bytes().map(u64::from).sum();
+    (sum % 997) as f64 / 997.0
+}
+
+async fn rerank_handler(
+    State(mock): State<Arc<Mock>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let docs = body["documents"].as_array().unwrap().clone();
+    if let Some(response) = enter(&mock, &headers, &body, docs.len()).await {
+        return response;
+    }
+    let mut scored: Vec<(usize, f64)> = docs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (i, doc_score(d.as_str().unwrap())))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let top_n = body["top_n"].as_u64().unwrap() as usize;
+    let results: Vec<Value> = scored
+        .into_iter()
+        .take(top_n)
+        .map(|(i, s)| json!({"index": i, "relevance_score": s}))
+        .collect();
+    Json(json!({"results": results, "meta": {"tokens": {"input_tokens": 5}}})).into_response()
+}
+
+async fn serve(mock: &Arc<Mock>) -> String {
+    let app = Router::new()
+        .route("/v1/embeddings", post(embed_handler))
+        .route("/v1/rerank", post(rerank_handler))
+        .with_state(mock.clone());
+    format!("http://{}", spawn(app).await)
+}
+
+// ---------------------------------------------------------------------------
+// 配置辅助
+// ---------------------------------------------------------------------------
+
+fn fast_policy() -> PoolPolicy {
+    PoolPolicy {
+        rate_limit_cooldown_base: Duration::from_millis(100),
+        rate_limit_cooldown_max: Duration::from_millis(400),
+        failure_cooldown_base: Duration::from_millis(100),
+        failure_cooldown_max: Duration::from_millis(400),
+        auth_cooldown: Duration::from_secs(5),
+        retrieval_max_wait: Duration::from_millis(50),
+        index_rate_limit_patience: Duration::from_secs(5),
+        index_min_failures: 3,
+    }
+}
+
+fn embed_channel(id: i64, priority: i64, base: &str, model: &str) -> EmbedChannelConfig {
+    EmbedChannelConfig {
+        credential_id: id,
+        group_id: 7,
+        name: format!("渠道{id}"),
+        priority,
+        endpoint: format!("{base}/v1/embeddings"),
+        api_key: format!("key-{id}"),
+        model: model.into(),
+        timeout_seconds: 5.0,
+        max_batch_size: 1,
+        max_batch_chars: 1000,
+        max_concurrency: 64,
+        rpm: None,
+        tpm: None,
+        tpm_burst_tokens: 0,
+        tpm_optimistic_start: false,
+        proxy: None,
+    }
+}
+
+fn embed_pool(channels: Vec<EmbedChannelConfig>) -> ChannelPoolEmbedder {
+    ChannelPoolEmbedder::new(
+        EmbedPoolConfig {
+            model: "group-model".into(),
+            dimensions: 4,
+            max_input_chars: 100,
+            input_overlap_chars: 4,
+            query_instruction: String::new(),
+            query_input_type: String::new(),
+            document_input_type: String::new(),
+            channels,
+        },
+        None,
+    )
+    .unwrap()
+    .with_policy(fast_policy())
+}
+
+fn texts(n: usize) -> Vec<String> {
+    (1..=n).map(|i| "a".repeat(i)).collect()
+}
+
+fn assert_in_order(vectors: &[Vec<f32>], expected_len: usize) {
+    assert_eq!(vectors.len(), expected_len);
+    for (i, v) in vectors.iter().enumerate() {
+        assert_eq!(v[0] as usize, i + 1, "第 {i} 条的向量对不上输入");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 嵌入：负载均衡与限制
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn embed_split_is_proportional_to_concurrency_limits() {
+    let (a, b) = (Mock::new(40), Mock::new(40));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 100, &base_a, "m");
+    let mut cb = embed_channel(2, 100, &base_b, "m");
+    ca.max_concurrency = 4;
+    cb.max_concurrency = 1;
+    let pool = embed_pool(vec![ca, cb]);
+    // 文本都很短，每个渠道每次取 1 条。
+    let out = pool.embed_documents(&texts(40)).await.unwrap();
+    assert_in_order(&out, 40);
+    assert!(a.max_in_flight() <= 4, "A 并发 {}", a.max_in_flight());
+    assert!(b.max_in_flight() <= 1, "B 并发 {}", b.max_in_flight());
+    assert_eq!(a.calls() + b.calls(), 40);
+    // 并发上限 4:1，请求量按比例分摊（留足抖动余量）。
+    assert!(
+        a.calls() >= 2 * b.calls() && b.calls() >= 2,
+        "A={} B={}",
+        a.calls(),
+        b.calls()
+    );
+    let stats = pool.channel_stats();
+    assert_eq!(stats.len(), 2);
+    assert_eq!(stats[0].requests as usize, a.calls());
+    assert_eq!(stats[0].successes as usize, a.calls());
+    assert_eq!(stats[0].in_flight, 0);
+    assert_eq!(stats[0].group_id, 7);
+    assert_eq!(stats[0].kind, "embed");
+}
+
+#[tokio::test]
+async fn embed_rpm_bucket_limits_requests_and_spills_to_other_channel() {
+    let (a, b) = (Mock::new(5), Mock::new(5));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 100, &base_a, "m");
+    ca.rpm = Some(60); // 1/s，突发 10
+    let cb = embed_channel(2, 100, &base_b, "m");
+    let pool = embed_pool(vec![ca, cb]);
+    let out = pool.embed_documents(&texts(40)).await.unwrap();
+    assert_in_order(&out, 40);
+    assert!(a.calls() >= 1, "A 应分到请求");
+    assert!(a.calls() <= 11, "A 超过 RPM 突发容量: {}", a.calls());
+    assert_eq!(a.calls() + b.calls(), 40);
+}
+
+#[tokio::test]
+async fn embed_single_channel_waits_for_rpm_tokens() {
+    let a = Mock::new(1);
+    let base = serve(&a).await;
+    let mut ca = embed_channel(1, 100, &base, "m");
+    ca.rpm = Some(60); // 突发 10，之后每秒 1 个
+    let pool = embed_pool(vec![ca]);
+    let started = Instant::now();
+    // 12 个请求：前 10 个立即放行，后 2 个要等令牌补充。
+    let out = pool.embed_documents(&texts(12)).await.unwrap();
+    assert_in_order(&out, 12);
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
+        "没有被 RPM 限速"
+    );
+    assert_eq!(a.calls(), 12);
+}
+
+#[tokio::test]
+async fn embed_tpm_limit_diverts_excess_tokens() {
+    let (a, b) = (Mock::new(5), Mock::new(5));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 100, &base_a, "m");
+    ca.tpm = Some(600); // 10 token/s，突发 100；每条约 11 token
+    let cb = embed_channel(2, 100, &base_b, "m");
+    let pool = embed_pool(vec![ca, cb]);
+    let batch: Vec<String> = (0..40)
+        .map(|i| format!("{}{}", "x".repeat(29), i % 10))
+        .collect();
+    let out = pool.embed_documents(&batch).await.unwrap();
+    assert_eq!(out.len(), 40);
+    assert!(a.calls() >= 1);
+    assert!(a.calls() <= 12, "A 超过 TPM 额度: {}", a.calls());
+    assert_eq!(a.calls() + b.calls(), 40);
+    assert!(pool.channel_stats()[0].tokens > 0, "应累计 token 数");
+}
+
+// ---------------------------------------------------------------------------
+// 嵌入：故障切换与冷却
+// ---------------------------------------------------------------------------
+
+/// 第一个渠道（priority 小，主）出故障，第二个渠道（备）接手；主渠道进入冷却后不再被打扰。
+async fn failover_case(mode: Mode) -> (Arc<Mock>, Arc<Mock>, ChannelPoolEmbedder) {
+    let (a, b) = (Mock::with_mode(5, mode), Mock::new(5));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    // 主渠道一次只放一个请求：它失败进入冷却之后，其余批次才不会再被派给它。
+    let mut primary = embed_channel(1, 1, &base_a, "m");
+    primary.max_concurrency = 1;
+    let pool = embed_pool(vec![primary, embed_channel(2, 2, &base_b, "m")]);
+    (a, b, pool)
+}
+
+#[tokio::test]
+async fn embed_429_switches_channel_and_cools_down() {
+    let (a, b, pool) = failover_case(Mode::Status(429, None)).await;
+    let out = pool.embed_documents(&texts(6)).await.unwrap();
+    assert_in_order(&out, 6);
+    assert_eq!(a.calls(), 1, "429 后 A 进入冷却，其余批次都走 B");
+    assert_eq!(b.calls(), 6);
+    let stats = pool.channel_stats();
+    assert_eq!(stats[0].rate_limited, 1);
+    assert!(stats[0].cooldown_seconds > 0.0);
+    assert_eq!(stats[1].successes, 6);
+    // 冷却结束后恢复使用主渠道。
+    a.set_mode(Mode::Ok);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    pool.embed_documents(&texts(3)).await.unwrap();
+    assert!(a.calls() > 1, "冷却结束后应回到主渠道");
+}
+
+#[tokio::test]
+async fn embed_retry_after_header_sets_cooldown() {
+    let (a, _b, pool) = failover_case(Mode::Status(429, Some("0.3"))).await;
+    pool.embed_documents(&texts(2)).await.unwrap();
+    let cooldown = pool.channel_stats()[0].cooldown_seconds;
+    assert!(cooldown > 0.1 && cooldown <= 0.31, "冷却 {cooldown}");
+    assert_eq!(a.calls(), 1);
+}
+
+#[tokio::test]
+async fn embed_5xx_switches_channel_and_cools_down() {
+    let (a, b, pool) = failover_case(Mode::Status(503, None)).await;
+    let out = pool.embed_documents(&texts(5)).await.unwrap();
+    assert_in_order(&out, 5);
+    assert_eq!(a.calls(), 1);
+    assert_eq!(b.calls(), 5);
+    let stats = pool.channel_stats();
+    assert_eq!(stats[0].failures, 1);
+    assert_eq!(stats[0].rate_limited, 0);
+}
+
+#[tokio::test]
+async fn embed_timeout_switches_channel() {
+    let (a, b) = (Mock::with_mode(5, Mode::Hang), Mock::new(5));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 1, &base_a, "m");
+    ca.timeout_seconds = 0.15;
+    ca.max_concurrency = 1;
+    let pool = embed_pool(vec![ca, embed_channel(2, 2, &base_b, "m")]);
+    let out = pool.embed_documents(&texts(4)).await.unwrap();
+    assert_in_order(&out, 4);
+    assert_eq!(a.calls(), 1, "超时后冷却");
+    assert_eq!(pool.channel_stats()[0].failures, 1);
+}
+
+#[tokio::test]
+async fn embed_401_switches_channel_with_long_cooldown() {
+    let (a, b, pool) = failover_case(Mode::Status(401, None)).await;
+    pool.embed_documents(&texts(3)).await.unwrap();
+    // 鉴权失败的冷却是 auth_cooldown（测试里 5 秒），之后的调用不会再打到它。
+    pool.embed_documents(&texts(3)).await.unwrap();
+    assert_eq!(a.calls(), 1);
+    assert_eq!(b.calls(), 6);
+    assert!(pool.channel_stats()[0].cooldown_seconds > 3.0);
+}
+
+#[tokio::test]
+async fn embed_bad_response_is_channel_failure() {
+    for mode in [Mode::WrongDim, Mode::DropLast] {
+        let (a, b, pool) = failover_case(mode).await;
+        let out = pool.embed_documents(&texts(4)).await.unwrap();
+        assert_in_order(&out, 4);
+        assert_eq!(a.calls(), 1, "维度或条数错误视为渠道故障并冷却");
+        assert_eq!(b.calls(), 4);
+    }
+}
+
+#[tokio::test]
+async fn embed_other_4xx_is_returned_without_switching() {
+    let (a, b, pool) = failover_case(Mode::Status(400, None)).await;
+    let err = pool.embed_documents(&texts(1)).await.unwrap_err();
+    assert!(err.to_string().contains("400"), "{err}");
+    assert_eq!(a.calls(), 1);
+    assert_eq!(b.calls(), 0, "请求本身的问题不换渠道");
+}
+
+#[tokio::test]
+async fn embed_gives_up_after_failures_on_every_channel() {
+    let (a, b) = (
+        Mock::with_mode(1, Mode::Status(500, None)),
+        Mock::with_mode(1, Mode::Status(500, None)),
+    );
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = embed_pool(vec![
+        embed_channel(1, 1, &base_a, "m"),
+        embed_channel(2, 1, &base_b, "m"),
+    ]);
+    let err = pool.embed_documents(&texts(1)).await.unwrap_err();
+    assert!(err.to_string().contains("500"), "{err}");
+    // 放弃条件 max(3, 2×渠道数) = 4 次失败。
+    assert_eq!(a.calls() + b.calls(), 4);
+}
+
+#[tokio::test]
+async fn embed_documents_wait_when_all_channels_rate_limited() {
+    // 唯一渠道前两次 429，冷却 100ms、200ms；建索引路径不放弃，等到恢复。
+    let a = Mock::failing_first(1, 2, 429);
+    let base = serve(&a).await;
+    let pool = embed_pool(vec![embed_channel(1, 1, &base, "m")]);
+    let started = Instant::now();
+    let out = pool.embed_documents(&texts(1)).await.unwrap();
+    assert_in_order(&out, 1);
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "应等待冷却"
+    );
+    assert_eq!(a.calls(), 3);
+    assert_eq!(pool.channel_stats()[0].rate_limited, 2);
+}
+
+#[tokio::test]
+async fn embed_query_fails_fast_when_all_channels_rate_limited() {
+    let a = Mock::with_mode(1, Mode::Status(429, Some("0.4")));
+    let base = serve(&a).await;
+    let pool = embed_pool(vec![embed_channel(1, 1, &base, "m")]);
+    let started = Instant::now();
+    let err = pool.embed_query("hello").await.unwrap_err();
+    // 冷却 0.4s 超过检索最长等待（测试里 50ms）：不等，直接失败。
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(matches!(err, OceError::Infrastructure(_)), "{err}");
+    assert_eq!(a.calls(), 1);
+}
+
+#[tokio::test]
+async fn embed_query_tries_each_channel_once_then_fails() {
+    let (a, b) = (
+        Mock::with_mode(1, Mode::Status(500, None)),
+        Mock::with_mode(1, Mode::Status(500, None)),
+    );
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = embed_pool(vec![
+        embed_channel(1, 1, &base_a, "m"),
+        embed_channel(2, 2, &base_b, "m"),
+    ]);
+    assert!(pool.embed_query("hello").await.is_err());
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+}
+
+#[tokio::test]
+async fn embed_query_switches_to_backup_channel() {
+    let (a, b, pool) = failover_case(Mode::Status(503, None)).await;
+    let v = pool.embed_query("hello").await.unwrap();
+    assert_eq!(v[1], 1.0);
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+}
+
+// ---------------------------------------------------------------------------
+// 嵌入：优先级、顺序、模型名、缓存、与单条凭据一致
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn embed_uses_primary_tier_until_it_is_unavailable() {
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = embed_pool(vec![
+        embed_channel(2, 2, &base_b, "m"),
+        embed_channel(1, 1, &base_a, "m"),
+    ]);
+    pool.embed_documents(&texts(5)).await.unwrap();
+    assert_eq!((a.calls(), b.calls()), (5, 0), "备用层只在主层不可用时使用");
+}
+
+#[tokio::test]
+async fn embed_result_order_is_independent_of_channels() {
+    let (a, b, c) = (Mock::new(3), Mock::new(25), Mock::new(10));
+    let (base_a, base_b, base_c) = (serve(&a).await, serve(&b).await, serve(&c).await);
+    let mut channels = vec![
+        embed_channel(1, 1, &base_a, "m"),
+        embed_channel(2, 1, &base_b, "m"),
+        embed_channel(3, 1, &base_c, "m"),
+    ];
+    for ch in &mut channels {
+        ch.max_batch_size = 3;
+    }
+    let pool = embed_pool(channels);
+    let batch = texts(45);
+    let out = pool.embed_documents(&batch).await.unwrap();
+    assert_in_order(&out, 45);
+    let single = embed_pool(vec![embed_channel(9, 1, &base_a, "m")]);
+    assert_eq!(single.embed_documents(&batch).await.unwrap(), out);
+}
+
+#[tokio::test]
+async fn embed_each_channel_sends_its_own_model_name_and_key() {
+    let (a, b) = (Mock::new(10), Mock::new(10));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = embed_pool(vec![
+        embed_channel(1, 1, &base_a, "Qwen3-Embedding-0.6B"),
+        embed_channel(2, 1, &base_b, "Qwen/Qwen3-Embedding-0.6B"),
+    ]);
+    pool.embed_documents(&texts(12)).await.unwrap();
+    assert!(a.calls() > 0 && b.calls() > 0);
+    assert!(
+        a.models
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m == "Qwen3-Embedding-0.6B")
+    );
+    assert!(
+        b.models
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m == "Qwen/Qwen3-Embedding-0.6B")
+    );
+    assert!(a.auth.lock().unwrap().iter().all(|k| k == "Bearer key-1"));
+    assert!(b.auth.lock().unwrap().iter().all(|k| k == "Bearer key-2"));
+    assert_eq!(a.bodies.lock().unwrap()[0]["dimensions"], 4);
+}
+
+#[tokio::test]
+async fn embed_batches_use_each_channels_own_limits() {
+    let (a, b) = (Mock::new(15), Mock::new(15));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 1, &base_a, "m");
+    let mut cb = embed_channel(2, 1, &base_b, "m");
+    ca.max_batch_size = 2;
+    cb.max_batch_size = 5;
+    let pool = embed_pool(vec![ca, cb]);
+    let out = pool.embed_documents(&texts(30)).await.unwrap();
+    assert_in_order(&out, 30);
+    assert!(a.batch_sizes.lock().unwrap().iter().all(|n| *n <= 2));
+    assert!(b.batch_sizes.lock().unwrap().iter().all(|n| *n <= 5));
+    assert!(b.batch_sizes.lock().unwrap().iter().any(|n| *n > 2));
+}
+
+#[tokio::test]
+async fn embed_query_cache_and_single_flight_are_pool_level() {
+    let (a, b) = (Mock::new(40), Mock::new(40));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = Arc::new(embed_pool(vec![
+        embed_channel(1, 1, &base_a, "name-a"),
+        embed_channel(2, 1, &base_b, "name-b"),
+    ]));
+    // 并发的同一查询只发一次；之后换渠道也命中池层缓存（键里是分组 model，与渠道无关）。
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.embed_query("same query").await.unwrap() })
+        })
+        .collect();
+    let mut vectors = Vec::new();
+    for t in tasks {
+        vectors.push(t.await.unwrap());
+    }
+    assert!(vectors.windows(2).all(|w| w[0] == w[1]));
+    assert_eq!(a.calls() + b.calls(), 1);
+    pool.embed_query("same query").await.unwrap();
+    assert_eq!(a.calls() + b.calls(), 1);
+    pool.embed_query("other query").await.unwrap();
+    assert_eq!(a.calls() + b.calls(), 2);
+}
+
+#[tokio::test]
+async fn embed_single_channel_group_matches_single_credential() {
+    let mock = Mock::new(1);
+    let base = serve(&mock).await;
+    let mut single_cfg = EmbedderConfig {
+        endpoint: format!("{base}/v1/embeddings"),
+        api_key: "key-1".into(),
+        model: "m".into(),
+        dimensions: 4,
+        max_batch_size: 3,
+        max_batch_chars: 1000,
+        max_input_chars: 20,
+        input_overlap_chars: 4,
+        max_concurrency: 4,
+        timeout_seconds: 5.0,
+        proxy: None,
+        query_instruction: "Q: ".into(),
+        query_input_type: String::new(),
+        document_input_type: String::new(),
+        credential_id: 1,
+        tpm_limit: 0,
+        tpm_burst_tokens: 0,
+        tpm_optimistic_start: false,
+    };
+    single_cfg.max_batch_size = 3;
+    let single = OpenAIEmbedder::new(single_cfg, None).unwrap();
+    let mut channel = embed_channel(1, 1, &base, "m");
+    channel.max_batch_size = 3;
+    channel.max_concurrency = 4;
+    let pool = ChannelPoolEmbedder::new(
+        EmbedPoolConfig {
+            model: "m".into(),
+            dimensions: 4,
+            max_input_chars: 20,
+            input_overlap_chars: 4,
+            query_instruction: "Q: ".into(),
+            query_input_type: String::new(),
+            document_input_type: String::new(),
+            channels: vec![channel],
+        },
+        None,
+    )
+    .unwrap();
+    // 含超长文本（切段 + 加权池化）。
+    let mut batch = texts(10);
+    batch.push("word ".repeat(30));
+    batch.push("b".repeat(55));
+    assert_eq!(
+        single.embed_documents(&batch).await.unwrap(),
+        pool.embed_documents(&batch).await.unwrap()
+    );
+    assert_eq!(
+        single.embed_query("  how does x work ").await.unwrap(),
+        pool.embed_query("  how does x work ").await.unwrap()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 重排
+// ---------------------------------------------------------------------------
+
+fn hit(name: &str) -> SearchHit {
+    SearchHit {
+        blob_name: name.into(),
+        path: format!("{name}.rs"),
+        content: format!("fn {name}() {{ /* {name} body */ }}"),
+        score: 0.0,
+        content_hash: String::new(),
+        start_line: 1,
+        end_line: 3,
+    }
+}
+
+fn hits(n: usize) -> Vec<SearchHit> {
+    (0..n).map(|i| hit(&format!("file{i:02}"))).collect()
+}
+
+fn rerank_channel(id: i64, priority: i64, base: &str, model: &str) -> RerankChannelConfig {
+    RerankChannelConfig {
+        credential_id: id,
+        group_id: 9,
+        name: format!("重排渠道{id}"),
+        priority,
+        endpoint: format!("{base}/v1/rerank"),
+        api_key: format!("rkey-{id}"),
+        model: model.into(),
+        timeout_seconds: 5.0,
+        max_batch_size: None,
+        max_concurrency: None,
+        rpm: None,
+        tpm: None,
+    }
+}
+
+fn rerank_config(channels: Vec<RerankChannelConfig>, top_n: usize) -> RerankPoolConfig {
+    RerankPoolConfig {
+        model: "group-rerank".into(),
+        top_n,
+        min_score: 0.0,
+        instruct: None,
+        char_budget: 32_000,
+        score_precision: 3,
+        cache_size: 0,
+        cache_ttl_seconds: 600.0,
+        channels,
+    }
+}
+
+fn rerank_pool(channels: Vec<RerankChannelConfig>, top_n: usize) -> ChannelPoolReranker {
+    ChannelPoolReranker::new(rerank_config(channels, top_n), None)
+        .unwrap()
+        .with_policy(fast_policy())
+}
+
+#[tokio::test]
+async fn rerank_split_matches_unsplit_result() {
+    let (m1, m2) = (Mock::new(5), Mock::new(5));
+    let (base1, base2) = (serve(&m1).await, serve(&m2).await);
+    let candidates = hits(13);
+    let mut cfg = RerankerConfig::new(format!("{base1}/v1/rerank"), "k".into(), "m".into());
+    cfg.top_n = 5;
+    cfg.min_score = 0.0;
+    cfg.cache_size = 0;
+    let single = OpenAIReranker::new(cfg, None).unwrap();
+    let expected = single.rerank("query", candidates.clone()).await.unwrap();
+    assert_eq!(expected.len(), 5);
+
+    let mut channel = rerank_channel(1, 1, &base2, "m");
+    channel.max_batch_size = Some(4);
+    let pool = rerank_pool(vec![channel], 5);
+    let got = pool.rerank("query", candidates.clone()).await.unwrap();
+    assert_eq!(got, expected);
+    // 13 篇、每批 4 篇 => 4 个请求，并发发出。
+    assert_eq!(m2.calls(), 4);
+    assert!(m2.batch_sizes.lock().unwrap().iter().all(|n| *n <= 4));
+    assert!(m2.max_in_flight() > 1, "拆分后的请求应并发");
+    // 不拆分的单渠道池也一致。
+    let unsplit = rerank_pool(vec![rerank_channel(2, 1, &base2, "m")], 5);
+    assert_eq!(unsplit.rerank("query", candidates).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn rerank_splits_across_channels_with_their_own_models() {
+    let (m1, m2) = (Mock::new(15), Mock::new(15));
+    let (base1, base2) = (serve(&m1).await, serve(&m2).await);
+    let mut c1 = rerank_channel(1, 1, &base1, "rerank-a");
+    let mut c2 = rerank_channel(2, 1, &base2, "vendor/rerank-b");
+    c1.max_batch_size = Some(2);
+    c2.max_batch_size = Some(2);
+    c1.max_concurrency = Some(1);
+    c2.max_concurrency = Some(1);
+    let pool = rerank_pool(vec![c1, c2], 4);
+    let candidates = hits(8);
+    let got = pool.rerank("query", candidates.clone()).await.unwrap();
+    let reference = rerank_pool(vec![rerank_channel(3, 1, &base1, "x")], 4);
+    assert_eq!(got, reference.rerank("query", candidates).await.unwrap());
+    assert!(m1.models.lock().unwrap().iter().any(|m| m == "rerank-a"));
+    assert!(
+        m2.models
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m == "vendor/rerank-b")
+    );
+    assert!(m2.calls() > 0);
+}
+
+#[tokio::test]
+async fn rerank_switches_on_failure_and_degrades_only_when_all_fail() {
+    let (a, b) = (
+        Mock::with_mode(1, Mode::Status(500, None)),
+        Mock::with_mode(1, Mode::Status(429, None)),
+    );
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut cfg = rerank_config(
+        vec![
+            rerank_channel(1, 1, &base_a, "m"),
+            rerank_channel(2, 2, &base_b, "m"),
+        ],
+        3,
+    );
+    cfg.cache_size = 64;
+    let pool = ChannelPoolReranker::new(cfg, None)
+        .unwrap()
+        .with_policy(fast_policy());
+    let candidates = hits(6);
+    // 全部失败：降级为融合顺序的前 top_n，且不缓存。
+    let degraded = pool.rerank("q", candidates.clone()).await.unwrap();
+    let names: Vec<_> = degraded.iter().map(|h| h.blob_name.as_str()).collect();
+    assert_eq!(names, ["file00", "file01", "file02"]);
+    assert_eq!((a.calls(), b.calls()), (1, 1), "每个渠道只试一次");
+    // 备用渠道恢复后立刻生效（等主渠道 / 备用渠道的冷却过去）。
+    b.set_mode(Mode::Ok);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let ranked = pool.rerank("q", candidates.clone()).await.unwrap();
+    assert!(ranked.iter().all(|h| h.score > 0.0));
+    assert_eq!(b.calls(), 2);
+    // 成功结果进缓存：再来一次不发请求，分数一致。
+    let before = (a.calls(), b.calls());
+    assert_eq!(pool.rerank("q", candidates).await.unwrap(), ranked);
+    assert_eq!((a.calls(), b.calls()), before);
+}
+
+#[tokio::test]
+async fn rerank_cache_key_uses_group_model_not_channel_model() {
+    let (a, b) = (Mock::new(1), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut cfg = rerank_config(
+        vec![
+            rerank_channel(1, 1, &base_a, "name-a"),
+            rerank_channel(2, 2, &base_b, "name-b"),
+        ],
+        3,
+    );
+    cfg.cache_size = 64;
+    let pool = ChannelPoolReranker::new(cfg, None)
+        .unwrap()
+        .with_policy(fast_policy());
+    let candidates = hits(5);
+    let first = pool.rerank("q", candidates.clone()).await.unwrap();
+    // 主渠道故障，缓存仍按分组 model 命中（不会因为换了渠道而重新请求）。
+    a.set_mode(Mode::Status(500, None));
+    assert_eq!(pool.rerank("q", candidates).await.unwrap(), first);
+    assert_eq!(a.calls() + b.calls(), 1);
+}
+
+#[tokio::test]
+async fn rerank_instruction_follows_group_model() {
+    let mock = Mock::new(1);
+    let base = serve(&mock).await;
+    let mut cfg = rerank_config(vec![rerank_channel(1, 1, &base, "vendor/x")], 3);
+    cfg.instruct = Some("custom".into());
+    ChannelPoolReranker::new(cfg, None)
+        .unwrap()
+        .rerank("q", hits(3))
+        .await
+        .unwrap();
+    assert_eq!(mock.bodies.lock().unwrap()[0]["instruction"], "custom");
+    assert_eq!(mock.bodies.lock().unwrap()[0]["model"], "vendor/x");
+}
+
+// ---------------------------------------------------------------------------
+// 装配：CredentialConfigured* 对分组的处理
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct GroupResolver {
+    groups: Mutex<std::collections::HashMap<String, ActiveGroup>>,
+    singles: Mutex<std::collections::HashMap<String, ActiveCredential>>,
+}
+
+#[async_trait]
+impl CredentialResolver for GroupResolver {
+    async fn resolve_active(&self, kind: &str, _: bool) -> OceResult<Option<ActiveCredential>> {
+        Ok(self.singles.lock().unwrap().get(kind).cloned())
+    }
+
+    async fn resolve_active_group(&self, kind: &str) -> OceResult<Option<ActiveGroup>> {
+        Ok(self.groups.lock().unwrap().get(kind).cloned())
+    }
+}
+
+fn channel_cred(kind: &str, id: i64, base: &str, model: &str) -> ActiveCredential {
+    ActiveCredential {
+        id,
+        kind: kind.into(),
+        name: format!("c{id}"),
+        api_key: format!("key-{id}"),
+        endpoint: Some(format!(
+            "{base}/v1/{}",
+            if kind == "embed" {
+                "embeddings"
+            } else {
+                "rerank"
+            }
+        )),
+        model: Some(model.into()),
+        priority: id,
+        timeout_seconds: 5,
+        group_id: Some(3),
+        ..Default::default()
+    }
+}
+
+fn group(kind: &str, channels: Vec<ActiveCredential>) -> ActiveGroup {
+    ActiveGroup {
+        id: 3,
+        kind: kind.into(),
+        name: "我的分组".into(),
+        model: "Qwen3-Embedding-0.6B".into(),
+        dimensions: Some(4),
+        channels,
+        ..Default::default()
+    }
+}
+
+fn embed_settings() -> EmbeddingSettings {
+    EmbeddingSettings {
+        dimensions: 4,
+        api_key: None,
+        ..EmbeddingSettings::default()
+    }
+}
+
+#[tokio::test]
+async fn configured_embedder_builds_pool_from_group() {
+    let (a, b) = (Mock::new(5), Mock::new(5));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let resolver = Arc::new(GroupResolver::default());
+    resolver.groups.lock().unwrap().insert(
+        "embed".into(),
+        group(
+            "embed",
+            vec![
+                channel_cred("embed", 1, &base_a, "Qwen3-Embedding-0.6B"),
+                channel_cred("embed", 2, &base_b, "Qwen/Qwen3-Embedding-0.6B"),
+            ],
+        ),
+    );
+    let mut settings = embed_settings();
+    settings.max_batch_size = 1;
+    let e = CredentialConfiguredEmbedder::new(resolver.clone(), settings, 4, None);
+    assert_eq!(e.pool_size(), 1, "尚未初始化按单条处理");
+    e.reload().await.unwrap();
+    assert_eq!(e.pool_size(), 2);
+    let out = e.embed_documents(&texts(10)).await.unwrap();
+    assert_in_order(&out, 10);
+    let stats = e.channel_stats();
+    assert_eq!(stats.len(), 2);
+    assert_eq!(stats.iter().map(|s| s.requests).sum::<u64>(), 10);
+    // 分组的 model 是 Qwen3-Embedding：查询带默认指令。
+    e.embed_query("q").await.unwrap();
+    let all: Vec<Value> = [&a, &b]
+        .iter()
+        .flat_map(|m| m.bodies.lock().unwrap().clone())
+        .collect();
+    assert!(all.iter().any(|b| {
+        b["input"][0]
+            .as_str()
+            .is_some_and(|t| t.starts_with("Instruct:") && t.ends_with("Query: q"))
+    }));
+    // 取消分组后 reload 回到单条模式（这里没有单条凭据也没有环境变量 key：服务未就绪，旧委托保留）。
+    resolver.groups.lock().unwrap().clear();
+    assert!(e.reload().await.is_err());
+    assert_eq!(e.pool_size(), 2);
+}
+
+#[tokio::test]
+async fn configured_embedder_group_errors_are_service_not_ready() {
+    let resolver = Arc::new(GroupResolver::default());
+    let build = |resolver: Arc<GroupResolver>, expected: usize| {
+        let e = CredentialConfiguredEmbedder::new(resolver, embed_settings(), expected, None);
+        async move { e.reload().await }
+    };
+    // 没有渠道。
+    resolver
+        .groups
+        .lock()
+        .unwrap()
+        .insert("embed".into(), group("embed", vec![]));
+    match build(resolver.clone(), 4).await {
+        Err(OceError::ServiceNotReady(m)) => assert_eq!(m, "分组「我的分组」没有可用渠道"),
+        other => panic!("{other:?}"),
+    }
+    // 维度缺失。
+    let mut g = group("embed", vec![channel_cred("embed", 1, "http://x", "m")]);
+    g.dimensions = None;
+    resolver
+        .groups
+        .lock()
+        .unwrap()
+        .insert("embed".into(), g.clone());
+    assert!(matches!(
+        build(resolver.clone(), 4).await,
+        Err(OceError::ServiceNotReady(_))
+    ));
+    // 维度不等于 MILVUS_DENSE_DIM。
+    g.dimensions = Some(4);
+    resolver.groups.lock().unwrap().insert("embed".into(), g);
+    assert!(matches!(
+        build(resolver.clone(), 1024).await,
+        Err(OceError::ServiceNotReady(_))
+    ));
+    assert!(build(resolver, 4).await.is_ok());
+}
+
+#[tokio::test]
+async fn group_channel_limits_do_not_fall_back_to_env_tpm() {
+    let mock = Mock::new(1);
+    let base = serve(&mock).await;
+    let resolver = Arc::new(GroupResolver::default());
+    resolver.groups.lock().unwrap().insert(
+        "embed".into(),
+        group("embed", vec![channel_cred("embed", 1, &base, "m")]),
+    );
+    // 环境变量里配了很低的 TPM（给环境变量那个渠道用的），分组渠道没配 = 不限，不能被它误限速。
+    let mut settings = embed_settings();
+    settings.tpm_limit = 60;
+    let e = CredentialConfiguredEmbedder::new(resolver, settings, 4, None);
+    let started = Instant::now();
+    let big: Vec<String> = (0..6).map(|_| "y".repeat(3000)).collect();
+    e.embed_documents(&big).await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "被环境变量 TPM 限速了"
+    );
+}
+
+#[tokio::test]
+async fn configured_reranker_builds_pool_from_group() {
+    let (a, b) = (Mock::new(5), Mock::new(5));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let resolver = Arc::new(GroupResolver::default());
+    let mut g = group(
+        "rerank",
+        vec![
+            channel_cred("rerank", 1, &base_a, "rerank-a"),
+            channel_cred("rerank", 2, &base_b, "rerank-b"),
+        ],
+    );
+    g.model = "Qwen3-Reranker-0.6B".into();
+    g.top_n = Some(3);
+    g.min_score = Some(0.0);
+    g.dimensions = None;
+    g.channels[0].max_batch_size = Some(2);
+    g.channels[1].max_batch_size = Some(2);
+    resolver.groups.lock().unwrap().insert("rerank".into(), g);
+    let settings = RerankSettings {
+        enabled: true,
+        ..RerankSettings::default()
+    };
+    let r = CredentialConfiguredReranker::new(resolver.clone(), settings.clone(), None, None);
+    assert!(r.channel_stats().is_empty());
+    r.reload().await.unwrap();
+    let out = r.rerank("q", hits(6)).await.unwrap();
+    assert!(out.len() <= 3);
+    let stats = r.channel_stats();
+    assert_eq!(stats.len(), 2);
+    assert_eq!(
+        stats.iter().map(|s| s.requests).sum::<u64>() as usize,
+        a.calls() + b.calls()
+    );
+    assert_eq!(stats[0].kind, "rerank");
+    // 分组 model 含 qwen3-reranker：请求带默认指令。
+    assert!(a.bodies.lock().unwrap()[0]["instruction"].is_string());
+    // 没有渠道的分组 -> ServiceNotReady。
+    resolver
+        .groups
+        .lock()
+        .unwrap()
+        .get_mut("rerank")
+        .unwrap()
+        .channels
+        .clear();
+    let empty = CredentialConfiguredReranker::new(resolver, settings, None, None);
+    match empty.reload().await {
+        Err(OceError::ServiceNotReady(m)) => assert_eq!(m, "分组「我的分组」没有可用渠道"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
+#[tokio::test]
+async fn without_group_single_mode_is_unchanged() {
+    let mock = Mock::new(1);
+    let base = serve(&mock).await;
+    let resolver = Arc::new(GroupResolver::default());
+    resolver.singles.lock().unwrap().insert(
+        "embed".into(),
+        channel_cred("embed", 5, &base, "single-model"),
+    );
+    let e = CredentialConfiguredEmbedder::new(resolver, embed_settings(), 4, None);
+    e.embed_documents(&texts(2)).await.unwrap();
+    assert_eq!(e.pool_size(), 1);
+    assert!(e.channel_stats().is_empty());
+    assert!(
+        mock.models
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|m| m == "single-model")
+    );
+}
+
+#[tokio::test]
+async fn blank_group_query_instruction_falls_back_to_env_then_default() {
+    // 分组 query_instruction 为空串 / 全空白视为未设置：先回落环境变量非空值，再回落按分组 model 推导的默认值。
+    for (group_value, env_value, expected_prefix) in [
+        (Some("   "), "ENV: ", "ENV: "),
+        (Some(""), "", "Instruct:"),
+        (None, "", "Instruct:"),
+        (Some("GROUP: "), "ENV: ", "GROUP: "),
+    ] {
+        let mock = Mock::new(1);
+        let base = serve(&mock).await;
+        let resolver = Arc::new(GroupResolver::default());
+        let mut g = group("embed", vec![channel_cred("embed", 1, &base, "m")]);
+        g.query_instruction = group_value.map(str::to_owned);
+        resolver.groups.lock().unwrap().insert("embed".into(), g);
+        let mut settings = embed_settings();
+        settings.query_instruction = env_value.to_owned();
+        let e = CredentialConfiguredEmbedder::new(resolver, settings, 4, None);
+        e.embed_query("q").await.unwrap();
+        let sent = mock.bodies.lock().unwrap()[0]["input"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            sent.starts_with(expected_prefix),
+            "{group_value:?}/{env_value:?}: {sent}"
+        );
+        assert!(sent.ends_with('q'));
+    }
+}

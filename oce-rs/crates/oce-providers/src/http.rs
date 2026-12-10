@@ -99,7 +99,7 @@ pub(crate) fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 /// `Retry-After` 的秒数（只认数字形式；非法/负值/非有限值由 `RetryPolicy::delay` 忽略）。
-fn retry_after(response: &Response) -> Option<f64> {
+pub(crate) fn retry_after(response: &Response) -> Option<f64> {
     response
         .headers()
         .get(reqwest::header::RETRY_AFTER)?
