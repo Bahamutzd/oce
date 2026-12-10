@@ -15,7 +15,7 @@ use futures::future::BoxFuture;
 use oce_core::SearchHit;
 use oce_core::credentials::ChannelRuntimeStats;
 use oce_core::metrics::MetricsSink;
-use oce_core::ports::Reranker;
+use oce_core::ports::{RerankOutcome, Reranker};
 use oce_core::{OceError, OceResult};
 use reqwest::Client;
 
@@ -225,8 +225,25 @@ impl BatchWork for RerankWork<'_> {
 impl Reranker for ChannelPoolReranker {
     /// 全部渠道失败一律降级为检索原顺序的前 `top_n`，不向上抛错，也不缓存。
     async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        self.run(query, hits).await.map(|outcome| outcome.hits)
+    }
+
+    /// 显式报告降级（全部渠道失败、没有可发送的文档、空输入）：降级结果与「重排分数恰好等于召回分数」
+    /// 无法从分数上区分。
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        self.run(query, hits).await
+    }
+}
+
+impl ChannelPoolReranker {
+    /// 重排一次；`scored = false` 表示没有拿到任何渠道的分数、原样返回了候选（降级）。
+    async fn run(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        let passthrough = |hits: Vec<SearchHit>| RerankOutcome {
+            hits,
+            scored: false,
+        };
         if hits.is_empty() {
-            return Ok(hits);
+            return Ok(passthrough(hits));
         }
         let config = &self.config;
         let top_n = config.top_n;
@@ -236,12 +253,15 @@ impl Reranker for ChannelPoolReranker {
             .map(|_| cache_key(query, &config.model, config.instruct.as_deref(), &hits));
         if let (Some(cache), Some(key)) = (&self.cache, &key) {
             if let Some(cached) = cache.get(key) {
-                return Ok(hits_from_cache(hits, cached));
+                return Ok(RerankOutcome {
+                    hits: hits_from_cache(hits, cached),
+                    scored: true,
+                });
             }
         }
         let (documents, keep) = slim_hits(&hits, config.char_budget);
         if documents.is_empty() {
-            return Ok(hits.into_iter().take(top_n).collect());
+            return Ok(passthrough(hits.into_iter().take(top_n).collect()));
         }
         let work = RerankWork {
             pool: self,
@@ -263,7 +283,7 @@ impl Reranker for ChannelPoolReranker {
         .await
         {
             tracing::warn!("Rerank 渠道全部失败，沿用检索顺序: {error}");
-            return Ok(hits.into_iter().take(top_n).collect());
+            return Ok(passthrough(hits.into_iter().take(top_n).collect()));
         }
         // 单条模式下远端按【原始分数】只返回前 top_n 个，OCE 再取整、全序排序。拆分后每个子请求各返回自己的
         // 前 top_n，合并后候选可能多于 top_n；若直接取整排序，原始分数排在 top_n 之后、但取整后与第 top_n 名
@@ -288,6 +308,9 @@ impl Reranker for ChannelPoolReranker {
         if let (Some(cache), Some(key)) = (&self.cache, key) {
             cache.put(key, survivors);
         }
-        Ok(output)
+        Ok(RerankOutcome {
+            hits: output,
+            scored: true,
+        })
     }
 }

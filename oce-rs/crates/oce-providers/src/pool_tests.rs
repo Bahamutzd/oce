@@ -891,6 +891,62 @@ async fn rerank_switches_on_failure_and_degrades_only_when_all_fail() {
 }
 
 #[tokio::test]
+async fn rerank_pool_reports_degrade_explicitly() {
+    // 渠道给的分数恰好等于召回分数（`hit` 的 0.0）：分数上与降级无法区分，仍要报告「已评分」。
+    let same = Mock::with_mode(
+        1,
+        Mode::Raw(
+            r#"{"results":[{"index":0,"relevance_score":0.0},{"index":1,"relevance_score":0.0},{"index":2,"relevance_score":0.0}]}"#,
+        ),
+    );
+    let base = serve(&same).await;
+    let pool = rerank_pool(vec![rerank_channel(1, 1, &base, "m")], 3);
+    let out = pool.rerank_checked("q", hits(3)).await.unwrap();
+    assert!(out.scored);
+    assert_eq!(out.hits.len(), 3);
+    assert!(out.hits.iter().all(|h| h.score == 0.0));
+
+    // 全部渠道失败：降级为融合顺序的前 top_n，报告「未评分」。
+    let (a, b) = (
+        Mock::with_mode(1, Mode::Status(500, None)),
+        Mock::with_mode(1, Mode::Status(429, None)),
+    );
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = rerank_pool(
+        vec![
+            rerank_channel(1, 1, &base_a, "m"),
+            rerank_channel(2, 2, &base_b, "m"),
+        ],
+        3,
+    );
+    let out = pool.rerank_checked("q", hits(6)).await.unwrap();
+    assert!(!out.scored);
+    let names: Vec<_> = out.hits.iter().map(|h| h.blob_name.as_str()).collect();
+    assert_eq!(names, ["file00", "file01", "file02"]);
+    // 空输入没有调用任何渠道，也算未评分。
+    assert!(!pool.rerank_checked("q", Vec::new()).await.unwrap().scored);
+
+    // 凭据委托（分组模式）经 `dyn Reranker` 调用时同样转发渠道池的显式报告，
+    // 不退回按分数推断（分数恰好等于输入时，推断会误判成降级）。
+    let resolver = Arc::new(GroupResolver::default());
+    let mut g = group("rerank", vec![channel_cred("rerank", 1, &base, "m")]);
+    g.top_n = Some(3);
+    g.min_score = Some(0.0);
+    g.dimensions = None;
+    resolver.groups.lock().unwrap().insert("rerank".into(), g);
+    let settings = RerankSettings {
+        enabled: true,
+        ..RerankSettings::default()
+    };
+    let configured: Arc<dyn Reranker> = Arc::new(CredentialConfiguredReranker::new(
+        resolver, settings, None, None,
+    ));
+    let out = configured.rerank_checked("q", hits(3)).await.unwrap();
+    assert!(out.scored);
+    assert!(out.hits.iter().all(|h| h.score == 0.0));
+}
+
+#[tokio::test]
 async fn rerank_cache_key_uses_group_model_not_channel_model() {
     let (a, b) = (Mock::new(1), Mock::new(1));
     let (base_a, base_b) = (serve(&a).await, serve(&b).await);
@@ -1123,6 +1179,10 @@ async fn configured_reranker_builds_pool_from_group() {
     r.reload().await.unwrap();
     let out = r.rerank("q", hits(6)).await.unwrap();
     assert!(out.len() <= 3);
+    // 委托原样转发 `rerank_checked`：分组渠道池拿到了分数，报告「已评分」。
+    let checked = r.rerank_checked("q", hits(6)).await.unwrap();
+    assert!(checked.scored);
+    assert_eq!(checked.hits, out);
     let stats = r.channel_stats();
     assert_eq!(stats.len(), 2);
     assert_eq!(
