@@ -1362,7 +1362,7 @@ impl Inner {
         let candidates: Vec<usize> = needles
             .iter()
             .enumerate()
-            .filter(|(_, n)| !n.annotation && !n.weak && n.type_like)
+            .filter(|(_, n)| !n.weak && (n.annotation || n.type_like))
             .map(|(i, _)| i)
             .collect();
         let mut evidence = vec![AnnotationEvidence::default(); needles.len()];
@@ -1370,17 +1370,11 @@ impl Inner {
             for (_, content) in &contents {
                 let lc = content.to_ascii_lowercase();
                 for &i in &candidates {
-                    if !evidence[i].jvm {
-                        evidence[i].merge(annotation_evidence(content, &lc, &needles[i].bare));
-                    }
+                    evidence[i].merge(annotation_evidence(content, &lc, &needles[i].bare));
                 }
             }
         }
-        let defined: Vec<bool> = evidence
-            .iter()
-            .map(AnnotationEvidence::data_driven)
-            .collect();
-        let needles_owned = mark_defined_annotations(needles, &defined);
+        let needles_owned = mark_defined_annotations(needles, &evidence);
         let needles: &[Needle] = &needles_owned;
 
         let mut verified: Vec<(String, Vec<IdentFeature>)> = Vec::new();

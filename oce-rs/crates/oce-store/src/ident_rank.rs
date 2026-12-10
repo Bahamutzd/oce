@@ -120,6 +120,12 @@ pub(crate) struct Needle {
     pub type_like: bool,
     /// 低置信线索（中文问句里的单个库名）：降权、不查处理用法、不保底。
     pub weak: bool,
+    /// scope 里有它的 C# 特性类定义（只有这时才按 C# 规则认处理用法，免得 Java 的 `import …RequestAttribute;` 被当成处理方）。
+    pub csharp: bool,
+    /// 该特性类不带 `Attribute` 后缀（`class X : Attribute`）：不带后缀的类型引用也算处理用法。
+    pub csharp_bare: bool,
+    /// scope 里有它的 TS/JS 装饰器工厂定义（只有这时才认 `Reflector`/`Reflect` 元数据 API 的处理用法）。
+    pub decorator: bool,
 }
 
 /// 清洗查询标识符：去重（大小写不敏感）、过短/非 ASCII 的丢弃、至多 [`MAX_NEEDLES`] 个。
@@ -142,6 +148,9 @@ pub(crate) fn parse_needles(terms: &[IdentTerm]) -> Vec<Needle> {
             annotation,
             type_like: !term.weak && bare.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
             weak: term.weak,
+            csharp: false,
+            csharp_bare: false,
+            decorator: false,
         });
         if out.len() >= MAX_NEEDLES {
             break;
@@ -150,21 +159,26 @@ pub(crate) fn parse_needles(terms: &[IdentTerm]) -> Vec<Needle> {
     out
 }
 
-/// 注解处理侧常见的反射/查询 API（小写）：Java/Kotlin 的注解反射、C# 的特性反射
-/// （`GetCustomAttribute(s)`、ASP.NET Core 终结点的 `GetMetadata<T>`）、TS 的 `Reflect.get/has(Own)Metadata` 与 NestJS `Reflector.get*`。
-const ANNOTATION_APIS: [&str; 12] = [
+/// Java/Kotlin 注解处理侧常见的反射/查询 API（小写）。
+const ANNOTATION_APIS: [&str; 6] = [
     "getannotation",
     "isannotationpresent",
     "hasmethodannotation",
     "hasannotation",
     "findannotation",
     "annotatedwith",
-    "getcustomattribute",
+];
+/// C# 特性反射 API（`GetCustomAttribute(s)`、ASP.NET Core 终结点的 `GetMetadata<T>`），只对 scope 里有 C# 特性类定义的标识符生效。
+const CSHARP_APIS: [&str; 2] = ["getcustomattribute", "getmetadata"];
+/// TS 装饰器元数据 API（reflect-metadata 与 NestJS `Reflector`），只对 scope 里有装饰器工厂定义的标识符生效。
+const DECORATOR_APIS: [&str; 7] = [
     "getmetadata",
     "getownmetadata",
     "hasmetadata",
     "hasownmetadata",
     "reflector.get",
+    "getallandoverride",
+    "getallandmerge",
 ];
 
 /// C# 特性类名的约定后缀（小写）。
@@ -765,28 +779,33 @@ fn decorator_body(b: &[u8], start: usize) -> bool {
 
 /// 向前跳过限定名前缀（`Auth.`、`global::System.`）与空白，返回类型引用上下文的结束位置。
 fn before_qualified(b: &[u8], at: usize) -> usize {
+    let ws_back = |mut k: usize| {
+        while k > 0 && b[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        k
+    };
     let mut q = at;
     loop {
-        let sep = if q >= 2 && &b[q - 2..q] == b"::" {
+        let k = ws_back(q);
+        let sep = if k >= 2 && &b[k - 2..k] == b"::" {
             2
-        } else if q >= 1 && b[q - 1] == b'.' {
+        } else if k >= 1 && b[k - 1] == b'.' {
             1
         } else {
             break;
         };
-        let mut k = q - sep;
-        while k > 0 && is_ident_byte(b[k - 1]) {
-            k -= 1;
+        let id_end = ws_back(k - sep);
+        let mut m = id_end;
+        while m > 0 && is_ident_byte(b[m - 1]) {
+            m -= 1;
         }
-        if k == q - sep {
+        if m == id_end {
             break;
         }
-        q = k;
+        q = m;
     }
-    while q > 0 && b[q - 1].is_ascii_whitespace() {
-        q -= 1;
-    }
-    q
+    ws_back(q)
 }
 
 /// C# 特性的处理用法：类型引用次数与有没有类型判断。
@@ -795,9 +814,10 @@ fn before_qualified(b: &[u8], at: usize) -> usize {
 ///   C# 只有贴特性时 `[X]` 才能省略后缀，写全名的地方都是在处理特性。
 /// - 类型判断：`is X`、`is not X`、`as X`。
 ///
+/// 特性类本身不带后缀（`bare_class`）时，不带后缀的类型引用同样算。
 /// 允许限定名（`typeof(Auth.XAttribute)`）与空白。只贴特性的 `[X]`、`[A, X(...)]`、`[method: X]` 与 `@X` 不算。
 /// 宁可多认：处理用法只用来决定保留与优先，认漏了才会把处理方当噪声过滤掉。
-fn csharp_attribute_usage(lc: &str, bare: &str) -> (usize, bool) {
+fn csharp_attribute_usage(lc: &str, bare: &str, bare_class: bool) -> (usize, bool) {
     let b = lc.as_bytes();
     let mut refs = 0;
     let mut type_check = false;
@@ -828,7 +848,7 @@ fn csharp_attribute_usage(lc: &str, bare: &str) -> (usize, bool) {
             refs += 1;
         } else if word_before("is") || word_before("as") || word_before("is not") {
             type_check = true;
-        } else if suffixed {
+        } else if suffixed || bare_class {
             let applied = before.ends_with('[')
                 || before.ends_with('@')
                 || before.ends_with(':')
@@ -842,17 +862,66 @@ fn csharp_attribute_usage(lc: &str, bare: &str) -> (usize, bool) {
     (refs, type_check)
 }
 
-/// 数据驱动的注解判定：scope 内存在某标识符的注解定义，就按注解处理（与问句里有没有写 `@` 无关）；
-/// 弱线索不判定。返回判定后的查询词副本。
-pub(crate) fn mark_defined_annotations(needles: &[Needle], defined: &[bool]) -> Vec<Needle> {
+/// 按 scope 里汇总的注解证据改写查询词：问句没写 `@` 但证据足够（[`AnnotationEvidence::data_driven`]）时按注解处理
+/// （弱线索不判定），并记下 C# 特性类 / TS 装饰器定义所在语言，决定按哪种语言的规则认处理用法。返回改写后的副本。
+pub(crate) fn mark_defined_annotations(
+    needles: &[Needle],
+    evidence: &[AnnotationEvidence],
+) -> Vec<Needle> {
     needles
         .iter()
-        .zip(defined)
-        .map(|(n, d)| Needle {
-            annotation: n.annotation || (*d && !n.weak),
+        .zip(evidence)
+        .map(|(n, ev)| Needle {
+            annotation: n.annotation || (ev.data_driven() && !n.weak),
+            csharp: ev.csharp || ev.csharp_bare,
+            csharp_bare: ev.csharp_bare && !ev.csharp,
+            decorator: ev.decorator,
             ..n.clone()
         })
         .collect()
+}
+
+/// TS 装饰器的元数据读取：`x.get(X, …)`、`x.get<T>(X, …)`（NestJS `Reflector` 注入成任意变量名都认）。
+fn decorator_get_call(lc: &str, bare: &str) -> bool {
+    let b = lc.as_bytes();
+    lc.match_indices(bare).any(|(at, _)| {
+        let end = at + bare.len();
+        if !starts_word(b, at) || !ends_word(b, end) || b.get(skip_ws(b, end)) != Some(&b',') {
+            return false;
+        }
+        let mut k = at;
+        while k > 0 && b[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if k == 0 || b[k - 1] != b'(' {
+            return false;
+        }
+        k -= 1;
+        // 可选的泛型实参 `<…>`。
+        if k > 0 && b[k - 1] == b'>' {
+            let mut depth = 0usize;
+            let mut m = k;
+            while m > 0 {
+                m -= 1;
+                match b[m] {
+                    b'>' => depth += 1,
+                    b'<' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b'\n' => return false,
+                    _ => {}
+                }
+            }
+            if depth != 0 {
+                return false;
+            }
+            k = m;
+        }
+        lc[..k].ends_with(".get")
+    })
 }
 
 /// 某个标识符在一个 chunk 里的命中特征。
@@ -889,8 +958,8 @@ pub(crate) fn score_content(content: &str, needles: &[Needle]) -> Vec<IdentFeatu
             refs += count_occurrences(lc, &format!("{b}.class"));
             type_check |= lc.contains(&format!("instanceof {b}"));
         }
-        if n.annotation {
-            let (cs_refs, cs_check) = csharp_attribute_usage(lc, b);
+        if n.annotation && n.csharp {
+            let (cs_refs, cs_check) = csharp_attribute_usage(lc, b, n.csharp_bare);
             refs += cs_refs;
             type_check |= cs_check;
         }
@@ -900,7 +969,12 @@ pub(crate) fn score_content(content: &str, needles: &[Needle]) -> Vec<IdentFeatu
         if type_check {
             handler += 25.0;
         }
-        if n.annotation && ANNOTATION_APIS.iter().any(|api| lc.contains(api)) {
+        let api = ANNOTATION_APIS.iter().any(|api| lc.contains(api))
+            || (n.csharp && CSHARP_APIS.iter().any(|api| lc.contains(api)))
+            || (n.decorator
+                && (DECORATOR_APIS.iter().any(|api| lc.contains(api))
+                    || decorator_get_call(lc, b)));
+        if n.annotation && api {
             handler += 20.0;
         }
         // 声明行：同一行既有标识符又有 class/interface/def 等关键字，视为定义处。
@@ -1559,7 +1633,8 @@ mod tests {
 
     #[test]
     fn csharp_and_ts_handler_usage_outscores_plain_attribute() {
-        let n = needles(&["@CestcIgnore"]);
+        let mut n = needles(&["@CestcIgnore"]);
+        n[0].csharp = true;
         let plain = "[CestcIgnore]\n[HttpGet(\"x\")]\npublic string X() => \"\";";
         for handler in [
             "if (method.GetCustomAttribute<CestcIgnoreAttribute>() != null) return;",
@@ -1611,13 +1686,60 @@ mod tests {
             assert_eq!(score_content(usage, &n)[0].handler, 0.0, "{usage}");
         }
 
-        let ts = needles(&["@Roles"]);
-        let guard = "const roles = this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, [ctx.getHandler()]);";
+        let mut ts = needles(&["@Roles"]);
+        ts[0].decorator = true;
         let usage = "@Roles(Role.Admin)\n@Get()\nfindAll() {}";
-        assert!(score_content(guard, &ts)[0].handler > 0.0);
-        let own = "const v = Reflect.getOwnMetadata(Roles, target, key);";
-        assert!(score_content(own, &ts)[0].handler > 0.0);
+        for guard in [
+            "const roles = this.reflector.getAllAndOverride<Role[]>(ROLES_KEY, [ctx.getHandler()]);",
+            "const v = Reflect.getOwnMetadata(Roles, target, key);",
+            // Reflector 注入成别的变量名。
+            "const v = this.reflection.get(Roles, ctx.getHandler());",
+            "const v = this.reflection.get<string[]>(Roles, ctx.getHandler());",
+        ] {
+            assert!(score_content(guard, &ts)[0].handler > 0.0, "{guard}");
+        }
         assert_eq!(score_content(usage, &ts)[0].handler, 0.0);
+        assert_eq!(
+            score_content("const m = new Map(); m.get(key, Roles);", &ts)[0].handler,
+            0.0
+        );
+    }
+
+    /// 处理用法按定义所在语言启用：scope 里没有 C# 特性类 / TS 装饰器定义时，Java 外部注解（`@RequestAttribute`）
+    /// 的 `import` 不能被当作处理用法，元数据 API 也不认。
+    #[test]
+    fn language_rules_only_apply_with_definition_in_scope() {
+        let java = needles(&["@RequestAttribute"]);
+        for text in [
+            "import org.springframework.web.bind.annotation.RequestAttribute;",
+            "RequestAttribute ann = m.getMetadata();",
+            "Object v = reflector.get(RequestAttribute, x);",
+        ] {
+            assert_eq!(score_content(text, &java)[0].handler, 0.0, "{text}");
+        }
+        // 不带后缀的 C# 特性类：不带后缀的类型引用也算处理用法，贴特性不算。
+        let mut bare = needles(&["@QzSkip"]);
+        bare[0].csharp = true;
+        bare[0].csharp_bare = true;
+        for text in ["var a = (QzSkip)metadata;", "void Process(QzSkip attr) { }"] {
+            assert!(score_content(text, &bare)[0].handler > 0.0, "{text}");
+        }
+        for text in ["[QzSkip]", "[HttpGet, QzSkip(1)]"] {
+            assert_eq!(score_content(text, &bare)[0].handler, 0.0, "{text}");
+        }
+        // 定义本身按定义加分（40），不按类型引用重复计。
+        assert_eq!(
+            score_content("public class QzSkip : Attribute {}", &bare)[0].handler,
+            40.0
+        );
+        // 限定名之间有空白的贴特性写法。
+        let mut cs = needles(&["@QzSkip"]);
+        cs[0].csharp = true;
+        assert_eq!(
+            score_content("[Auth . QzSkipAttribute]", &cs)[0].handler,
+            0.0
+        );
+        assert!(score_content("typeof(Auth . QzSkipAttribute)", &cs)[0].handler > 0.0);
     }
 
     #[test]
@@ -1635,10 +1757,15 @@ mod tests {
         ));
         assert!(defines("@interface tasklock", "tasklock"));
         let n = needles(&["CestcIgnore", "SM4"]);
-        let marked = mark_defined_annotations(&n, &[true, false]);
+        let jvm = AnnotationEvidence {
+            jvm: true,
+            ..AnnotationEvidence::default()
+        };
+        let none = AnnotationEvidence::default();
+        let marked = mark_defined_annotations(&n, &[jvm, none]);
         assert!(marked[0].annotation && !marked[1].annotation);
         // 没有定义时保持原样。
-        assert!(!mark_defined_annotations(&n, &[false, false])[0].annotation);
+        assert!(!mark_defined_annotations(&n, &[none, none])[0].annotation);
     }
 
     #[test]
