@@ -604,7 +604,7 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 - 生命周期：服务就绪前同步构建；每次触发查询前比对水位与覆盖行数，增量补齐（能发现 PostgreSQL 迟到提交）；同步周期由数据库租约锁跨进程串行化；未就绪时在结果最前加固定提示并记审计。
 - 排序：定义/处理用法（`@interface X`、`X.class`、`getAnnotation` 等）与文件名含标识符优先，按选择性（类似 IDF）降权常见词。
 - **最终选择保底**：保底候选取自通道自己的排序（不依赖 rerank 幸存者），每个标识符按「文件名含标识符 > 定义/处理用法 > 通道得分」选，已入选的跳过；注解若总命中多但处理用法 ≤10 个文件，保证前 min(3, 处理文件数) 个都在结果里；只贴注解的文件永不保底；保底总数 ≤ `final_select_k` 一半。
-- `RERANK_MIN_KEEP`（默认 5）：rerank 幸存者过少时用融合顺序补足（用户「锁定账号」一题原来只返回 1 个文件）。
+- `RERANK_MIN_KEEP`（默认 0 = 关闭；设为 N 则 rerank 幸存者不足 N 个时用融合顺序补足。实测默认 5 会让无代码线索的问题结果变多（「锁定账号」1→5 段），故改默认 0，保留配置项）。
 - 新配置：`RETRIEVAL_IDENT_ENABLED`（默认 true）、`RETRIEVAL_IDENT_WEIGHT`、`RETRIEVAL_IDENT_TOP_K`、`RETRIEVAL_IDENT_MAX_PER_PATH`、
   `RETRIEVAL_IDENT_TIMEOUT_SECONDS`、`RETRIEVAL_IDENT_READY_WAIT_SECONDS`、`RERANK_MIN_KEEP`。另补 Java/Kotlin/Go/C# 的符号定义模式（只影响新建索引）。
 

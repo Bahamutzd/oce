@@ -483,6 +483,8 @@ mod tests {
         assert_eq!(s.embedding.dimensions, 1024);
         assert_eq!(s.cors_origins, "https://oce-ai.github.io");
         assert!(s.worker.enabled);
+        // RERANK_MIN_KEEP 默认关闭：无代码线索的问题结果不能因补足而变多。
+        assert_eq!(s.rerank.min_keep, 0);
     }
 
     #[test]

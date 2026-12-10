@@ -143,7 +143,7 @@ impl Default for RerankSettings {
             model: "jina-reranker-v3.5".into(),
             top_n: 10,
             min_score: 0.05,
-            min_keep: 5,
+            min_keep: 0,
             timeout_seconds: 60.0,
             instruct: None,
         }
