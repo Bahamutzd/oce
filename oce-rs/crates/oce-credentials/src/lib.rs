@@ -50,6 +50,8 @@ struct Row {
     last_used_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    group_id: Option<i64>,
+    max_concurrency: Option<i64>,
 }
 
 /// 绑定参数的动态值，两种方言共用同一份列顺序。
@@ -90,6 +92,8 @@ impl Row {
             timeout_seconds: self.timeout_seconds,
             rate_limit: self.rate_limit,
             note: self.note.clone(),
+            group_id: self.group_id,
+            max_concurrency: self.max_concurrency,
             dimensions: self.dimensions,
             max_batch_size: self.max_batch_size,
             max_batch_chars: self.max_batch_chars,
@@ -114,10 +118,15 @@ impl Row {
             id: self.id,
             kind: self.kind.clone(),
             provider: self.provider.clone(),
+            name: self.name.clone(),
             api_key: self.api_key.clone(),
             endpoint: self.endpoint.clone(),
             model: self.model.clone(),
+            priority: self.priority,
             timeout_seconds: self.timeout_seconds,
+            rate_limit: self.rate_limit,
+            max_concurrency: self.max_concurrency,
+            group_id: self.group_id,
             dimensions: self.dimensions,
             max_batch_size: self.max_batch_size,
             max_batch_chars: self.max_batch_chars,
@@ -163,6 +172,8 @@ impl Row {
             last_used_at: None,
             created_at: now,
             updated_at: now,
+            group_id: data.group_id,
+            max_concurrency: data.max_concurrency,
         }
     }
 

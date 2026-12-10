@@ -699,6 +699,7 @@ mod tests {
             output_top_k: None,
             snippet_chars: None,
             num_rewrites: None,
+            ..Default::default()
         }
     }
 

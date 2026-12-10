@@ -218,6 +218,11 @@ pub struct CredentialCreateRequest {
     pub snippet_chars: Option<i64>,
     #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub num_rewrites: Option<i64>,
+    /// 所属模型分组；更新时 0 = 移出分组。
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub group_id: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub max_concurrency: Option<i64>,
 }
 
 impl Validate for CredentialCreateRequest {
@@ -256,6 +261,8 @@ impl From<CredentialCreateRequest> for CredentialCreate {
             output_top_k: r.output_top_k,
             snippet_chars: r.snippet_chars,
             num_rewrites: r.num_rewrites,
+            group_id: r.group_id,
+            max_concurrency: r.max_concurrency,
         }
     }
 }
@@ -302,6 +309,11 @@ pub struct CredentialPatchRequest {
     pub snippet_chars: Option<i64>,
     #[serde(default, deserialize_with = "crate::lenient::opt_int")]
     pub num_rewrites: Option<i64>,
+    /// 所属模型分组；更新时 0 = 移出分组。
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub group_id: Option<i64>,
+    #[serde(default, deserialize_with = "crate::lenient::opt_int")]
+    pub max_concurrency: Option<i64>,
 }
 
 impl Validate for CredentialPatchRequest {
@@ -351,6 +363,8 @@ impl From<CredentialPatchRequest> for CredentialPatch {
             output_top_k: r.output_top_k,
             snippet_chars: r.snippet_chars,
             num_rewrites: r.num_rewrites,
+            group_id: r.group_id,
+            max_concurrency: r.max_concurrency,
         }
     }
 }

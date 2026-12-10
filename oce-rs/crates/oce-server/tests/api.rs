@@ -116,6 +116,8 @@ fn sample_record(id: i64) -> CredentialRecord {
         timeout_seconds: 30,
         rate_limit: None,
         note: None,
+        group_id: None,
+        max_concurrency: None,
         dimensions: None,
         max_batch_size: None,
         max_batch_chars: None,
