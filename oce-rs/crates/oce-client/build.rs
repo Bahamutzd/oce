@@ -39,20 +39,30 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// 提交或切换分支后重新取提交号：监视 HEAD、当前分支的 ref 文件与 packed-refs。
-/// 只登记确实存在的文件（登记不存在的文件会让 cargo 每次都重跑构建脚本）。
+/// 提交或切换分支后重新取提交号：监视 HEAD、packed-refs 与当前分支的 ref。
+/// 只登记确实存在的路径（登记不存在的路径会让 cargo 每次都重跑构建脚本）。
 fn watch_git_head() {
-    let mut names = vec!["HEAD".to_string(), "packed-refs".to_string()];
-    names.extend(git(&["symbolic-ref", "-q", "HEAD"]));
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    for name in names {
-        // `--git-path` 的输出相对当前目录（即清单目录），worktree 下则是绝对路径。
-        let Some(path) = git(&["rev-parse", "--git-path", &name]) else {
-            continue;
-        };
-        let path = Path::new(&manifest_dir).join(path);
-        if path.is_file() {
+    // `--git-path` 的输出相对当前目录（即清单目录），worktree 下则是绝对路径。
+    let git_path = |name: &str| {
+        git(&["rev-parse", "--git-path", name]).map(|path| Path::new(&manifest_dir).join(path))
+    };
+    for name in ["HEAD", "packed-refs"] {
+        if let Some(path) = git_path(name).filter(|path| path.is_file()) {
             println!("cargo:rerun-if-changed={}", path.display());
         }
+    }
+    let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) else {
+        return;
+    };
+    let Some(path) = git_path(&reference) else {
+        return;
+    };
+    // 分支 ref 被 `git gc`/`pack-refs` 打包后没有 loose 文件，下次提交才重新生成，而 HEAD 与 packed-refs 都不变：
+    // 这时改为监视它最近的已存在上级目录（cargo 递归比较目录内的修改时间，新建文件或子目录都会触发重跑）。
+    // 最多到 `refs` 目录，不再往上（git 目录里的 index、objects 经常变化）。
+    let depth = Path::new(&reference).components().count();
+    if let Some(existing) = path.ancestors().take(depth).find(|path| path.exists()) {
+        println!("cargo:rerun-if-changed={}", existing.display());
     }
 }
