@@ -1606,3 +1606,92 @@ async fn retrieval_hung_primary_gets_a_share_of_budget_and_is_cooled_down() {
     assert!(again.elapsed() < Duration::from_millis(500));
     assert_eq!(a.calls(), 1);
 }
+
+#[tokio::test]
+async fn retrieval_share_ignores_channels_that_cannot_recover_before_deadline() {
+    // 备用渠道 401 冷却（测试里 5 秒，远超本轮预算 2 秒）不能瓜分主渠道的时间份额：
+    // 主渠道正常但要 1.2 秒才返回，必须拿满剩余预算，不被判超时、不被冷却。
+    let a = Mock::with_mode(1200, Mode::Status(500, None));
+    let b = Mock::with_mode(1, Mode::Status(401, None));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 1, &base_a, "m");
+    let mut cb = embed_channel(2, 2, &base_b, "m");
+    ca.timeout_seconds = 2.0;
+    cb.timeout_seconds = 2.0;
+    let pool = embed_pool(vec![ca, cb]);
+    // 预热：主渠道 500 -> 备用 401（进入长冷却），整次检索失败。
+    assert!(pool.embed_query("warm").await.is_err());
+    a.set_mode(Mode::Ok);
+    tokio::time::sleep(Duration::from_millis(200)).await; // 主渠道的短冷却过去
+    let started = Instant::now();
+    pool.embed_query("real").await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1100) && elapsed < Duration::from_millis(1900),
+        "{elapsed:?}"
+    );
+    let stats = pool.channel_stats();
+    assert_eq!(stats[0].failures, 1, "只有预热时那一次 500，没有被判超时");
+    assert_eq!(stats[0].cooldown_seconds, 0.0, "主渠道不应被冷却");
+}
+
+/// 挂起的渠道在整轮检索预算内必须先于外层超时被记账并冷却：检索在预算内失败返回，下一次检索不再等它。
+async fn hung_channel_case(primary_fails_first: bool) {
+    let (a, b) = if primary_fails_first {
+        (
+            Mock::with_mode(1, Mode::Status(500, None)),
+            Mock::with_mode(1, Mode::Hang),
+        )
+    } else {
+        (Mock::with_mode(1, Mode::Hang), Mock::new(1))
+    };
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut channels = vec![embed_channel(1, 1, &base_a, "m")];
+    if primary_fails_first {
+        channels.push(embed_channel(2, 2, &base_b, "m"));
+    }
+    for c in &mut channels {
+        c.timeout_seconds = 1.0;
+    }
+    let pool = embed_pool(channels).with_policy(PoolPolicy {
+        failure_cooldown_base: Duration::from_secs(30),
+        failure_cooldown_max: Duration::from_secs(30),
+        ..fast_policy()
+    });
+    let started = Instant::now();
+    assert!(pool.embed_query("hello").await.is_err());
+    assert!(
+        started.elapsed() < Duration::from_millis(1400),
+        "应在预算内失败返回: {:?}",
+        started.elapsed()
+    );
+    // 挂起的那个渠道（单渠道时是唯一渠道，否则是最后一个渠道）已按超时故障记账并进入冷却。
+    let stats = pool.channel_stats();
+    let hung = stats.last().unwrap();
+    assert!(hung.failures >= 1, "{hung:?}");
+    assert!(hung.cooldown_seconds > 20.0, "{hung:?}");
+    // 下一次检索不再等它：全部在冷却，快速失败。
+    let again = Instant::now();
+    assert!(pool.embed_query("again").await.is_err());
+    assert!(
+        again.elapsed() < Duration::from_millis(300),
+        "{:?}",
+        again.elapsed()
+    );
+    let hung_calls = if primary_fails_first {
+        b.calls()
+    } else {
+        a.calls()
+    };
+    assert_eq!(hung_calls, 1, "挂起的渠道不应再被选中");
+}
+
+#[tokio::test]
+async fn retrieval_single_hung_channel_is_cooled_down_within_budget() {
+    hung_channel_case(false).await;
+}
+
+#[tokio::test]
+async fn retrieval_last_hung_channel_is_cooled_down_within_budget() {
+    hung_channel_case(true).await;
+}

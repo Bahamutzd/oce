@@ -646,6 +646,30 @@ impl ChannelSet {
         self.channels.iter().map(|c| c.stats()).collect()
     }
 
+    /// 除 `chosen` 外，本轮截止前（`horizon` 内）还可能放行的渠道数：可用、并发占满（名额会释放）、
+    /// 或冷却 / 额度等待在 `horizon` 内结束。401 长冷却这类在截止前不可能恢复的渠道不算，
+    /// 否则它们会白白瓜分单次尝试的时间份额。
+    pub(crate) fn count_recoverable(
+        &self,
+        chosen: usize,
+        estimate: &dyn Fn(&Channel) -> u64,
+        excluded: &dyn Fn(usize) -> bool,
+        options: ProbeOptions,
+        horizon: Duration,
+    ) -> usize {
+        let now = Instant::now();
+        (0..self.channels.len())
+            .filter(|&i| i != chosen && !excluded(i))
+            .filter(|&i| {
+                let channel = &self.channels[i];
+                match channel.probe(now, estimate(channel), options) {
+                    Probe::Ready { .. } | Probe::Busy => true,
+                    Probe::After(d) => d < horizon,
+                }
+            })
+            .count()
+    }
+
     /// 按设计 §5.3 选渠道并占用额度。`estimate(channel)` 给出该渠道这一批的 token 预估；
     /// `excluded(index)` 为 true 的渠道不参与（检索路径里本次请求已失败过的渠道）。
     pub(crate) fn select(
@@ -722,6 +746,11 @@ impl ChannelSet {
         }
     }
 }
+
+/// 单次尝试的截止时间比整轮截止至少早这么多，保证单次尝试的超时先于整轮截止触发并走故障记账。
+const ATTEMPT_MARGIN: Duration = Duration::from_millis(20);
+/// 外层兜底超时相对整轮截止的宽限。
+const OUTER_GRACE: Duration = Duration::from_millis(200);
 
 /// 调度模式（设计 §5.3、§5.4）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -858,21 +887,21 @@ async fn execute<W: BatchWork>(
     mut lease: Lease,
     index: usize,
     batch: Vec<usize>,
-    attempt_limit: Option<Duration>,
+    attempt_deadline: Option<Instant>,
 ) -> Completed {
     // 第一次被 poll 才真正开始 HTTP 尝试：之前被丢弃的 Lease 会退回预留的额度。
     lease.begin();
     let channel = lease.channel.clone();
-    let result = match attempt_limit {
-        // 检索路径：单次尝试只能用总预算的一份。超时按超时故障走失败记账与冷却，再切下一个渠道，
-        // 而不是等外层整体超时把整轮取消（那样挂起的渠道既没有失败计数也没有冷却）。
-        Some(limit) => {
-            match tokio::time::timeout(limit, work.send(&channel, &batch, lease.ticket)).await {
+    let result = match attempt_deadline {
+        // 检索路径：单次尝试有绝对截止时间（总预算的一份，且早于整轮截止）。超时按超时故障走失败记账与冷却，
+        // 再切下一个渠道，而不是等外层整体超时把整轮取消（那样挂起的渠道既没有失败计数也没有冷却）。
+        Some(deadline) => {
+            match tokio::time::timeout_at(deadline, work.send(&channel, &batch, lease.ticket)).await
+            {
                 Ok(result) => result,
-                Err(_) => Err(AttemptFailure::Transient(format!(
-                    "request timed out after {:.1}s (retrieval budget)",
-                    limit.as_secs_f64()
-                ))),
+                Err(_) => Err(AttemptFailure::Transient(
+                    "request timed out (retrieval budget)".to_owned(),
+                )),
             }
         }
         None => work.send(&channel, &batch, lease.ticket).await,
@@ -899,16 +928,21 @@ pub(crate) async fn run_batches<W: BatchWork>(
     if total == 0 {
         return Ok(());
     }
-    let inner = run_inner(set, work, total, mode, what);
     match mode {
-        DispatchMode::Index => inner.await,
-        DispatchMode::Retrieval => tokio::time::timeout(set.max_timeout(), inner)
-            .await
-            .unwrap_or_else(|_| {
-                Err(OceError::infra(format!(
-                    "{what} 超时（渠道均未在限期内返回）"
-                )))
-            }),
+        DispatchMode::Index => run_inner(set, work, total, mode, what, None).await,
+        DispatchMode::Retrieval => {
+            // 整轮截止时间在入口确定一次，向下传递；单次尝试与 `run_inner` 内部的兜底都用它。
+            // 外层再留一小段宽限作最后的保险（正常情况下内部先到期并做完失败记账）。
+            let deadline = Instant::now() + set.max_timeout();
+            let inner = run_inner(set, work, total, mode, what, Some(deadline));
+            tokio::time::timeout_at(deadline + OUTER_GRACE, inner)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(OceError::infra(format!(
+                        "{what} 超时（渠道均未在限期内返回）"
+                    )))
+                })
+        }
     }
 }
 
@@ -918,6 +952,7 @@ async fn run_inner<W: BatchWork>(
     total: usize,
     mode: DispatchMode,
     what: &str,
+    deadline: Option<Instant>,
 ) -> OceResult<()> {
     let n = set.len();
     let policy = set.policy;
@@ -954,8 +989,10 @@ async fn run_inner<W: BatchWork>(
         },
     };
     let base = work.base_tokens();
-    // 检索路径的总预算截止时间（与外层 `run_batches` 的整体超时一致）。
-    let deadline = Instant::now() + set.max_timeout();
+    // 建索引路径没有整轮截止：用一个到不了的时间点占位。
+    let expire_at = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365));
+    // 在途尝试所在的渠道（整轮截止时对未完成的尝试按超时故障记账）。
+    let mut in_flight_channels: Vec<usize> = Vec::new();
     let mut inflight: FuturesUnordered<BoxFuture<'_, Completed>> = FuturesUnordered::new();
     let mut idle_waited = Duration::ZERO;
 
@@ -991,19 +1028,21 @@ async fn run_inner<W: BatchWork>(
                         &state.tried,
                         retrieval_exclusive,
                     );
-                    // 检索路径：单次尝试时限 = 剩余预算 ÷ 剩余可尝试渠道数（含本次），且不超过该渠道自己的 timeout，
-                    // 保证后面的渠道还有时间；建索引路径不受影响（仍按渠道 timeout）。
-                    let attempt_limit = (mode == DispatchMode::Retrieval).then(|| {
-                        let head_tried: &[u64] = &state.tried[state.queue[0]];
-                        let candidates = (0..n)
-                            .filter(|&i| !(retrieval_exclusive && bit_is_set(head_tried, i)))
-                            .count()
-                            .max(1);
-                        let share = deadline
-                            .saturating_duration_since(Instant::now())
-                            .div_f64(candidates as f64);
-                        share.min(channel.timeout).max(Duration::from_millis(1))
+                    // 检索路径：单次尝试的绝对截止 = min(份额截止, 整轮截止 − 余量)。份额 = 剩余预算 ÷
+                    //（本次 + 本轮截止前还可能恢复的其它渠道数），且不超过该渠道自己的 timeout；
+                    // 唯一可用的渠道拿满剩余预算。建索引路径不受影响（仍按渠道 timeout）。
+                    let attempt_deadline = deadline.map(|deadline| {
+                        let now = Instant::now();
+                        let remaining = deadline.saturating_duration_since(now);
+                        let others =
+                            set.count_recoverable(index, &estimate, &excluded, options, remaining);
+                        let limit = remaining.div_f64((others + 1) as f64).min(channel.timeout);
+                        let latest = deadline.checked_sub(ATTEMPT_MARGIN).unwrap_or(deadline);
+                        (now + limit)
+                            .min(latest)
+                            .max(now + Duration::from_millis(1))
                     });
+                    in_flight_channels.push(index);
                     let batch: Vec<usize> = state.queue.drain(..count).collect();
                     inflight.push(Box::pin(execute(
                         work,
@@ -1011,7 +1050,7 @@ async fn run_inner<W: BatchWork>(
                         lease,
                         index,
                         batch,
-                        attempt_limit,
+                        attempt_deadline,
                     )));
                 }
                 Selection::Wait { hint, busy } => {
@@ -1036,7 +1075,9 @@ async fn run_inner<W: BatchWork>(
             };
             // 有健康但并发占满的渠道时，名额释放（通知）可能随时放行，不能只凭定时提示判定无望。
             let hopeless = !wait_busy && wait_hint.is_some_and(|hint| hint > remaining);
-            if remaining.is_zero() || (mode == DispatchMode::Retrieval && hopeless) {
+            let past_deadline = deadline.is_some_and(|d| Instant::now() >= d);
+            if remaining.is_zero() || past_deadline || (mode == DispatchMode::Retrieval && hopeless)
+            {
                 return Err(state.give_up(what, "所有渠道均被限流或处于冷却，无法放行"));
             }
             let nap = wait_hint
@@ -1053,20 +1094,34 @@ async fn run_inner<W: BatchWork>(
         }
 
         idle_waited = Duration::ZERO;
-        let completed = if state.queue.is_empty() {
-            inflight.next().await
-        } else {
-            let nap = wait_hint
-                .map_or(Duration::from_secs(1), |h| h + Duration::from_millis(1))
-                .min(Duration::from_secs(1));
-            tokio::select! {
-                done = inflight.next() => done,
-                () = &mut notified => None,
-                () = tokio::time::sleep(nap) => None,
+        let nap = wait_hint
+            .map_or(Duration::from_secs(1), |h| h + Duration::from_millis(1))
+            .min(Duration::from_secs(1));
+        let queue_empty = state.queue.is_empty();
+        let completed = tokio::select! {
+            done = inflight.next() => done,
+            () = &mut notified, if !queue_empty => None,
+            () = tokio::time::sleep(nap), if !queue_empty => None,
+            () = tokio::time::sleep_until(expire_at) => {
+                // 整轮截止仍有未完成的尝试（正常情况下单次尝试的截止更早、已经记过账）：
+                // 按超时故障记账并冷却，避免挂起的渠道没有任何记录、后续检索反复耗满预算。
+                // 只在这个超时路径里记；调用方主动取消（future 被丢弃）不会走到这里。
+                for &channel_index in &in_flight_channels {
+                    set.channels[channel_index].record_failure(
+                        &AttemptFailure::Transient("request timed out (retrieval budget)".into()),
+                        &policy,
+                    );
+                }
+                return Err(state.give_up(what, "整轮检索预算已用完"));
             }
         };
-        if let Some((index, batch, Err(failure))) = completed {
-            state.on_failure(what, index, batch, failure)?;
+        if let Some((index, batch, result)) = completed {
+            if let Some(pos) = in_flight_channels.iter().position(|&i| i == index) {
+                in_flight_channels.swap_remove(pos);
+            }
+            if let Err(failure) = result {
+                state.on_failure(what, index, batch, failure)?;
+            }
         }
     }
 }
