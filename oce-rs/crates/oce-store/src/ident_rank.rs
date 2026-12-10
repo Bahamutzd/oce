@@ -413,13 +413,13 @@ pub(crate) fn annotation_evidence(orig: &str, lc: &str, bare: &str) -> Annotatio
         if !ends_word(b, name_end) {
             continue;
         }
-        // 贴用。
+        // 贴用（必须是代码：字符串、注释里的 `@X`、`[X]` 示例不算）。
         if at > 0 && b[at - 1] == b'@' {
-            ev.at_applied = true;
+            ev.at_applied |= is_code(at - 1);
             continue;
         }
         if bracket_applied(b, at, name_end) {
-            ev.bracket_applied = true;
+            ev.bracket_applied |= is_code(at);
             continue;
         }
         // C#/TS 的声明关键字必须是代码（不在注释、字符串里的示例文本中）；先比关键字，命中了才看词法标记。
@@ -591,9 +591,37 @@ const STATEMENT_STARTS: [&str; 12] = [
     "@",
 ];
 
-/// 跳过从 `i`（引号处）开始的字符串字面量，返回结束引号之后的位置；单/双引号字符串遇到换行即止。
+/// 跳过从 `i`（引号处）开始的字符串字面量，返回结束引号之后的位置；单/双引号字符串遇到换行即止，
+/// 模板字符串、C# 原始字符串与逐字字符串可以跨行。
 fn skip_string(b: &[u8], i: usize, limit: usize) -> usize {
     let quote = b[i];
+    if quote == b'"' {
+        // C# 原始字符串 `"""…"""`（引号数 ≥ 3，以同样多的引号结束，可跨行；Python 三引号同理）。
+        let n = b[i..limit].iter().take_while(|c| **c == b'"').count();
+        if n >= 3 {
+            return b[i + n..limit]
+                .windows(n)
+                .position(|w| w.iter().all(|c| *c == b'"'))
+                .map_or(limit, |p| i + n + p + n);
+        }
+        // C# 逐字字符串 `@"…"` / `$@"…"`：可跨行，`""` 表示一个引号，反斜杠不转义。
+        let verbatim =
+            i > 0 && (b[i - 1] == b'@' || (b[i - 1] == b'$' && i > 1 && b[i - 2] == b'@'));
+        if verbatim {
+            let mut k = i + 1;
+            while k < limit {
+                if b[k] == b'"' {
+                    if b.get(k + 1) == Some(&b'"') {
+                        k += 2;
+                        continue;
+                    }
+                    return k + 1;
+                }
+                k += 1;
+            }
+            return limit;
+        }
+    }
     let mut k = i + 1;
     while k < limit {
         match b[k] {
@@ -849,11 +877,9 @@ fn csharp_attribute_usage(lc: &str, bare: &str, bare_class: bool) -> (usize, boo
         } else if word_before("is") || word_before("as") || word_before("is not") {
             type_check = true;
         } else if suffixed || bare_class {
-            let applied = before.ends_with('[')
-                || before.ends_with('@')
-                || before.ends_with(':')
-                || (before.ends_with(',') && matches!(close, Some(b']' | b'(' | b',')))
-                || word_before("class");
+            // 贴特性（`[X]`、`[A, X]`、`[method: X]`）、`@X`、定义本身不算；继承 `class Y : XAttribute` 等其余位置都算。
+            let applied =
+                bracket_applied(b, at, end) || before.ends_with('@') || word_before("class");
             if !applied {
                 refs += 1;
             }
@@ -1599,6 +1625,25 @@ mod tests {
             let ev = evidence(&[text, "SetMetadata(PermissionKey, 1);"], "permissionkey");
             assert!(!ev.data_driven(), "{text}");
         }
+        // 字符串、注释里的贴用示例不算贴用。
+        let ts_def = "export const PermissionKey = 'perm'\nReflect.defineMetadata(PermissionKey, true, target)";
+        for sample in [
+            "const sample = '@PermissionKey';",
+            "// 用法：@PermissionKey()",
+        ] {
+            assert!(
+                !evidence(&[ts_def, sample], "permissionkey").data_driven(),
+                "{sample}"
+            );
+        }
+        // C# 原始字符串、逐字字符串里的定义与贴用示例不算。
+        for sample in [
+            "var doc = \"\"\"\n  public class QzThingAttribute : Attribute {}\n  [QzThing]\n  \"\"\";",
+            "var doc = @\"\n  public class QzThingAttribute : Attribute {}\n  [QzThing]\n\";",
+        ] {
+            let ev = evidence(&[sample], "qzthing");
+            assert!(!ev.data_driven() && !ev.csharp, "{sample}");
+        }
         // Java/Kotlin 不需要贴用证据（与此前行为一致）。
         assert!(evidence(&["public @interface CestcIgnore {}"], "cestcignore").data_driven());
     }
@@ -1732,9 +1777,13 @@ mod tests {
             score_content("public class QzSkip : Attribute {}", &bare)[0].handler,
             40.0
         );
-        // 限定名之间有空白的贴特性写法。
         let mut cs = needles(&["@QzSkip"]);
         cs[0].csharp = true;
+        // 继承特性类（派生特性里常有重写的处理逻辑）算处理用法。
+        assert!(
+            score_content("public class CustomSkip : QzSkipAttribute { }", &cs)[0].handler > 0.0
+        );
+        // 限定名之间有空白的贴特性写法。
         assert_eq!(
             score_content("[Auth . QzSkipAttribute]", &cs)[0].handler,
             0.0
