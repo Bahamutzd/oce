@@ -591,6 +591,16 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 未做：indexer 与 context 共享同一份规则匹配器（收益不确定、需跨模块改动）；名单请求并发（本机无收益）；JSON 流式编码。
 复现：`oce-rs/tools/client/e2e-compare.sh`（与 Python 对照）、`bench-ab.sh`（改前/改后 A/B）。
 
+**零配置按需索引（2026-12-11）**：MCPHub 等代理托管时拿不到项目启动目录，此前要配 `--workspace-root` 或
+`--allow-any-workspace`（后者还要求目录里直接有 `.git`/`pom.xml` 等项目标志）。按用户要求改成傻瓜式、少限制：没有配置固定工作区
+（`--workspace`、`OCE_WORKSPACE(S)`）时不再回退到当前目录，以零个固定工作区启动，`workspace_folder` 必填，传入的任意已存在目录都按需索引
+（状态库位置、`--max-workspaces` 上限与空闲淘汰沿用原按需索引）；底线只拒绝文件系统根、用户主目录及其上一级目录，省略 `workspace_folder`
+时明确报错而不是悄悄用当前目录。项目标志检查删除；`--allow-any-workspace` 只为兼容旧配置保留（接受但不起作用）；`--workspace-root`
+降为可选的范围限制。配了固定工作区时与 Python 版相同，仍只服务这些目录（不对其它目录按需索引，避免模型传子目录时重复建索引）。
+同时，`oce-client`/`oce-client-mcp`/`oce` 的 `--version` 带上构建时的提交号（`0.3.1 (commit 1a2b3c4d5e6f)`），服务端 `/version`
+增加 `commit` 字段：`build.rs` 按 `OCE_GIT_COMMIT` → `GITHUB_SHA` → `git rev-parse HEAD` → `unknown` 取前 12 位，
+docker 构建经 build-arg 传入，便于确认测试机与用户手里的二进制是哪一版。
+
 ### 9.11 标识符出现位置召回（grep 式）与多目标保底（2026-12-10）
 
 **问题**（用户 commonengine，Java，3386 文件）：「SM4 和 BCrypt 加密实现」漏 `JmsfBCryptServiceImpl`，「@CestcIgnore 怎么放行」漏

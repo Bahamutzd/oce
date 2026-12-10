@@ -60,7 +60,7 @@ cargo build --release --locked --bin oce
 `OCE_STATE_PATH`/`OCE_STATE_DIR`、`OCE_IGNORE`、`OCE_DEBOUNCE_MS`、`OCE_INITIAL_SYNC`、`OCE_READY_TIMEOUT`、`OCE_LOG_LEVEL`）、
 `--json` 输出、状态库（`<workspace>/.oce-client/state.sqlite3`，两版可交替读写、不会重复上传）、忽略规则
 （内置默认 < 运行时 < `.gitignore` < `.oceignore`，各级子目录的规则文件都生效）、MCP 工具定义与返回结构都相同，
-现有 MCP 配置只需把命令换成 Rust 版。
+配了 `--workspace` 的现有 MCP 配置只需把命令换成 Rust 版（没配时 Rust 版改为按需索引，见下）。
 
 ```bash
 # 获取：CI 每次构建都产出三平台二进制（artifact oce-client-*），发版时为 oce-client-<版本>-<target> 压缩包；或自行编译
@@ -70,33 +70,46 @@ export OCE_API_URL=http://127.0.0.1:8986 OCE_API_KEY=<服务端 API_KEY>
 oce-client --root <项目路径> sync --json
 oce-client --root <项目路径> retrieve --json "请求鉴权在哪里实现？"
 
-# MCP（stdio）：不带 --workspace 时索引 AI 工具启动时所在的项目目录
-claude mcp add oce -- oce-client-mcp
+# MCP（stdio）：零配置，只给服务地址和密钥；模型每次调用传当前项目根目录，按需索引
+claude mcp add oce -e OCE_API_URL=http://127.0.0.1:8986 -e OCE_API_KEY=<服务端 API_KEY> -- oce-client-mcp
+
+oce-client --version   # oce-client 0.3.1 (commit 1a2b3c4d5e6f)
 ```
+
+**MCP 推荐零配置**（MCPHub 等代理托管也一样）：只注册客户端本身和服务地址、密钥，不写任何项目路径；
+可选 `--state-dir` 指定按需工作区的状态库目录。
+
+```json
+{ "mcpServers": { "oce": {
+    "command": "oce-client-mcp",
+    "env": { "OCE_API_URL": "http://127.0.0.1:8986", "OCE_API_KEY": "<服务端 API_KEY>" } } } }
+```
+
+- 没有配置固定工作区（`--workspace`、`OCE_WORKSPACE`/`OCE_WORKSPACES`）时以零个固定工作区启动，**不回退到当前目录**
+  （代理托管时当前目录不是项目）。`tools/list` 里 `workspace_folder` 为必填，模型每次传当前项目根目录的绝对路径；
+  省略时报 `workspace_folder is required: pass the absolute path of the current project root`。
+- 传入的路径只要是已存在的目录就按需索引，不要求 `.git` 等项目文件：首次使用时后台初始同步，就绪前按 `ready_timeout`
+  返回 indexing，之后增量同步。底线：文件系统根（`/`、`D:\`、UNC 共享根）、用户主目录本身及其上一级目录（如 `C:\Users`）
+  被拒绝，报 `refusing to index <路径> : it is <原因>; ...`；不存在或不是目录的路径同样报错。
+- 状态库：有 `--state-dir` 用它（文件名与固定工作区同一哈希规则），否则放在 `~/.oce/client-state`
+  （Windows 为 `%USERPROFILE%\.oce\client-state`），不写进项目；`--state-path` 对按需工作区不生效。
+- 同时活动（监听 + 索引线程）的按需工作区不超过 `--max-workspaces` / `OCE_MAX_WORKSPACES`（默认 8）：超出时停掉最久未使用
+  且没有在途调用的那个（其状态库保留，再用时只做增量同步）；全部在用时允许暂时超出。Windows 上路径比较不区分大小写。
+- 配置了固定工作区时与 Python 版相同：只服务这些目录，只有一个时 `workspace_folder` 可省略。
+- 兼容项：`--workspace-root PATH`（可重复）/ `OCE_WORKSPACE_ROOTS`（按平台路径分隔符分隔）仍可用，作为可选的范围限制：
+  只接受这些目录本身及其下的目录（按解析后的真实路径判断，`..` 与符号链接都逃逸不出去），可与 `--workspace` 同用。
+  `--allow-any-workspace` / `OCE_ALLOW_ANY_WORKSPACE` 已不需要：仍被接受、不会报错，但不起作用。
+
+**版本号带提交号**：`oce-client --version`、`oce-client-mcp --version`、`oce --version` 都输出形如
+`oce-client 0.3.1 (commit 1a2b3c4d5e6f)` 的一行，服务端 `/version` 另有 `commit` 字段。提交号在构建时按
+`OCE_GIT_COMMIT` → `GITHUB_SHA` → `git rev-parse HEAD` → `unknown` 的顺序取前 12 位：CI 与发版产物、GHCR 镜像都带提交号，
+自行 `docker build` 时用 `--build-arg OCE_GIT_COMMIT=$(git rev-parse HEAD)` 传入（构建上下文里没有 `.git`）。
 
 Rust 版新增的选项（CLI 全局参数与 `oce-client-mcp` 参数同名）：
 
 - `--upload-concurrency` / `OCE_UPLOAD_CONCURRENCY`（默认 2，1 = Python 版的串行上传）：同时在途的 batch-upload 请求数。
 - `--http-timeout` / `OCE_HTTP_TIMEOUT`（秒，默认 300；Python 版固定 60）：个人模式服务端在 batch-upload 请求内同步完成嵌入，
   大批次遇到模型限流时会超过 60 秒。
-- `--workspace-root PATH`（可重复）/ `OCE_WORKSPACE_ROOTS`（按平台路径分隔符分隔）、`--max-workspaces N` / `OCE_MAX_WORKSPACES`（默认 8）：
-  **按需索引**，用于 MCPHub 等拿不到项目启动目录的代理托管场景。注册一次即可服务所有项目：
-  `oce-client-mcp --workspace-root D:\workcode --state-dir C:\Users\me\.oce\state`。
-  - 配了根且没有 `--workspace`/`OCE_WORKSPACE(S)` 时，不回退到当前目录，以零个固定工作区启动；固定工作区与根可同时配置。
-  - 此时 `workspace_folder` 在 `tools/list` 里是必填，模型必须传当前项目根目录的绝对路径（省略会报错，不会静默落到某个工作区）。
-    路径须是已存在的目录且位于某个根之下（按解析后的真实路径判断，`..` 与符号链接都逃逸不出去，等于根本身也允许）；
-    首次使用时后台开始初始同步，就绪前按 `ready_timeout` 返回 indexing。
-  - 状态库：有 `--state-dir` 用它（文件名与固定工作区同一哈希规则），否则放在 `~/.oce/client-state`
-    （Windows 为 `%USERPROFILE%\.oce\client-state`），不写进仓库；`--state-path` 对按需工作区不生效。
-  - 同时活动（监听 + 索引线程）的按需工作区不超过 `--max-workspaces`：超出时停掉最久未使用且没有在途调用的那个
-    （其状态库保留，再用时只做增量同步）；全部在用时允许暂时超出。Windows 上路径比较不区分大小写。
-- `--allow-any-workspace` / `OCE_ALLOW_ANY_WORKSPACE=1`（默认关闭）：项目不都在某个根下时，`workspace_folder` 不在任何根下也可按需索引，
-  条件是它解析后是已存在的目录；不是文件系统根、用户主目录本身或主目录的直接父目录；且目录内直接包含项目标志
-  （`.git`、`.hg`、`.svn`、`pom.xml`、`build.gradle(.kts)`、`settings.gradle`、`package.json`、`go.mod`、`Cargo.toml`、`pyproject.toml`、
-  `setup.py`、`requirements.txt`、`*.sln`、`*.csproj`、`composer.json`、`Gemfile`、`CMakeLists.txt`、`Makefile`），否则报
-  `not a project root: no .git/pom.xml/... found`。只配开关、不配 `--workspace-root` 也合法（零个固定工作区，不回退到当前目录，
-  `workspace_folder` 必填，`tools/list` 描述说明可传任意项目根目录）；也可与 `--workspace-root`、`--workspace` 同时使用
-  （根下的目录不要求项目标志）。
 - 上传后等待就绪改为退避轮询（0.25 s 起、上限 2 s，总时长不超过 HTTP 超时；Python 版只等 5 秒，服务模式下大仓库会误判失败）。
 
 修正的 Python 版缺陷：服务端数据被重置或 checkpoint 被回收后会整体补传并重建（Python 版只新建空链、检索缺内容）；
@@ -108,8 +121,8 @@ Rust 版新增的选项（CLI 全局参数与 `oce-client-mcp` 参数同名）�
 服务模式使用 PostgreSQL + Redis（可选 Milvus），数据库迁移在启动时自动执行，无需单独运行 alembic。
 
 ```bash
-# 构建镜像（上下文为 oce-rs/；需要 BuildKit）
-docker build -t oce-rs .
+# 构建镜像（上下文为 oce-rs/；需要 BuildKit）；提交号经 build-arg 传入，不传时 --version 显示 commit unknown
+docker build --build-arg OCE_GIT_COMMIT=$(git rev-parse HEAD) -t oce-rs .
 
 # 个人模式单容器：数据都在 /data 卷
 docker run -p 8986:8986 -v oce_data:/data -e API_KEY=changeme -e EMBED_API_KEY=... oce-rs
