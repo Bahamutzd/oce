@@ -87,9 +87,11 @@ struct SplitRerank {
     ranked: Vec<SearchHit>,
     /// 只在子问题里幸存的候选：彼此按各子问题里的最高分排，分数封顶到原问题最后一个幸存者的分数。
     extra: Vec<SearchHit>,
-    /// `extra` 里各候选封顶前的真实分数（各子问题里的最高分）：判断置信度下限用它，
-    /// 封顶后的分数只用来维持原问题定的顺序。
-    real_scores: HashMap<HitKey, f64>,
+    /// 各候选在子问题（不含原问题）里的真实最高分：`extra` 判断置信度下限用它（封顶后的分数只用来维持
+    /// 原问题定的顺序）；原问题的幸存者没过最终下限时，也按它判断能否改作只在子问题里幸存的候选。
+    sub_scores: HashMap<HitKey, f64>,
+    /// 封顶值：原问题最后一个幸存者的分数；原问题没有幸存者时为 `None`。
+    cap: Option<f64>,
     /// 各查询的幸存者（第一个是原问题），用于每个子问题的保底。
     per_query: Vec<Vec<SearchHit>>,
 }
@@ -223,7 +225,7 @@ impl RetrievalPipeline {
         self
     }
 
-    /// 每个子问题排名前 `reserve` 的候选保证进入最终结果（与标识符保底共用总上限）；0 = 不保底。
+    /// 每个子问题排名前 `reserve` 的候选保证进入最终结果（插入总数不超过总名额的一半）；0 = 不保底。
     pub fn with_rerank_split_reserve(mut self, reserve: usize) -> Self {
         self.rerank_split_reserve = reserve;
         self
@@ -519,17 +521,20 @@ impl RetrievalPipeline {
         };
         let mut split_survivors: Vec<Vec<SearchHit>> = Vec::new();
         let mut split_extra: Vec<SearchHit> = Vec::new();
-        let mut split_real_scores: HashMap<HitKey, f64> = HashMap::new();
+        let mut split_sub_scores: HashMap<HitKey, f64> = HashMap::new();
+        let mut split_cap: Option<f64> = None;
         let (mut reranked, tail) = match split {
             Some(SplitRerank {
                 ranked,
                 extra,
-                real_scores,
+                sub_scores,
+                cap,
                 per_query,
             }) => {
                 split_survivors = per_query;
                 split_extra = extra;
-                split_real_scores = real_scores;
+                split_sub_scores = sub_scores;
+                split_cap = cap;
                 (ranked, Vec::new())
             }
             None => match self.rerank_scored(&rerank_query, hits.clone()).await {
@@ -571,7 +576,40 @@ impl RetrievalPipeline {
 
         let t = Instant::now();
         let floor = self.settings.confidence_floor;
-        hits.retain(|h| h.score * factor(&h.path) >= floor);
+        let real_score = |h: &SearchHit| {
+            split_sub_scores
+                .get(&search_hit_key(h))
+                .copied()
+                .unwrap_or(h.score)
+        };
+        if let Some(cap) = split_cap {
+            // 原问题的幸存者没过最终下限（原问题 0.55、下限 0.6），但在子问题里的真实最高分能过（0.91）：
+            // 改作只在子问题里幸存的候选（封顶排序、可补位、可保底），不随原问题的分数一起被删。
+            let mut demoted: Vec<SearchHit> = Vec::new();
+            hits.retain(|h| {
+                let keep = h.score * factor(&h.path) >= floor;
+                if !keep && split_sub_scores.contains_key(&search_hit_key(h)) {
+                    let score = real_score(h).min(cap);
+                    demoted.push(SearchHit { score, ..h.clone() });
+                }
+                keep
+            });
+            if !demoted.is_empty() {
+                let known: HashSet<HitKey> = split_extra.iter().map(search_hit_key).collect();
+                split_extra.extend(
+                    demoted
+                        .into_iter()
+                        .filter(|h| !known.contains(&search_hit_key(h))),
+                );
+                split_extra.sort_by(|a, b| {
+                    real_score(b)
+                        .total_cmp(&real_score(a))
+                        .then_with(|| tie_break(a, b))
+                });
+            }
+        } else {
+            hits.retain(|h| h.score * factor(&h.path) >= floor);
+        }
         let selector = self.selector_for(strategy, applied_intent)?;
         let selected = selector.select(&hits, self.settings.final_select_k);
         let selected = if split_survivors.is_empty() {
@@ -581,9 +619,7 @@ impl RetrievalPipeline {
             // 不能让子问题里的高分候选（通用子问题 0.91、封顶成 0.55）被下限误删。与补足项重复的不再计入。
             let present: HashSet<HitKey> = hits.iter().map(search_hit_key).collect();
             split_extra.retain(|h| {
-                let key = search_hit_key(h);
-                let real = split_real_scores.get(&key).copied().unwrap_or(h.score);
-                !present.contains(&key) && real * factor(&h.path) >= floor
+                !present.contains(&search_hit_key(h)) && real_score(h) * factor(&h.path) >= floor
             });
             self.select_with_split(
                 &selector,
@@ -622,7 +658,7 @@ impl RetrievalPipeline {
             hits: base,
             counted,
         } = self.reserve_identifiers_tracked(selector, hits, plain, reserve);
-        // 标识符保底新补入的片段（占共享的插入预算）。
+        // 标识符保底新补入的片段。
         let ident_forced: HashSet<HitKey> = base
             .iter()
             .map(search_hit_key)
@@ -641,8 +677,8 @@ impl RetrievalPipeline {
             base.clone()
         };
         let candidates: Vec<SearchHit> = hits.iter().chain(extra).cloned().collect();
-        // 子问题保底与标识符保底共用「不超过总名额一半」的上限。
-        let budget = (top_k / 2).max(1).saturating_sub(ident_forced.len());
+        // 子问题保底插入的总数自成上限：不超过总名额的一半（不与标识符保底合计）。
+        let budget = (top_k / 2).max(1);
         if budget > 0 {
             let groups = self.split_reserve_groups(per_query, &candidates, factor);
             if !groups.is_empty() {
@@ -713,14 +749,22 @@ impl RetrievalPipeline {
                 }
             }
         }
+        let mut sub_scores: HashMap<HitKey, f64> = HashMap::new();
+        for h in per_query.iter().skip(1).flatten() {
+            let slot = sub_scores.entry(search_hit_key(h)).or_insert(h.score);
+            if h.score.total_cmp(slot).is_gt() {
+                *slot = h.score;
+            }
+        }
         let original = per_query.first().cloned().unwrap_or_default();
-        let Some(floor) = original.last().map(|h| h.score) else {
+        let Some(cap) = original.last().map(|h| h.score) else {
             let mut ranked: Vec<SearchHit> = best.into_values().collect();
             sort_rerank_output(&mut ranked);
             return Some(SplitRerank {
                 ranked,
                 extra: Vec::new(),
-                real_scores: HashMap::new(),
+                sub_scores: HashMap::new(),
+                cap: None,
                 per_query,
             });
         };
@@ -730,15 +774,14 @@ impl RetrievalPipeline {
             .filter(|h| !kept.contains(&search_hit_key(h)))
             .collect();
         sort_rerank_output(&mut extra);
-        let real_scores: HashMap<HitKey, f64> =
-            extra.iter().map(|h| (search_hit_key(h), h.score)).collect();
         for h in &mut extra {
-            h.score = h.score.min(floor);
+            h.score = h.score.min(cap);
         }
         Some(SplitRerank {
             ranked: original,
             extra,
-            real_scores,
+            sub_scores,
+            cap: Some(cap),
             per_query,
         })
     }
@@ -1487,7 +1530,8 @@ impl RetrievalPipeline {
 
 /// 子问题保底的「最小改动插入」：各组轮流，每组沿自己的名次往下走，直到凑够 `target` 个已在结果里或已插入的成员。
 /// 与已选片段相同、或同文件且重叠达到阈值的算已在。需要插入时挤掉一个未受保护的片段：插入片段所在文件已达单文件上限，
-/// 挤掉该文件里按合并顺序最靠后的；否则名额已满时，挤掉全局按合并顺序最靠后的。插入后超出字符预算就继续从末尾挤，
+/// 挤掉该文件里按合并顺序最靠后的；否则名额已满时，先挤所在文件已选了不止一段的片段里按合并顺序最靠后的，
+/// 没有这类片段再挤全局最靠后的。插入后超出字符预算就按同样的先后继续挤，
 /// 挤不动（只剩受保护的）就放弃这次插入、试本组的下一名。受保护的：`protected` 初值（标识符保底新补入的、
 /// `top_n` 分组里已入选并计入目标的），
 /// 以及本次各组已计数或已插入的。插入总数不超过 `budget`。
@@ -1559,6 +1603,13 @@ fn try_insert(
             .max_by_key(|(_, x)| rank(x))
             .map(|(i, _)| i)
     };
+    // 先挤所在文件已选了不止一段的（每个文件尽量留一段，与选择器第一轮的思路一致），没有再挤全局最靠后的。
+    let surplus_first = |result: &[SearchHit], pick: &dyn Fn(&SearchHit) -> bool| {
+        latest(result, &|x| {
+            pick(x) && result.iter().filter(|y| y.path == x.path).count() > 1
+        })
+        .or_else(|| latest(result, pick))
+    };
     let snapshot = result.clone();
     let same_path = result.iter().filter(|x| x.path == h.path).count();
     let victim = if same_path >= selector.max_per_path {
@@ -1567,7 +1618,7 @@ fn try_insert(
             None => return false,
         }
     } else if result.len() >= top_k {
-        match latest(result, &|_| true) {
+        match surplus_first(result, &|_| true) {
             Some(i) => Some(i),
             None => return false,
         }
@@ -1581,7 +1632,7 @@ fn try_insert(
     let key = search_hit_key(h);
     let chars = |r: &[SearchHit]| r.iter().map(|x| x.content.chars().count()).sum::<usize>();
     while result.len() > 1 && chars(result) > selector.max_chars {
-        match latest(result, &|x| search_hit_key(x) != key) {
+        match surplus_first(result, &|x| search_hit_key(x) != key) {
             Some(i) => {
                 result.remove(i);
             }

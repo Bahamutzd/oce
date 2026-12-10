@@ -2728,9 +2728,110 @@ async fn split_reserve_does_not_evict_counted_identifier_members() {
 }
 
 #[tokio::test]
-async fn identifier_and_split_reserves_share_the_cap() {
-    // 标识符通道保底 2 个不在候选里的片段，子问题也各有没入选的前几名：标识符保底先补，子问题保底只用剩下的名额，
-    // 强制补入的总数不超过 final_select_k / 2。
+async fn split_reserve_evicts_surplus_chunks_before_single_chunk_files() {
+    // 复现 SM4/BCrypt 题的结构：原问题的选择里 P、S、C 三个文件各占两段，标识符保底已补入 3 个片段，
+    // 通用子问题的前 2 名 X、Y 都不在结果里。两个都要插入；挤掉的是这 3 个文件的第二段里按合并顺序最靠后的
+    // （C:100、P:100），只有一段的 J 不动。
+    let candidates: Vec<SearchHit> = [
+        ("P", 1),
+        ("S", 1),
+        ("S", 100),
+        ("P", 100),
+        ("C", 1),
+        ("C", 100),
+        ("J", 1),
+        ("X", 1),
+        ("Y", 1),
+    ]
+    .iter()
+    .map(|&(f, s)| chunk(f, s))
+    .collect();
+    let tables = || {
+        [
+            chunk_scores(&[
+                ("P", 1, 0.95),
+                ("S", 1, 0.94),
+                ("S", 100, 0.93),
+                ("P", 100, 0.92),
+                ("C", 1, 0.9),
+                ("C", 100, 0.88),
+                ("J", 1, 0.87),
+            ]),
+            chunk_scores(&[("X", 1, 0.95), ("Y", 1, 0.9)]),
+            chunk_scores(&[("S", 1, 0.9)]),
+            chunk_scores(&[("J", 1, 0.9)]),
+        ]
+    };
+    let ident = || {
+        vec![ReserveGroup {
+            hits: ["I1", "I2", "I3"].iter().map(|f| chunk(f, 1)).collect(),
+            target: 3,
+            top_n: false,
+        }]
+    };
+    let off = run_chunks_with_ident(candidates.clone(), tables(), 10, false, ident()).await;
+    assert_eq!(
+        off,
+        [
+            "P:1", "S:1", "S:100", "P:100", "C:1", "C:100", "J:1", "I1:1", "I2:1", "I3:1"
+        ]
+    );
+    let on = run_chunks_with_ident(candidates, tables(), 10, true, ident()).await;
+    assert_eq!(
+        on,
+        [
+            "P:1", "S:1", "S:100", "C:1", "J:1", "X:1", "Y:1", "I1:1", "I2:1", "I3:1"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn original_survivor_below_floor_is_kept_by_its_sub_query_score() {
+    // EncryptDecryptData 通过了原问题的 min_score（0.55 ≥ 0.5），但没过最终下限 0.6；它在通用子问题里得 0.91：
+    // 改作只在子问题里幸存的候选（封顶到 0.55、排在原问题幸存者之后），仍留在结果里。
+    let tables = || {
+        scripted_with([
+            vec![
+                (SM4_UTIL, 0.92),
+                (SM4_CONFIG, 0.81),
+                (BCRYPT, 0.73),
+                (ENCRYPT_DATA, 0.55),
+            ],
+            vec![(ENCRYPT_DATA, 0.91)],
+            vec![(SM4_UTIL, 0.95)],
+            vec![(BCRYPT, 0.93)],
+        ])
+    };
+    let with_floor = || RetrievalSettings {
+        confidence_floor: 0.6,
+        ..settings()
+    };
+    let off = run_split(
+        Arc::new(tables()),
+        split_candidates(),
+        with_floor(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    assert_eq!(paths(&off), [SM4_UTIL, SM4_CONFIG, BCRYPT]);
+    let on = run_split(
+        Arc::new(tables()),
+        split_candidates(),
+        with_floor(),
+        true,
+        MULTI_Q,
+    )
+    .await;
+    assert_eq!(paths(&on), [SM4_UTIL, SM4_CONFIG, BCRYPT, ENCRYPT_DATA]);
+    assert_eq!(&on[..3], &off[..]);
+    assert!(on[3].score <= 0.55, "{}", on[3].score);
+}
+
+#[tokio::test]
+async fn identifier_and_split_reserves_have_separate_caps() {
+    // 标识符通道保底 2 个不在候选里的片段，子问题也各有没入选的前几名：两类保底各自不超过 final_select_k / 2，
+    // 子问题保底不再扣减标识符保底已补入的数量。
     let names: Vec<String> = (1..=8)
         .map(|i| format!("src/O{i}.java"))
         .chain(["X", "Y", "Z"].map(|n| format!("src/{n}.java")))
@@ -2801,18 +2902,12 @@ async fn identifier_and_split_reserves_share_the_cap() {
         .filter(|p| !paths(&baseline).contains(p))
         .collect();
     assert_eq!(both.len(), 6);
-    assert!(forced.len() <= 6 / 2, "{forced:?}");
-    // 两类保底都分到了名额：标识符 2 个，子问题 1 个（3 - 2）。
-    assert_eq!(
-        forced.iter().filter(|p| p.starts_with("ident/")).count(),
-        2,
-        "{forced:?}"
-    );
-    assert_eq!(
-        forced.iter().filter(|p| !p.starts_with("ident/")).count(),
-        1,
-        "{forced:?}"
-    );
+    let ident = forced.iter().filter(|p| p.starts_with("ident/")).count();
+    let split = forced.len() - ident;
+    assert!(ident <= 6 / 2 && split <= 6 / 2, "{forced:?}");
+    // 标识符 2 个；子问题插入 X、Z 两个（BCrypt 子问题的 O8 与通用子问题第 2 名 Y 已无可挤的未受保护片段）。
+    assert_eq!(ident, 2, "{forced:?}");
+    assert_eq!(split, 2, "{forced:?}");
 }
 
 #[tokio::test]
@@ -2840,10 +2935,14 @@ async fn split_rerank_judges_the_confidence_floor_on_real_scores() {
     )
     .await;
     // EncryptDecryptData 在通用子问题里 0.91，封顶成 0.55 后仍按 0.91 过下限，排在原问题幸存者之后；
+    // LoginController 在原问题里 0.55 没过下限，但在 BCrypt 子问题里 0.66 能过，改作子问题候选排在其后；
     // UserController 真实最高分 0.52，照常被下限删掉。
-    assert_eq!(paths(&on), [SM4_UTIL, SM4_CONFIG, BCRYPT, ENCRYPT_DATA]);
+    assert_eq!(
+        paths(&on),
+        [SM4_UTIL, SM4_CONFIG, BCRYPT, ENCRYPT_DATA, LOGIN]
+    );
     assert_eq!(&on[..3], &off[..]);
-    assert!(on[3].score <= 0.55, "{}", on[3].score);
+    assert!(on[3..].iter().all(|h| h.score <= 0.55), "{on:?}");
 }
 
 #[tokio::test]
