@@ -453,18 +453,18 @@ pub(crate) fn annotation_evidence(orig: &str, lc: &str, bare: &str) -> Annotatio
 /// C# 贴特性：名字（`b[at..end]`，可带限定名）前是 `[`（`[` 前不能紧跟接收者，`cache[X]` 是下标），
 /// 或是 `,` / `:` 且本行以 `[` 开头（`[HttpGet, X]`、`[method: X]`）；名字后是 `]`、`(` 或 `,`。
 fn bracket_applied(b: &[u8], at: usize, end: usize) -> bool {
-    // C# 11 泛型特性 `[X<int>]`：先跳过配平的泛型实参。
-    let mut after = skip_ws(b, end);
+    // C# 11 泛型特性 `[X<int>]`：先跳过配平的泛型实参。名字前后可以有注释。
+    let mut after = skip_ws_comments(b, end);
     if b.get(after) == Some(&b'<') {
         match skip_balanced(b, after, b'<', b'>', 200) {
-            Some(next) => after = skip_ws(b, next),
+            Some(next) => after = skip_ws_comments(b, next),
             None => return false,
         }
     }
     if !matches!(b.get(after), Some(b']' | b'(' | b',')) {
         return false;
     }
-    let p = before_qualified(b, at);
+    let p = skip_ws_comments_back(b, before_qualified(b, at));
     if p == 0 {
         return false;
     }
@@ -507,6 +507,36 @@ fn bracket_applied(b: &[u8], at: usize, end: usize) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+/// 从 `i` 往后跳过空白与注释（`/* … */`、`// …`）。
+fn skip_ws_comments(b: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_ws(b, i);
+        if i >= b.len() {
+            return i;
+        }
+        match skip_comment(b, i, b.len()) {
+            Some(next) => i = next,
+            None => return i,
+        }
+    }
+}
+
+/// 从 `k` 往前跳过空白与块注释（`/* … */`）。
+fn skip_ws_comments_back(b: &[u8], mut k: usize) -> usize {
+    loop {
+        while k > 0 && b[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        if k >= 2 && &b[k - 2..k] == b"*/" {
+            if let Some(start) = b[..k - 2].windows(2).rposition(|w| w == b"/*") {
+                k = start;
+                continue;
+            }
+        }
+        return k;
     }
 }
 
@@ -956,31 +986,54 @@ fn decorator_reference(orig: &str, lc: &str, bare: &str, type_like: bool) -> boo
     let b = lc.as_bytes();
     let ob = orig.as_bytes();
     let code = std::cell::OnceCell::new();
+    let code = || code.get_or_init(|| code_mask(b)).as_slice();
+    // 名字 `name`（小写）在代码里有没有贴用、声明、import/export 说明符之外的引用。
+    let referenced = |name: &str, case_checked: bool| {
+        lc.match_indices(name).any(|(at, _)| {
+            let end = at + name.len();
+            if !starts_word(b, at) || !ends_word(b, end) || at_sign(b, at).is_some() {
+                return false;
+            }
+            // 装饰器名首字母大写（`Roles`）时，小写开头的 `roles` 是别的变量/参数，不是它。
+            if case_checked && type_like && !ob[at].is_ascii_uppercase() {
+                return false;
+            }
+            let before = &lc[..at];
+            let declared = ["function ", "const ", "let ", "var ", "class "]
+                .iter()
+                .any(|kw| before.ends_with(kw) && starts_word(b, at - kw.len()));
+            !declared && code()[at] && !in_import_export(b, code(), at)
+        })
+    };
+    if referenced(bare, true) {
+        return true;
+    }
+    // `import { X as Y }`：本文件用别名 `Y` 引用它，看别名在代码里有没有贴用之外的引用。
     lc.match_indices(bare).any(|(at, _)| {
         let end = at + bare.len();
-        if !starts_word(b, at) || !ends_word(b, end) || at_sign(b, at).is_some() {
+        if !starts_word(b, at)
+            || !ends_word(b, end)
+            || !code()[at]
+            || !in_import_export(b, code(), at)
+        {
             return false;
         }
-        // 装饰器名首字母大写（`Roles`）时，小写开头的 `roles` 是别的变量/参数，不是它。
-        if type_like && !ob[at].is_ascii_uppercase() {
-            return false;
-        }
-        let before = &lc[..at];
-        let declared = ["function ", "const ", "let ", "var ", "class "]
-            .iter()
-            .any(|kw| before.ends_with(kw) && starts_word(b, at - kw.len()));
-        if declared || !code.get_or_init(|| code_mask(b))[at] {
-            return false;
-        }
-        // import 说明符本身不算引用；但 `import { X as Y }` 起了别名时，本文件是用别名在引用它，算。
-        !in_import_export(b, at) || aliased(b, end)
+        alias_after(b, end).is_some_and(|(s, e)| referenced(&lc[s..e], false))
     })
 }
 
-/// `X` 之后是 `as Y`（import/export 别名）。
-fn aliased(b: &[u8], end: usize) -> bool {
+/// `X` 之后是 `as Y`（import/export 别名）时返回别名的字节范围。
+fn alias_after(b: &[u8], end: usize) -> Option<(usize, usize)> {
     let k = skip_ws(b, end);
-    b[k.min(b.len())..].starts_with(b"as") && ends_word(b, k + 2) && k > end
+    if k == end || !b[k.min(b.len())..].starts_with(b"as") || !ends_word(b, k + 2) {
+        return None;
+    }
+    let s = skip_ws(b, k + 2);
+    let mut e = s;
+    while e < b.len() && is_ident_byte(b[e]) {
+        e += 1;
+    }
+    (e > s).then_some((s, e))
 }
 
 /// 名字（可带限定名前缀，`@Auth.Roles`）前面紧挨着 `@`（贴用）时返回 `@` 的位置。
@@ -994,28 +1047,18 @@ fn at_sign(b: &[u8], at: usize) -> Option<usize> {
 }
 
 /// `at` 处的名字是不是 `import { A, X } from` / `import X from` / `export { X }` 里的说明符（可跨行）：
-/// 往回只经过标识符、空白、`,`、`{`、`*`，最先遇到的词是 `import` 或 `export`。
-fn in_import_export(b: &[u8], at: usize) -> bool {
+/// 往回只经过标识符、空白、注释、`,`、`{`、`*`，最先遇到的词是 `import` 或 `export`。
+fn in_import_export(b: &[u8], code: &[bool], at: usize) -> bool {
     let floor = at.saturating_sub(400);
     let mut k = at;
     loop {
-        loop {
-            while k > floor
-                && (b[k - 1].is_ascii_whitespace() || matches!(b[k - 1], b',' | b'{' | b'*'))
-            {
-                k -= 1;
-            }
-            // 说明符之间的块注释 `/* … */`。
-            if k >= floor + 2 && &b[k - 2..k] == b"*/" {
-                match b[floor..k - 2].windows(2).rposition(|w| w == b"/*") {
-                    Some(start) => {
-                        k = floor + start;
-                        continue;
-                    }
-                    None => return false,
-                }
-            }
-            break;
+        // 说明符之间的空白、分隔符与注释（行注释、块注释都按词法标记跳过）。
+        while k > floor
+            && (!code[k - 1]
+                || b[k - 1].is_ascii_whitespace()
+                || matches!(b[k - 1], b',' | b'{' | b'*'))
+        {
+            k -= 1;
         }
         let word_end = k;
         while k > floor && is_ident_byte(b[k - 1]) {
@@ -1810,6 +1853,8 @@ mod tests {
         }
         // 只贴特性（含多个特性、带参数、写全名、带目标）不算。
         for usage in [
+            "[/* 跳过认证 */ CestcIgnoreAttribute]",
+            "[CestcIgnoreAttribute /* 说明 */]",
             "[HttpGet(\"{id}\"), CestcIgnoreAttribute]",
             "[Route('a}b'), CestcIgnoreAttribute]",
             "[CestcIgnoreAttribute<int>]",
@@ -1864,6 +1909,11 @@ mod tests {
             "@Auth.Roles('admin')\nfindAll() {}",
             "import { /* 鉴权 */ Roles } from './roles';\n@Roles('admin')\nfindAll() {}",
             "@Roles('admin')\nfindAll(@Body() roles: string[]) { return roles; }",
+            // 别名只用于贴用、纯重导出：没有处理用法。
+            "import { Roles as RequiredRoles } from './roles';\n@RequiredRoles('admin')\nfindAll() {}",
+            "export { Roles as RequiredRoles } from './roles';",
+            // 跨行 import 里夹着行注释。
+            "import {\n  // 权限说明\n  Roles,\n} from './roles';\n@Roles('admin')\nfindAll() {}",
         ] {
             assert_eq!(score_content(text, &ts)[0].handler, 0.0, "{text}");
         }

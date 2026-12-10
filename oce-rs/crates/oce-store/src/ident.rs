@@ -192,12 +192,6 @@ impl ScanOut {
                 out.push(*h);
             }
         }
-        round_robin(
-            self.aux.iter().map(|l| l.iter().collect()),
-            &mut seen,
-            &mut out,
-            AUX_TOTAL_CAP * self.depth,
-        );
         let longest = self
             .base
             .iter()
@@ -214,10 +208,17 @@ impl ScanOut {
                 }
             }
         }
+        // 辅助分组排在最后：前面的顺序与没有辅助分组时完全一致，全局上限只会截掉辅助候选。
+        round_robin(
+            self.aux.iter().map(|l| l.iter().collect()),
+            &mut seen,
+            &mut out,
+            AUX_TOTAL_CAP * self.depth,
+        );
         out
     }
 
-    /// 按 scope 过滤后截断并排序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错。
+    /// 按 scope 过滤后截断并排序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错，最后是其它语言的辅助分组。
     /// 返回 (候选, 每个标识符在 scope 内估计的命中总数, 每个标识符实际取的候选数, 是否因范围外命中占位而不足)。
     fn order(&self, in_scope: &HashSet<Hash>) -> (Vec<Hash>, Vec<usize>, Vec<usize>, bool) {
         let mut seen: HashSet<Hash> = HashSet::new();
@@ -233,17 +234,6 @@ impl ScanOut {
                 }
             }
         }
-        round_robin(
-            self.aux.iter().map(|l| {
-                l.iter()
-                    .filter(|h| in_scope.contains(*h))
-                    .take(AUX_GROUP_CAP)
-                    .collect()
-            }),
-            &mut seen,
-            &mut ordered,
-            AUX_TOTAL_CAP,
-        );
         let mut est_total = vec![0usize; self.base.len()];
         let mut taken = vec![0usize; self.base.len()];
         let mut shortfall = false;
@@ -286,6 +276,18 @@ impl ScanOut {
                 }
             }
         }
+        // 辅助分组排在最后，只用剩下的正文验证名额（`MAX_VERIFY` 截断只会截掉它们）。
+        round_robin(
+            self.aux.iter().map(|l| {
+                l.iter()
+                    .filter(|h| in_scope.contains(*h))
+                    .take(AUX_GROUP_CAP)
+                    .collect()
+            }),
+            &mut seen,
+            &mut ordered,
+            AUX_TOTAL_CAP,
+        );
         (ordered, est_total, taken, shortfall)
     }
 }
@@ -1635,5 +1637,35 @@ mod union_tests {
         for g in 0..35u32 {
             assert!(ordered.contains(&h(g * 1_000)), "辅助分组 {g} 没轮到");
         }
+    }
+
+    /// 原有处理分组已有 2400 个候选时，普通分组的唯一命中仍排在辅助候选之前、落在正文验证上限之内。
+    #[test]
+    fn aux_candidates_never_push_base_past_the_verify_cap() {
+        let handler: Vec<Vec<Hash>> = (0..8u32)
+            .map(|g| (g * 1_000..g * 1_000 + 300).map(h).collect())
+            .collect();
+        let aux: Vec<Vec<Hash>> = (0..5u32)
+            .map(|g| {
+                (50_000 + g * 1_000..50_000 + g * 1_000 + 100)
+                    .map(h)
+                    .collect()
+            })
+            .collect();
+        let scan = ScanOut {
+            handler,
+            aux,
+            depth: 1,
+            base: vec![Some(BaseList {
+                total: 1,
+                limit: 250,
+                hashes: vec![h(99_999)],
+            })],
+        };
+        let in_scope: HashSet<Hash> = scan.union().into_iter().collect();
+        let (ordered, ..) = scan.order(&in_scope);
+        let pos = ordered.iter().position(|x| *x == h(99_999)).unwrap();
+        assert_eq!(pos, 2_400);
+        assert!(pos < MAX_VERIFY);
     }
 }
