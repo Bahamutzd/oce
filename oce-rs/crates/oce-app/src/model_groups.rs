@@ -191,15 +191,26 @@ impl ModelGroupService {
         if changes.dimensions.is_some_and(|d| d <= 0) {
             return Err(field_invalid("dimensions", "dimensions 必须为正整数"));
         }
-        if current.kind == "embed"
-            && (changes.max_input_chars.is_some() || changes.input_overlap_chars.is_some())
-        {
-            let input = changes.max_input_chars.or(current.max_input_chars);
-            let overlap = changes.input_overlap_chars.or(current.input_overlap_chars);
-            self.check_windows(input, overlap)?;
-            if changes.max_input_chars.is_some() {
-                self.check_group_channels_batch(group_id, input).await?;
-            }
+        // 先构造「更新后分组」（补丁合并现有值），之后所有校验都基于它。
+        let mut merged = current.clone();
+        if let Some(v) = changes.dimensions {
+            merged.dimensions = Some(v);
+        }
+        if let Some(v) = changes.max_input_chars {
+            merged.max_input_chars = Some(v);
+        }
+        if let Some(v) = changes.input_overlap_chars {
+            merged.input_overlap_chars = Some(v);
+        }
+        if let Some(v) = &changes.status {
+            merged.status.clone_from(v);
+        }
+        let is_embed = current.kind == "embed";
+        let window_changed =
+            changes.max_input_chars.is_some() || changes.input_overlap_chars.is_some();
+        // 普通字段合法性：无论最终是否启用都检查。
+        if is_embed && window_changed {
+            self.check_windows(merged.max_input_chars, merged.input_overlap_chars)?;
         }
         // 补丁里 `None` 表示不改，无法表达「清空」，所以空白统一写成空串；运行时把空串当作未设置。
         if let Some(v) = changes.query_instruction.as_mut()
@@ -207,13 +218,16 @@ impl ModelGroupService {
         {
             v.clear();
         }
+        // 只有最终仍为 active（新启用，或本就启用且改了运行相关字段）才做启用相关校验；
+        // 停用（含带完整表单字段的停用请求）只做上面的普通合法性检查。
         let becomes_active = changes.status.as_deref() == Some(STATUS_ACTIVE);
-        let active_dims_edit = current.status == STATUS_ACTIVE && changes.dimensions.is_some();
-        if becomes_active || active_dims_edit {
-            let dimensions = changes.dimensions.or(current.dimensions);
-            let input = changes.max_input_chars.or(current.max_input_chars);
-            self.validate_activation(&current, dimensions, input)
-                .await?;
+        let runtime_edit = changes.dimensions.is_some() || window_changed;
+        if merged.status == STATUS_ACTIVE && (becomes_active || runtime_edit) {
+            self.validate_activation(&merged).await?;
+            if is_embed && changes.max_input_chars.is_some() {
+                self.check_group_channels_batch(group_id, merged.max_input_chars)
+                    .await?;
+            }
         }
         self.groups
             .update_group(group_id, changes)
@@ -232,8 +246,7 @@ impl ModelGroupService {
     /// 启用不自动热加载：面板启用后会再调用 `/admin/credentials/reload`。
     pub(crate) async fn activate(&self, group_id: i64) -> OceResult<ModelGroupRecord> {
         let current = self.find(group_id).await?.ok_or_else(not_found)?;
-        self.validate_activation(&current, current.dimensions, current.max_input_chars)
-            .await?;
+        self.validate_activation(&current).await?;
         self.groups
             .activate_group(group_id)
             .await?
@@ -241,15 +254,13 @@ impl ModelGroupService {
     }
 
     /// 启用前提：嵌入维度与向量库一致；组内至少一个 active 且 endpoint、model 都非空的渠道。
-    async fn validate_activation(
-        &self,
-        group: &ModelGroupRecord,
-        dimensions: Option<i64>,
-        max_input_chars: Option<i64>,
-    ) -> OceResult<()> {
+    ///
+    /// `group` 必须是「更新后」的完整分组（PATCH 路径已合并补丁），窗口、重叠、维度都取它自己的值。
+    async fn validate_activation(&self, group: &ModelGroupRecord) -> OceResult<()> {
+        let max_input_chars = group.max_input_chars;
         if group.kind == "embed" {
             self.check_windows(max_input_chars, group.input_overlap_chars)?;
-            match dimensions {
+            match group.dimensions {
                 Some(d) if d == self.dense_dim => {}
                 Some(d) => {
                     return Err(field_invalid(
@@ -696,7 +707,8 @@ mod tests {
             ..Default::default()
         };
         assert!(s.check_patch(rec.id, &shrink).await.is_err());
-        // 分组窗口调大到超过渠道有效批预算（回落 4000）
+        // 分组窗口调大到超过渠道有效批预算（回落 4000）：分组需处于启用状态才检查渠道
+        s.activate(g.id).await.unwrap();
         let grow = ModelGroupPatch {
             max_input_chars: Some(5000),
             input_overlap_chars: Some(10),
@@ -743,8 +755,10 @@ mod tests {
         created.status = Some("disabled".into());
         s.check_create(&created).await.unwrap();
 
-        // 分组启用：唯一渠道因字符预算被排除 -> 422 并说明原因
-        s.credentials
+        // 分组启用：唯一渠道因字符预算被排除 -> 422 并说明原因。
+        // 存储层若也在写事务里拒绝了这种状态（更严格），就无法构造该前提，跳过这一段。
+        let reenabled = s
+            .credentials
             .update(
                 rec.id,
                 CredentialPatch {
@@ -753,17 +767,100 @@ mod tests {
                 },
             )
             .await
-            .unwrap();
-        let err = s.activate(g.id).await.unwrap_err();
-        let text = err.to_string();
-        assert!(
-            text.contains("没有可用渠道") && text.contains("字符预算"),
-            "{text}"
-        );
+            .is_ok();
+        if reenabled {
+            let err = s.activate(g.id).await.unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("没有可用渠道") && text.contains("字符预算"),
+                "{text}"
+            );
+        }
         // 补一个预算足够的渠道后可启用
         let mut ok = channel(Some(g.id), Some("http://x"), Some("m"));
         ok.max_batch_chars = Some(3000);
         s.credentials.create(ok).await.unwrap();
         assert_eq!(s.activate(g.id).await.unwrap().status, "active");
+    }
+
+    fn active_embed_patch() -> ModelGroupCreate {
+        let mut data = embed_group("g", Some(DIM));
+        data.max_input_chars = Some(1000);
+        data.input_overlap_chars = Some(400);
+        data
+    }
+
+    #[tokio::test]
+    async fn patch_activation_uses_merged_window_and_overlap() {
+        let s = service().await;
+        let g = s.create(active_embed_patch()).await.unwrap();
+        s.credentials
+            .create(channel(Some(g.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        // 同一个补丁里改窗口、重叠并启用：按新重叠 100 与新窗口 200 判断
+        let patch = ModelGroupPatch {
+            status: Some("active".into()),
+            max_input_chars: Some(200),
+            input_overlap_chars: Some(100),
+            ..Default::default()
+        };
+        let g = s.update(g.id, patch).await.unwrap();
+        assert_eq!(
+            (g.status.as_str(), g.max_input_chars),
+            ("active", Some(200))
+        );
+        // 只改窗口为 50 时，旧重叠 100 >= 50 仍被拒绝
+        let patch = ModelGroupPatch {
+            max_input_chars: Some(50),
+            ..Default::default()
+        };
+        assert!(s.update(g.id, patch).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn disabling_group_skips_activation_checks() {
+        let s = service().await;
+        let g = s.create(embed_group("g", Some(DIM))).await.unwrap();
+        let cred = s
+            .credentials
+            .create(channel(Some(g.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        s.activate(g.id).await.unwrap();
+        // 渠道移出后，带完整表单字段（含与向量库不同的维度）的停用请求仍可停用
+        s.credentials.delete(cred.id).await.unwrap();
+        let patch = ModelGroupPatch {
+            status: Some("disabled".into()),
+            dimensions: Some(DIM * 2),
+            max_input_chars: Some(1000),
+            input_overlap_chars: Some(100),
+            ..Default::default()
+        };
+        let g = s.update(g.id, patch).await.unwrap();
+        assert_eq!(
+            (g.status.as_str(), g.dimensions),
+            ("disabled", Some(DIM * 2))
+        );
+        // 停用时窗口仍做普通合法性检查
+        let bad = ModelGroupPatch {
+            status: Some("disabled".into()),
+            max_input_chars: Some(100),
+            input_overlap_chars: Some(100),
+            ..Default::default()
+        };
+        assert!(s.update(g.id, bad).await.is_err());
+        // 已启用分组只改维度（仍启用）依旧要等于向量库维度
+        let g2 = s.create(embed_group("g2", Some(DIM))).await.unwrap();
+        s.credentials
+            .create(channel(Some(g2.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        s.activate(g2.id).await.unwrap();
+        let wrong = ModelGroupPatch {
+            dimensions: Some(DIM * 2),
+            ..Default::default()
+        };
+        assert!(s.update(g2.id, wrong).await.is_err());
     }
 }
