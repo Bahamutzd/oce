@@ -572,6 +572,12 @@ fn mask_template(b: &[u8], mask: &mut [bool], i: usize) -> usize {
                 k += 2;
                 let mut depth = 1usize;
                 while k < len {
+                    // 插值里的注释（其中的花括号不算配平）。
+                    if let Some(e) = skip_comment(b, k, len) {
+                        mask[k..e].fill(false);
+                        k = e;
+                        continue;
+                    }
                     match b[k] {
                         b'{' => depth += 1,
                         b'}' => {
@@ -1084,11 +1090,11 @@ fn decorator_reference(orig: &str, lc: &str, bare: &str, type_like: bool) -> boo
 
 /// `X` 之后是 `as Y`（import/export 别名）时返回别名的字节范围。
 fn alias_after(b: &[u8], end: usize) -> Option<(usize, usize)> {
-    let k = skip_ws(b, end);
+    let k = skip_ws_comments(b, end);
     if k == end || !b[k.min(b.len())..].starts_with(b"as") || !ends_word(b, k + 2) {
         return None;
     }
-    let s = skip_ws(b, k + 2);
+    let s = skip_ws_comments(b, k + 2);
     let mut e = s;
     while e < b.len() && is_ident_byte(b[e]) {
         e += 1;
@@ -1107,7 +1113,8 @@ fn at_sign(b: &[u8], at: usize) -> Option<usize> {
 }
 
 /// `at` 处的名字是不是 `import { A, X } from` / `import X from` / `export { X }` 里的说明符（可跨行）：
-/// 往回只经过标识符、空白、注释、`,`、`{`、`*`，最先遇到的词是 `import` 或 `export`。
+/// 往回只经过标识符、空白、注释、`,`、`{`、`*`，最先遇到的词是 `import` 或 `export`；
+/// 解构绑定 `const { X } = require(...)` 同样算（声明而非引用）。
 fn in_import_export(b: &[u8], code: &[bool], at: usize) -> bool {
     let floor = at.saturating_sub(400);
     let mut k = at;
@@ -1148,6 +1155,10 @@ fn in_import_export(b: &[u8], code: &[bool], at: usize) -> bool {
         // 回扫到 `from` 说明已经越过了上一条 import 语句。
         if word == b"default" || word == b"from" {
             return false;
+        }
+        // `const { X } = require(...)` 这类解构绑定是声明（CommonJS 导入），不是引用。
+        if matches!(word, b"const" | b"let" | b"var") {
+            return starts_word(b, k);
         }
         if k <= floor {
             return false;
@@ -1970,6 +1981,10 @@ mod tests {
             "const k = `a${`b${Roles.KEY}`}`;",
             "export default Roles('admin');",
             "export default { Roles };",
+            // 别名两侧有注释。
+            "import { Roles /* 权限 */ as GuardRoles } from './roles';\nreturn applyDecorators(GuardRoles('admin'));",
+            // 插值里的注释含花括号。
+            "const key = `prefix:${ /* } */ Roles.KEY }`;",
             // 无分号的 import 之后紧跟调用：调用不是说明符。
             "import Roles from './roles'\nRoles('admin')(target, key, descriptor)",
             // import 别名：本文件用别名引用它。
@@ -1991,6 +2006,8 @@ mod tests {
             "@Roles('admin')\nfindAll(@Body() roles: string[]) { return roles; }",
             // 别名只用于贴用、纯重导出：没有处理用法。
             "import { Roles as RequiredRoles } from './roles';\n@RequiredRoles('admin')\nfindAll() {}",
+            "const { Roles } = require('./roles');\n@Roles('admin')\nfindAll() {}",
+            "const doc = `a ${ /* Roles */ 1 } b`;",
             "export { Roles as RequiredRoles } from './roles';",
             // 跨行 import 里夹着行注释。
             "import {\n  // 权限说明\n  Roles,\n} from './roles';\n@Roles('admin')\nfindAll() {}",
