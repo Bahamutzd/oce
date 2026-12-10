@@ -475,8 +475,14 @@ impl RetrievalPipeline {
         };
 
         // 多目标问题按子问题分别重排。LLM 重排要的是整句的连续评分、翻译模式的重排查询带着整句译文，都不拆分。
+        // 原问题本身也作为一个子问题（排在最前）一起取最高分、一起保底：拆分只会抬高候选的分数，
+        // 不会因为某个子问题写得残缺而丢掉整句重排本来能留下的候选。
         let split_queries = if self.rerank_split_targets && !use_llm && rerank_hint.is_none() {
-            split_target_queries_with(query, &(self.ident_extractor)(query))
+            split_target_queries_with(query, &(self.ident_extractor)(query)).map(|subs| {
+                let mut queries = vec![query.to_owned()];
+                queries.extend(subs.into_iter().filter(|q| q != query));
+                queries
+            })
         } else {
             None
         };
@@ -550,7 +556,7 @@ impl RetrievalPipeline {
         Ok(selected)
     }
 
-    /// 每个子问题对全部候选各重排一次（并发）。合并：每个候选取它作为幸存者时的最高分，幸存者取并集、按全序排，
+    /// 每个子问题（含排在最前的原问题）对全部候选各重排一次（并发）。合并：每个候选取它作为幸存者时的最高分，幸存者取并集、按全序排，
     /// 与调用完成先后、候选输入顺序无关。返回 `(合并结果, 各子问题的幸存者)`。
     /// 任一子问题失败、或 reranker 报告原样返回了候选（未评分：`NoopReranker`、请求失败降级）时返回 `None`，
     /// 调用方回退到单查询路径：降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。
@@ -559,7 +565,10 @@ impl RetrievalPipeline {
         queries: &[String],
         hits: &[SearchHit],
     ) -> Option<(Vec<SearchHit>, Vec<Vec<SearchHit>>)> {
-        info!("Rerank split into {} sub-queries", queries.len());
+        info!(
+            "Rerank split into {} queries (original query included)",
+            queries.len()
+        );
         let results = join_all(
             queries
                 .iter()

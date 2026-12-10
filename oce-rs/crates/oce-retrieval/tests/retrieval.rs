@@ -2000,6 +2000,14 @@ async fn queries_without_code_clues_are_bit_identical_with_ident_channel_on_or_o
 
 const MULTI_Q: &str = "用户密码支持哪些加密方式，SM4 和 BCrypt 的实现在哪里";
 
+/// 拆分时实际发给 rerank 的全部查询（原问题 + 各子问题），排序后便于与调用记录比较。
+fn split_queries_sorted() -> Vec<String> {
+    let mut all = vec![MULTI_Q.to_owned()];
+    all.extend(multi_subs());
+    all.sort();
+    all
+}
+
 /// `[通用子问题, SM4 子问题, BCrypt 子问题]`。
 fn multi_subs() -> Vec<String> {
     let subs = oce_intent::split_target_queries(MULTI_Q).unwrap();
@@ -2058,6 +2066,9 @@ impl ScriptedReranker {
         let mut calls = self.calls();
         calls.sort();
         calls
+    }
+    fn calls_of(&self, query: &str) -> usize {
+        self.calls().iter().filter(|q| *q == query).count()
     }
 }
 
@@ -2196,6 +2207,8 @@ async fn split_rerank_is_inert_without_multiple_strong_targets() {
         "加了 @CestcIgnore 注解的接口是怎么被识别为免登录放行的",
         "MinIO 文件上传是怎么实现的",
         "Feign 调用下游服务时如何透传请求头里的 token",
+        // 线索达到提取上限（可能被截断）：无从判断目标数是否超过 4 个，不拆分。
+        "UserService.getUserById、OrderService.getOrderById、RoleService.getRoleById、MenuService.getMenuById 和 BCrypt 的实现在哪里",
     ] {
         let scores: Vec<(&str, f64)> = vec![
             (SM4_UTIL, 0.71),
@@ -2227,10 +2240,9 @@ async fn split_rerank_merges_sub_queries_by_max_score() {
         MULTI_Q,
     )
     .await;
-    // 每个子问题对全部候选各调用一次，原问题不再调用。
-    let mut expected = subs.clone();
-    expected.sort();
-    assert_eq!(reranker.sorted_calls(), expected);
+    // 原问题与每个子问题对全部候选各调用一次（子问题数 + 1 次）。
+    assert_eq!(subs.len(), 3);
+    assert_eq!(reranker.sorted_calls(), split_queries_sorted());
     // 幸存者取并集，每个候选取各子问题里的最高分；没有在任何子问题里幸存的（StringUtil、DateUtil）不出现。
     assert_eq!(
         paths(&out),
@@ -2264,8 +2276,15 @@ async fn split_rerank_does_not_depend_on_completion_or_input_order() {
         MULTI_Q,
     )
     .await;
-    for (round, order) in [[1, 2, 0], [0, 2, 1], [2, 1, 0]].into_iter().enumerate() {
-        let order: Vec<String> = order.iter().map(|&i| subs[i].clone()).collect();
+    // 0 = 原问题，1..=3 = 各子问题。
+    let all: Vec<String> = std::iter::once(MULTI_Q.to_owned())
+        .chain(subs.iter().cloned())
+        .collect();
+    for (round, order) in [[2, 3, 1, 0], [0, 3, 2, 1], [3, 1, 0, 2]]
+        .into_iter()
+        .enumerate()
+    {
+        let order: Vec<String> = order.iter().map(|&i| all[i].clone()).collect();
         let mut reranker = split_reranker();
         reranker.order = order.clone();
         reranker.turn = Some(tokio::sync::watch::channel(0).0);
@@ -2442,9 +2461,11 @@ async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
         )
         .await;
         assert_eq!(out, off, "{broken}");
+        // 4 次并发调用（原问题 + 3 个子问题）之后，回退路径再对原问题调一次。
         let calls = failing.calls();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 5);
         assert_eq!(calls.last().map(String::as_str), Some(MULTI_Q));
+        assert_eq!(failing.calls_of(MULTI_Q), 2);
 
         // 降级为原样返回（未评分）：同样回退，不把融合分数与 rerank 分数混在一起。
         let mut degraded = split_reranker();
@@ -2460,6 +2481,7 @@ async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
         .await;
         assert_eq!(out, off, "{broken}");
         assert_eq!(degraded.calls().last().map(String::as_str), Some(MULTI_Q));
+        assert_eq!(degraded.calls_of(MULTI_Q), 2);
     }
     // 不评分的 reranker（RERANK_ENABLED=false 时的 Noop）：与关闭开关逐位一致。
     let noop_on = run_split(
@@ -2536,9 +2558,11 @@ async fn split_rerank_keeps_sub_results_whose_scores_equal_the_input() {
 
     let explicit = scripted();
     let out = run(Arc::new(ExplicitReporting(explicit.clone())) as Arc<dyn Reranker>).await;
-    let mut expected = subs.clone();
-    expected.sort();
-    assert_eq!(explicit.sorted_calls(), expected, "不得回退到原问题");
+    assert_eq!(
+        explicit.sorted_calls(),
+        split_queries_sorted(),
+        "不得回退到单查询路径"
+    );
     let got = paths(&out);
     assert_eq!(got[0], SM4_UTIL);
     assert_eq!(out[0].score, 1.0);
@@ -2548,6 +2572,7 @@ async fn split_rerank_keeps_sub_results_whose_scores_equal_the_input() {
     let inferred = scripted();
     run(inferred.clone() as Arc<dyn Reranker>).await;
     assert_eq!(inferred.calls().last().map(String::as_str), Some(MULTI_Q));
+    assert_eq!(inferred.calls_of(MULTI_Q), 2);
 
     // 显式报告「未评分」（降级）时照常回退。
     let degraded = {
@@ -2556,7 +2581,7 @@ async fn split_rerank_keeps_sub_results_whose_scores_equal_the_input() {
         Arc::new(r)
     };
     run(Arc::new(ExplicitReporting(degraded.clone())) as Arc<dyn Reranker>).await;
-    assert_eq!(degraded.calls().len(), 4);
+    assert_eq!(degraded.calls().len(), 5);
     assert_eq!(degraded.calls().last().map(String::as_str), Some(MULTI_Q));
 }
 
