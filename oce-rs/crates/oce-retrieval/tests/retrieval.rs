@@ -2557,6 +2557,17 @@ async fn run_chunks(
     final_select_k: usize,
     split: bool,
 ) -> Vec<String> {
+    run_chunks_with_ident(candidates, tables, final_select_k, split, Vec::new()).await
+}
+
+/// 同 `run_chunks`，另让标识符通道返回给定的保底分组（为空时不接通道）。
+async fn run_chunks_with_ident(
+    candidates: Vec<SearchHit>,
+    tables: [Vec<(String, u32, f64)>; 4],
+    final_select_k: usize,
+    split: bool,
+    ident_reserved: Vec<ReserveGroup>,
+) -> Vec<String> {
     let subs = multi_subs();
     let [original, general, sm4, bcrypt] = tables;
     let reranker = ChunkReranker {
@@ -2578,11 +2589,20 @@ async fn run_chunks(
         None,
     );
     h.deps.reranker = Arc::new(reranker);
+    if !ident_reserved.is_empty() {
+        h.deps.ident_store = Some(FakeIdent::new(IdentRecall {
+            hits: Vec::new(),
+            weight_scale: 1.0,
+            reserved: ident_reserved,
+            ..Default::default()
+        }));
+    }
     let settings = RetrievalSettings {
         final_select_k,
         ..settings()
     };
     RetrievalPipeline::new(h.deps, settings, false)
+        .with_symbol_extractor(no_symbols)
         .with_rerank_split_targets(split)
         .search(MULTI_Q, &blobs)
         .await
@@ -2657,6 +2677,54 @@ async fn split_reserve_evicts_the_latest_chunk_of_a_full_file() {
     assert_eq!(off, ["A:1", "B:1", "C:1", "A:100"]);
     let on = run_chunks(candidates, tables(), 6, true).await;
     assert_eq!(on, ["A:1", "B:1", "C:1", "A:200"]);
+}
+
+#[tokio::test]
+async fn split_reserve_does_not_evict_counted_identifier_members() {
+    // final_select_k = 4，原结果 [A, B, C, H]；H 是标识符保底 top_n 分组里已入选、已计入目标的处理类。
+    // 通用子问题的第 1 名 X 不在结果里：插入时不能挤掉末尾的 H，挤掉的是其它未受保护片段 C
+    // （A、B 受原问题分组保护）。
+    let candidates: Vec<SearchHit> = ["A", "B", "C", "H", "D", "X"]
+        .iter()
+        .map(|f| chunk(f, 1))
+        .collect();
+    let tables = || {
+        [
+            chunk_scores(&[
+                ("A", 1, 0.95),
+                ("B", 1, 0.9),
+                ("C", 1, 0.85),
+                ("H", 1, 0.8),
+                ("D", 1, 0.7),
+            ]),
+            chunk_scores(&[("X", 1, 0.95)]),
+            chunk_scores(&[("A", 1, 0.9)]),
+            chunk_scores(&[("B", 1, 0.9)]),
+        ]
+    };
+    let handler_group = |members: &[&str]| {
+        vec![ReserveGroup {
+            hits: members.iter().map(|f| chunk(f, 1)).collect(),
+            target: members.len(),
+            top_n: true,
+        }]
+    };
+    let off = run_chunks_with_ident(
+        candidates.clone(),
+        tables(),
+        4,
+        false,
+        handler_group(&["H"]),
+    )
+    .await;
+    assert_eq!(off, ["A:1", "B:1", "C:1", "H:1"]);
+    let on =
+        run_chunks_with_ident(candidates.clone(), tables(), 4, true, handler_group(&["H"])).await;
+    assert_eq!(on, ["A:1", "B:1", "H:1", "X:1"]);
+
+    // C 也是已计入目标的处理类：没有可挤的未受保护片段，放弃插入，与不拆分时一致。
+    let on = run_chunks_with_ident(candidates, tables(), 4, true, handler_group(&["C", "H"])).await;
+    assert_eq!(on, ["A:1", "B:1", "C:1", "H:1"]);
 }
 
 #[tokio::test]

@@ -94,6 +94,13 @@ struct SplitRerank {
     per_query: Vec<Vec<SearchHit>>,
 }
 
+/// 标识符保底的结果，另带 `top_n` 分组里已入选、已计入目标的成员：拆分时的子问题插入不能挤掉它们
+/// （它们不算新补入，不占共享的插入预算）。
+struct IdentReserve {
+    hits: Vec<SearchHit>,
+    counted: HashSet<HitKey>,
+}
+
 /// 请求内 embedding 缓存：同一文本只 embed 一次（并发请求同一文本时共享同一次调用）。
 struct EmbedCache<'a> {
     embedder: &'a dyn Embedder,
@@ -611,12 +618,23 @@ impl RetrievalPipeline {
     ) -> Vec<SearchHit> {
         let top_k = self.settings.final_select_k;
         let plain_keys: HashSet<HitKey> = plain.iter().map(search_hit_key).collect();
-        let base = self.reserve_identifiers(selector, hits, plain, reserve);
+        let IdentReserve {
+            hits: base,
+            counted,
+        } = self.reserve_identifiers_tracked(selector, hits, plain, reserve);
+        // 标识符保底新补入的片段（占共享的插入预算）。
         let ident_forced: HashSet<HitKey> = base
             .iter()
             .map(search_hit_key)
             .filter(|key| !plain_keys.contains(key))
             .collect();
+        // 受保护：新补入的，以及 `top_n` 分组里已入选、已计入目标的成员（如只在处理类里出现的标识符的处理类）。
+        let mut protected = ident_forced.clone();
+        protected.extend(
+            base.iter()
+                .map(search_hit_key)
+                .filter(|key| counted.contains(key)),
+        );
         let mut result = if base.len() < top_k && !extra.is_empty() {
             selector.select_after(&base, extra, top_k)
         } else {
@@ -636,7 +654,7 @@ impl RetrievalPipeline {
                     selector,
                     &mut result,
                     &groups,
-                    ident_forced,
+                    protected,
                     &position,
                     budget,
                     top_k,
@@ -1049,8 +1067,23 @@ impl RetrievalPipeline {
         selected: Vec<SearchHit>,
         reserved: &[ReserveGroup],
     ) -> Vec<SearchHit> {
+        self.reserve_identifiers_tracked(selector, hits, selected, reserved)
+            .hits
+    }
+
+    /// 同 `reserve_identifiers`，另返回 `top_n` 分组里已入选、已计入目标的成员。
+    fn reserve_identifiers_tracked(
+        &self,
+        selector: &CoverageSelector,
+        hits: &[SearchHit],
+        selected: Vec<SearchHit>,
+        reserved: &[ReserveGroup],
+    ) -> IdentReserve {
         if reserved.iter().all(|g| g.hits.is_empty()) {
-            return selected;
+            return IdentReserve {
+                hits: selected,
+                counted: HashSet::new(),
+            };
         }
         let top_k = self.settings.final_select_k;
         let cap = (top_k / 2).max(1);
@@ -1091,8 +1124,12 @@ impl RetrievalPipeline {
                 }
             }
         }
+        let counted: HashSet<HitKey> = protected.iter().map(search_hit_key).collect();
         if forced.is_empty() {
-            return selected;
+            return IdentReserve {
+                hits: selected,
+                counted,
+            };
         }
         let front_keys: HashSet<HitKey> = forced
             .iter()
@@ -1121,7 +1158,7 @@ impl RetrievalPipeline {
             final_paths = ?out.iter().map(|h| h.path.as_str()).collect::<Vec<_>>(),
             "标识符保底"
         );
-        out
+        IdentReserve { hits: out, counted }
     }
 
     /// 通道被触发却没能召回：写进审计（阶段 `ident_pending` + 原因），输出层据此加提示行。
@@ -1451,7 +1488,8 @@ impl RetrievalPipeline {
 /// 子问题保底的「最小改动插入」：各组轮流，每组沿自己的名次往下走，直到凑够 `target` 个已在结果里或已插入的成员。
 /// 与已选片段相同、或同文件且重叠达到阈值的算已在。需要插入时挤掉一个未受保护的片段：插入片段所在文件已达单文件上限，
 /// 挤掉该文件里按合并顺序最靠后的；否则名额已满时，挤掉全局按合并顺序最靠后的。插入后超出字符预算就继续从末尾挤，
-/// 挤不动（只剩受保护的）就放弃这次插入、试本组的下一名。受保护的：`protected` 初值（标识符保底强制补入的），
+/// 挤不动（只剩受保护的）就放弃这次插入、试本组的下一名。受保护的：`protected` 初值（标识符保底新补入的、
+/// `top_n` 分组里已入选并计入目标的），
 /// 以及本次各组已计数或已插入的。插入总数不超过 `budget`。
 fn insert_split_reserves(
     selector: &CoverageSelector,
