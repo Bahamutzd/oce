@@ -24,7 +24,7 @@ use crate::api::{
     RetrievalConfigResult,
 };
 use crate::indexing::IndexingService;
-use crate::model_groups::ModelGroupService;
+use crate::model_groups::{EmbedDefaults, ModelGroupService};
 use crate::runtime::RetrievalRuntime;
 use crate::worker::EmbedWorker;
 
@@ -75,6 +75,8 @@ pub(crate) struct AdminDeps {
     pub groups: Arc<dyn ModelGroupAdminStore>,
     /// 向量库稠密维度（`milvus.dense_dim`）：嵌入分组启用时必须一致。
     pub dense_dim: i64,
+    /// `Settings.embedding` 的字符预算默认值：分组/渠道缺省时的回落，校验与运行时一致。
+    pub embed_defaults: EmbedDefaults,
     pub indexing: Arc<IndexingService>,
     pub runtime: Arc<RetrievalRuntime>,
     pub reports: Arc<dyn ReportsReader>,
@@ -93,6 +95,7 @@ impl AdminService {
                 deps.groups,
                 deps.credentials.clone(),
                 deps.dense_dim,
+                deps.embed_defaults,
             ),
             credentials: deps.credentials,
             indexing: deps.indexing,

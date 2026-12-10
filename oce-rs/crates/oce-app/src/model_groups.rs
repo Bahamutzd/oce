@@ -13,11 +13,20 @@ use oce_core::{OceError, OceResult};
 
 const STATUS_ACTIVE: &str = "active";
 
+/// 嵌入配置里的字符预算默认值（`Settings.embedding`）：分组/渠道没填时运行时回落到它们，校验按同样规则合并。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EmbedDefaults {
+    pub max_input_chars: i64,
+    pub input_overlap_chars: i64,
+    pub max_batch_chars: i64,
+}
+
 pub(crate) struct ModelGroupService {
     groups: Arc<dyn ModelGroupAdminStore>,
     credentials: Arc<dyn CredentialAdminStore>,
     /// 向量库稠密维度（`MILVUS_DENSE_DIM`）：嵌入分组启用时必须一致。
     dense_dim: i64,
+    defaults: EmbedDefaults,
 }
 
 /// 请求体字段校验失败（422），路径形如 `["body", field]`。
@@ -37,17 +46,91 @@ fn blank(value: &str) -> bool {
     value.trim().is_empty()
 }
 
+/// 有效窗口 / 批字符预算：值缺省或 <=0 时回落默认，与运行时一致。
+fn effective_input(value: Option<i64>, default: i64) -> i64 {
+    value.filter(|v| *v > 0).unwrap_or(default)
+}
+
 impl ModelGroupService {
     pub(crate) fn new(
         groups: Arc<dyn ModelGroupAdminStore>,
         credentials: Arc<dyn CredentialAdminStore>,
         dense_dim: i64,
+        defaults: EmbedDefaults,
     ) -> Self {
         Self {
             groups,
             credentials,
             dense_dim,
+            defaults,
         }
+    }
+
+    /// 嵌入分组字符预算：窗口 > 0、重叠 >= 0 且 < 窗口（对合并后的有效值，缺省回落 Settings）。
+    fn check_windows(
+        &self,
+        max_input_chars: Option<i64>,
+        input_overlap_chars: Option<i64>,
+    ) -> OceResult<()> {
+        if max_input_chars.is_some_and(|v| v <= 0) {
+            return Err(field_invalid(
+                "max_input_chars",
+                "max_input_chars 必须为正整数",
+            ));
+        }
+        if input_overlap_chars.is_some_and(|v| v < 0) {
+            return Err(field_invalid(
+                "input_overlap_chars",
+                "input_overlap_chars 不能为负数",
+            ));
+        }
+        let window = effective_input(max_input_chars, self.defaults.max_input_chars);
+        let overlap = input_overlap_chars.unwrap_or(self.defaults.input_overlap_chars);
+        if overlap >= window {
+            return Err(field_invalid(
+                "input_overlap_chars",
+                format!("重叠字符数 {overlap} 必须小于窗口 max_input_chars {window}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 渠道有效 max_batch_chars（渠道值，缺省回落 Settings）必须 >= 分组有效窗口，否则运行时会排除该渠道。
+    fn check_batch_budget(
+        &self,
+        group_input_chars: Option<i64>,
+        channel_batch_chars: Option<i64>,
+    ) -> OceResult<()> {
+        let window = effective_input(group_input_chars, self.defaults.max_input_chars);
+        let batch = effective_input(channel_batch_chars, self.defaults.max_batch_chars);
+        if batch < window {
+            return Err(field_invalid(
+                "max_batch_chars",
+                format!("渠道 max_batch_chars {batch} 小于分组 max_input_chars {window}"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 分组窗口变化时，组内启用渠道的批预算都要仍然 >= 新窗口。
+    async fn check_group_channels_batch(
+        &self,
+        group_id: i64,
+        group_input_chars: Option<i64>,
+    ) -> OceResult<()> {
+        for c in self.credentials.list().await? {
+            if c.group_id == Some(group_id) && c.status == STATUS_ACTIVE {
+                self.check_batch_budget(group_input_chars, c.max_batch_chars)
+                    .map_err(|e| match e {
+                        OceError::Validation { message, .. } => field_invalid(
+                            "max_input_chars",
+                            format!("渠道 {} ({}): {message}", c.id, c.name),
+                        ),
+                        other => other,
+                    })?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn list(&self) -> OceResult<Vec<ModelGroupRecord>> {
@@ -79,6 +162,9 @@ impl ModelGroupService {
                 _ => {}
             }
         }
+        if data.kind == "embed" {
+            self.check_windows(data.max_input_chars, data.input_overlap_chars)?;
+        }
         // 新分组还没有渠道，不可能直接启用：先建后加渠道再启用。
         if data.status.as_deref() == Some(STATUS_ACTIVE) {
             return Err(field_invalid(
@@ -104,6 +190,16 @@ impl ModelGroupService {
         }
         if changes.dimensions.is_some_and(|d| d <= 0) {
             return Err(field_invalid("dimensions", "dimensions 必须为正整数"));
+        }
+        if current.kind == "embed"
+            && (changes.max_input_chars.is_some() || changes.input_overlap_chars.is_some())
+        {
+            let input = changes.max_input_chars.or(current.max_input_chars);
+            let overlap = changes.input_overlap_chars.or(current.input_overlap_chars);
+            self.check_windows(input, overlap)?;
+            if changes.max_input_chars.is_some() {
+                self.check_group_channels_batch(group_id, input).await?;
+            }
         }
         // 补丁里 `None` 表示不改，无法表达「清空」，所以空白统一写成空串；运行时把空串当作未设置。
         if let Some(v) = changes.query_instruction.as_mut()
@@ -149,6 +245,7 @@ impl ModelGroupService {
         dimensions: Option<i64>,
     ) -> OceResult<()> {
         if group.kind == "embed" {
+            self.check_windows(group.max_input_chars, group.input_overlap_chars)?;
             match dimensions {
                 Some(d) if d == self.dense_dim => {}
                 Some(d) => {
@@ -182,6 +279,7 @@ impl ModelGroupService {
         existing: Option<&CredentialRecord>,
         group_id: Option<i64>,
         dimensions: Option<i64>,
+        max_batch_chars: Option<i64>,
     ) -> OceResult<()> {
         let group_id = match group_id {
             Some(0) => None,
@@ -191,11 +289,13 @@ impl ModelGroupService {
         let Some(group_id) = group_id else {
             return Ok(());
         };
-        let Some(dimensions) = dimensions.or(existing.and_then(|e| e.dimensions)) else {
+        let Some(group) = self.find(group_id).await? else {
             return Ok(());
         };
-        if let Some(group) = self.find(group_id).await?
-            && group.kind == "embed"
+        if group.kind != "embed" {
+            return Ok(());
+        }
+        if let Some(dimensions) = dimensions.or(existing.and_then(|e| e.dimensions))
             && let Some(group_dims) = group.dimensions
             && group_dims != dimensions
         {
@@ -204,14 +304,17 @@ impl ModelGroupService {
                 format!("凭据维度 {dimensions} 与分组维度 {group_dims} 不一致"),
             ));
         }
-        Ok(())
+        self.check_batch_budget(
+            group.max_input_chars,
+            max_batch_chars.or(existing.and_then(|e| e.max_batch_chars)),
+        )
     }
 
     pub(crate) async fn check_create(&self, data: &CredentialCreate) -> OceResult<()> {
         if data.group_id.is_none() {
             return Ok(());
         }
-        self.check_credential_dimensions(None, data.group_id, data.dimensions)
+        self.check_credential_dimensions(None, data.group_id, data.dimensions, data.max_batch_chars)
             .await
     }
 
@@ -221,7 +324,10 @@ impl ModelGroupService {
         credential_id: i64,
         changes: &CredentialPatch,
     ) -> OceResult<()> {
-        if changes.group_id.is_none() && changes.dimensions.is_none() {
+        if changes.group_id.is_none()
+            && changes.dimensions.is_none()
+            && changes.max_batch_chars.is_none()
+        {
             return Ok(());
         }
         let Some(existing) = self
@@ -233,8 +339,13 @@ impl ModelGroupService {
         else {
             return Ok(());
         };
-        self.check_credential_dimensions(Some(&existing), changes.group_id, changes.dimensions)
-            .await
+        self.check_credential_dimensions(
+            Some(&existing),
+            changes.group_id,
+            changes.dimensions,
+            changes.max_batch_chars,
+        )
+        .await
     }
 }
 
@@ -257,7 +368,16 @@ mod tests {
             .await
             .expect("sqlite memory db");
         let store = Arc::new(SqlCredentialStore::new(pool));
-        ModelGroupService::new(store.clone(), store, DIM)
+        ModelGroupService::new(
+            store.clone(),
+            store,
+            DIM,
+            EmbedDefaults {
+                max_input_chars: 1000,
+                input_overlap_chars: 100,
+                max_batch_chars: 4000,
+            },
+        )
     }
 
     fn embed_group(name: &str, dimensions: Option<i64>) -> ModelGroupCreate {
@@ -453,5 +573,97 @@ mod tests {
         s.check_patch(rec.id, &fixed).await.unwrap();
         // 源不存在放行（由存储层返回 404）
         s.check_patch(4242, &join).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn group_windows_validated_on_create_and_update() {
+        let s = service().await;
+        let mut bad = embed_group("a", Some(DIM));
+        bad.max_input_chars = Some(100);
+        bad.input_overlap_chars = Some(100);
+        let err = s.create(bad).await.unwrap_err();
+        assert_eq!(
+            loc(&err),
+            Some(serde_json::json!(["body", "input_overlap_chars"]))
+        );
+        // 只给窗口，重叠回落默认 100：窗口 50 非法
+        let mut bad = embed_group("b", Some(DIM));
+        bad.max_input_chars = Some(50);
+        assert!(s.create(bad).await.is_err());
+        let mut neg = embed_group("c", Some(DIM));
+        neg.input_overlap_chars = Some(-1);
+        assert!(s.create(neg).await.is_err());
+        let mut zero = embed_group("d", Some(DIM));
+        zero.max_input_chars = Some(0);
+        assert!(s.create(zero).await.is_err());
+
+        let g = s.create(embed_group("ok", Some(DIM))).await.unwrap();
+        s.credentials
+            .create(channel(Some(g.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        s.activate(g.id).await.unwrap();
+        // 已启用分组 PATCH 出非法组合：写库前 422
+        let patch = ModelGroupPatch {
+            max_input_chars: Some(100),
+            input_overlap_chars: Some(100),
+            ..Default::default()
+        };
+        assert!(s.update(g.id, patch).await.is_err());
+        // 单改重叠：与回落窗口 1000 合并
+        let patch = ModelGroupPatch {
+            input_overlap_chars: Some(1000),
+            ..Default::default()
+        };
+        assert!(s.update(g.id, patch).await.is_err());
+        let patch = ModelGroupPatch {
+            max_input_chars: Some(500),
+            input_overlap_chars: Some(50),
+            ..Default::default()
+        };
+        let g = s.update(g.id, patch).await.unwrap();
+        assert_eq!(g.max_input_chars, Some(500));
+        // 单改窗口小于已存重叠 50
+        let patch = ModelGroupPatch {
+            max_input_chars: Some(40),
+            ..Default::default()
+        };
+        assert!(s.update(g.id, patch).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn channel_batch_budget_must_cover_group_window() {
+        let s = service().await;
+        let mut data = embed_group("g", Some(DIM));
+        data.max_input_chars = Some(2000);
+        let g = s.create(data).await.unwrap();
+        // 渠道缺省回落 4000 >= 2000：通过
+        s.check_create(&channel(Some(g.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        let mut small = channel(Some(g.id), Some("http://x"), Some("m"));
+        small.max_batch_chars = Some(1500);
+        let err = s.check_create(&small).await.unwrap_err();
+        assert_eq!(
+            loc(&err),
+            Some(serde_json::json!(["body", "max_batch_chars"]))
+        );
+        let rec = s
+            .credentials
+            .create(channel(Some(g.id), Some("http://x"), Some("m")))
+            .await
+            .unwrap();
+        let shrink = CredentialPatch {
+            max_batch_chars: Some(1999),
+            ..Default::default()
+        };
+        assert!(s.check_patch(rec.id, &shrink).await.is_err());
+        // 分组窗口调大到超过渠道有效批预算（回落 4000）
+        let grow = ModelGroupPatch {
+            max_input_chars: Some(5000),
+            input_overlap_chars: Some(10),
+            ..Default::default()
+        };
+        assert!(s.update(g.id, grow).await.is_err());
     }
 }

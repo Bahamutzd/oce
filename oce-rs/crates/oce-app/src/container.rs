@@ -33,6 +33,7 @@ use tracing::{info, warn};
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
 use crate::api::{AdminApi, RetrievalApi};
 use crate::indexing::IndexingService;
+use crate::model_groups::EmbedDefaults;
 use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
 use crate::runtime::{RetrievalRuntime, StackDeps};
 use crate::worker::EmbedWorker;
@@ -228,6 +229,14 @@ impl Container {
             credentials: credential_admin,
             groups: group_admin,
             dense_dim: i64::try_from(settings.milvus.dense_dim).unwrap_or(i64::MAX),
+            embed_defaults: EmbedDefaults {
+                max_input_chars: i64::try_from(settings.embedding.max_input_chars)
+                    .unwrap_or(i64::MAX),
+                input_overlap_chars: i64::try_from(settings.embedding.input_overlap_chars)
+                    .unwrap_or(i64::MAX),
+                max_batch_chars: i64::try_from(settings.embedding.max_batch_chars)
+                    .unwrap_or(i64::MAX),
+            },
             indexing,
             runtime,
             reports,
