@@ -1377,8 +1377,8 @@ pub fn run_mcp_configuration(configuration: McpConfiguration) -> ClientResult<()
 #[derive(Debug, Parser)]
 #[command(
     name = "oce-client-mcp",
-    about = "Run the OpenContextEngine MCP server over stdio.",
-    disable_version_flag = true
+    version = crate::LONG_VERSION,
+    about = "Run the OpenContextEngine MCP server over stdio."
 )]
 pub struct McpArgs {
     /// allowed workspace folder; repeat for multiple workspaces. Without it (and without OCE_WORKSPACE/OCE_WORKSPACES)

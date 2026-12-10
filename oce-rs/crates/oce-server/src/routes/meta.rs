@@ -17,5 +17,5 @@ async fn health() -> Json<Value> {
 }
 
 async fn version() -> Json<Value> {
-    Json(json!({"name": "oce", "version": env!("CARGO_PKG_VERSION")}))
+    Json(json!({"name": "oce", "version": env!("CARGO_PKG_VERSION"), "commit": crate::COMMIT}))
 }

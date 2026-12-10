@@ -10,7 +10,7 @@ use oce_config::{Settings, render_env_template_personal};
 use crate::{AppState, build_router, logging};
 
 #[derive(Parser)]
-#[command(name = "oce", version, about = "OpenContextEngine CLI")]
+#[command(name = "oce", version = crate::LONG_VERSION, about = "OpenContextEngine CLI")]
 pub struct Cli {
     /// 提高日志级别：-v 为 INFO，-vv 为 DEBUG（默认 WARNING）。只能放在子命令之前。
     #[arg(short, long, action = ArgAction::Count)]
@@ -84,7 +84,7 @@ fn resolve(path: &Path) -> PathBuf {
 pub async fn run(cli: Cli) -> u8 {
     match cli.command {
         Command::Version => {
-            println!("oce {}", env!("CARGO_PKG_VERSION"));
+            println!("oce {}", crate::LONG_VERSION);
             0
         }
         Command::Init(args) => init(&args),

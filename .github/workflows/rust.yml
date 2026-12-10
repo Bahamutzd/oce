@@ -130,9 +130,10 @@ jobs:
           tar -C target/release -czf oce-linux-x86_64.tar.gz oce oce-fake-model
           tar -C target/release -czf oce-client-linux-x86_64.tar.gz oce-client oce-client-mcp
           mkdir -p /tmp/smoke && tar -C /tmp/smoke -xzf oce-linux-x86_64.tar.gz && tar -C /tmp/smoke -xzf oce-client-linux-x86_64.tar.gz
-          /tmp/smoke/oce --version
+          # --version 带提交号（build.rs 从 GITHUB_SHA 取）。
+          [[ "$(/tmp/smoke/oce --version)" == *"(commit ${GITHUB_SHA:0:12})" ]]
           /tmp/smoke/oce-fake-model --help > /dev/null
-          /tmp/smoke/oce-client --version
+          [[ "$(/tmp/smoke/oce-client --version)" == *"(commit ${GITHUB_SHA:0:12})" ]]
           # 记录二进制要求的最高 glibc 版本（决定能在多老的 Linux 上运行）。
           for b in oce oce-client; do echo "$b: $(objdump -T /tmp/smoke/$b | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)"; done
 
@@ -169,5 +170,7 @@ jobs:
           context: oce-rs
           push: false
           tags: oce-rs:ci
+          # 上下文 oce-rs/ 里没有 .git：提交号经 build-arg 传给 build.rs。
+          build-args: OCE_GIT_COMMIT=${{ github.sha }}
           cache-from: type=gha,scope=oce-rs
           cache-to: type=gha,scope=oce-rs,mode=max

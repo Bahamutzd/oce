@@ -97,9 +97,9 @@ jobs:
           cp "${rel}/oce-client${ext}" "${rel}/oce-client-mcp${ext}" "dist/${client}/"
           cp README.md ../LICENSE "dist/${name}/" 2>/dev/null || true
           cp ../LICENSE "dist/${client}/" 2>/dev/null || true
-          # 冒烟：确认二进制自报版本与 tag 一致。
-          [[ "$("dist/${name}/oce${ext}" --version)" == *"${VERSION}"* ]]
-          [[ "$("dist/${client}/oce-client${ext}" --version)" == *"${VERSION}"* ]]
+          # 冒烟：确认二进制自报版本与 tag 一致，并带上提交号（build.rs 从 GITHUB_SHA 取）。
+          [[ "$("dist/${name}/oce${ext}" --version)" == *"${VERSION} (commit ${GITHUB_SHA:0:12})"* ]]
+          [[ "$("dist/${client}/oce-client${ext}" --version)" == *"${VERSION} (commit ${GITHUB_SHA:0:12})"* ]]
           cd dist
           for pkg in "${name}" "${client}"; do
             if [[ "${{ matrix.archive }}" == zip ]]; then
@@ -173,6 +173,8 @@ jobs:
         with:
           context: oce-rs
           push: true
+          # 上下文 oce-rs/ 里没有 .git：提交号经 build-arg 传给 build.rs。
+          build-args: OCE_GIT_COMMIT=${{ github.sha }}
           tags: |
             ${{ steps.img.outputs.name }}:${{ needs.verify.outputs.version }}
             ${{ steps.img.outputs.name }}:latest

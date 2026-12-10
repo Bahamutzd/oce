@@ -9,6 +9,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY tools ./tools
 
+# 提交号（`oce --version` 与 /version 的 commit）：上下文里没有 .git，由 --build-arg OCE_GIT_COMMIT=<sha> 传入，
+# 不传时为 unknown。ARG 在下面的 RUN 里是环境变量，由 build.rs 读取。
+ARG OCE_GIT_COMMIT=
+
 # 依赖层缓存：用 BuildKit 缓存挂载保留 cargo registry 与 target，
 # 源码改动只触发增量编译；挂载内容不进镜像，所以产物必须在同一个 RUN 内拷出。
 # --locked：Cargo.lock 与 Cargo.toml 不一致直接失败。

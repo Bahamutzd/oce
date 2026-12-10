@@ -472,7 +472,7 @@ async fn health_and_version_are_public() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         v,
-        json!({"name": "oce", "version": env!("CARGO_PKG_VERSION")})
+        json!({"name": "oce", "version": env!("CARGO_PKG_VERSION"), "commit": oce_server::COMMIT})
     );
 }
 

@@ -30,3 +30,14 @@ pub const MALLOC_ARENA_MAX: usize = 2;
 
 /// 对应 Python `oce_client.__version__`。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 构建时的提交号（前 12 位，取不到时为 `unknown`），由 `build.rs` 注入。
+pub const COMMIT: &str = env!("OCE_BUILD_COMMIT");
+
+/// `--version` 输出里程序名之后的部分：`0.3.1 (commit 1a2b3c4d5e6f)`。
+pub const LONG_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (commit ",
+    env!("OCE_BUILD_COMMIT"),
+    ")"
+);

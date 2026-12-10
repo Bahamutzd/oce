@@ -349,13 +349,38 @@ fn mcp_is_not_a_cli_subcommand() {
 }
 
 #[test]
-fn version_flag_prints_name_and_version() {
+fn version_flag_prints_name_version_and_commit() {
     let dir = tempfile::tempdir().unwrap();
     let output = run(&["--version"], &[], dir.path());
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
         stdout(&output),
-        format!("oce-client {}\n", env!("CARGO_PKG_VERSION"))
+        format!(
+            "oce-client {} (commit {})\n",
+            env!("CARGO_PKG_VERSION"),
+            oce_client::COMMIT
+        )
+    );
+    // MCP 入口同样支持 --version，格式相同。
+    let output = Command::new(env!("CARGO_BIN_EXE_oce-client-mcp"))
+        .arg("--version")
+        .output()
+        .expect("run oce-client-mcp");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout(&output),
+        format!("oce-client-mcp {}\n", oce_client::LONG_VERSION)
+    );
+}
+
+#[test]
+fn commit_is_embedded_at_build_time() {
+    let commit = oce_client::COMMIT;
+    assert!(!commit.is_empty());
+    assert!(commit.chars().count() <= 12, "{commit}");
+    assert_eq!(
+        oce_client::LONG_VERSION,
+        format!("{} (commit {commit})", oce_client::VERSION)
     );
 }
 

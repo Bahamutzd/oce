@@ -9,12 +9,23 @@ fn oce(args: &[&str]) -> std::process::Output {
 
 #[test]
 fn version_subcommand_and_flag_print_same_line() {
-    let expected = format!("oce {}\n", env!("CARGO_PKG_VERSION"));
+    let expected = format!(
+        "oce {} (commit {})\n",
+        env!("CARGO_PKG_VERSION"),
+        oce_server::COMMIT
+    );
     for args in [&["version"][..], &["--version"][..]] {
         let out = oce(args);
         assert!(out.status.success(), "{args:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{args:?}");
     }
+}
+
+#[test]
+fn commit_is_embedded_at_build_time() {
+    let commit = oce_server::COMMIT;
+    assert!(!commit.is_empty());
+    assert!(commit.chars().count() <= 12, "{commit}");
 }
 
 // argparse 缺子命令时以退出码 2 报错；clap 的用法错误同样是 2。

@@ -38,7 +38,7 @@ const SKILL_FILES: &[(&str, &str)] = &[
 #[derive(Debug, Parser)]
 #[command(
     name = "oce-client",
-    version,
+    version = crate::LONG_VERSION,
     about = "Synchronize a local workspace with OpenContextEngine."
 )]
 pub struct Cli {
