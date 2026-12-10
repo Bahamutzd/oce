@@ -156,6 +156,23 @@ async fn drain_small_body(mut response: Response) {
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
 }
 
+/// 读取错误响应体用于错误信息：独立的字节与时间上限（同 `drain_small_body`），超时或超限就截止；
+/// 慢速 / 不结束的错误体不会长时间占着调用方的并发名额，也不会无限占内存。
+pub(crate) async fn read_error_body(mut response: Response) -> String {
+    let mut body: Vec<u8> = Vec::new();
+    let read = async {
+        while let Ok(Some(chunk)) = response.chunk().await {
+            body.extend_from_slice(&chunk);
+            if body.len() >= DRAIN_LIMIT_BYTES {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DRAIN_TIMEOUT, read).await;
+    body.truncate(DRAIN_LIMIT_BYTES);
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 /// 退避附加小幅抖动（+0%..+10%，上限 1 秒；不是 full jitter），避免同一轮 429 的请求同时醒来再次碰撞。
 fn jittered(delay: Duration) -> Duration {
     static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);

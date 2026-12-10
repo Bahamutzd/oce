@@ -29,7 +29,7 @@ use crate::embedder::{
     EmbeddingRequest, FlightRole, FlightState, QUERY_CACHE_CAPACITY, QueryCache, join_flight,
     parse_embedding_response, pool_weighted, split_text,
 };
-use crate::http::{Ticket, client_for_proxy, retry_after};
+use crate::http::{Ticket, client_for_proxy, read_error_body, retry_after};
 use crate::rate_limiter::estimate_tokens;
 use crate::usage::UsageReporter;
 
@@ -362,7 +362,7 @@ impl BatchWork for EmbedWork<'_> {
             let status = response.status();
             if !status.is_success() {
                 let retry = retry_after(&response);
-                let text = response.text().await.unwrap_or_default();
+                let text = read_error_body(response).await;
                 let failure = AttemptFailure::from_status(status.as_u16(), retry, &text);
                 if let (AttemptFailure::RateLimited { .. }, Some(throttle), Some(ticket)) =
                     (&failure, &channel.embed_throttle, ticket)

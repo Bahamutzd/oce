@@ -137,19 +137,19 @@ impl TokenBucket {
         self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.capacity);
     }
 
-    /// 单次需求超过容量时按容量记，否则永远等不到。
-    fn clamp(&self, need: f64) -> f64 {
+    /// 准入阈值：单次需求超过容量时按容量判断（否则永远等不到）；真正扣除的仍是完整需求。
+    fn threshold(&self, need: f64) -> f64 {
         need.max(1.0).min(self.capacity)
     }
 
-    /// 放行 `need` 还要等多久（先 refill）。
+    /// 放行 `need` 还要等多久（先 refill）；欠账（负余额）也要等补回阈值。
     fn wait_for(&mut self, need: f64, now: Instant) -> Duration {
         self.refill(now);
-        let need = self.clamp(need);
-        if self.tokens >= need {
+        let threshold = self.threshold(need);
+        if self.tokens >= threshold {
             Duration::ZERO
         } else {
-            Duration::from_secs_f64((need - self.tokens) / self.rate_per_sec)
+            Duration::from_secs_f64((threshold - self.tokens) / self.rate_per_sec)
         }
     }
 
@@ -157,14 +157,20 @@ impl TokenBucket {
         (self.tokens / self.capacity).clamp(0.0, 1.0)
     }
 
-    fn take(&mut self, need: f64) {
-        self.tokens -= self.clamp(need);
+    /// 扣除完整需求（允许负余额），返回实际扣除量，供结算 / 退款使用。
+    fn take(&mut self, need: f64) -> f64 {
+        let taken = need.max(1.0);
+        self.tokens -= taken;
+        taken
     }
 
-    /// 用实际用量结算：多用的记欠账，少用的退回（不超过容量）。
+    /// 用实际用量结算：`reserved` 必须是 `take` 返回的扣除量；多用的记欠账，少用的退回（不超过容量）。
     fn settle(&mut self, reserved: f64, actual: f64) {
-        let reserved = self.clamp(reserved);
         self.tokens = (self.tokens + reserved - actual).min(self.capacity);
+    }
+
+    fn give_back(&mut self, amount: f64) {
+        self.tokens = (self.tokens + amount).min(self.capacity);
     }
 }
 
@@ -230,6 +236,9 @@ pub(crate) struct ProbeOptions {
     /// 嵌入 TPM 节流器的等待是否算入放行条件。文档路径 true；查询路径 false
     /// （检索不排在建索引的 token 额度后面，只记账，与单条凭据模式一致）。
     pub(crate) wait_embed_tpm: bool,
+    /// 严格主备（建索引路径）：某层里有健康但并发占满的渠道时，不溢出到下一层，等名额释放再选；
+    /// 只有该层全部在冷却或额度用尽才用下一层。检索路径为 false（延迟优先，主层占满可临时借用下一层）。
+    pub(crate) strict_tiers: bool,
 }
 
 impl Channel {
@@ -335,18 +344,16 @@ impl Channel {
             None => None,
         };
         state.in_flight += 1;
-        if let Some(rpm) = state.rpm.as_mut() {
-            rpm.take(1.0);
-        }
-        if let Some(tpm) = state.tpm.as_mut() {
-            tpm.take(estimate as f64);
-        }
+        let rpm_taken = state.rpm.as_mut().map(|rpm| rpm.take(1.0));
+        let tpm_taken = state.tpm.as_mut().map(|tpm| tpm.take(estimate as f64));
         drop(state);
-        self.requests.fetch_add(1, Ordering::Relaxed);
         Some(Lease {
             channel: self.clone(),
             notify: notify.clone(),
             ticket,
+            started: false,
+            rpm_taken,
+            tpm_taken,
         })
     }
 
@@ -356,7 +363,7 @@ impl Channel {
             return;
         }
         if let Some(tpm) = self.lock().tpm.as_mut() {
-            tpm.settle(estimate as f64, actual as f64);
+            tpm.settle(estimate.max(1) as f64, actual as f64);
         }
     }
 
@@ -448,6 +455,19 @@ pub(crate) struct Lease {
     notify: Arc<Notify>,
     /// 嵌入 TPM 节流器签发的预留凭据（响应后用于结算 / 回传 429）。
     ticket: Option<Ticket>,
+    /// 是否已开始 HTTP 尝试。没开始（整轮被取消、其它批次致命错误提前退出）就释放的 Lease
+    /// 要退回预留的 RPM / TPM 额度。
+    started: bool,
+    rpm_taken: Option<f64>,
+    tpm_taken: Option<f64>,
+}
+
+impl Lease {
+    /// 即将发出 HTTP 请求：此后额度视为已消耗，并计一次请求。
+    fn begin(&mut self) {
+        self.started = true;
+        self.channel.requests.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Drop for Lease {
@@ -455,6 +475,19 @@ impl Drop for Lease {
         {
             let mut state = self.channel.lock();
             state.in_flight = state.in_flight.saturating_sub(1);
+            if !self.started {
+                if let (Some(taken), Some(rpm)) = (self.rpm_taken, state.rpm.as_mut()) {
+                    rpm.give_back(taken);
+                }
+                if let (Some(taken), Some(tpm)) = (self.tpm_taken, state.tpm.as_mut()) {
+                    tpm.give_back(taken);
+                }
+            }
+        }
+        if !self.started {
+            if let (Some(ticket), Some(throttle)) = (self.ticket, &self.channel.embed_throttle) {
+                throttle.release(ticket);
+            }
         }
         self.notify.notify_waiters();
     }
@@ -466,8 +499,12 @@ pub(crate) enum Selection {
         lease: Lease,
         index: usize,
     },
-    /// 现在没有可放行的渠道；`Some(d)` = 最早 `d` 之后可能放行，`None` = 只能等并发名额释放。
-    Wait(Option<Duration>),
+    /// 现在没有可放行的渠道。`hint`：`Some(d)` = 定时因素（冷却 / 令牌补充）最早 `d` 之后可能放行；
+    /// `busy`：存在健康但并发占满的渠道，名额释放（通知）就可能放行，不能仅凭 `hint` 判定无望。
+    Wait {
+        hint: Option<Duration>,
+        busy: bool,
+    },
     /// 所有渠道都被排除（检索路径里每个渠道最多试一次）。
     Exhausted,
 }
@@ -536,8 +573,10 @@ impl ChannelSet {
             let now = Instant::now();
             let mut earliest: Option<Duration> = None;
             let mut any_candidate = false;
+            let mut busy_any = false;
             let mut picked = None;
             'tiers: for tier in &self.tiers {
+                let mut tier_busy = false;
                 let mut ready: Vec<(usize, f64)> = Vec::new();
                 for index in tier.clone() {
                     if excluded(index) {
@@ -550,10 +589,16 @@ impl ChannelSet {
                         Probe::After(d) => {
                             earliest = Some(earliest.map_or(d, |e| e.min(d)));
                         }
-                        Probe::Busy => {}
+                        Probe::Busy => {
+                            tier_busy = true;
+                            busy_any = true;
+                        }
                     }
                 }
                 if ready.is_empty() {
+                    if options.strict_tiers && tier_busy {
+                        break 'tiers;
+                    }
                     continue;
                 }
                 // 剩余额度比例最大者胜出；并列（容差内）轮询，让无限制的渠道均分请求。
@@ -577,10 +622,18 @@ impl ChannelSet {
                     }
                 }
                 None if !any_candidate => return Selection::Exhausted,
-                None => return Selection::Wait(earliest),
+                None => {
+                    return Selection::Wait {
+                        hint: earliest,
+                        busy: busy_any,
+                    };
+                }
             }
         }
-        Selection::Wait(Some(Duration::from_millis(1)))
+        Selection::Wait {
+            hint: Some(Duration::from_millis(1)),
+            busy: false,
+        }
     }
 }
 
@@ -626,14 +679,38 @@ struct Dispatch {
     queue: VecDeque<usize>,
     failures: Vec<u32>,
     first_limited: Vec<Option<Instant>>,
-    /// 检索路径：各条目已失败过的渠道位图。
-    tried: Vec<u64>,
+    /// 检索路径：各条目已失败过的渠道集合（按实际渠道数增长的位集合，不折叠）。
+    tried: Vec<Vec<u64>>,
     last_error: Option<String>,
     max_failures: u32,
 }
 
-fn channel_bit(index: usize) -> u64 {
-    1u64 << (index % 64)
+fn bit_is_set(words: &[u64], index: usize) -> bool {
+    words
+        .get(index / 64)
+        .is_some_and(|word| (word >> (index % 64)) & 1 == 1)
+}
+
+/// 该渠道此刻会从队首取多少条：先按渠道自己的批大小 / 字符上限，再在遇到「已在该渠道失败过」的条目处截断
+/// （检索路径：不能把已试过该渠道的条目又塞给它）。token 估算与实际取出的批共用这一个函数。
+fn batch_len<W: BatchWork>(
+    work: &W,
+    channel: &Channel,
+    queue: &VecDeque<usize>,
+    tried: &[Vec<u64>],
+    exclusive: bool,
+) -> usize {
+    let mut count = work.take_count(channel, queue).clamp(1, queue.len());
+    if exclusive {
+        if let Some(pos) = queue
+            .iter()
+            .take(count)
+            .position(|&item| bit_is_set(&tried[item], channel.index))
+        {
+            count = pos.max(1);
+        }
+    }
+    count
 }
 
 impl Dispatch {
@@ -658,7 +735,13 @@ impl Dispatch {
         let rate_limited = matches!(failure, AttemptFailure::RateLimited { .. });
         let mut abort: Option<String> = None;
         for &item in &batch {
-            self.tried[item] |= channel_bit(channel_index);
+            if self.mode == DispatchMode::Retrieval {
+                let words = &mut self.tried[item];
+                if words.len() <= channel_index / 64 {
+                    words.resize(channel_index / 64 + 1, 0);
+                }
+                words[channel_index / 64] |= 1u64 << (channel_index % 64);
+            }
             if rate_limited && self.mode == DispatchMode::Index {
                 // 429 不计入失败次数，但从首次 429 起等待太久就放弃（对应原来的耐心重试）。
                 let first = *self.first_limited[item].get_or_insert(now);
@@ -686,10 +769,12 @@ impl Dispatch {
 async fn execute<W: BatchWork>(
     work: &W,
     policy: PoolPolicy,
-    lease: Lease,
+    mut lease: Lease,
     index: usize,
     batch: Vec<usize>,
 ) -> Completed {
+    // 第一次被 poll 才真正开始 HTTP 尝试：之前被丢弃的 Lease 会退回预留的额度。
+    lease.begin();
     let channel = lease.channel.clone();
     let result = work.send(&channel, &batch, lease.ticket).await;
     match &result {
@@ -740,7 +825,7 @@ async fn run_inner<W: BatchWork>(
         queue: (0..total).collect(),
         failures: vec![0; total],
         first_limited: vec![None; total],
-        tried: vec![0; total],
+        tried: vec![Vec::new(); total],
         last_error: None,
         max_failures: match mode {
             DispatchMode::Index => {
@@ -758,6 +843,7 @@ async fn run_inner<W: BatchWork>(
     };
     let options = ProbeOptions {
         wait_embed_tpm: work.wait_embed_tpm(),
+        strict_tiers: mode == DispatchMode::Index,
     };
     let base = work.base_tokens();
     let mut inflight: FuturesUnordered<BoxFuture<'_, Completed>> = FuturesUnordered::new();
@@ -770,31 +856,37 @@ async fn run_inner<W: BatchWork>(
         notified.as_mut().enable();
 
         let mut wait_hint: Option<Duration> = None;
+        let mut wait_busy = false;
         while !state.queue.is_empty() {
-            let head_tried = state.tried[state.queue[0]];
             let retrieval_exclusive = mode == DispatchMode::Retrieval && state.channel_count > 1;
+            let tried = &state.tried;
+            let head_tried: &[u64] = &tried[state.queue[0]];
             let queue = &state.queue;
             let estimate = |channel: &Channel| -> u64 {
-                let count = work.take_count(channel, queue).clamp(1, queue.len());
+                let count = batch_len(work, channel, queue, tried, retrieval_exclusive);
                 base + queue
                     .iter()
                     .take(count)
                     .map(|&item| work.item_tokens(item))
                     .sum::<u64>()
             };
-            let excluded =
-                |index: usize| retrieval_exclusive && head_tried & channel_bit(index) != 0;
+            let excluded = |index: usize| retrieval_exclusive && bit_is_set(head_tried, index);
             match set.select(&estimate, &excluded, options) {
                 Selection::Acquired { lease, index } => {
                     let channel = lease.channel.clone();
-                    let count = work
-                        .take_count(&channel, &state.queue)
-                        .clamp(1, state.queue.len());
+                    let count = batch_len(
+                        work,
+                        &channel,
+                        &state.queue,
+                        &state.tried,
+                        retrieval_exclusive,
+                    );
                     let batch: Vec<usize> = state.queue.drain(..count).collect();
                     inflight.push(Box::pin(execute(work, policy, lease, index, batch)));
                 }
-                Selection::Wait(hint) => {
+                Selection::Wait { hint, busy } => {
                     wait_hint = hint;
+                    wait_busy = busy;
                     break;
                 }
                 Selection::Exhausted => {
@@ -812,7 +904,8 @@ async fn run_inner<W: BatchWork>(
                 DispatchMode::Retrieval => policy.retrieval_max_wait.saturating_sub(idle_waited),
                 DispatchMode::Index => policy.index_rate_limit_patience.saturating_sub(idle_waited),
             };
-            let hopeless = wait_hint.is_some_and(|hint| hint > remaining);
+            // 有健康但并发占满的渠道时，名额释放（通知）可能随时放行，不能只凭定时提示判定无望。
+            let hopeless = !wait_busy && wait_hint.is_some_and(|hint| hint > remaining);
             if remaining.is_zero() || (mode == DispatchMode::Retrieval && hopeless) {
                 return Err(state.give_up(what, "所有渠道均被限流或处于冷却，无法放行"));
             }
@@ -845,5 +938,168 @@ async fn run_inner<W: BatchWork>(
         if let Some((index, batch, Err(failure))) = completed {
             state.on_failure(what, index, batch, failure)?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(rpm: Option<u64>, tpm_bucket: Option<u64>, tpm_embed: Option<u64>) -> ChannelSpec {
+        ChannelSpec {
+            id: 1,
+            name: "c".into(),
+            kind: "embed".into(),
+            group_id: 1,
+            priority: 1,
+            max_concurrency: Some(50),
+            rpm,
+            tpm_bucket,
+            embed_throttle: tpm_embed.and_then(|tpm| {
+                EmbedThrottle::new(crate::embed_throttle::ThrottleConfig {
+                    tokens_per_minute: tpm,
+                    burst_tokens: 0,
+                    optimistic_start: false,
+                })
+            }),
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    const OPTIONS: ProbeOptions = ProbeOptions {
+        wait_embed_tpm: true,
+        strict_tiers: false,
+    };
+
+    fn pick(set: &ChannelSet, estimate: u64) -> Selection {
+        set.select(&|_| estimate, &|_| false, OPTIONS)
+    }
+
+    #[test]
+    fn bucket_charges_full_need_beyond_capacity_and_keeps_debt() {
+        // TPM=600：容量 100。一个 1000 token 的请求要扣满 1000，欠账 900，稳态不能超过配额。
+        let mut bucket = TokenBucket::per_minute(600);
+        let now = Instant::now();
+        assert_eq!(
+            bucket.wait_for(1000.0, now),
+            Duration::ZERO,
+            "满桶可放行超大请求"
+        );
+        let taken = bucket.take(1000.0);
+        assert_eq!(taken, 1000.0);
+        let wait = bucket.wait_for(1000.0, now);
+        assert!(
+            wait >= Duration::from_secs(89),
+            "欠账要补回才能再放行: {wait:?}"
+        );
+        // 结算按真正扣除的量：实际用了 400 就退回 600。
+        bucket.settle(taken, 400.0);
+        let wait = bucket.wait_for(100.0, now);
+        assert!(
+            wait > Duration::from_secs(39) && wait < Duration::from_secs(41),
+            "{wait:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn unstarted_lease_refunds_rpm_tpm_and_embed_ticket() {
+        let set = ChannelSet::new(
+            vec![spec(Some(60), Some(600), Some(600))],
+            PoolPolicy::default(),
+        );
+        let mut leases = Vec::new();
+        for _ in 0..5 {
+            match pick(&set, 10) {
+                Selection::Acquired { lease, .. } => leases.push(lease),
+                _ => panic!("应放行"),
+            }
+        }
+        assert_eq!(set.stats()[0].in_flight, 5);
+        drop(leases); // 都没开始 HTTP：额度全部退回，也不算请求
+        let stats = set.stats();
+        assert_eq!((stats[0].in_flight, stats[0].requests), (0, 0));
+        let throttle = set.channels[0].embed_throttle.as_ref().unwrap();
+        assert!(throttle.probe(1).1 > 0.99, "嵌入 TPM 预留应退回");
+        // RPM 桶容量 10：退款后还能连续放行 10 个，且已开始的不退款。
+        let mut started = Vec::new();
+        for _ in 0..10 {
+            match pick(&set, 1) {
+                Selection::Acquired { mut lease, .. } => {
+                    lease.begin();
+                    started.push(lease);
+                }
+                _ => panic!("退款后应放行"),
+            }
+        }
+        drop(started);
+        assert_eq!(set.stats()[0].requests, 10);
+        assert!(
+            matches!(pick(&set, 1), Selection::Wait { .. }),
+            "已开始的请求不退 RPM"
+        );
+    }
+
+    struct FixedWork;
+
+    impl BatchWork for FixedWork {
+        fn take_count(&self, _: &Channel, _: &VecDeque<usize>) -> usize {
+            10
+        }
+        fn item_tokens(&self, _: usize) -> u64 {
+            1
+        }
+        fn send<'a>(
+            &'a self,
+            _: &'a Channel,
+            _: &'a [usize],
+            _: Option<Ticket>,
+        ) -> BoxFuture<'a, Result<u64, AttemptFailure>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    #[test]
+    fn batch_is_truncated_at_first_item_already_tried_on_that_channel() {
+        let set = ChannelSet::new(
+            vec![spec(None, None, None), spec(None, None, None)],
+            PoolPolicy::default(),
+        );
+        let queue: VecDeque<usize> = VecDeque::from([7, 8, 9]);
+        // 条目 8 已在渠道 1 失败过：渠道 1 只能取 [7]；渠道 0 不受影响。
+        let mut tried = vec![Vec::new(); 10];
+        tried[8] = vec![0b10u64];
+        assert_eq!(
+            batch_len(&FixedWork, &set.channels[1], &queue, &tried, true),
+            1
+        );
+        assert_eq!(
+            batch_len(&FixedWork, &set.channels[0], &queue, &tried, true),
+            3
+        );
+        assert_eq!(
+            batch_len(&FixedWork, &set.channels[1], &queue, &tried, false),
+            3
+        );
+    }
+
+    #[test]
+    fn tried_set_does_not_fold_beyond_64_channels() {
+        let mut state = Dispatch {
+            mode: DispatchMode::Retrieval,
+            policy: PoolPolicy::default(),
+            channel_count: 100,
+            queue: VecDeque::new(),
+            failures: vec![0],
+            first_limited: vec![None],
+            tried: vec![Vec::new()],
+            last_error: None,
+            max_failures: 100,
+        };
+        state
+            .on_failure("t", 70, vec![0], AttemptFailure::Transient("x".into()))
+            .unwrap();
+        assert!(bit_is_set(&state.tried[0], 70));
+        assert!(!bit_is_set(&state.tried[0], 6), "70 与 6 不能冲突");
+        assert!(!bit_is_set(&state.tried[0], 134));
     }
 }

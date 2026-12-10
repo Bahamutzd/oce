@@ -166,6 +166,47 @@ pub(crate) fn parse_scores(payload: &Value, precision: usize) -> Vec<(usize, f64
         .unwrap_or_default()
 }
 
+/// 渠道池专用的严格解析（返回未取整的原始分数，取整放在合并截断之后）：`results` 必须是数组、每项有整数下标（在 `0..doc_count` 内且不重复）
+/// 和数值分数，条数不少于 `expected`。任何一条不满足都返回错误（由池按渠道故障冷却并换渠道），
+/// 不静默丢弃坏项——否则会把不完整的结果当成功并缓存。单条凭据路径仍用宽松的 `parse_scores`。
+pub(crate) fn parse_scores_strict(
+    payload: &Value,
+    doc_count: usize,
+    expected: usize,
+) -> Result<Vec<(usize, f64)>, String> {
+    let items = payload
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Rerank response missing `results`".to_owned())?;
+    let mut seen = vec![false; doc_count];
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let index = item
+            .get("index")
+            .and_then(Value::as_i64)
+            .and_then(|i| usize::try_from(i).ok())
+            .filter(|i| *i < doc_count)
+            .ok_or_else(|| "Rerank response has an invalid `index`".to_owned())?;
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(format!("Rerank response repeats index {index}"));
+        }
+        let score = item
+            .get("relevance_score")
+            .or_else(|| item.get("score"))
+            .and_then(Value::as_f64)
+            .filter(|s| s.is_finite())
+            .ok_or_else(|| "Rerank response item has no numeric score".to_owned())?;
+        out.push((index, score));
+    }
+    if out.len() < expected {
+        return Err(format!(
+            "Rerank response count mismatch: expected at least {expected}, got {}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
 /// 响应里的 token 用量（`meta.tokens` 三项之和）。
 pub(crate) fn meta_tokens(payload: &Value) -> u64 {
     ["input_tokens", "output_tokens", "image_tokens"]

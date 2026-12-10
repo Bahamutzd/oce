@@ -183,6 +183,11 @@ impl EmbedThrottle {
         (delay, ratio)
     }
 
+    /// 归还 [`Self::try_reserve`] 签发、但请求从未发出的预留。
+    pub(crate) fn release(&self, ticket: Ticket) {
+        self.refund(ticket.reserved as f64, ticket.epoch);
+    }
+
     /// 不等待的 [`Self::admit`]：现在就能放行才预留额度并返回凭据，否则返回 `None`（什么都不改）。
     /// 渠道池选渠道时用它在选中的同一刻预留 token，避免一批请求同时被派给同一个渠道、
     /// 各自到发送时才发现额度不够。`wait == false`（查询路径）只记账、永远放行。

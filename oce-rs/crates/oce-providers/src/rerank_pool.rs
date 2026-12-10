@@ -24,9 +24,9 @@ use crate::channel_pool::{
 };
 use crate::http::{Ticket, client_for_proxy};
 use crate::rate_limiter::estimate_tokens;
-use crate::rerank_cache::{RerankCache, cache_key};
+use crate::rerank_cache::{RerankCache, cache_key, round_score};
 use crate::reranker::{
-    hits_from_cache, meta_tokens, parse_scores, post_rerank, select_top, slim_hits,
+    hits_from_cache, meta_tokens, parse_scores_strict, post_rerank, select_top, slim_hits,
 };
 use crate::usage::UsageReporter;
 
@@ -151,7 +151,7 @@ struct RerankWork<'a> {
     documents: &'a [String],
     tokens: Vec<u64>,
     query_tokens: u64,
-    /// (发送列表下标, 已取整分数)；所有成功请求合并。
+    /// (发送列表下标, 原始分数)；所有成功请求合并，合并后才模拟远端截断与取整。
     scores: Mutex<Vec<(usize, f64)>>,
 }
 
@@ -193,7 +193,11 @@ impl BatchWork for RerankWork<'_> {
                 self.pool.config.instruct.as_deref(),
             )
             .await?;
-            let parsed = parse_scores(&payload, self.pool.config.score_precision);
+            let expected = self.pool.config.top_n.min(docs.len());
+            let parsed = parse_scores_strict(&payload, docs.len(), expected).map_err(|e| {
+                tracing::warn!(channel = %channel.name, "重排渠道响应不合规: {e}");
+                AttemptFailure::Transient(e)
+            })?;
             let tokens = meta_tokens(&payload);
             // rerank 无 prompt/completion 之分：总量记入 prompt，并按该渠道的 credential_id 记账。
             client.usage.report("rerank", &client.model, tokens, 0);
@@ -251,11 +255,16 @@ impl Reranker for ChannelPoolReranker {
             tracing::warn!("Rerank 渠道全部失败，沿用检索顺序: {error}");
             return Ok(hits.into_iter().take(top_n).collect());
         }
-        let ranked: Vec<(usize, f64)> = work
-            .scores
-            .into_inner()
-            .unwrap_or_else(|p| p.into_inner())
+        // 单条模式下远端按【原始分数】只返回前 top_n 个，OCE 再取整、全序排序。拆分后每个子请求各返回自己的
+        // 前 top_n，合并后候选可能多于 top_n；若直接取整排序，原始分数排在 top_n 之后、但取整后与第 top_n 名
+        // 同分的文档会按路径挤进来，结果与不拆分不一致。所以先按原始分数降序（同分按发送下标升序）
+        // 模拟一次远端截断，再走与单条模式完全相同的取整 / 过滤 / 全序 / 截断。
+        let mut merged = work.scores.into_inner().unwrap_or_else(|p| p.into_inner());
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        merged.truncate(top_n.min(documents.len()));
+        let ranked: Vec<(usize, f64)> = merged
             .into_iter()
+            .map(|(index, score)| (index, round_score(score, config.score_precision)))
             .filter(|&(index, score)| index < keep.len() && score >= config.min_score)
             .map(|(index, score)| (keep[index], score))
             .collect();

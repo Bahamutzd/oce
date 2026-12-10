@@ -204,12 +204,26 @@ impl CredentialConfiguredEmbedder {
             }
         }
         let mut channels = Vec::with_capacity(group.channels.len());
+        let mut too_small: Vec<String> = Vec::new();
         for c in &group.channels {
             let (Some(endpoint), Some(model)) = (non_empty(&c.endpoint), non_empty(&c.model))
             else {
                 tracing::warn!(channel = %c.name, "分组渠道缺少 endpoint 或 model，已跳过");
                 continue;
             };
+            // 切段窗口由分组决定、结果与渠道无关，不能按渠道重新切段：单请求字符上限装不下一个窗口的渠道
+            // 会被上游拒绝（400/413），只能排除。
+            let max_batch_chars = positive_usize(c.max_batch_chars, fb.max_batch_chars);
+            if max_batch_chars < max_input_chars {
+                tracing::warn!(
+                    channel = %c.name,
+                    max_batch_chars,
+                    max_input_chars,
+                    "分组渠道的 max_batch_chars 小于分组切段窗口 max_input_chars，已排除"
+                );
+                too_small.push(c.name.clone());
+                continue;
+            }
             channels.push(EmbedChannelConfig {
                 credential_id: c.id,
                 group_id: group.id,
@@ -220,7 +234,7 @@ impl CredentialConfiguredEmbedder {
                 model: model.to_owned(),
                 timeout_seconds: positive_f64(c.timeout_seconds, fb.timeout_seconds),
                 max_batch_size: positive_usize(c.max_batch_size, fb.max_batch_size),
-                max_batch_chars: positive_usize(c.max_batch_chars, fb.max_batch_chars),
+                max_batch_chars,
                 max_concurrency: positive_usize(c.max_concurrency, fb.max_concurrency),
                 // 限制空或 0 = 不限：不回落环境变量（环境变量的限额是给环境变量那个渠道配的）。
                 rpm: positive_u64(c.rate_limit),
@@ -231,6 +245,12 @@ impl CredentialConfiguredEmbedder {
             });
         }
         if channels.is_empty() {
+            if !too_small.is_empty() {
+                return Err(not_ready(format!(
+                    "没有可用渠道：渠道 {} 的单请求字符上限（max_batch_chars）小于分组切段窗口（max_input_chars={max_input_chars}）",
+                    too_small.join("、")
+                )));
+            }
             return Err(not_ready("没有可用渠道".into()));
         }
         ChannelPoolEmbedder::new(
