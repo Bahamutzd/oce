@@ -609,8 +609,7 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
   `RETRIEVAL_IDENT_TIMEOUT_SECONDS`、`RETRIEVAL_IDENT_READY_WAIT_SECONDS`、`RERANK_MIN_KEEP`。另补 Java/Kotlin/Go/C# 的符号定义模式（只影响新建索引）。
 
 **结果确定性与注解噪声（2026-12-10 补）**：① 同一问题两次调用结果不同，根源是硅基流动 rerank 分数每次有细微波动（旧二进制同样存在）：
-`RERANK_SCORE_PRECISION`（默认 3）取整后再排序、比较 `min_score`；管线所有排序（融合、合并、路径回填、源码优先、rerank 输出、词面）同分时统一用全序
-「分数降序 → 路径 → 起始行 → 内容哈希 → blob 名」，不依赖输入顺序、HashMap 遍历与并发完成顺序；`OpenAIReranker` 内加进程内 LRU 缓存
+`RERANK_SCORE_PRECISION`（默认 3）取整后再排序、比较 `min_score`；rerank 输出同分时用全序「分数降序 → 路径 → 起始行 → 内容哈希 → blob 名」（融合、合并、词面等其余环节同分本来就按首次出现顺序稳定排序，不动，保证无线索问题与旧版一致）；`OpenAIReranker` 内加进程内 LRU 缓存
 （`RERANK_CACHE_SIZE` 512、`RERANK_CACHE_TTL_SECONDS` 600，0 关闭；键 = 查询、模型、指令、按序候选哈希；请求失败的降级结果不缓存；
 凭据重载换委托时缓存随之清空）。② 注解类标识符：scope 里存在定义/处理用法 chunk 时，只贴 `@X` 的 chunk 不再进入通道输出（此前只排除在保底之外，
 会在 @CestcIgnore 题里把只贴注解的 Controller 带进融合、挤掉 LoginPluginController）；没有任何处理用法时不过滤。③ 无代码线索的问题通道不运行，
