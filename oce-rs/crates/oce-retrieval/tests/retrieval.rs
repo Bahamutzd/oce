@@ -2229,7 +2229,7 @@ async fn split_rerank_is_inert_without_multiple_strong_targets() {
 }
 
 #[tokio::test]
-async fn split_rerank_merges_sub_queries_by_max_score() {
+async fn split_rerank_lets_the_original_query_decide_the_order() {
     let subs = multi_subs();
     let reranker = Arc::new(split_reranker());
     let out = run_split(
@@ -2243,14 +2243,6 @@ async fn split_rerank_merges_sub_queries_by_max_score() {
     // 原问题与每个子问题对全部候选各调用一次（子问题数 + 1 次）。
     assert_eq!(subs.len(), 3);
     assert_eq!(reranker.sorted_calls(), split_queries_sorted());
-    // 幸存者取并集，每个候选取各子问题里的最高分；没有在任何子问题里幸存的（StringUtil、DateUtil）不出现。
-    assert_eq!(
-        paths(&out),
-        [SM4_UTIL, BCRYPT, ENCRYPT_DATA, SM4_CONFIG, LOGIN, USER]
-    );
-    let scores: Vec<f64> = out.iter().map(|h| h.score).collect();
-    assert_eq!(scores, [0.95, 0.93, 0.91, 0.88, 0.66, 0.52]);
-
     // 关闭开关：只用原问题，EncryptDecryptData 被淘汰。
     let reranker = Arc::new(split_reranker());
     let off = run_split(
@@ -2263,6 +2255,17 @@ async fn split_rerank_merges_sub_queries_by_max_score() {
     .await;
     assert_eq!(reranker.calls(), [MULTI_Q]);
     assert_eq!(paths(&off), [SM4_UTIL, SM4_CONFIG, BCRYPT, LOGIN]);
+
+    // 原问题的幸存者：相对顺序与分数都和不拆分时一致（子问题里更高的分数不改变它们）。
+    assert_eq!(&out[..off.len()], &off[..]);
+    // 只在子问题里幸存的候选排在后面，彼此按子问题里的最高分（EncryptDecryptData 0.91 > UserController 0.52），
+    // 分数封顶到原问题最后一个幸存者（LoginController 0.55）；哪个子问题都没留下的（StringUtil、DateUtil）不出现。
+    assert_eq!(
+        paths(&out),
+        [SM4_UTIL, SM4_CONFIG, BCRYPT, LOGIN, ENCRYPT_DATA, USER]
+    );
+    let scores: Vec<f64> = out.iter().map(|h| h.score).collect();
+    assert_eq!(scores, [0.92, 0.81, 0.73, 0.55, 0.55, 0.52]);
 }
 
 #[tokio::test]
@@ -2335,7 +2338,8 @@ async fn split_rerank_keeps_the_general_query_hit_stable() {
     assert!(!paths(&first).contains(&ENCRYPT_DATA));
     assert!(paths(&second).contains(&ENCRYPT_DATA));
 
-    // 拆分后它在通用子问题里拿到 0.91，每次都在，且结果逐位一致。
+    // 拆分后它在通用子问题里拿到 0.91，每次都在结果里（排在原问题幸存者之后；原问题这次是否留下它
+    // 决定它用原问题的 0.5 还是封顶后的 0.55，位置可以变）。
     let mut h = deps_with(
         FakeStore {
             default: split_candidates(),
@@ -2346,10 +2350,11 @@ async fn split_rerank_keeps_the_general_query_hit_stable() {
     );
     h.deps.reranker = Arc::new(flip());
     let on = RetrievalPipeline::new(h.deps, settings(), false);
-    let base = on.search(MULTI_Q, &blobs).await.unwrap().hits;
-    assert!(paths(&base).contains(&ENCRYPT_DATA), "{:?}", paths(&base));
-    for _ in 0..5 {
-        assert_eq!(on.search(MULTI_Q, &blobs).await.unwrap().hits, base);
+    for _ in 0..10 {
+        let hits = on.search(MULTI_Q, &blobs).await.unwrap().hits;
+        assert!(paths(&hits).contains(&ENCRYPT_DATA), "{:?}", paths(&hits));
+        // 原问题的幸存者始终排在前面、顺序不变。
+        assert_eq!(&paths(&hits)[..4], [SM4_UTIL, SM4_CONFIG, BCRYPT, LOGIN]);
     }
 }
 
@@ -2384,6 +2389,7 @@ async fn run_split_reserve(
 #[tokio::test]
 async fn split_rerank_reserves_each_sub_query_top_candidates() {
     // 通用子问题有 5 个高分候选，SM4、BCrypt 子问题的候选分数都低：只按合并分数选 6 个时 BCrypt 一个都进不去。
+    // 原问题没有打分表（一个幸存者都没有），合并退回按各子问题里的最高分排。
     let subs = multi_subs();
     let general: Vec<String> = (1..=5).map(|i| format!("src/G{i}.java")).collect();
     let [s1, s2, b1, b2] = ["S1", "S2", "B1", "B2"].map(|n| format!("src/{n}.java"));
@@ -2434,6 +2440,143 @@ async fn split_rerank_reserves_each_sub_query_top_candidates() {
     // 总上限 top_k/2 = 2：轮流分配，每个子问题至少保住第 1 名。
     let capped = run_split_reserve(reranker(), candidates.clone(), 4, 2).await;
     assert_eq!(paths(&capped), names(&[&general[0], &general[1], &s1, &b1]));
+}
+
+/// `scores`：原问题与三个子问题各自的打分表（下标 0 = 原问题，1..=3 = 各子问题）。
+fn scripted_with(tables: [Vec<(&str, f64)>; 4]) -> ScriptedReranker {
+    let subs = multi_subs();
+    let [original, general, sm4, bcrypt] = tables;
+    ScriptedReranker::new(vec![
+        (MULTI_Q, original),
+        (subs[0].as_str(), general),
+        (subs[1].as_str(), sm4),
+        (subs[2].as_str(), bcrypt),
+    ])
+}
+
+#[tokio::test]
+async fn split_reserve_fills_in_at_its_merged_position() {
+    // 原问题留下 O1..O5；X 只在通用子问题里幸存（0.95），合并后排在原问题幸存者之后。
+    // 只选 4 个时 X 靠保底进入结果，但位置按合并顺序在最后，不顶到第 1 位，分数也不超过原问题最后一个幸存者。
+    let names: Vec<String> = ["O1", "O2", "O3", "O4", "O5", "X"]
+        .iter()
+        .map(|n| format!("src/{n}.java"))
+        .collect();
+    let candidates: Vec<SearchHit> = names.iter().map(|p| hit(p, 1, 20, 0.5)).collect();
+    let n = |i: usize| names[i].as_str();
+    let reranker = Arc::new(scripted_with([
+        vec![
+            (n(0), 0.9),
+            (n(1), 0.85),
+            (n(2), 0.8),
+            (n(3), 0.75),
+            (n(4), 0.7),
+        ],
+        vec![(n(5), 0.95)],
+        vec![(n(2), 0.9)],
+        vec![(n(3), 0.9)],
+    ]));
+    let out = run_split_reserve(reranker, candidates.clone(), 4, 2).await;
+    assert_eq!(paths(&out), [n(0), n(1), n(2), n(5)]);
+    assert!(out[3].score <= 0.7, "{}", out[3].score);
+
+    // 不保底时 X 进不了前 4。
+    let reranker = Arc::new(scripted_with([
+        vec![
+            (n(0), 0.9),
+            (n(1), 0.85),
+            (n(2), 0.8),
+            (n(3), 0.75),
+            (n(4), 0.7),
+        ],
+        vec![(n(5), 0.95)],
+        vec![(n(2), 0.9)],
+        vec![(n(3), 0.9)],
+    ]));
+    let plain = run_split_reserve(reranker, candidates, 4, 0).await;
+    assert_eq!(paths(&plain), [n(0), n(1), n(2), n(3)]);
+}
+
+#[tokio::test]
+async fn identifier_and_split_reserves_share_the_cap() {
+    // 标识符通道保底 3 个不在候选里的片段，子问题也各有没入选的前几名：强制补入的总数不超过 final_select_k / 2。
+    let names: Vec<String> = (1..=8)
+        .map(|i| format!("src/O{i}.java"))
+        .chain(["X", "Y", "Z"].map(|n| format!("src/{n}.java")))
+        .collect();
+    let n = |i: usize| names[i].as_str();
+    let candidates: Vec<SearchHit> = names.iter().map(|p| hit(p, 1, 20, 0.5)).collect();
+    let tables = || {
+        let original: Vec<(&str, f64)> = (0..8).map(|i| (n(i), 0.9 - 0.02 * i as f64)).collect();
+        scripted_with([
+            original,
+            vec![(n(8), 0.95), (n(9), 0.9)],
+            vec![(n(10), 0.9)],
+            vec![(n(7), 0.95)],
+        ])
+    };
+    let ident_only: Vec<SearchHit> = ["I1", "I2", "I3"]
+        .iter()
+        .map(|p| text_hit(&format!("ident/{p}.java"), "SM4 BCrypt", 0.4))
+        .collect();
+    let run = |ident_reserved: bool, split_reserve: usize| {
+        let candidates = candidates.clone();
+        let reranker: Arc<dyn Reranker> = Arc::new(tables());
+        let ident = FakeIdent::new(IdentRecall {
+            hits: Vec::new(),
+            weight_scale: 1.0,
+            reserved: if ident_reserved {
+                vec![ReserveGroup {
+                    hits: ident_only.clone(),
+                    target: 3,
+                    top_n: false,
+                }]
+            } else {
+                Vec::new()
+            },
+            ..Default::default()
+        });
+        async move {
+            let mut blobs: Vec<String> = candidates.iter().map(|h| h.blob_name.clone()).collect();
+            blobs.extend(["I1", "I2", "I3"].map(|p| format!("blob:ident/{p}.java")));
+            let mut h = deps_with(
+                FakeStore {
+                    default: candidates,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            h.deps.reranker = reranker;
+            h.deps.ident_store = Some(ident);
+            let settings = RetrievalSettings {
+                final_select_k: 6,
+                ..settings()
+            };
+            RetrievalPipeline::new(h.deps, settings, false)
+                .with_symbol_extractor(no_symbols)
+                .with_rerank_split_reserve(split_reserve)
+                .search(MULTI_Q, &blobs)
+                .await
+                .unwrap()
+                .hits
+        }
+    };
+    let baseline = run(false, 0).await;
+    assert_eq!(paths(&baseline), (0..6).map(n).collect::<Vec<_>>());
+    let both = run(true, 2).await;
+    let forced: Vec<&str> = paths(&both)
+        .into_iter()
+        .filter(|p| !paths(&baseline).contains(p))
+        .collect();
+    assert_eq!(both.len(), 6);
+    assert!(forced.len() <= 6 / 2, "{forced:?}");
+    // 两类保底都分到了名额（轮流分配）。
+    assert!(forced.iter().any(|p| p.starts_with("ident/")), "{forced:?}");
+    assert!(
+        forced.iter().any(|p| !p.starts_with("ident/")),
+        "{forced:?}"
+    );
 }
 
 #[tokio::test]
@@ -2565,7 +2708,8 @@ async fn split_rerank_keeps_sub_results_whose_scores_equal_the_input() {
     );
     let got = paths(&out);
     assert_eq!(got[0], SM4_UTIL);
-    assert_eq!(out[0].score, 1.0);
+    // 排序与分数由原问题决定（Sm4Util 在原问题里 0.92）。
+    assert_eq!(out[0].score, 0.92);
     assert!(got.contains(&ENCRYPT_DATA), "{got:?}");
 
     // 对照：只凭分数推断（端口的默认实现）会把这个子问题误判成降级，整个拆分被丢弃、回退到原问题。
