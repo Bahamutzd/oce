@@ -550,8 +550,64 @@ fn attribute_section_open(b: &[u8], k: usize) -> bool {
     !(m > 0 && (is_ident_byte(b[m - 1]) || b[m - 1] == b')'))
 }
 
+/// 标记从 `i`（反引号）开始的模板字符串：字面部分不是代码，`${…}` 插值里是代码（其中的字符串、嵌套模板照样处理）。
+/// 返回模板结束之后的位置。
+fn mask_template(b: &[u8], mask: &mut [bool], i: usize) -> usize {
+    let len = b.len();
+    mask[i] = false;
+    let mut k = i + 1;
+    while k < len {
+        match b[k] {
+            b'\\' => {
+                let e = (k + 2).min(len);
+                mask[k..e].fill(false);
+                k = e;
+            }
+            b'`' => {
+                mask[k] = false;
+                return k + 1;
+            }
+            b'$' if b.get(k + 1) == Some(&b'{') => {
+                mask[k..k + 2].fill(false);
+                k += 2;
+                let mut depth = 1usize;
+                while k < len {
+                    match b[k] {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                mask[k] = false;
+                                k += 1;
+                                break;
+                            }
+                        }
+                        b'`' => {
+                            k = mask_template(b, mask, k);
+                            continue;
+                        }
+                        b'\'' | b'"' => {
+                            let e = skip_string(b, k, len);
+                            mask[k..e].fill(false);
+                            k = e;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            _ => {
+                mask[k] = false;
+                k += 1;
+            }
+        }
+    }
+    len
+}
+
 /// 逐字节标记是不是代码（不在字符串、注释里）：C 系语法（Java/Kotlin/C#/TS/JS）的近似词法。
-/// 块注释与模板字符串可以跨行；单/双引号字符串遇换行即止；行首（缩进后）是 `* ` 的行按文档注释处理
+/// 块注释与模板字符串可以跨行（模板的 `${…}` 插值仍是代码）；单/双引号字符串遇换行即止；行首（缩进后）是 `* ` 的行按文档注释处理
 /// （chunk 可能从块注释中间切开）。
 fn code_mask(b: &[u8]) -> Vec<bool> {
     let mut mask = vec![true; b.len()];
@@ -576,7 +632,11 @@ fn code_mask(b: &[u8]) -> Vec<bool> {
                 continue;
             }
         }
-        let end = if matches!(c, b'\'' | b'"' | b'`') {
+        if c == b'`' {
+            i = mask_template(b, &mut mask, i);
+            continue;
+        }
+        let end = if matches!(c, b'\'' | b'"') {
             skip_string(b, i, b.len())
         } else if let Some(e) = skip_comment(b, i, b.len()) {
             e
@@ -1891,6 +1951,9 @@ mod tests {
             "const v = this.reflection.get<string[]>(Roles.KEY, ctx.getHandler());",
             "return applyDecorators(Roles<string>('admin'), Get('/'));",
             "return applyDecorators(Roles, Get('/'));",
+            // 模板字符串插值里的运行时引用。
+            "registry[`auth:${Roles.KEY}`] = guard;",
+            "const k = `a${`b${Roles.KEY}`}`;",
             "export default Roles('admin');",
             "export default { Roles };",
             // import 别名：本文件用别名引用它。
@@ -1906,6 +1969,7 @@ mod tests {
             "@Roles('admin')\nfindAll() {}",
             "import { Roles } from '../roles/roles.decorator';\n@Roles(RoleEnum.admin)\nfindAll() {}",
             "// 用 @Roles 或 Roles 都行\nconst s = 'Roles';",
+            "const doc = `用 Roles 装饰器 ${1 + 2} 即可`;",
             "@Auth.Roles('admin')\nfindAll() {}",
             "import { /* 鉴权 */ Roles } from './roles';\n@Roles('admin')\nfindAll() {}",
             "@Roles('admin')\nfindAll(@Body() roles: string[]) { return roles; }",

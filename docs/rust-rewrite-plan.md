@@ -634,12 +634,13 @@ DFA 缓存 128 KiB、先判忽略再 stat（openidea 全量 statx 27274→18216�
 - 原则：定义判定宁严（误判会把普通符号的引用当噪声过滤），处理用法宁宽（认漏了才会把处理方过滤掉）。
 - 已知限制：NestJS 守卫只引用元数据键（`SKIP_AUTH_KEY`）而不出现装饰器名时，通道找不到守卫，靠语义召回；问句写 C# 特性全名
   （`AuthorizeAttribute`）而源码贴的是省略后缀的 `[Authorize]` 时，找不到贴用证据、不做数据驱动判定（问 `[Authorize]`、`@Authorize` 或
-  `Authorize` 即可）；小写开头的装饰器（`@debounce`）不参与数据驱动判定；Python 装饰器未支持。
+  `Authorize` 即可）；TS 的 `import { X as Y }` 与使用别名的代码被切到不同 chunk 时关联不上别名，那段代码可能被当作噪声；
+  小写开头的装饰器（`@debounce`）不参与数据驱动判定；Python 装饰器未支持。
 
 验证：用户服务器线上数据副本，旧二进制 4 轮、新二进制 2 轮各跑 16 题：新版 32 次结果里 31 次的文件集与旧版某一轮完全相同，
 余下 1 次是「审计日志」题第 7 个文件在 3 个候选间轮换（旧版 4 轮里也在轮换，含弱线索 Elasticsearch，不经过新代码）；检索中位数 630–650 ms 对 611–638 ms。
 测试机真实模型抽查 CleanArchitecture（C#）与 nestjs-boilerplate（TS）各 5 题，开/关 rerank 得分与旧版一致，
-nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 15 轮（P1×1 越界 panic、P2×约 41），除「全名问法」一条记为已知限制外均已修复。
+nestjs 题 `@Roles` 只贴装饰器的 `users.controller.ts` 不再进入通道输出。codex 审阅 16 轮（P1×1 越界 panic、P2×约 43），除「全名问法」「跨 chunk 的 import 别名」两条记为已知限制外均已修复。
 
 ## 10. 编译、测试与审阅流程
 
