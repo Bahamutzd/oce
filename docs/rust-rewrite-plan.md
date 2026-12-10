@@ -689,6 +689,23 @@ Qwen3-Reranker-8B 为 ¥0.28/百万）；与 token 量无关（25 条 4.9 万 to
 **刚建完索引时的 p95**：大仓库建完索引的几十秒内标识符签名还在构建（日志「标识符签名未就绪」），这期间个别查询约 2 s，
 所以 openidea 关 rerank 组的 p95 都在 2 s 左右；重启复用索引后没有这个现象，与嵌入平台无关。
 
+### 9.13 模型分组与渠道负载均衡（2026-12-10，已上线）
+
+设计见 [`model-groups-design.md`](model-groups-design.md)。一个分组 = 一个模型类（每种 kind 同时只启用一个），组内是同一模型在不同平台/密钥上的渠道，
+每个渠道单独设模型名、密钥与限制（RPM、TPM、并发、单请求条数），按 priority 分层主备、同层按剩余额度比例分摊，429/5xx/超时/鉴权失败时冷却并组内切换；
+RPM 与重排 TPM 为 60 秒精确滑动窗口，建索引为检索预留 10% 额度；重排按渠道「单次最多文档数」拆分请求并保证与不拆分逐位一致。
+没有启用分组时行为不变（只看未归组凭据，再回落环境变量）。迁移 `0005_model_groups`；管理接口 `/admin/model-groups*`；面板 oce-admin 的「凭据」页新增分组区。
+
+**开发与审阅**：契约 + 迁移由主会话定，存储层 / 渠道池 / 管理接口 / 面板四个子 agent 并行；codex（gpt-6.1-sol xhigh）审阅 5 轮
+（P1 共 6 条、P2 共 20 余条，均已修复，第 5 轮未发现 P0/P1）。最终 workspace 773 个测试、clippy、fmt 通过。
+**验证**：`tools/realmodel/groups-e2e.sh`（fake-model + `fault-proxy.py` 扮演渠道：额度大、额度小且 5% 返回 500、整体宕机；重排 ≤25 文档、RPM 120）
+flask / cc-switch 两遍（无分组 / 分组）得分与逐题 top_paths 完全一致、0 报错、上游 0 次 429；面板经 Playwright 对真实后端联调；
+线上数据副本上不分组与分组的 16 道原题前 3 名全部一致（不分组自身两遍完整列表一致 12/16，差异来自在线模型波动）。
+**上线**：线上二进制 `e2b659af`（rust/model-groups），嵌入分组「Qwen3-Embedding-0.6B」含两个 moark 渠道（各 ≤25 条/请求、不限速），
+重排分组「Qwen3-Reranker-0.6B」含硅基流动渠道（RPM 2000、TPM 100 万）；16 道原题检索两个 moark 渠道各 8 次、0 告警。
+**注意**：数据库已应用迁移 0005，不含该迁移的旧二进制会因 sqlx `VersionMissing(5)` 启动失败；回退须先
+`DELETE FROM _sqlx_migrations WHERE version = 5`（新表与新列对旧版本无害）再换回旧二进制，或恢复部署前的数据库备份。
+
 ## 10. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；
