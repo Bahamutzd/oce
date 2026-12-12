@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures::future::join_all;
 use oce_config::RetrievalSettings;
-use oce_core::errors::OceResult;
+use oce_core::errors::{OceError, OceResult};
 use oce_core::intent::QueryIntent;
 use oce_core::ports::{
     ChunkLookup, Embedder, ExactSearchStore, IdentSearchStore, PathSearchStore, Reranker,
@@ -79,7 +79,10 @@ pub struct RetrievalPipeline {
     rerank_split_reserve: usize,
 }
 
-type EmbedCell = Arc<OnceCell<Arc<Vec<f32>>>>;
+/// 请求内一个查询文本的嵌入结果。失败也留在单元里（`get_or_init` 而不是 `get_or_try_init`）：
+/// 路径分支与内容分支等同一个单元时，第一路失败（可能已走完一遍渠道故障切换）后另一路直接拿到同一个错误，
+/// 不再重新请求；重试与切换由渠道池负责。失败只在本次检索内共享，不进进程级缓存。
+type EmbedCell = Arc<OnceCell<Result<Arc<Vec<f32>>, Arc<OceError>>>>;
 
 /// 拆分重排的合并结果：原问题定顺序，子问题只决定「谁能进结果」。
 struct SplitRerank {
@@ -103,7 +106,7 @@ struct IdentReserve {
     counted: HashSet<HitKey>,
 }
 
-/// 请求内 embedding 缓存：同一文本只 embed 一次（并发请求同一文本时共享同一次调用）。
+/// 请求内 embedding 缓存：同一文本只 embed 一次（并发请求同一文本时共享同一次调用，失败也共享）。
 struct EmbedCache<'a> {
     embedder: &'a dyn Embedder,
     cells: Mutex<HashMap<String, EmbedCell>>,
@@ -125,10 +128,44 @@ impl<'a> EmbedCache<'a> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             cells.entry(text.to_owned()).or_default().clone()
         };
-        let vector = cell
-            .get_or_try_init(|| async { self.embedder.embed_query(text).await.map(Arc::new) })
-            .await?;
-        Ok(vector.clone())
+        let result = cell
+            .get_or_init(|| async {
+                self.embedder
+                    .embed_query(text)
+                    .await
+                    .map(Arc::new)
+                    .map_err(Arc::new)
+            })
+            .await;
+        match result {
+            Ok(vector) => Ok(vector.clone()),
+            Err(error) => Err(clone_error(error)),
+        }
+    }
+}
+
+/// `OceError` 没有实现 `Clone`（共享契约），按变体逐字段复制；新增变体时这里会编译失败、提醒补上。
+/// 保留原错误类别（`ServiceNotReady` 仍映射 503），不能统一转成基础设施错误。
+fn clone_error(error: &OceError) -> OceError {
+    match error {
+        OceError::Domain(m) => OceError::Domain(m.clone()),
+        OceError::InvalidCheckpointToken(m) => OceError::InvalidCheckpointToken(m.clone()),
+        OceError::ServiceNotReady(m) => OceError::ServiceNotReady(m.clone()),
+        OceError::NeedsReset(m) => OceError::NeedsReset(m.clone()),
+        OceError::CredentialConflict(m) => OceError::CredentialConflict(m.clone()),
+        OceError::ScopeRequired(m) => OceError::ScopeRequired(m.clone()),
+        OceError::Conflict(m) => OceError::Conflict(m.clone()),
+        OceError::NotFound(m) => OceError::NotFound(m.clone()),
+        OceError::Validation {
+            message,
+            code,
+            details,
+        } => OceError::Validation {
+            message: message.clone(),
+            code: code.clone(),
+            details: details.clone(),
+        },
+        OceError::Infrastructure(m) => OceError::Infrastructure(m.clone()),
     }
 }
 

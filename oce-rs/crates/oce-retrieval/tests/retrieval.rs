@@ -862,6 +862,56 @@ async fn path_branch_boosts_backfills_in_batch_and_embeds_once() {
     assert_eq!(embedder.count("where is the a file"), 1);
 }
 
+/// 查询嵌入总是失败的嵌入器：记调用次数；失败前让出调度，让并发的另一路先等在同一个请求内缓存单元上。
+#[derive(Default)]
+struct FailingEmbedder {
+    calls: Mutex<usize>,
+}
+
+#[async_trait]
+impl Embedder for FailingEmbedder {
+    async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| hash_vec(t)).collect())
+    }
+    async fn embed_query(&self, _text: &str) -> OceResult<Vec<f32>> {
+        *self.calls.lock().unwrap() += 1;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        Err(OceError::ServiceNotReady("no embedding channel".to_owned()))
+    }
+}
+
+#[tokio::test]
+async fn failed_query_embedding_is_shared_within_a_request() {
+    // 路径分支：路径召回与内容召回并发等同一个查询文本的嵌入。第一路失败后，另一路直接拿到同一个错误，
+    // 不再重新请求（原先 `get_or_try_init` 失败不留值，第二路会再走一遍完整的渠道故障切换）。
+    let store = FakeStore {
+        default: vec![hit("a.rs", 1, 2, 0.5)],
+        ..Default::default()
+    };
+    let mut h = deps_with(store, None, Some(FakePath { results: vec![] }));
+    let embedder = Arc::new(FailingEmbedder::default());
+    h.deps.embedder = embedder.clone();
+    let pipeline = RetrievalPipeline::new(h.deps, settings(), true);
+    let blobs = all_blobs(&["a.rs"]);
+    let error = pipeline
+        .search_with_intent("where is the a file", &blobs, QueryIntent::Path)
+        .await
+        .unwrap_err();
+    assert_eq!(*embedder.calls.lock().unwrap(), 1);
+    // 共享的错误保留原类别（SERVICE_NOT_READY 仍映射 503，不变成基础设施错误）。
+    assert_eq!(error.code(), "SERVICE_NOT_READY");
+    assert!(
+        error.to_string().contains("no embedding channel"),
+        "{error}"
+    );
+
+    // 失败只在本次检索内共享：下一次检索重新请求。
+    let _ = pipeline
+        .search_with_intent("where is the a file", &blobs, QueryIntent::Path)
+        .await;
+    assert_eq!(*embedder.calls.lock().unwrap(), 2);
+}
+
 #[tokio::test]
 async fn path_branch_requires_path_store_and_setting() {
     let store = FakeStore {
