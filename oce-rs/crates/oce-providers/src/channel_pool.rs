@@ -541,8 +541,14 @@ impl Channel {
         // 锁内取时间：别的线程可能刚用更新的时间戳推进过在途积分，锁外取的时间会比它旧。
         let now = Instant::now();
         let observer = self.observe().clone();
+        // 失败数与限流数也在两把锁内读：请求必须先在计数锁里 `begin()` 才可能失败或被限流，
+        // 持锁期间读到的失败计数不会超前于请求数。
+        let rate_limited = self.rate_limited.load(Ordering::Relaxed);
+        let failures = self.failures.load(Ordering::Relaxed);
         ChannelSnapshot {
             in_flight: state.in_flight,
+            rate_limited,
+            failures,
             cooldown: state
                 .cooldown_until
                 .map_or(0.0, |u| u.saturating_duration_since(now).as_secs_f64()),
@@ -563,22 +569,18 @@ impl Channel {
             max_batch_chars: self.max_batch_chars,
         };
         ChannelRuntimeReport {
-            stats: self.runtime_stats(&snap.observer, snap.in_flight, snap.cooldown),
+            stats: self.runtime_stats(&snap),
             observation: snap.observer.snapshot(limits, snap.reading),
         }
     }
 
     fn stats(&self) -> ChannelRuntimeStats {
         let snap = self.snapshot();
-        self.runtime_stats(&snap.observer, snap.in_flight, snap.cooldown)
+        self.runtime_stats(&snap)
     }
 
-    fn runtime_stats(
-        &self,
-        observer: &ChannelObserver,
-        in_flight: usize,
-        cooldown: f64,
-    ) -> ChannelRuntimeStats {
+    fn runtime_stats(&self, snap: &ChannelSnapshot) -> ChannelRuntimeStats {
+        let observer = &snap.observer;
         ChannelRuntimeStats {
             credential_id: self.id,
             kind: self.kind.clone(),
@@ -586,10 +588,10 @@ impl Channel {
             name: self.name.clone(),
             requests: observer.requests(),
             successes: observer.successes(),
-            rate_limited: self.rate_limited.load(Ordering::Relaxed),
-            failures: self.failures.load(Ordering::Relaxed),
-            in_flight: in_flight as u64,
-            cooldown_seconds: cooldown,
+            rate_limited: snap.rate_limited,
+            failures: snap.failures,
+            in_flight: snap.in_flight as u64,
+            cooldown_seconds: snap.cooldown,
             tokens: observer.tokens(),
         }
     }
@@ -598,6 +600,8 @@ impl Channel {
 /// [`Channel::snapshot`] 的结果：锁已释放，报表在锁外构造。
 struct ChannelSnapshot {
     in_flight: usize,
+    rate_limited: u64,
+    failures: u64,
     cooldown: f64,
     reading: crate::channel_observe::InFlightReading,
     observer: ChannelObserver,

@@ -242,6 +242,8 @@ struct Env {
     sink: Arc<AuditSink>,
     /// 生效的内存开关（输出里记录，A/B 时据此核对）。
     memory: MemorySettings,
+    /// 路径表实际是否有 int8 副本（全局 OCE_VECTOR_QUANT 且路径开关）。
+    vector_quant_paths_effective: bool,
     _tmp: Option<tempfile::TempDir>,
 }
 
@@ -286,11 +288,19 @@ async fn build_env(data_dir: Option<&PathBuf>) -> Result<Env, String> {
     s.retrieval.intent_provider_enabled = false;
     s.retrieval.query_rewrite_enabled = false;
     s.memory = memory_from_env()?;
+    // 路径表实际是否有 int8 副本还取决于全局开关 OCE_VECTOR_QUANT（向量库按「全局 且 路径」生效），
+    // 这里同时记下实际生效值，免得 A/B 记录与运行模式不符。
+    let vector_quant = std::env::var("OCE_VECTOR_QUANT")
+        .map_or(true, |v| !matches!(v.as_str(), "off" | "0" | "false"));
     eprintln!(
-        "memory: vector_quant_paths={} sqlite_idle_release_secs={}",
-        s.memory.vector_quant_paths, s.memory.sqlite_idle_release_secs
+        "memory: vector_quant={} vector_quant_paths={} (effective={}) sqlite_idle_release_secs={}",
+        vector_quant,
+        s.memory.vector_quant_paths,
+        vector_quant && s.memory.vector_quant_paths,
+        s.memory.sqlite_idle_release_secs
     );
     let memory = s.memory.clone();
+    let vector_quant_paths_effective = vector_quant && memory.vector_quant_paths;
     s.validate().map_err(|e| e.to_string())?;
     let dim = s.milvus.dense_dim;
     let sink = Arc::new(AuditSink::default());
@@ -306,6 +316,7 @@ async fn build_env(data_dir: Option<&PathBuf>) -> Result<Env, String> {
         container,
         sink,
         memory,
+        vector_quant_paths_effective,
         _tmp: tmp,
     })
 }
@@ -650,6 +661,7 @@ async fn run(cli: Cli, totals: SpanTotals) -> Result<(), String> {
         "index_concurrency": common.concurrency,
         "env_build_ms": env_build_ms,
         "memory": env.memory,
+        "vector_quant_paths_effective": env.vector_quant_paths_effective,
         "index": index.summary,
     });
     if let Some((queries, concurrency, iterations, _)) = search {
