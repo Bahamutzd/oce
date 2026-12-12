@@ -1,7 +1,8 @@
 //! 检索管线：dense+exact+path -> RRF 融合 -> source priority -> LLM rerank -> coverage select -> formatter
 //!
-//! 对应 Python `domain/services/{retrieval,formatter,selector,llm}`。管线内的并发一律用
-//! `futures::join!/join_all`，不使用 `tokio::spawn`（spawn 出去的任务看不到任务本地的 usage 账本）。
+//! 对应 Python `domain/services/{retrieval,formatter,selector,llm}`。管线内的并发一律在当前任务里做
+//! （`futures::join!/join_all`、`FuturesUnordered`、`tokio::select!`），不使用 `tokio::spawn`
+//! （spawn 出去的任务看不到任务本地的 usage 账本）。
 
 pub mod audit;
 pub mod formatter;

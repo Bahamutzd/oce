@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt;
 use futures::future::join_all;
+use futures::stream::FuturesUnordered;
 use oce_config::RetrievalSettings;
 use oce_core::errors::{OceError, OceResult};
 use oce_core::intent::QueryIntent;
@@ -97,6 +99,16 @@ struct SplitRerank {
     cap: Option<f64>,
     /// 各查询的幸存者（第一个是原问题），用于每个子问题的保底。
     per_query: Vec<Vec<SearchHit>>,
+}
+
+/// 拆分重排的结果。
+enum SplitOutcome {
+    /// 全部子问题（含原问题）都已评分：按「原问题定顺序」合并。
+    Merged(SplitRerank),
+    /// 某个子问题失败或未评分、拆分不可用，但原问题已评分：它的幸存者（已取整、按全序排）直接作单查询结果。
+    Original(Vec<SearchHit>),
+    /// 拆分不可用且原问题也失败或未评分（或没有拆分）：走单查询路径，对原问题再调用一次（原有降级行为）。
+    Unavailable,
 }
 
 /// 标识符保底的结果，另带 `top_n` 分组里已入选、已计入目标的成员：拆分时的子问题插入不能挤掉它们
@@ -554,14 +566,14 @@ impl RetrievalPipeline {
         let fused_order = hits.clone();
         let split = match &split_queries {
             Some(queries) => self.rerank_split(queries, &hits).await,
-            None => None,
+            None => SplitOutcome::Unavailable,
         };
         let mut split_survivors: Vec<Vec<SearchHit>> = Vec::new();
         let mut split_extra: Vec<SearchHit> = Vec::new();
         let mut split_sub_scores: HashMap<HitKey, f64> = HashMap::new();
         let mut split_cap: Option<f64> = None;
         let (mut reranked, tail) = match split {
-            Some(SplitRerank {
+            SplitOutcome::Merged(SplitRerank {
                 ranked,
                 extra,
                 sub_scores,
@@ -574,17 +586,22 @@ impl RetrievalPipeline {
                 split_cap = cap;
                 (ranked, Vec::new())
             }
-            None => match self.rerank_scored(&rerank_query, hits.clone()).await {
-                Ok(first) if use_llm => {
-                    self.rerank_until_exhausted(&rerank_query, hits, first)
-                        .await
+            // 拆分不可用但原问题已评分：它就是单查询路径再调一次原问题会拿到的结果（同样取整、按全序排），
+            // 直接按单查询回退规则使用（拆分只在不用 LLM 重排时进行，所以不需要续评分）。
+            SplitOutcome::Original(first) => (first, Vec::new()),
+            SplitOutcome::Unavailable => {
+                match self.rerank_scored(&rerank_query, hits.clone()).await {
+                    Ok(first) if use_llm => {
+                        self.rerank_until_exhausted(&rerank_query, hits, first)
+                            .await
+                    }
+                    Ok(first) => (first, Vec::new()),
+                    Err(error) => {
+                        warn!("Rerank failed: {error}, keeping fused order");
+                        (hits, Vec::new())
+                    }
                 }
-                Ok(first) => (first, Vec::new()),
-                Err(error) => {
-                    warn!("Rerank failed: {error}, keeping fused order");
-                    (hits, Vec::new())
-                }
-            },
+            }
         };
         // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
         if reranked.is_empty() && tail.is_empty() && split_extra.is_empty() {
@@ -743,36 +760,75 @@ impl RetrievalPipeline {
     /// 每个子问题（含排在最前的原问题）对全部候选各重排一次（并发），按「原问题定顺序」合并：
     /// 原问题的幸存者用原问题的分数与全序排在前面；只在子问题里幸存的候选排在后面，彼此按各子问题里的最高分排，
     /// 分数封顶到原问题最后一个幸存者（同 `fill_to_min_keep`）；原问题没有幸存者时全部按最高分排。
-    /// 结果与调用完成先后、候选输入顺序无关。
-    /// 任一子问题失败、或 reranker 报告原样返回了候选（未评分：`NoopReranker`、请求失败降级）时返回 `None`，
-    /// 调用方回退到单查询路径：降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。
-    async fn rerank_split(&self, queries: &[String], hits: &[SearchHit]) -> Option<SplitRerank> {
+    /// 结果与调用完成先后、候选输入顺序无关（按下标归位，不按完成顺序合并）。
+    /// 任一子问题失败、或 reranker 报告原样返回了候选（未评分：`NoopReranker`、请求失败降级）时拆分不可用：
+    /// 降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。这时不再等其余子问题——
+    /// 原问题已评分就直接用它的结果（[`SplitOutcome::Original`]，不再重复调用），还没完成就只等原问题；
+    /// 原问题自己失败或未评分时立即返回 [`SplitOutcome::Unavailable`]，由调用方按原有降级再调一次原问题。
+    async fn rerank_split(&self, queries: &[String], hits: &[SearchHit]) -> SplitOutcome {
         info!(
             "Rerank split into {} queries (original query included)",
             queries.len()
         );
-        let results = join_all(
-            queries
-                .iter()
-                .map(|q| self.rerank_sub_query(q, hits.to_vec())),
-        )
-        .await;
-        let mut per_query: Vec<Vec<SearchHit>> = Vec::with_capacity(results.len());
-        for result in results {
-            match result {
-                Ok(Some(survivors)) => per_query.push(survivors),
-                Ok(None) => {
-                    debug!(
-                        "Rerank sub-query returned unscored candidates; using the original query"
-                    );
-                    return None;
+        let Some((first, rest)) = queries.split_first() else {
+            return SplitOutcome::Unavailable;
+        };
+        let scored = |result: OceResult<Option<Vec<SearchHit>>>| match result {
+            Ok(Some(survivors)) => Some(survivors),
+            Ok(None) => {
+                debug!("Rerank sub-query returned unscored candidates; using the original query");
+                None
+            }
+            Err(error) => {
+                warn!("Rerank sub-query failed: {error}; using the original query");
+                None
+            }
+        };
+        let mut original = std::pin::pin!(self.rerank_sub_query(first, hits.to_vec()));
+        let mut subs: FuturesUnordered<_> = rest
+            .iter()
+            .enumerate()
+            .map(|(i, q)| async move { (i, self.rerank_sub_query(q, hits.to_vec()).await) })
+            .collect();
+        let mut original_survivors: Option<Vec<SearchHit>> = None;
+        let mut sub_survivors: Vec<Option<Vec<SearchHit>>> = vec![None; rest.len()];
+        let mut sub_failed = false;
+        // 两个分支都关闭（原问题已完成、子问题全部完成或已有子问题失败）时 `else` 退出。
+        loop {
+            tokio::select! {
+                result = &mut original, if original_survivors.is_none() => {
+                    let Some(survivors) = scored(result) else {
+                        return SplitOutcome::Unavailable;
+                    };
+                    if sub_failed {
+                        return SplitOutcome::Original(survivors);
+                    }
+                    original_survivors = Some(survivors);
                 }
-                Err(error) => {
-                    warn!("Rerank sub-query failed: {error}; using the original query");
-                    return None;
+                Some((i, result)) = subs.next(), if !sub_failed => {
+                    match scored(result) {
+                        Some(survivors) => sub_survivors[i] = Some(survivors),
+                        None => {
+                            sub_failed = true;
+                            if let Some(survivors) = original_survivors.take() {
+                                return SplitOutcome::Original(survivors);
+                            }
+                        }
+                    }
                 }
+                else => break,
             }
         }
+        // 走到这里说明没有子问题失败、各路都已完成；按下标归位（第一个是原问题），与完成先后无关。
+        let (Some(original), Some(sub_lists)) = (
+            original_survivors,
+            sub_survivors.into_iter().collect::<Option<Vec<_>>>(),
+        ) else {
+            return SplitOutcome::Unavailable;
+        };
+        let mut per_query: Vec<Vec<SearchHit>> = Vec::with_capacity(queries.len());
+        per_query.push(original);
+        per_query.extend(sub_lists);
         let mut best: HashMap<HitKey, SearchHit> = HashMap::new();
         for h in per_query.iter().flatten() {
             match best.entry(search_hit_key(h)) {
@@ -797,7 +853,7 @@ impl RetrievalPipeline {
         let Some(cap) = original.last().map(|h| h.score) else {
             let mut ranked: Vec<SearchHit> = best.into_values().collect();
             sort_rerank_output(&mut ranked);
-            return Some(SplitRerank {
+            return SplitOutcome::Merged(SplitRerank {
                 ranked,
                 extra: Vec::new(),
                 sub_scores: HashMap::new(),
@@ -814,7 +870,7 @@ impl RetrievalPipeline {
         for h in &mut extra {
             h.score = h.score.min(cap);
         }
-        Some(SplitRerank {
+        SplitOutcome::Merged(SplitRerank {
             ranked: original,
             extra,
             sub_scores,
