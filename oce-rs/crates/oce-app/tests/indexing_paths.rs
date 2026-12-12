@@ -142,6 +142,17 @@ impl Env {
         let uow = self.factory.begin().await.unwrap();
         uow.blobs().get(name).await.unwrap().unwrap()
     }
+
+    /// 文档嵌入的总条数（正文 chunk + 路径文档）。
+    fn embedded_texts(&self) -> usize {
+        self.embedder
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(Vec::len)
+            .sum()
+    }
 }
 
 impl Drop for Env {
@@ -241,4 +252,42 @@ async fn reuploading_already_ignored_blob_deletes_nothing() {
     assert!(env.index.deleted.lock().unwrap().is_empty());
     assert!(env.paths.deleted.lock().unwrap().is_empty());
     assert_eq!(env.blob(&ignored.blob_name).await.file_type, "ignored");
+}
+
+/// 没有任何有效 chunk 的 blob（空文件、纯空白）不再算路径向量：路径命中靠首个 chunk 回填成结果，
+/// 这类 blob 永远产生不了检索结果，只会占路径 top-k。有 chunk 的 blob 照常写路径向量，三者都 ready。
+#[tokio::test]
+async fn blobs_without_chunks_get_no_path_vector() {
+    let env = Env::new("no-chunk-path").await;
+    let code = item("code", "src/a.py", "x = 1\n");
+    let empty = item("empty", "src/empty.py", "");
+    let blank = item("blank", "src/blank.py", "\n   \n\t\n");
+    env.index_items(&[code.clone(), empty.clone(), blank.clone()])
+        .await;
+    for it in [&code, &empty, &blank] {
+        let blob = env.blob(&it.blob_name).await;
+        assert_eq!(blob.status, BlobStatus::Ready, "{}", it.path);
+    }
+    assert!(env.blob(&empty.blob_name).await.chunks.is_empty());
+    assert!(env.blob(&blank.blob_name).await.chunks.is_empty());
+    assert_eq!(
+        *env.paths.inserted.lock().unwrap(),
+        vec![code.blob_name.clone()]
+    );
+    // 一条正文 chunk + 一条路径文档；原来还要多嵌入两条无效的路径文档。
+    assert_eq!(env.embedded_texts(), 2);
+}
+
+/// 一组里全是没有有效 chunk 的 blob：不发任何嵌入请求，也不写路径向量，blob 照常 ready。
+#[tokio::test]
+async fn group_of_only_chunkless_blobs_makes_no_embedding_call() {
+    let env = Env::new("only-chunkless").await;
+    let empty = item("empty", "src/empty.py", "");
+    let blank = item("blank", "src/blank.py", "  \n");
+    env.index_items(&[empty.clone(), blank.clone()]).await;
+    for it in [&empty, &blank] {
+        assert_eq!(env.blob(&it.blob_name).await.status, BlobStatus::Ready);
+    }
+    assert_eq!(env.embedded_texts(), 0);
+    assert!(env.paths.inserted.lock().unwrap().is_empty());
 }
