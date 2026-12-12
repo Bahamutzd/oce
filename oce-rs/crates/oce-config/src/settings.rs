@@ -94,6 +94,10 @@ pub struct EmbeddingSettings {
     /// 每组 32 个文件，任一组完成立即补下一组；组内嵌入并发另受渠道 `max_concurrency` 约束，
     /// 调大会同时增加驻留原文与对上游的在途请求。
     pub sync_group_concurrency: usize,
+    /// 建索引时每次 `embed_documents` 交给嵌入器的 chunk 数（逻辑批，`EMBED_CHUNK_BATCH_SIZE`，默认 64；
+    /// 对应 Python `IndexingPipeline(embed_batch_size=64)`，Python 版没有对应配置）。真实 HTTP 请求的条数
+    /// 仍由渠道 `max_batch_size` / `max_batch_chars` 在逻辑批内部再拆，调大只减少逻辑批之间的尾批碎片。
+    pub chunk_batch_size: usize,
 }
 
 impl Default for EmbeddingSettings {
@@ -118,6 +122,7 @@ impl Default for EmbeddingSettings {
             tpm_burst_tokens: 0,
             tpm_optimistic_start: false,
             sync_group_concurrency: 2,
+            chunk_batch_size: 64,
         }
     }
 }
