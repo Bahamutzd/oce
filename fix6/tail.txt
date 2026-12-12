@@ -1,30 +1,30 @@
 test split_rerank_keeps_the_general_query_hit_stable ... ok
 test top_n_reserve_skips_selected_and_fills_the_missing_handler ... ok
 test translate_mode_skips_ascii_and_keeps_first_line ... ok
-test usage_intent_spreads_across_files ... ok
 test translate_mode_appends_english_hint_to_rerank_query ... ok
 test translate_mode_hint_reaches_rerank_in_path_branch_too ... ok
+test usage_intent_spreads_across_files ... ok
 test weighted_rrf_fusion_ranks_shared_hits_first ... ok
 test split_rerank_lets_the_original_query_take_the_last_quota ... ok
 
-test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.87s
+test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
 
      Running unittests src/lib.rs (target/debug/build/oce-server/1f24f07655e6098e/out/oce_server-1f24f07655e6098e)
 
 running 11 tests
 test cli::tests::tilde_expands_to_home ... ok
-test lenient::tests::rejects_invalid_scalars ... ok
 test lenient::tests::accepts_lax_scalars ... ok
+test lenient::tests::rejects_invalid_scalars ... ok
 test logging::tests::log_path_defaults_under_data_dir ... ok
 test logging::tests::retention_parses_units ... ok
 test logging::tests::rotation_parses_size_and_interval ... ok
-test logging::tests::interval_rotation_and_age_retention ... ok
-test logging::tests::verbosity_maps_to_levels ... ok
 test errors::tests::error_responses_unchanged ... ok
+test logging::tests::interval_rotation_and_age_retention ... ok
 test logging::tests::size_rotation_splits_files_and_keeps_n ... ok
+test logging::tests::verbosity_maps_to_levels ... ok
 test errors::tests::large_bodies_parse_correctly ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
 
      Running unittests src/main.rs (target/debug/build/oce-server/f265edb75ad72f15/out/oce-f265edb75ad72f15)
 
@@ -35,16 +35,16 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/api.rs (target/debug/build/oce-server/64cdb5890fbcd827/out/api-64cdb5890fbcd827)
 
 running 36 tests
-test admin_key_falls_back_to_api_key_when_unset ... ok
 test auth_happens_before_body_validation ... ok
 test batch_upload_validates_path_length ... ok
 test batch_upload_normalizes_checkpoint ... ok
-test checkpoint_and_blob_status ... ok
-test bulk_write_requests_ask_for_heap_trim ... ok
+test admin_key_falls_back_to_api_key_when_unset ... ok
 test business_errors_map_to_status_codes ... ok
+test bulk_write_requests_ask_for_heap_trim ... ok
+test checkpoint_and_blob_status ... ok
 test cors_preflight_only_when_configured ... ok
-test credential_group_fields_pass_through_and_serialize ... ok
 test cors_wildcard_does_not_panic_and_allows_any_origin ... ok
+test credential_group_fields_pass_through_and_serialize ... ok
 test credential_not_found_and_conflict ... ok
 test find_missing_maps_field_names ... ok
 test credentials_crud_status_codes_and_defaults ... ok
@@ -56,23 +56,23 @@ test malformed_json_and_type_errors_are_422_list ... ok
 test metrics_disabled_records_nothing ... ok
 test metrics_record_route_template_and_skip_health ... ok
 test model_groups_crud_and_runtime ... ok
-test model_groups_error_mapping_and_auth ... ok
 test model_groups_request_validation_422 ... ok
+test model_groups_error_mapping_and_auth ... ok
 test query_ints_accept_integral_floats ... ok
-test queue_and_gc_defaults ... ok
 test retrieval_maps_request_and_response ... ok
+test queue_and_gc_defaults ... ok
 test reports_clamp_and_validate ... ok
 test service_not_ready_is_503_with_retry_after ... ok
 test scalar_fields_accept_pydantic_lax_values ... ok
 test stats_window_is_not_clamped ... ok
 test storage_report_adds_memory_ledger ... ok
-test trailing_slash_redirects_with_307 ... ok
 test unknown_route_and_wrong_method ... ok
+test trailing_slash_redirects_with_307 ... ok
 test validation_error_carries_details ... ok
 test validation_error_does_not_echo_whole_body ... ok
 test body_over_2mb_is_accepted ... ok
 
-test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 
      Running tests/cli.rs (target/debug/build/oce-server/89dac57a1f64fa8b/out/cli-89dac57a1f64fa8b)
 
@@ -82,9 +82,9 @@ test missing_subcommand_exits_with_usage_error ... ok
 test serve_dotenv_syntax_error_does_not_leak_line ... ok
 test serve_accepts_reload_flag_syntax ... ok
 test serve_with_missing_env_file_exits_1 ... ok
-test init_creates_env_then_refuses_then_force_overwrites ... ok
 test verbose_flag_only_before_subcommand ... ok
 test version_subcommand_and_flag_print_same_line ... ok
+test init_creates_env_then_refuses_then_force_overwrites ... ok
 
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
@@ -112,8 +112,8 @@ test conn::tests::release_idle_restores_read_budget_and_keeps_data ... ok
 test ident_tests::annotation_definition_of_longer_name_does_not_mark_prefix_as_annotation ... ok
 test ident_tests::bench_existing_db ... ignored
 test ident_rank::tests::definition_check_stays_linear_on_long_lines ... ok
-test ident_tests::annotation_detected_from_definition_without_at_sign ... ok
 test ident_tests::csharp_entity_and_plain_ts_function_are_not_annotations ... ok
+test ident_tests::annotation_detected_from_definition_without_at_sign ... ok
 test ident_tests::deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries ... ok
 test ident_tests::csharp_and_ts_annotations_detected_from_definition ... ok
 test ident_tests::lookalike_definitions_without_application_keep_references ... ok
@@ -129,21 +129,22 @@ test ident_tests::postgres_substring_scope_and_incremental_when_configured ... o
 test ident_tests::handler_chunk_deep_in_candidates_is_still_verified ... ok
 test ident_tests::reserve_only_from_handler_usage_when_identifier_is_everywhere ... ok
 test ident_tests::reserve_prefers_filename_match_and_never_plain_annotation_usage ... ok
-test conn::tests::idle_release_waits_for_write_quiet ... ok
 test ident_tests::single_strong_identifier_gets_reserved_handler_chunks ... ok
 test ident_tests::sqlite_annotation_handlers_first ... ok
+test ident_tests::short_identifier_matches_brute_force_in_all_forms ... ok
 test ident_tests::sqlite_late_commit_below_watermark_is_repaired ... ok
 test ident_tests::sqlite_substring_scope_and_incremental ... ok
-test ident_tests::short_identifier_matches_brute_force_in_all_forms ... ok
 test ident_tests::stripped_annotation_hits_do_not_keep_their_score ... ok
+test ident_tests::sqlite_concurrent_syncs_end_consistent ... ok
 test ident_tests::table_creation_failure_is_retried ... ok
 test lookup::tests::begin_read_does_not_wait_for_writer_and_keeps_snapshot ... ok
 test lookup::tests::chain_members_shared_cache_follows_version ... ok
-test ident_tests::sqlite_concurrent_syncs_end_consistent ... ok
-test lookup::tests::postgres_begin_read_and_pending_when_configured ... ok
 test lookup::tests::pending_among_matches_blob_statuses ... ok
+test lookup::tests::postgres_begin_read_and_pending_when_configured ... ok
+test ident_tests::incremental_append_crosses_segment_boundary ... ok
 test ident_tests::sync_is_serialized_by_a_database_lock ... ok
 test tests::background_wal_checkpoint_keeps_data_and_advances ... ok
+test symbol::tests::large_scope_matches_direct_scope_query ... ok
 test tests::blob_upsert_overwrites_fields_and_chunks ... ok
 test tests::chain_lifecycle ... ok
 test tests::chunk_lookup_first_chunks_and_chain_members ... ok
@@ -152,68 +153,67 @@ test tests::concurrent_checkpoints_do_not_lose_updates ... ok
 test tests::delete_cascades_and_cleans_only_orphan_chunks ... ok
 test tests::expiry_and_touch ... ok
 test tests::find_pending_for_blobs_orders_and_limits ... ok
-test ident_tests::incremental_append_crosses_segment_boundary ... ok
 test tests::mark_status_if_only_updates_matching_status ... ok
 test tests::pending_and_staging_flow ... ok
 test tests::postgres_batch_write_paths_when_configured ... ok
 test tests::postgres_roundtrip_when_configured ... ok
 test tests::sqlite_batch_write_paths ... ok
 test tests::sqlite_content_sizes_match_get_many ... ok
-test symbol::tests::large_scope_matches_direct_scope_query ... ok
 test tests::sqlite_roundtrip ... ok
 test tests::symbol_search_scoring_scope_and_limits ... ok
 test tests::symbol_search_timeout_can_be_left_to_the_caller ... ok
+test conn::tests::idle_release_waits_for_write_quiet ... ok
 test tests::large_lists_are_batched ... ok
-[exact 规模参考] 30000 blobs / 240000 符号行，建库 4.370809894s
-  scope=   400 ids=Svc15000                     hits= 1 best=2.408657ms (scope 建 HashSet 301.724µs)
-  scope=   400 ids=mid7                         hits= 0 best=1.814744ms (scope 建 HashSet 301.724µs)
-  scope=   400 ids=common3                      hits= 0 best=2.022103ms (scope 建 HashSet 301.724µs)
-  scope=   400 ids=hot                          hits=30 best=16.066488ms (scope 建 HashSet 301.724µs)
-  scope=   400 ids=Svc15000,mid7,common3        hits= 1 best=3.952114ms (scope 建 HashSet 301.724µs)
-  scope=  2000 ids=Svc15000                     hits= 1 best=2.690384ms (scope 建 HashSet 1.860801ms)
-  scope=  2000 ids=mid7                         hits= 0 best=2.474359ms (scope 建 HashSet 1.860801ms)
-  scope=  2000 ids=common3                      hits= 0 best=39.337255ms (scope 建 HashSet 1.860801ms)
-  scope=  2000 ids=hot                          hits=30 best=409.875391ms (scope 建 HashSet 1.860801ms)
-  scope=  2000 ids=Svc15000,mid7,common3        hits= 1 best=46.249088ms (scope 建 HashSet 1.860801ms)
-  scope=  5000 ids=Svc15000                     hits= 1 best=3.103837ms (scope 建 HashSet 2.334267ms)
-  scope=  5000 ids=mid7                         hits= 0 best=2.948977ms (scope 建 HashSet 2.334267ms)
-  scope=  5000 ids=common3                      hits= 0 best=40.450257ms (scope 建 HashSet 2.334267ms)
-  scope=  5000 ids=hot                          hits=30 best=365.623914ms (scope 建 HashSet 2.334267ms)
-  scope=  5000 ids=Svc15000,mid7,common3        hits= 1 best=34.084321ms (scope 建 HashSet 2.334267ms)
-  scope= 20000 ids=Svc10000                     hits= 1 best=10.280126ms (scope 建 HashSet 9.864108ms)
-  scope= 20000 ids=mid7                         hits=20 best=11.316857ms (scope 建 HashSet 9.864108ms)
-  scope= 20000 ids=common3                      hits=30 best=63.880207ms (scope 建 HashSet 9.864108ms)
-  scope= 20000 ids=hot                          hits=30 best=298.726606ms (scope 建 HashSet 9.864108ms)
-  scope= 20000 ids=Svc10000,mid7,common3        hits=30 best=56.92254ms (scope 建 HashSet 9.864108ms)
-  scope= 30000 ids=Svc15000                     hits= 1 best=14.816068ms (scope 建 HashSet 15.076526ms)
-  scope= 30000 ids=mid7                         hits=30 best=16.078152ms (scope 建 HashSet 15.076526ms)
-  scope= 30000 ids=common3                      hits=30 best=59.777625ms (scope 建 HashSet 15.076526ms)
-  scope= 30000 ids=hot                          hits=30 best=316.748459ms (scope 建 HashSet 15.076526ms)
-  scope= 30000 ids=Svc15000,mid7,common3        hits=30 best=59.786161ms (scope 建 HashSet 15.076526ms)
-  拆分 scope=20000 id=mid7     全库行=   30 只计数=563.515µs 取回全部=413.474µs narrow_scope=10.263134ms（留 20 个 blob） 整个查询=11.025732ms
-  拆分 scope=20000 id=common3  全库行= 3000 只计数=9.882361ms 取回全部=20.946486ms narrow_scope=38.979697ms（留 600 个 blob） 整个查询=52.389252ms
-  拆分 scope=20000 id=hot      全库行=30000 只计数=86.649043ms 取回全部=177.340072ms narrow_scope=299.898181ms（留 600 个 blob） 整个查询=279.099985ms
+[exact 规模参考] 30000 blobs / 240000 符号行，建库 1.722533815s
+  scope=   400 ids=Svc15000                     hits= 1 best=854.271µs (scope 建 HashSet 154.053µs)
+  scope=   400 ids=mid7                         hits= 0 best=629.781µs (scope 建 HashSet 154.053µs)
+  scope=   400 ids=common3                      hits= 0 best=745.085µs (scope 建 HashSet 154.053µs)
+  scope=   400 ids=hot                          hits=30 best=8.409777ms (scope 建 HashSet 154.053µs)
+  scope=   400 ids=Svc15000,mid7,common3        hits= 1 best=1.62161ms (scope 建 HashSet 154.053µs)
+  scope=  2000 ids=Svc15000                     hits= 1 best=1.061564ms (scope 建 HashSet 738.776µs)
+  scope=  2000 ids=mid7                         hits= 0 best=1.242149ms (scope 建 HashSet 738.776µs)
+  scope=  2000 ids=common3                      hits= 0 best=27.862706ms (scope 建 HashSet 738.776µs)
+  scope=  2000 ids=hot                          hits=30 best=194.866947ms (scope 建 HashSet 738.776µs)
+  scope=  2000 ids=Svc15000,mid7,common3        hits= 1 best=24.092451ms (scope 建 HashSet 738.776µs)
+  scope=  5000 ids=Svc15000                     hits= 1 best=2.064529ms (scope 建 HashSet 2.68069ms)
+  scope=  5000 ids=mid7                         hits= 0 best=2.182067ms (scope 建 HashSet 2.68069ms)
+  scope=  5000 ids=common3                      hits= 0 best=27.156428ms (scope 建 HashSet 2.68069ms)
+  scope=  5000 ids=hot                          hits=30 best=236.553439ms (scope 建 HashSet 2.68069ms)
+  scope=  5000 ids=Svc15000,mid7,common3        hits= 1 best=27.98287ms (scope 建 HashSet 2.68069ms)
+  scope= 20000 ids=Svc10000                     hits= 1 best=7.151145ms (scope 建 HashSet 7.490238ms)
+  scope= 20000 ids=mid7                         hits=20 best=7.999647ms (scope 建 HashSet 7.490238ms)
+  scope= 20000 ids=common3                      hits=30 best=49.108498ms (scope 建 HashSet 7.490238ms)
+  scope= 20000 ids=hot                          hits=30 best=277.965778ms (scope 建 HashSet 7.490238ms)
+  scope= 20000 ids=Svc10000,mid7,common3        hits=30 best=47.310902ms (scope 建 HashSet 7.490238ms)
+  scope= 30000 ids=Svc15000                     hits= 1 best=10.987231ms (scope 建 HashSet 14.904219ms)
+  scope= 30000 ids=mid7                         hits=30 best=11.558454ms (scope 建 HashSet 14.904219ms)
+  scope= 30000 ids=common3                      hits=30 best=49.734494ms (scope 建 HashSet 14.904219ms)
+  scope= 30000 ids=hot                          hits=30 best=232.666696ms (scope 建 HashSet 14.904219ms)
+  scope= 30000 ids=Svc15000,mid7,common3        hits=30 best=53.229227ms (scope 建 HashSet 14.904219ms)
+  拆分 scope=20000 id=mid7     全库行=   30 只计数=621.128µs 取回全部=391.943µs narrow_scope=7.9755ms（留 20 个 blob） 整个查询=8.523138ms
+  拆分 scope=20000 id=common3  全库行= 3000 只计数=6.590347ms 取回全部=19.452261ms narrow_scope=36.830567ms（留 600 个 blob） 整个查询=48.261789ms
+  拆分 scope=20000 id=hot      全库行=30000 只计数=50.82518ms 取回全部=140.87586ms narrow_scope=226.964901ms（留 600 个 blob） 整个查询=188.170156ms
 test symbol::tests::large_scope_query_cost_reference ... ok
 
-test result: ok. 73 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.76s
+test result: ok. 73 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.61s
 
      Running tests/sqlite_idle_release.rs (target/debug/build/oce-store/9114bab95941f2a2/out/sqlite_idle_release-9114bab95941f2a2)
 
 running 1 test
 test metadata_db_releases_page_cache_after_write_quiet ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.20s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.17s
 
      Running unittests src/lib.rs (target/debug/build/oce-vector/2be9ceb104019886/out/oce_vector-2be9ceb104019886)
 
 running 61 tests
 test embedded::tests::delete_between_scan_and_readback_rescans ... ok
-test embedded::tests::delete_filter_threshold_and_empty_scope ... ok
 test embedded::tests::cancelled_queued_requests_are_skipped_and_do_not_affect_others ... ok
+test embedded::tests::delete_filter_threshold_and_empty_scope ... ok
 test embedded::tests::fill_reports_stale_hits ... ok
 test embedded::tests::idle_tracker_releases_once_after_a_quiet_period ... ok
-test embedded::tests::inline_and_blocking_paths_agree ... ok
 test embedded::tests::concurrent_queued_searches_equal_individual ... ok
+test embedded::tests::inline_and_blocking_paths_agree ... ok
 test embedded::tests::inline_rescan_yields_so_pending_write_can_finish ... ok
 test embedded::tests::non_resident_keeps_no_content_in_memory ... ok
 test embedded::tests::concurrent_searches_and_writes ... ok
@@ -223,8 +223,8 @@ test embedded::tests::f16_scores_match_roundtrip_reference_and_f32_within_tolera
 test embedded::tests::persistent_divergence_drops_hit_instead_of_wrong_content ... ok
 test embedded::tests::persists_across_reopen ... ok
 test embedded::tests::path_table_without_quant_is_exact_and_agrees_with_quant ... ok
-test embedded::tests::quantized_recall_at_30_on_random_vectors ... ok
 test embedded::tests::queued_requests_merge_into_one_scan_bit_identical ... ok
+test embedded::tests::quantized_recall_at_30_on_random_vectors ... ok
 test embedded::tests::queued_requests_with_different_keys_do_not_cross_contaminate ... ok
 test embedded::tests::random_ops_match_naive_model ... ok
 test embedded::tests::random_ops_match_naive_model_f16 ... ok
@@ -255,29 +255,29 @@ test milvus::tests::search_builds_filter_and_parses_hits ... ok
 test milvus::tests::upsert_body_bytes_match_old_json_construction ... ok
 test milvus::tests::upsert_truncates_content_on_char_boundary ... ok
 test scan_queue::tests::panic_in_scan_fails_only_that_batch ... ok
-test table::tests::f16_rows_round_trip_across_segments_and_swap_remove ... ok
+test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
 test table::tests::f32_mode_rows_are_bit_identical ... ok
+test table::tests::f16_rows_round_trip_across_segments_and_swap_remove ... ok
 test table::tests::heap_block_and_hash_table_model ... ok
-test table::tests::memory_stat_counts_effective_and_allocated_bytes ... ok
 test table::tests::q8_comes_from_f32_regardless_of_f16 ... ok
 test table::tests::resolve_blobs_cache_is_bounded ... ok
 test table::tests::resolve_blobs_cache_matches_uncached_and_invalidates ... ok
 test table::tests::resolve_blobs_cache_skips_overlong_names ... ok
 test tests::factory_applies_explicit_path_quant_switch ... ok
 test tests::factory_opens_embedded_and_creates_parent_dir ... ok
+test table::tests::memory_stat_counts_effective_and_allocated_bytes ... ok
 test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
-test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
 test embedded::tests::perf_smoke_100k_x_1024 ... ok
 
-test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.93s
+test result: ok. 61 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.49s
 
      Running tests/milvus_integration.rs (target/debug/build/oce-vector/f3f69930e04e6761/out/milvus_integration-f3f69930e04e6761)
 
 running 5 tests
-test stats_and_path_collection ... ok
 test large_scope_951_and_20000_blobs ... ok
-test search_batch_matches_single ... ok
 test scope_filters_empty_small_and_delete ... ok
+test search_batch_matches_single ... ok
+test stats_and_path_collection ... ok
 test upsert_overwrite_search_and_threshold ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -287,7 +287,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 running 1 test
 test idle_release_returns_sqlite_cache_memory ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.68s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
 
    Doc-tests oce_alloc
 
@@ -397,4 +397,4 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-===== [test] exit=0 (133s)
+===== [test] exit=0 (107s)
