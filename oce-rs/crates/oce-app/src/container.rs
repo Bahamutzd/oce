@@ -185,6 +185,9 @@ impl Container {
                 path_index_available.then(|| backend.paths.clone()),
                 settings.embedding.enabled,
             )
+            // 路径索引关闭时不写路径向量，但删除 / 重分类 blob 时照样删它的路径向量（向量后端总是建好路径表 /
+            // 路径集合）：关闭期间留下的残留会在重新开启后占路径召回的 top-k。
+            .with_path_cleanup(backend.paths.clone())
             .with_embed_concurrency(settings.embedding.max_concurrency)
             .with_embed_batch_size(settings.embedding.chunk_batch_size),
         );
