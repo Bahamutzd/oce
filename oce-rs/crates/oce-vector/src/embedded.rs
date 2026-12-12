@@ -119,7 +119,7 @@ fn load_table<M>(
 fn load_state(
     path: &Path,
     dim: usize,
-    quant: bool,
+    quant: TableQuant,
     f16: bool,
     resident: bool,
 ) -> rusqlite::Result<(State, usize)> {
@@ -146,7 +146,7 @@ fn load_state(
              FROM chunks ORDER BY rowid"
         },
         dim,
-        quant,
+        quant.chunks,
         &mut state.chunks,
         &mut bufs,
         |r| {
@@ -164,7 +164,7 @@ fn load_state(
         &tx,
         "SELECT path_id, blob_name, vector, path FROM paths ORDER BY rowid",
         dim,
-        quant,
+        quant.paths,
         &mut state.paths,
         &mut bufs,
         |r| {
@@ -271,11 +271,27 @@ struct State {
     paths: Table<PathMeta>,
 }
 
-impl State {
-    fn new(dim: usize, quant: bool, f16: bool) -> Self {
+/// 两张表各自是否维护 int8 粗排副本（见 `kernel::quant_enabled`、`kernel::quant_paths_enabled`）。
+#[derive(Debug, Clone, Copy)]
+struct TableQuant {
+    chunks: bool,
+    paths: bool,
+}
+
+impl TableQuant {
+    fn both(on: bool) -> Self {
         Self {
-            chunks: Table::new(dim, quant, f16),
-            paths: Table::new(dim, quant, f16),
+            chunks: on,
+            paths: on,
+        }
+    }
+}
+
+impl State {
+    fn new(dim: usize, quant: TableQuant, f16: bool) -> Self {
+        Self {
+            chunks: Table::new(dim, quant.chunks, f16),
+            paths: Table::new(dim, quant.paths, f16),
         }
     }
 }
@@ -606,8 +622,8 @@ pub struct EmbeddedVectorStore {
     write_gate: Arc<tokio::sync::Mutex<()>>,
     path: PathBuf,
     dim: usize,
-    /// 是否维护 int8 粗排副本（见 `kernel::quant_enabled`）。
-    quant: bool,
+    /// 两张表各自是否维护 int8 粗排副本（见 `kernel::quant_enabled`、`kernel::quant_paths_enabled`）。
+    quant: TableQuant,
     /// 精排副本是否存 f16（见 `kernel::f16_enabled`）。
     f16: bool,
     /// 正文是否常驻内存（见 `content_resident`）。
@@ -617,9 +633,31 @@ pub struct EmbeddedVectorStore {
 }
 
 impl EmbeddedVectorStore {
-    /// 打开（不存在则创建）SQLite 文件并把全部向量载入内存。
+    /// 打开（不存在则创建）SQLite 文件并把全部向量载入内存。int8 粗排副本按 `OCE_VECTOR_QUANT`
+    /// （两张表）与 `OCE_VECTOR_QUANT_PATHS`（只路径表）决定，默认两张表都维护。
     pub async fn open(path: impl AsRef<Path>, dim: usize) -> OceResult<Self> {
-        Self::open_with(path, dim, kernel::quant_enabled()).await
+        let quant = kernel::quant_enabled();
+        let quant = TableQuant {
+            chunks: quant,
+            paths: quant && kernel::quant_paths_enabled(),
+        };
+        Self::open_inner(path, dim, quant, kernel::f16_enabled(), content_resident()).await
+    }
+
+    /// 分别指定 chunk 表与路径表是否维护 int8 粗排副本（测试与基准用）。
+    pub async fn open_with_table_quant(
+        path: impl AsRef<Path>,
+        dim: usize,
+        quant_chunks: bool,
+        quant_paths: bool,
+        f16: bool,
+        resident: bool,
+    ) -> OceResult<Self> {
+        let quant = TableQuant {
+            chunks: quant_chunks,
+            paths: quant_paths,
+        };
+        Self::open_inner(path, dim, quant, f16, resident).await
     }
 
     /// 显式指定 int8 粗排与 f16 精排副本两个开关（测试与基准用）。
@@ -629,7 +667,7 @@ impl EmbeddedVectorStore {
         quant: bool,
         f16: bool,
     ) -> OceResult<Self> {
-        Self::open_inner(path, dim, quant, f16, content_resident()).await
+        Self::open_inner(path, dim, TableQuant::both(quant), f16, content_resident()).await
     }
 
     /// 同时显式指定正文是否常驻（测试与基准用）。
@@ -640,18 +678,25 @@ impl EmbeddedVectorStore {
         f16: bool,
         resident: bool,
     ) -> OceResult<Self> {
-        Self::open_inner(path, dim, quant, f16, resident).await
+        Self::open_inner(path, dim, TableQuant::both(quant), f16, resident).await
     }
 
     /// 显式指定是否启用 int8 粗排 + f32 精排（默认开启，环境变量 `OCE_VECTOR_QUANT=off` 可关闭）。
     pub async fn open_with(path: impl AsRef<Path>, dim: usize, quant: bool) -> OceResult<Self> {
-        Self::open_inner(path, dim, quant, kernel::f16_enabled(), content_resident()).await
+        Self::open_inner(
+            path,
+            dim,
+            TableQuant::both(quant),
+            kernel::f16_enabled(),
+            content_resident(),
+        )
+        .await
     }
 
     async fn open_inner(
         path: impl AsRef<Path>,
         dim: usize,
-        quant: bool,
+        quant: TableQuant,
         f16: bool,
         resident: bool,
     ) -> OceResult<Self> {
@@ -955,7 +1000,7 @@ impl EmbeddedVectorStore {
         self.resident.store(true, Ordering::Relaxed);
         let rows: Vec<_> = items
             .iter()
-            .map(|i| chunk_row(i, self.quant, true))
+            .map(|i| chunk_row(i, self.quant.chunks, true))
             .collect();
         if let Ok(mut st) = self.state.write() {
             for r in rows {
@@ -1037,7 +1082,7 @@ impl VectorIndex for EmbeddedVectorStore {
         let resident = self.is_resident();
         let prepared: Vec<_> = items
             .iter()
-            .map(|i| chunk_row(i, self.quant, resident))
+            .map(|i| chunk_row(i, self.quant.chunks, resident))
             .collect();
         let encoded: Vec<Vec<u8>> = items
             .iter()
@@ -1160,7 +1205,10 @@ impl PathSearchStore for EmbeddedVectorStore {
         for d in path_docs {
             self.check_dim(&d.path_vector)?;
         }
-        let prepared: Vec<_> = path_docs.iter().map(|d| path_row(d, self.quant)).collect();
+        let prepared: Vec<_> = path_docs
+            .iter()
+            .map(|d| path_row(d, self.quant.paths))
+            .collect();
         let encoded: Vec<Vec<u8>> = path_docs
             .iter()
             .map(|d| encode_vector(&d.path_vector))
@@ -1490,6 +1538,149 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 只关路径表 int8（`OCE_VECTOR_QUANT_PATHS=off` 对应的布局）：路径检索变成精排全扫描，结果与独立的精确参照
+    /// 逐位相同；与「int8 粗排 + f16 精排」相比，同一路径的分数位模式相同、top-k 一致或更精确；
+    /// chunk 表不受影响，路径表不再有 int8 副本。
+    #[tokio::test]
+    async fn path_table_without_quant_is_exact_and_agrees_with_quant() {
+        crate::kernel::set_quant_min_rows(1);
+        crate::kernel::set_min_shard_work(1 << 12);
+        let dim = 64;
+        let mut rng = Rng(8086);
+        let docs: Vec<PathDoc> = (0..3000)
+            .map(|i| PathDoc {
+                path_id: format!("path_{i:05}"),
+                blob_name: blob(i % 97),
+                path: format!("p/{i}.rs"),
+                path_document: String::new(),
+                path_vector: rng.vec(dim),
+            })
+            .collect();
+        let chunks: Vec<VectorItem> = (0..50)
+            .map(|i| item(&format!("c{i:03}"), &blob(i), rng.vec(dim)))
+            .collect();
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let both = EmbeddedVectorStore::open_with_table_quant(
+            d1.path().join("v.db"),
+            dim,
+            true,
+            true,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let exact = EmbeddedVectorStore::open_with_table_quant(
+            d2.path().join("v.db"),
+            dim,
+            true,
+            false,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        for s in [&both, &exact] {
+            s.insert(&docs).await.unwrap();
+            s.upsert(&chunks).await.unwrap();
+        }
+        let score_of: std::collections::HashMap<&str, Vec<f32>> = docs
+            .iter()
+            .map(|d| (d.path.as_str(), roundtrip_f16(&normalized(&d.path_vector))))
+            .collect();
+        let scope: Vec<String> = (0..60).map(blob).collect();
+        let (mut agree, mut total, mut same_lists) = (0usize, 0usize, 0usize);
+        let queries = 40;
+        for qi in 0..queries {
+            let q = rng.vec(dim);
+            let qn = normalized(&q);
+            let allowed = (qi % 2 == 1).then_some(scope.as_slice());
+            let k = 20;
+            // 精确参照：scope 内全部路径的精确分，降序、同分按 path_id。
+            let mut want: Vec<(f32, &PathDoc)> = docs
+                .iter()
+                .filter(|d| allowed.is_none_or(|a| a.contains(&d.blob_name)))
+                .map(|d| (crate::kernel::dot(&score_of[d.path.as_str()], &qn), d))
+                .collect();
+            want.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| a.1.path_id.cmp(&b.1.path_id))
+            });
+            want.truncate(k);
+            let want: Vec<(String, u64)> = want
+                .into_iter()
+                .map(|(s, d)| (d.path.clone(), f64::from(s).to_bits()))
+                .collect();
+            let got_exact: Vec<(String, u64)> = exact
+                .search_paths(&q, allowed, k)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.path, h.score.to_bits()))
+                .collect();
+            assert_eq!(
+                got_exact, want,
+                "关闭路径 int8 后应是精确 top-k（第 {qi} 个查询）"
+            );
+            let got_quant = both.search_paths(&q, allowed, k).await.unwrap();
+            for h in &got_quant {
+                let s = crate::kernel::dot(&score_of[h.path.as_str()], &qn);
+                assert_eq!(
+                    h.score.to_bits(),
+                    f64::from(s).to_bits(),
+                    "同一路径两种模式分数位模式相同"
+                );
+            }
+            let quant_list: Vec<(String, u64)> = got_quant
+                .iter()
+                .map(|h| (h.path.clone(), h.score.to_bits()))
+                .collect();
+            same_lists += usize::from(quant_list == got_exact);
+            agree += quant_list.iter().filter(|x| got_exact.contains(x)).count();
+            total += got_exact.len();
+        }
+        let recall = agree as f64 / total as f64;
+        assert!(recall >= 0.98, "int8 粗排相对精确 top-k 的召回 {recall}");
+        assert!(
+            same_lists * 10 >= queries * 9,
+            "绝大多数查询两种模式 top-k 完全一致：{same_lists}/{queries}"
+        );
+        // 布局：路径表没有 int8 副本，chunk 表照旧。
+        let (sb, se) = (both.stats().await.unwrap(), exact.stats().await.unwrap());
+        let (pb, pe) = (
+            sb.collections[1].memory.clone().unwrap(),
+            se.collections[1].memory.clone().unwrap(),
+        );
+        assert!(pb.quant && !pe.quant);
+        assert_eq!(pe.quant_bytes, 0);
+        assert_eq!(pb.quant_bytes, (3000 * dim + 3000 * 4) as i64);
+        assert!(se.collections[0].memory.as_ref().unwrap().quant);
+        // chunk 检索两种布局逐位相同。
+        let q = rng.vec(dim);
+        let (a, b) = (
+            both.search("", &q, None, 10, -2.0).await.unwrap(),
+            exact.search("", &q, None, 10, -2.0).await.unwrap(),
+        );
+        assert_eq!(
+            a.iter().map(hit_key).collect::<Vec<_>>(),
+            b.iter().map(hit_key).collect::<Vec<_>>()
+        );
+        // 重启加载后路径表仍按配置不建 int8 副本，结果不变。
+        drop(exact);
+        let reopened = EmbeddedVectorStore::open_with_table_quant(
+            d2.path().join("v.db"),
+            dim,
+            true,
+            false,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!reopened.state.read().unwrap().paths.has_quant());
+        assert!(reopened.state.read().unwrap().chunks.has_quant());
     }
 
     #[tokio::test]
