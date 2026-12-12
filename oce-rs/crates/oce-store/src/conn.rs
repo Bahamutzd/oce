@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use oce_core::OceError;
 use oce_db::{DbPool, MAX_BIND_PARAMS};
-use sqlx::{PgConnection, Postgres, SqliteConnection, Transaction};
+use sqlx::{PgConnection, Postgres, SqliteConnection, SqlitePool, Transaction};
 use tokio::sync::Mutex;
 
 /// 借用的连接（事务内或池连接），按方言分派。
@@ -79,6 +79,34 @@ pub(crate) async fn shrink_idle(pool: &DbPool) {
             .execute(&mut **conn)
             .await;
     }
+}
+
+/// 只读连接的页缓存预算：SQLite 默认值（2000 KiB）。写事务开始时 [`begin`] 把连接设成 16MB，
+/// 写入静默后 [`release_idle`] 把空闲连接恢复成这个值，后续借到这条连接的只读查询不会再把页缓存涨回 16MB。
+const SQLITE_READ_CACHE_PRAGMA: &str = "PRAGMA cache_size = -2000";
+
+/// 写入静默后释放元数据库连接缓存：对池里当前空闲的每条连接恢复只读页缓存预算并 `shrink_memory`
+/// （页缓存归还分配器）。忙连接不抢，留到下一次。返回处理的连接数。不改变任何数据与查询结果。
+///
+/// sqlx 自己会关闭空闲超过 10 分钟、或存活超过 30 分钟的连接，但这期间（以及一直被零星查询使用的连接）
+/// 写事务留下的最多 16MB 页缓存会一直常驻；这里在写入静默后尽早还回去。
+pub(crate) async fn release_idle(pool: &SqlitePool) -> usize {
+    let mut held = Vec::new();
+    for _ in 0..pool.size() {
+        match pool.try_acquire() {
+            Some(conn) => held.push(conn),
+            None => break,
+        }
+    }
+    for conn in &mut held {
+        let _ = sqlx::query(SQLITE_READ_CACHE_PRAGMA)
+            .execute(&mut **conn)
+            .await;
+        let _ = sqlx::query("PRAGMA shrink_memory")
+            .execute(&mut **conn)
+            .await;
+    }
+    held.len()
 }
 
 /// 事务（按方言）。
@@ -238,12 +266,22 @@ pub(crate) use qb;
 /// 所以每隔若干次提交在**另一条池连接**上异步做一次。持久性不变：`synchronous=NORMAL` 下提交本来就不 fsync WAL，
 /// 数据在 checkpoint 完成前靠 WAL 保护，崩溃恢复与原来一致。
 /// 同一时刻只跑一个 checkpoint；失败只记日志（下次提交再试，WAL 有 `wal_autocheckpoint` 兜底）。
+///
+/// 同时负责「写入静默后释放连接缓存」（见 [`release_idle`]）：每次写提交后若还没有排队的释放任务就排一个，
+/// 任务等到一个完整周期（`oce_alloc::sqlite_idle_release`，默认 30 秒）里没有新提交、且池里此刻没有连接在用，
+/// 才释放一次；之后再有写提交会重新排队。
 #[derive(Default)]
 pub(crate) struct WalCheckpointer {
-    commits: std::sync::atomic::AtomicU64,
+    commits: Arc<std::sync::atomic::AtomicU64>,
     running: Arc<std::sync::atomic::AtomicBool>,
     /// 后台 checkpoint 执行完成（无论成败）的次数，供测试独立观察后台任务确实跑过。
     completed: Arc<std::sync::atomic::AtomicU64>,
+    /// 是否已排队一个「写入静默后释放连接缓存」的任务。
+    release_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// 空闲释放执行完成的次数（测试观察用）。
+    released: Arc<std::sync::atomic::AtomicU64>,
+    /// 测试用：覆盖释放周期（`None` 用进程级配置 `oce_alloc::sqlite_idle_release`）。
+    idle_period: Option<std::time::Duration>,
 }
 
 /// 每多少次写提交触发一次后台 checkpoint（约 8 批 × 数 MB 脏页，A/B 中 4 与 8 相当）。
@@ -255,6 +293,11 @@ impl WalCheckpointer {
         self.completed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn idle_releases(&self) -> u64 {
+        self.released.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// 在一次成功的写提交之后调用；非 SQLite、单连接（内存库）池不做。
     pub(crate) fn after_commit(&self, pool: &DbPool) {
         use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
@@ -264,6 +307,7 @@ impl WalCheckpointer {
             return;
         }
         let n = self.commits.fetch_add(1, Relaxed) + 1;
+        self.schedule_idle_release(pool);
         if n % CHECKPOINT_EVERY_COMMITS != 0 || self.running.swap(true, AcqRel) {
             return;
         }
@@ -280,5 +324,171 @@ impl WalCheckpointer {
             completed.fetch_add(1, Relaxed);
             running.store(false, Release);
         });
+    }
+
+    fn schedule_idle_release(&self, pool: &SqlitePool) {
+        use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+        let Some(period) = self.idle_period.or_else(oce_alloc::sqlite_idle_release) else {
+            return;
+        };
+        if self.release_pending.swap(true, AcqRel) {
+            return;
+        }
+        let pool = pool.clone();
+        let commits = self.commits.clone();
+        let pending = self.release_pending.clone();
+        let released = self.released.clone();
+        tokio::spawn(async move {
+            let mut seen = commits.load(Relaxed);
+            loop {
+                tokio::time::sleep(period).await;
+                if pool.is_closed() {
+                    pending.store(false, Release);
+                    return;
+                }
+                let now = commits.load(Relaxed);
+                // 这个周期里有新提交，或此刻还有连接在用（查询正在进行）：再等一个周期，热查询期间不动。
+                if now != seen || pool.num_idle() < pool.size() as usize {
+                    seen = now;
+                    continue;
+                }
+                break;
+            }
+            // 先清标记再释放：释放期间到来的提交会重新排队一轮，不会漏。
+            pending.store(false, Release);
+            let n = release_idle(&pool).await;
+            if n > 0 {
+                // 归还的页缓存回到 glibc 后仍计入 RSS：请后台整理任务择机还给系统（有防抖）。
+                oce_alloc::request_trim();
+            }
+            released.fetch_add(1, Relaxed);
+            tracing::debug!(connections = n, "元数据库写入静默，已释放连接页缓存");
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    async fn file_pool() -> DbPool {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("oce-store-conn-test-{}-{n}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let url = format!("sqlite+aiosqlite:///{}", path.display());
+        oce_db::connect_and_migrate(&url, 4, 0).await.unwrap()
+    }
+
+    /// 用写事务（16MB 预算）写一张探测表，让写连接的页缓存涨上来。
+    async fn write_probe(pool: &DbPool, rows: usize) {
+        let mut tx = begin(pool).await.unwrap();
+        let Tx::Sqlite(t) = &mut tx else {
+            unreachable!()
+        };
+        sqlx::query("CREATE TABLE IF NOT EXISTS probe (x BLOB)")
+            .execute(&mut **t)
+            .await
+            .unwrap();
+        for _ in 0..rows {
+            sqlx::query("INSERT INTO probe VALUES (randomblob(4000))")
+                .execute(&mut **t)
+                .await
+                .unwrap();
+        }
+        let Tx::Sqlite(t) = tx else { unreachable!() };
+        t.commit().await.unwrap();
+    }
+
+    async fn wait_all_idle(pool: &SqlitePool) {
+        for _ in 0..200 {
+            if pool.num_idle() >= pool.size() as usize {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("连接没有全部回到空闲队列");
+    }
+
+    /// release_idle：空闲连接的页缓存预算恢复成只读默认值，数据与查询结果不变。
+    #[tokio::test]
+    async fn release_idle_restores_read_budget_and_keeps_data() {
+        let pool = file_pool().await;
+        let DbPool::Sqlite(sp) = &pool else {
+            unreachable!()
+        };
+        write_probe(&pool, 300).await;
+        // sqlx 归还连接是异步的：等写事务的连接回到空闲队列（后台释放任务也是等到池里全部空闲才动手）。
+        wait_all_idle(sp).await;
+        let n = release_idle(sp).await;
+        assert!(n >= 1, "至少有一条空闲连接被处理");
+        // 同时借出池里全部连接，逐条确认预算已恢复（新开的连接本来就是默认值）。
+        let mut held = Vec::new();
+        for _ in 0..sp.size() {
+            held.push(sp.acquire().await.unwrap());
+        }
+        for conn in &mut held {
+            let size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            assert_eq!(size, -2000);
+        }
+        drop(held);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM probe")
+            .fetch_one(sp)
+            .await
+            .unwrap();
+        assert_eq!(count, 300);
+        // 写事务照常把预算设回 16MB。
+        let mut tx = begin(&pool).await.unwrap();
+        let Tx::Sqlite(t) = &mut tx else {
+            unreachable!()
+        };
+        let size: i64 = sqlx::query_scalar("PRAGMA cache_size")
+            .fetch_one(&mut **t)
+            .await
+            .unwrap();
+        assert_eq!(size, -16384);
+    }
+
+    /// 写提交后排队的释放任务：连续提交期间不释放，静默一个周期后释放一次；之后的提交重新排队。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_release_waits_for_write_quiet() {
+        let pool = file_pool().await;
+        let cp = WalCheckpointer {
+            idle_period: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+        for _ in 0..12 {
+            write_probe(&pool, 5).await;
+            cp.after_commit(&pool);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(cp.idle_releases(), 0, "持续写入期间不释放");
+        let wait = |want: u64| {
+            let cp = &cp;
+            async move {
+                for _ in 0..100 {
+                    if cp.idle_releases() >= want {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                cp.idle_releases()
+            }
+        };
+        assert_eq!(wait(1).await, 1, "静默一个周期后释放一次");
+        assert!(!cp.release_pending.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(cp.idle_releases(), 1, "没有新写入就不重复释放");
+        write_probe(&pool, 5).await;
+        cp.after_commit(&pool);
+        assert_eq!(wait(2).await, 2, "新的写入之后再释放一次");
     }
 }

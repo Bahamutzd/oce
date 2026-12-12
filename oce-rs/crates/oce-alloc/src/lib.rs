@@ -13,10 +13,13 @@
 //! 另提供 [`limit_arenas`]（相当于 `MALLOC_ARENA_MAX`）：给客户端这类长驻、以 I/O 为主的进程限制 arena 数量。
 //! 服务端实测限制 arena 没有收益（并发分配多），不使用。
 //!
+//! SQLite 连接缓存的空闲释放节奏也在这里统一配置（[`sqlite_idle_release`]，元数据库与向量库共用）。
+//!
 //! 内存账本（存储报表用，见 [`heap_stats`]、[`sqlite_memory`]、[`process_memory`]）：把进程匿名内存拆成
 //! 「分配器仍持有的活对象 / 已释放未归还的空闲块 / 单独 mmap 的大块」与「SQLite 自身持有的内存」，
 //! 与向量索引的分项估算一起对账，找出 RSS 里说不清来源的部分。
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -202,6 +205,44 @@ where
         // 节拍从这次整理之后重新计时：标记触发的下一次整理至少再隔一个间隔。
         ticker.reset();
     }
+}
+
+// ------------------------------------------------------------------ SQLite 空闲释放节奏
+
+/// SQLite 连接缓存空闲释放的默认静默时长。
+pub const DEFAULT_SQLITE_IDLE_RELEASE: Duration = Duration::from_secs(30);
+
+/// [`set_sqlite_idle_release`] 的覆盖值（毫秒）：`u64::MAX` 表示未覆盖，0 表示关闭。
+static SQLITE_IDLE_OVERRIDE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// 元数据库与向量库在写入/回读静默多久之后释放 SQLite 连接缓存（页缓存归还、空闲回读连接收缩）。
+///
+/// 环境变量 `OCE_SQLITE_IDLE_RELEASE_SECS`（默认 30，0 关闭，返回 `None`）。只在静默之后做一次，
+/// 热查询期间不动；释放后第一次查询要从 OS 页缓存重新读入用到的页（每页微秒级）。
+pub fn sqlite_idle_release() -> Option<Duration> {
+    let overridden = SQLITE_IDLE_OVERRIDE_MS.load(Ordering::Relaxed);
+    let period = if overridden == u64::MAX {
+        static ENV: OnceLock<Duration> = OnceLock::new();
+        *ENV.get_or_init(|| {
+            std::env::var("OCE_SQLITE_IDLE_RELEASE_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(DEFAULT_SQLITE_IDLE_RELEASE, Duration::from_secs)
+        })
+    } else {
+        Duration::from_millis(overridden)
+    };
+    (!period.is_zero()).then_some(period)
+}
+
+/// 进程级覆盖 [`sqlite_idle_release`]（测试与基准用，只影响之后启动的释放任务）；`None` 关闭。
+pub fn set_sqlite_idle_release(period: Option<Duration>) {
+    let ms = period.map_or(0, |p| {
+        u64::try_from(p.as_millis())
+            .unwrap_or(u64::MAX - 1)
+            .min(u64::MAX - 1)
+    });
+    SQLITE_IDLE_OVERRIDE_MS.store(ms, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------ 内存账本
@@ -604,6 +645,22 @@ mod tests {
         assert!(m.used_bytes >= 0 && m.allocations >= 0);
         assert!(m.highwater_bytes >= m.used_bytes);
         assert!(m.page_cache_bytes <= m.highwater_bytes);
+    }
+
+    #[test]
+    fn sqlite_idle_release_override_and_default() {
+        // 未覆盖时取环境变量或默认值（CI 不设环境变量时就是 30 秒）。
+        let from_env = sqlite_idle_release();
+        assert!(from_env.is_none_or(|d| !d.is_zero()));
+        set_sqlite_idle_release(Some(Duration::from_millis(250)));
+        assert_eq!(sqlite_idle_release(), Some(Duration::from_millis(250)));
+        set_sqlite_idle_release(None);
+        assert_eq!(sqlite_idle_release(), None);
+        set_sqlite_idle_release(Some(Duration::ZERO));
+        assert_eq!(sqlite_idle_release(), None);
+        // 恢复「未覆盖」。
+        SQLITE_IDLE_OVERRIDE_MS.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(sqlite_idle_release(), from_env);
     }
 
     #[test]
