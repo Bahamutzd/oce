@@ -1,0 +1,69 @@
+diff --git a/oce-rs/crates/oce-app/tests/indexing_paths.rs b/oce-rs/crates/oce-app/tests/indexing_paths.rs
+index 73bbacf..c011f20 100644
+--- a/oce-rs/crates/oce-app/tests/indexing_paths.rs
++++ b/oce-rs/crates/oce-app/tests/indexing_paths.rs
+@@ -412,7 +412,10 @@ async fn path_vectors_are_deleted_even_when_path_index_is_disabled() {
+ 
+     let now_ignored = item("a", "node_modules/a.js", "let a = 1\n");
+     env.svc.ingest(&[now_ignored]).await.unwrap();
+-    assert_eq!(*env.paths.deleted.lock().unwrap(), vec![old.blob_name.clone()]);
++    assert_eq!(
++        *env.paths.deleted.lock().unwrap(),
++        vec![old.blob_name.clone()]
++    );
+     assert_eq!(env.blob(&old.blob_name).await.file_type, "ignored");
+ 
+     env.svc
+diff --git a/oce-rs/crates/oce-providers/src/channel_pool.rs b/oce-rs/crates/oce-providers/src/channel_pool.rs
+index c4b2237..9fa3a26 100644
+--- a/oce-rs/crates/oce-providers/src/channel_pool.rs
++++ b/oce-rs/crates/oce-providers/src/channel_pool.rs
+@@ -23,8 +23,8 @@ use tokio::sync::Notify;
+ use tokio::time::Instant;
+ 
+ use crate::channel_observe::{
+-    BatchEnd, BatchMeta, ChannelLimits, ChannelObserver, ChannelRuntimeReport,
+-    EmbedTraffic, InFlightClock,
++    BatchEnd, BatchMeta, ChannelLimits, ChannelObserver, ChannelRuntimeReport, EmbedTraffic,
++    InFlightClock,
+ };
+ use crate::embed_throttle::EmbedThrottle;
+ use crate::http::{Ticket, truncate};
+@@ -1415,7 +1415,8 @@ mod tests {
+             let t = &o.traffic;
+             let ends = e.full_items + e.full_chars + e.queue_drained + e.retry_split;
+             let items: u64 = o.batch_items_buckets.iter().map(|b| b.count).sum();
+-            let traffic_requests = t.index_content.requests + t.index_path.requests + t.query.requests;
++            let traffic_requests =
++                t.index_content.requests + t.index_path.requests + t.query.requests;
+             let latencies: u64 = o.latency_ms_buckets.iter().map(|b| b.count).sum();
+             let traffic_tokens = t.index_content.tokens + t.index_path.tokens + t.query.tokens;
+             assert_eq!(ends, s.requests, "{report:?}");
+diff --git a/oce-rs/crates/oce-retrieval/tests/retrieval.rs b/oce-rs/crates/oce-retrieval/tests/retrieval.rs
+index bbb56fa..0628ca7 100644
+--- a/oce-rs/crates/oce-retrieval/tests/retrieval.rs
++++ b/oce-rs/crates/oce-retrieval/tests/retrieval.rs
+@@ -3212,7 +3212,9 @@ impl Reranker for SharedSlotReranker {
+         let _slot = self.slot.acquire().await.unwrap();
+         // 等后面确实有子问题在排队再失败：槽释放后先交给它，而不是直接交给原问题。
+         rx.wait_for(|n| *n >= 2).await.unwrap();
+-        Err(OceError::Infrastructure("credential lookup failed".to_owned()))
++        Err(OceError::Infrastructure(
++            "credential lookup failed".to_owned(),
++        ))
+     }
+ }
+ 
+@@ -3299,7 +3301,11 @@ async fn split_rerank_lets_the_original_query_take_the_last_quota() {
+         )
+         .await;
+         assert_eq!(out, off, "第 {round} 轮");
+-        assert_eq!(reranker.scores.calls(), [MULTI_Q.to_owned()], "第 {round} 轮");
++        assert_eq!(
++            reranker.scores.calls(),
++            [MULTI_Q.to_owned()],
++            "第 {round} 轮"
++        );
+     }
+ }
+ 

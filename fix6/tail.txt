@@ -1,0 +1,400 @@
+72 ~         if let Some(le) = le
+73 ~             && v > le {
+74 |                 return Err(format!("Input should be less than or equal to {le}"));
+75 ~             }
+   |
+
+error: this `if` statement can be collapsed
+   --> crates/oce-config/src/loader.rs:105:9
+    |
+105 | /         if let Some(le) = le {
+106 | |             if v > le {
+107 | |                 return Err(format!("Input should be less than or equal to {le}"));
+108 | |             }
+109 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+105 ~         if let Some(le) = le
+106 ~             && v > le {
+107 |                 return Err(format!("Input should be less than or equal to {le}"));
+108 ~             }
+    |
+
+error: this `if` statement can be collapsed
+   --> crates/oce-config/src/loader.rs:317:9
+    |
+317 | /         if let Some(raw) = vars.get(&var) {
+318 | |             if let Some(Err(message)) = group.set_field(field, raw) {
+319 | |                 return Err(ConfigError::Invalid { var, message });
+320 | |             }
+321 | |         }
+    | |_________^
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#collapsible_if
+help: collapse nested if block
+    |
+317 ~         if let Some(raw) = vars.get(&var)
+318 ~             && let Some(Err(message)) = group.set_field(field, raw) {
+319 |                 return Err(ConfigError::Invalid { var, message });
+320 ~             }
+    |
+
+    Checking ipnet v2.12.3
+error: could not compile `oce-config` (lib) due to 3 previous errors
+warning: build failed, waiting for other jobs to finish...
+===== [clippy] exit=101 (55s)
+===== [test] cargo test --workspace --locked --no-fail-fast
+   Compiling cfg-if v1.0.5
+   Compiling libc v0.2.191
+   Compiling pin-project-lite v0.2.19
+   Compiling memchr v2.8.4
+   Compiling serde_core v1.0.229
+   Compiling bytes v1.12.2
+   Compiling itoa v1.0.19
+   Compiling log v0.4.35
+   Compiling once_cell v1.21.4
+   Compiling zmij v1.0.23
+   Compiling futures-core v0.3.34
+   Compiling typenum v1.20.1
+   Compiling subtle v2.6.1
+   Compiling thiserror v2.0.21
+   Compiling cpufeatures v0.2.17
+   Compiling futures-task v0.3.34
+   Compiling slab v0.4.12
+   Compiling percent-encoding v2.3.2
+   Compiling mio v1.2.5
+   Compiling errno v0.3.15
+   Compiling signal-hook-registry v1.4.9
+   Compiling socket2 v0.6.5
+   Compiling generic-array v0.14.7
+   Compiling futures-io v0.3.34
+   Compiling serde v1.0.229
+   Compiling tokio v1.54.1
+   Compiling serde_json v1.0.157
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling tracing-core v0.1.36
+   Compiling smallvec v1.16.6
+   Compiling digest v0.10.7
+   Compiling futures-sink v0.3.34
+   Compiling tracing v0.1.44
+   Compiling hex v0.4.3
+   Compiling sha2 v0.10.9
+   Compiling getrandom v0.4.4
+   Compiling futures-channel v0.3.34
+   Compiling uuid v1.26.1
+   Compiling futures-util v0.3.34
+   Compiling zeroize v1.9.2
+   Compiling rustls-pki-types v1.16.0
+   Compiling equivalent v1.0.3
+   Compiling untrusted v0.9.0
+   Compiling hashbrown v0.17.2
+   Compiling getrandom v0.2.17
+   Compiling webpki-roots v1.0.12
+   Compiling bitflags v2.13.2
+   Compiling zerofrom v0.1.8
+   Compiling stable_deref_trait v1.2.1
+   Compiling yoke v0.8.4
+   Compiling ring v0.17.14
+   Compiling num-traits v0.2.19
+   Compiling iana-time-zone v0.1.65
+   Compiling zerovec v0.11.9
+   Compiling rustls-webpki v0.103.17
+   Compiling futures-executor v0.3.34
+   Compiling zerocopy v0.8.66
+   Compiling rustls v0.23.48
+   Compiling tinystr v0.8.5
+   Compiling tinyvec v1.13.3
+   Compiling writeable v0.6.4
+   Compiling litemap v0.8.3
+   Compiling icu_locale_core v2.1.1
+   Compiling unicode-normalization v0.1.26
+   Compiling zerotrie v0.2.5
+   Compiling potential_utf v0.1.6
+   Compiling icu_provider v2.1.1
+   Compiling icu_collections v2.1.1
+   Compiling libsqlite3-sys v0.30.1
+   Compiling form_urlencoded v1.2.3
+   Compiling icu_normalizer_data v2.1.1
+   Compiling chrono v0.4.45
+   Compiling indexmap v2.14.2
+   Compiling icu_properties_data v2.1.2
+   Compiling icu_properties v2.1.2
+   Compiling utf_types v1.0.0
+   Compiling utf8_iter v1.1.0
+   Compiling ryu v1.0.23
+   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
+   Compiling http v1.6.0
+   Compiling scopeguard v1.2.0
+   Compiling lock_api v0.4.14
+   Compiling crossbeam-utils v0.8.23
+   Compiling icu_normalizer v2.1.1
+   Compiling idna_adapter v1.2.1
+   Compiling either v1.19.0
+   Compiling dotenvy v0.15.7
+   Compiling idna v1.1.0
+   Compiling httparse v1.10.1
+   Compiling base64 v0.23.1
+   Compiling url v2.5.9
+   Compiling aho-corasick v1.1.5
+   Compiling regex-syntax v0.8.12
+   Compiling futures v0.3.34
+   Compiling serde_urlencoded v0.7.1
+   Compiling tokio-util v0.7.20
+   Compiling foldhash v0.1.5
+   Compiling allocator-api2 v0.2.22
+   Compiling hashbrown v0.15.5
+   Compiling regex-automata v0.4.19
+   Compiling parking v2.2.1
+   Compiling adler2 v2.0.1
+   Compiling simd-adler32 v0.3.10
+   Compiling crc-catalog v2.5.0
+   Compiling crc v3.4.0
+   Compiling miniz_oxide v0.9.1
+   Compiling event-listener v5.4.2
+   Compiling hashlink v0.10.0
+   Compiling crc32fast v1.5.6
+   Compiling webpki-roots v0.26.11
+   Compiling flate2 v1.1.11
+   Compiling parking_lot_core v0.9.12
+   Compiling base64 v0.22.1
+   Compiling parking_lot v0.12.5
+   Compiling regex v1.13.2
+   Compiling spin v0.9.9
+   Compiling ppv-lite86 v0.2.21
+   Compiling crossbeam-queue v0.3.14
+   Compiling tokio-stream v0.1.19
+   Compiling futures-intrusive v0.5.0
+   Compiling rand_core v0.6.4
+   Compiling unicode-properties v0.1.5
+   Compiling unicode-bidi v0.3.18
+   Compiling stringprep v0.1.5
+   Compiling rand_chacha v0.3.1
+   Compiling atoi v2.0.0
+   Compiling hmac v0.12.1
+   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+   Compiling home v0.5.11
+   Compiling byteorder v1.5.1
+   Compiling whoami v1.6.1
+   Compiling hkdf v0.12.4
+   Compiling sqlx-core v0.8.6
+   Compiling rand v0.8.8
+   Compiling flume v0.11.1
+   Compiling md-5 v0.10.6
+   Compiling ahash v0.8.16
+   Compiling hashbrown v0.14.5
+   Compiling sqlx-postgres v0.8.6
+   Compiling sqlx-sqlite v0.8.6
+   Compiling fastrand v2.5.0
+   Compiling hashlink v0.9.1
+   Compiling fallible-iterator v0.3.0
+   Compiling sqlx-macros-core v0.8.6
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling rusqlite v0.32.1
+   Compiling utf8parse v0.2.2
+   Compiling anstyle-parse v1.0.1
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle-query v1.1.6
+   Compiling sqlx-macros v0.8.6
+   Compiling colorchoice v1.0.6
+   Compiling anstyle v1.0.15
+   Compiling anstream v1.0.1
+   Compiling clap_lex v1.1.2
+   Compiling strsim v0.11.1
+   Compiling linux-raw-sys v0.12.1
+   Compiling clap_builder v4.6.10
+   Compiling rustix v1.1.6
+   Compiling sqlx v0.8.6
+   Compiling tree-sitter-language v0.1.7
+   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
+   Compiling http-body v1.1.0
+   Compiling tempfile v3.27.0
+   Compiling tower-service v0.3.3
+   Compiling try-lock v0.2.5
+   Compiling oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
+   Compiling clap v4.6.10
+   Compiling want v0.3.2
+   Compiling sync_wrapper v1.0.3
+   Compiling atomic-waker v1.1.2
+   Compiling crossbeam-deque v0.8.8
+   Compiling tower-layer v0.3.3
+   Compiling httpdate v1.0.3
+   Compiling hyper v1.13.0
+   Compiling crossbeam-epoch v0.9.21
+   Compiling http-body-util v0.1.5
+   Compiling rayon-core v1.13.0
+   Compiling ipnet v2.12.3
+   Compiling tower v0.5.3
+   Compiling hyper-util v0.1.21
+   Compiling compression-core v0.4.34
+   Compiling compression-codecs v0.4.49
+   Compiling mime v0.3.18
+   Compiling rayon v1.12.0
+   Compiling axum-core v0.5.6
+   Compiling async-compression v0.4.54
+   Compiling tokio-rustls v0.26.6
+   Compiling serde_path_to_error v0.1.20
+   Compiling axum-macros v0.5.1
+   Compiling matchit v0.8.4
+   Compiling lazy_static v1.5.1
+   Compiling hyper-rustls v0.27.10
+   Compiling sharded-slab v0.1.7
+   Compiling tower-http v0.6.11
+   Compiling matchers v0.2.0
+   Compiling tracing-log v0.2.0
+   Compiling tracing-serde v0.2.0
+   Compiling thread_local v1.1.10
+   Compiling nu-ansi-term v0.50.3
+   Compiling rustversion v1.0.23
+   Compiling axum v0.8.9
+   Compiling tracing-subscriber v0.3.23
+   Compiling libm v0.2.16
+   Compiling reqwest v0.12.28
+   Compiling pulp v0.21.5
+   Compiling bytemuck v1.25.2
+   Compiling num-complex v0.4.6
+   Compiling oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
+   Compiling reborrow v0.5.5
+   Compiling arc-swap v1.9.5
+   Compiling half v2.7.1
+   Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
+   Compiling tree-sitter v0.25.10
+   Compiling hybrid-array v0.4.15
+   Compiling tree-sitter-bash v0.25.1
+   Compiling tree-sitter-c v0.24.2
+   Compiling tree-sitter-c-sharp v0.24.0
+   Compiling tree-sitter-cpp v0.23.4
+   Compiling tree-sitter-go v0.25.0
+   Compiling tree-sitter-html v0.23.2
+   Compiling tree-sitter-java v0.23.5
+   Compiling tree-sitter-javascript v0.25.0
+   Compiling tree-sitter-kotlin-ng v1.1.0
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-scala v0.26.14
+   Compiling tree-sitter-swift v0.7.4
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling tree-sitter-lua v0.5.0
+   Compiling tree-sitter-php v0.25.2
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-ruby v0.23.1
+   Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
+   Compiling num-integer v0.1.47
+   Compiling inotify-sys v0.1.8
+   Compiling cfg_aliases v0.2.2
+   Compiling ref-cast v1.0.27
+   Compiling streaming-iterator v0.1.9
+   Compiling nix v0.32.0
+   Compiling num-bigint v0.4.8
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.2
+   Compiling backon v1.7.0
+   Compiling combine v4.6.9
+   Compiling itertools v0.13.0
+   Compiling socket2 v0.5.10
+   Compiling serde_derive_internals v0.30.0
+   Compiling ref-cast-impl v1.0.27
+   Compiling unicode-general-category v1.1.0
+   Compiling sha1_smol v1.0.1
+   Compiling const-oid v0.10.3
+   Compiling schemars_derive v1.2.3
+   Compiling digest v0.11.3
+   Compiling sysinfo v0.33.1
+   Compiling same-file v1.0.6
+   Compiling dyn-clone v1.0.20
+   Compiling rmcp v3.12.1
+   Compiling cpufeatures v0.3.1
+   Compiling jiff-core v1.1.1
+   Compiling schemars v1.2.3
+   Compiling redis v0.27.6
+   Compiling jiff v1.1.1
+   Compiling sha2 v0.11.3
+   Compiling walkdir v2.5.1
+   Compiling inotify v0.11.5
+   Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
+   Compiling oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
+   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
+   Compiling ureq-proto v0.7.2
+   Compiling notify-types v2.1.0
+   Compiling utf8-zero v0.8.1
+   Compiling pastey v0.2.3
+   Compiling oce-client v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-client)
+   Compiling oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
+   Compiling ureq v3.6.0
+   Compiling notify v8.2.1
+   Compiling ctrlc v3.5.4
+   Compiling oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
+   Compiling oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
+   Compiling oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
+   Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
+   Compiling oce-fake-model v0.3.1 (/home/runner/work/oce/oce/oce-rs/tools/fake-model)
+   Compiling powerfmt v0.2.1
+   Compiling deranged v0.5.9
+   Compiling num-conv v0.1.0
+   Compiling time-core v0.1.7
+   Compiling time v0.3.45
+   Compiling crossbeam-channel v0.5.17
+   Compiling symlink v0.1.0
+   Compiling oce-server v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-server)
+   Compiling tracing-appender v0.2.5
+warning: use of deprecated method `std::sync::atomic::Atomic::<usize>::fetch_update`: renamed to `try_update` for consistency
+  --> crates/oce-app/tests/indexing_paths.rs:37:10
+   |
+37 |     if n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+   |          ^^^^^^^^^^^^
+   |
+   = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+   |
+37 -     if n.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+37 +     if n.try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+   |
+
+   Compiling oce-perf v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-perf)
+warning: `oce-app` (test "indexing_paths") generated 1 warning (run `cargo fix --test "indexing_paths" -p oce-app` to apply 1 suggestion)
+warning: unused import: `AdminApi`
+  --> crates/oce-app/tests/memory_settings.rs:10:15
+   |
+10 | use oce_app::{AdminApi, BuildOptions, Container};
+   |               ^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `oce-app` (test "memory_settings") generated 1 warning
+warning: use of deprecated method `std::sync::atomic::Atomic::<usize>::fetch_update`: renamed to `try_update` for consistency
+    --> crates/oce-retrieval/tests/retrieval.rs:3267:14
+     |
+3267 |             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |q| q.checked_sub(1))
+     |              ^^^^^^^^^^^^
+     |
+     = note: `#[warn(deprecated)]` on by default
+help: replace the use of the deprecated method
+     |
+3267 -             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |q| q.checked_sub(1))
+3267 +             .try_update(Ordering::SeqCst, Ordering::SeqCst, |q| q.checked_sub(1))
+     |
+
+warning: `oce-retrieval` (test "retrieval") generated 1 warning (run `cargo fix --test "retrieval" -p oce-retrieval` to apply 1 suggestion)
+error[E0425]: cannot find value `SQLITE_IDLE_OVERRIDE_MS` in this scope
+   --> crates/oce-alloc/src/lib.rs:691:9
+    |
+691 |         SQLITE_IDLE_OVERRIDE_MS.store(u64::MAX, Ordering::Relaxed);
+    |         ^^^^^^^^^^^^^^^^^^^^^^^ not found in this scope
+    |
+note: similarly named static `SQLITE_IDLE_RELEASE_MS` defined here
+   --> crates/oce-alloc/src/lib.rs:220:1
+    |
+220 | static SQLITE_IDLE_RELEASE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+help: a static with a similar name exists
+    |
+691 -         SQLITE_IDLE_OVERRIDE_MS.store(u64::MAX, Ordering::Relaxed);
+691 +         SQLITE_IDLE_RELEASE_MS.store(u64::MAX, Ordering::Relaxed);
+    |
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `oce-alloc` (lib test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+===== [test] exit=101 (133s)

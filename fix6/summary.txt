@@ -1,0 +1,28 @@
+1:===== [fmt] cargo fmt --all --check
+59:===== [fmt] exit=1 (2s)
+60:===== [clippy] cargo clippy --workspace --all-targets --locked -- -D warnings
+589:error: this `if` statement can be collapsed
+590:  --> crates/oce-config/src/loader.rs:72:9
+610:error: this `if` statement can be collapsed
+611:   --> crates/oce-config/src/loader.rs:105:9
+629:error: this `if` statement can be collapsed
+630:   --> crates/oce-config/src/loader.rs:317:9
+649:error: could not compile `oce-config` (lib) due to 3 previous errors
+650:warning: build failed, waiting for other jobs to finish...
+651:===== [clippy] exit=101 (55s)
+652:===== [test] cargo test --workspace --locked --no-fail-fast
+945:warning: use of deprecated method `std::sync::atomic::Atomic::<usize>::fetch_update`: renamed to `try_update` for consistency
+946:  --> crates/oce-app/tests/indexing_paths.rs:37:10
+959:warning: `oce-app` (test "indexing_paths") generated 1 warning (run `cargo fix --test "indexing_paths" -p oce-app` to apply 1 suggestion)
+960:warning: unused import: `AdminApi`
+961:  --> crates/oce-app/tests/memory_settings.rs:10:15
+968:warning: `oce-app` (test "memory_settings") generated 1 warning
+969:warning: use of deprecated method `std::sync::atomic::Atomic::<usize>::fetch_update`: renamed to `try_update` for consistency
+970:    --> crates/oce-retrieval/tests/retrieval.rs:3267:14
+982:warning: `oce-retrieval` (test "retrieval") generated 1 warning (run `cargo fix --test "retrieval" -p oce-retrieval` to apply 1 suggestion)
+983:error[E0425]: cannot find value `SQLITE_IDLE_OVERRIDE_MS` in this scope
+984:   --> crates/oce-alloc/src/lib.rs:691:9
+990:   --> crates/oce-alloc/src/lib.rs:220:1
+1001:error: could not compile `oce-alloc` (lib test) due to 1 previous error
+1002:warning: build failed, waiting for other jobs to finish...
+1003:===== [test] exit=101 (133s)
