@@ -1,14 +1,33 @@
 1:===== [fmt] cargo fmt --all --check
-130:===== [fmt] exit=1 (2s)
-131:===== [clippy] cargo clippy -p oce-vector -p oce-server --all-targets --locked -- -D warnings
-719:===== [clippy] exit=0 (56s)
-720:===== [test] cargo test -p oce-vector -p oce-server --locked --no-fail-fast
-995:test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
-1001:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1043:test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
-1057:test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
-1120:test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.10s
-1131:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1137:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1143:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1145:===== [test] exit=0 (58s)
+77:===== [fmt] exit=1 (1s)
+78:===== [clippy] cargo clippy -p oce-alloc -p oce-vector -p oce-store -p oce-server --all-targets --locked -- -D warnings
+666:===== [clippy] exit=0 (65s)
+667:===== [test] cargo test -p oce-alloc -p oce-vector -p oce-store -p oce-server --locked --no-fail-fast
+945:test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+962:test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+968:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1010:test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+1024:test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+1049:test conn::tests::release_idle_restores_read_budget_and_keeps_data ... FAILED
+1101:failures:
+1103:---- conn::tests::release_idle_restores_read_budget_and_keeps_data stdout ----
+1105:thread 'conn::tests::release_idle_restores_read_budget_and_keeps_data' (9502) panicked at crates/oce-store/src/conn.rs:430:13:
+1112:failures:
+1115:test result: FAILED. 69 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.14s
+1117:error: test failed, to rerun pass `-p oce-store --lib`
+1121:test metadata_db_releases_page_cache_after_write_quiet ... FAILED
+1123:failures:
+1125:---- metadata_db_releases_page_cache_after_write_quiet stdout ----
+1128:thread 'metadata_db_releases_page_cache_after_write_quiet' (9740) panicked at crates/oce-store/tests/sqlite_idle_release.rs:39:5:
+1133:failures:
+1136:test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+1138:error: test failed, to rerun pass `-p oce-store --test sqlite_idle_release`
+1202:test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.21s
+1213:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1220:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s
+1226:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1232:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1238:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1244:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1246:error: 2 targets failed:
+1249:===== [test] exit=101 (83s)

@@ -1,131 +1,91 @@
+diff --git a/oce-rs/crates/oce-store/src/conn.rs b/oce-rs/crates/oce-store/src/conn.rs
+index 43da94b..5f2610b 100644
+--- a/oce-rs/crates/oce-store/src/conn.rs
++++ b/oce-rs/crates/oce-store/src/conn.rs
+@@ -378,10 +378,8 @@ mod tests {
+ 
+     async fn file_pool() -> DbPool {
+         let n = SEQ.fetch_add(1, Ordering::SeqCst);
+-        let path = std::env::temp_dir().join(format!(
+-            "oce-store-conn-test-{}-{n}.db",
+-            std::process::id()
+-        ));
++        let path =
++            std::env::temp_dir().join(format!("oce-store-conn-test-{}-{n}.db", std::process::id()));
+         let _ = std::fs::remove_file(&path);
+         let url = format!("sqlite+aiosqlite:///{}", path.display());
+         oce_db::connect_and_migrate(&url, 4, 0).await.unwrap()
+diff --git a/oce-rs/crates/oce-store/tests/sqlite_idle_release.rs b/oce-rs/crates/oce-store/tests/sqlite_idle_release.rs
+index 0e5d315..9fda00f 100644
+--- a/oce-rs/crates/oce-store/tests/sqlite_idle_release.rs
++++ b/oce-rs/crates/oce-store/tests/sqlite_idle_release.rs
+@@ -17,7 +17,8 @@ fn used() -> i64 {
+ #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+ async fn metadata_db_releases_page_cache_after_write_quiet() {
+     oce_alloc::set_sqlite_idle_release(Some(Duration::from_millis(800)));
+-    let path = std::env::temp_dir().join(format!("oce-store-idle-release-{}.db", std::process::id()));
++    let path =
++        std::env::temp_dir().join(format!("oce-store-idle-release-{}.db", std::process::id()));
+     let _ = std::fs::remove_file(&path);
+     let url = format!("sqlite+aiosqlite:///{}", path.display());
+     let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+@@ -36,7 +37,10 @@ async fn metadata_db_releases_page_cache_after_write_quiet() {
+     let filled = used();
+     let grown = filled - base;
+     println!("SQLite 内存：基线 {base}，写入后 {filled}（+{grown}）");
+-    assert!(grown >= 4 << 20, "写入后页缓存应明显增长：{base} -> {filled}");
++    assert!(
++        grown >= 4 << 20,
++        "写入后页缓存应明显增长：{base} -> {filled}"
++    );
+ 
+     // 静默 0.8 秒、池里没有连接在用时释放；最多等 15 秒。
+     let mut now = filled;
 diff --git a/oce-rs/crates/oce-vector/src/embedded.rs b/oce-rs/crates/oce-vector/src/embedded.rs
-index 6aecb35..c4b3524 100644
+index 33ed71b..69b6c0f 100644
 --- a/oce-rs/crates/oce-vector/src/embedded.rs
 +++ b/oce-rs/crates/oce-vector/src/embedded.rs
-@@ -1483,10 +1483,19 @@ mod tests {
-                     (crate::kernel::dot(&v, &qn), d)
-                 })
-                 .collect();
--            all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path_id.cmp(&b.1.path_id)));
-+            all.sort_by(|a, b| {
-+                b.0.total_cmp(&a.0)
-+                    .then_with(|| a.1.path_id.cmp(&b.1.path_id))
-+            });
-             all.truncate(k);
-             all.into_iter()
--                .map(|(score, d)| (d.path.clone(), d.blob_name.clone(), f64::from(score).to_bits()))
-+                .map(|(score, d)| {
-+                    (
-+                        d.path.clone(),
-+                        d.blob_name.clone(),
-+                        f64::from(score).to_bits(),
-+                    )
-+                })
-                 .collect::<Vec<_>>()
-         };
+@@ -1842,9 +1842,10 @@ mod tests {
+     async fn reader_pool_release_keeps_one_connection_and_results() {
          let dir = tempfile::tempdir().unwrap();
-@@ -1553,12 +1562,26 @@ mod tests {
-             .map(|i| item(&format!("c{i:03}"), &blob(i), rng.vec(dim)))
-             .collect();
-         let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
--        let both = EmbeddedVectorStore::open_with_table_quant(d1.path().join("v.db"), dim, true, true, true, false)
+         let dim = 4;
+-        let s = EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, false, false, false)
 -            .await
 -            .unwrap();
--        let exact = EmbeddedVectorStore::open_with_table_quant(d2.path().join("v.db"), dim, true, false, true, false)
--            .await
--            .unwrap();
-+        let both = EmbeddedVectorStore::open_with_table_quant(
-+            d1.path().join("v.db"),
-+            dim,
-+            true,
-+            true,
-+            true,
-+            false,
-+        )
-+        .await
-+        .unwrap();
-+        let exact = EmbeddedVectorStore::open_with_table_quant(
-+            d2.path().join("v.db"),
-+            dim,
-+            true,
-+            false,
-+            true,
-+            false,
-+        )
-+        .await
-+        .unwrap();
-         for s in [&both, &exact] {
-             s.insert(&docs).await.unwrap();
-             s.upsert(&chunks).await.unwrap();
-@@ -1581,7 +1604,10 @@ mod tests {
-                 .filter(|d| allowed.is_none_or(|a| a.contains(&d.blob_name)))
-                 .map(|d| (crate::kernel::dot(&score_of[d.path.as_str()], &qn), d))
-                 .collect();
--            want.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path_id.cmp(&b.1.path_id)));
-+            want.sort_by(|a, b| {
-+                b.0.total_cmp(&a.0)
-+                    .then_with(|| a.1.path_id.cmp(&b.1.path_id))
-+            });
-             want.truncate(k);
-             let want: Vec<(String, u64)> = want
-                 .into_iter()
-@@ -1594,11 +1620,18 @@ mod tests {
-                 .into_iter()
-                 .map(|h| (h.path, h.score.to_bits()))
-                 .collect();
--            assert_eq!(got_exact, want, "关闭路径 int8 后应是精确 top-k（第 {qi} 个查询）");
-+            assert_eq!(
-+                got_exact, want,
-+                "关闭路径 int8 后应是精确 top-k（第 {qi} 个查询）"
-+            );
-             let got_quant = both.search_paths(&q, allowed, k).await.unwrap();
-             for h in &got_quant {
-                 let s = crate::kernel::dot(&score_of[h.path.as_str()], &qn);
--                assert_eq!(h.score.to_bits(), f64::from(s).to_bits(), "同一路径两种模式分数位模式相同");
-+                assert_eq!(
-+                    h.score.to_bits(),
-+                    f64::from(s).to_bits(),
-+                    "同一路径两种模式分数位模式相同"
-+                );
-             }
-             let quant_list: Vec<(String, u64)> = got_quant
-                 .iter()
-@@ -1610,7 +1643,10 @@ mod tests {
-         }
-         let recall = agree as f64 / total as f64;
-         assert!(recall >= 0.98, "int8 粗排相对精确 top-k 的召回 {recall}");
--        assert!(same_lists * 10 >= queries * 9, "绝大多数查询两种模式 top-k 完全一致：{same_lists}/{queries}");
-+        assert!(
-+            same_lists * 10 >= queries * 9,
-+            "绝大多数查询两种模式 top-k 完全一致：{same_lists}/{queries}"
-+        );
-         // 布局：路径表没有 int8 副本，chunk 表照旧。
-         let (sb, se) = (both.stats().await.unwrap(), exact.stats().await.unwrap());
-         let (pb, pe) = (
-@@ -1627,12 +1663,22 @@ mod tests {
-             both.search("", &q, None, 10, -2.0).await.unwrap(),
-             exact.search("", &q, None, 10, -2.0).await.unwrap(),
-         );
--        assert_eq!(a.iter().map(hit_key).collect::<Vec<_>>(), b.iter().map(hit_key).collect::<Vec<_>>());
-+        assert_eq!(
-+            a.iter().map(hit_key).collect::<Vec<_>>(),
-+            b.iter().map(hit_key).collect::<Vec<_>>()
-+        );
-         // 重启加载后路径表仍按配置不建 int8 副本，结果不变。
-         drop(exact);
--        let reopened = EmbeddedVectorStore::open_with_table_quant(d2.path().join("v.db"), dim, true, false, true, false)
--            .await
--            .unwrap();
-+        let reopened = EmbeddedVectorStore::open_with_table_quant(
-+            d2.path().join("v.db"),
-+            dim,
-+            true,
-+            false,
-+            true,
-+            false,
-+        )
-+        .await
-+        .unwrap();
-         assert!(!reopened.state.read().unwrap().paths.has_quant());
-         assert!(reopened.state.read().unwrap().chunks.has_quant());
-     }
++        let s =
++            EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, false, false, false)
++                .await
++                .unwrap();
+         s.upsert(&[
+             item("a", &blob(1), vec![1.0, 0.0, 0.0, 0.0]),
+             item("b", &blob(2), vec![0.0, 1.0, 0.0, 0.0]),
+diff --git a/oce-rs/crates/oce-vector/tests/sqlite_idle_release.rs b/oce-rs/crates/oce-vector/tests/sqlite_idle_release.rs
+index aaca60a..be23be5 100644
+--- a/oce-rs/crates/oce-vector/tests/sqlite_idle_release.rs
++++ b/oce-rs/crates/oce-vector/tests/sqlite_idle_release.rs
+@@ -32,9 +32,10 @@ async fn idle_release_returns_sqlite_cache_memory() {
+     oce_alloc::set_sqlite_idle_release(Some(Duration::from_millis(800)));
+     let dir = tempfile::tempdir().unwrap();
+     let dim = 256;
+-    let store = EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, true, true, false)
+-        .await
+-        .unwrap();
++    let store =
++        EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, true, true, false)
++            .await
++            .unwrap();
+     let base = used();
+     // 约 3000 行 × (1 KiB 向量 + 2 KiB 正文)：写连接页缓存（预算 16 MiB）涨到约 10 MiB。
+     let body = "x".repeat(2048);
+@@ -67,7 +68,10 @@ async fn idle_release_returns_sqlite_cache_memory() {
+     let filled = used();
+     let grown = filled - base;
+     println!("SQLite 内存：基线 {base}，写入与回读后 {filled}（+{grown}）");
+-    assert!(grown >= 4 << 20, "写入后 SQLite 页缓存应明显增长：{base} -> {filled}");
++    assert!(
++        grown >= 4 << 20,
++        "写入后 SQLite 页缓存应明显增长：{base} -> {filled}"
++    );
+ 
+     // 静默 0.8 秒后后台任务释放（写连接 shrink_memory、只读连接池收缩）；最多等 15 秒。
+     let mut now = filled;

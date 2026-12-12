@@ -1,192 +1,34 @@
-   Compiling potential_utf v0.1.6
-   Compiling tokio v1.54.1
-   Compiling zmij v1.0.23
-   Compiling icu_locale_core v2.1.1
-   Compiling zerotrie v0.2.5
-   Compiling smallvec v1.16.6
-   Compiling icu_collections v2.1.1
-   Compiling futures-io v0.3.34
-   Compiling futures-task v0.3.34
-   Compiling slab v0.4.12
-   Compiling icu_provider v2.1.1
-   Compiling icu_normalizer_data v2.1.1
-   Compiling getrandom v0.2.17
-   Compiling percent-encoding v2.3.2
-   Compiling icu_properties_data v2.1.2
-   Compiling futures-sink v0.3.34
-   Compiling form_urlencoded v1.2.3
-   Compiling icu_properties v2.1.2
-   Compiling tracing-core v0.1.36
-   Compiling subtle v2.6.1
-   Compiling utf_types v1.0.0
-   Compiling zeroize v1.9.2
-   Compiling rustls-pki-types v1.16.0
-   Compiling utf8_iter v1.1.0
-   Compiling log v0.4.35
-   Compiling num-traits v0.2.19
-   Compiling scopeguard v1.2.0
-   Compiling cpufeatures v0.2.17
-   Compiling equivalent v1.0.3
-   Compiling iana-time-zone v0.1.65
-   Compiling untrusted v0.9.0
-   Compiling ring v0.17.14
-   Compiling lock_api v0.4.14
-   Compiling thiserror v2.0.21
-   Compiling tracing v0.1.44
-   Compiling futures-channel v0.3.34
-   Compiling futures-util v0.3.34
-   Compiling hashbrown v0.17.2
-   Compiling rustls-webpki v0.103.17
-   Compiling indexmap v2.14.2
-   Compiling serde_json v1.0.157
-   Compiling digest v0.10.7
-   Compiling crossbeam-utils v0.8.23
-   Compiling webpki-roots v1.0.12
-   Compiling icu_normalizer v2.1.1
-   Compiling ryu v1.0.23
-   Compiling hex v0.4.3
-   Compiling idna_adapter v1.2.1
-   Compiling allocator-api2 v0.2.22
-   Compiling foldhash v0.1.5
-   Compiling idna v1.1.0
-   Compiling zerocopy v0.8.66
-   Compiling hashbrown v0.15.5
-   Compiling sha2 v0.10.9
-   Compiling chrono v0.4.45
-   Compiling either v1.19.0
-   Compiling crc-catalog v2.5.0
-   Compiling parking v2.2.1
-   Compiling crc v3.4.0
-   Compiling event-listener v5.4.2
-   Compiling hashlink v0.10.0
-   Compiling url v2.5.9
-   Compiling webpki-roots v0.26.11
-   Compiling rand_core v0.6.4
-   Compiling getrandom v0.4.4
-   Compiling parking_lot_core v0.9.12
-   Compiling rustls v0.23.48
-   Compiling dotenvy v0.15.7
-   Compiling bitflags v2.13.2
-   Compiling parking_lot v0.12.5
-   Compiling spin v0.9.9
-   Compiling tree-sitter-language v0.1.7
-   Compiling tinyvec v1.13.3
-   Compiling unicode-normalization v0.1.26
-   Compiling crossbeam-queue v0.3.14
-   Compiling ppv-lite86 v0.2.21
-   Compiling futures-intrusive v0.5.0
-   Compiling uuid v1.26.1
-   Compiling tokio-stream v0.1.19
-   Compiling futures-executor v0.3.34
-   Compiling unicode-bidi v0.3.18
-   Compiling unicode-properties v0.1.5
-   Compiling base64 v0.22.1
-   Compiling stringprep v0.1.5
-   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
-   Compiling rand_chacha v0.3.1
-   Compiling atoi v2.0.0
-   Compiling hmac v0.12.1
-   Compiling serde_urlencoded v0.7.1
-   Compiling whoami v1.6.1
-   Compiling home v0.5.11
-   Compiling byteorder v1.5.1
-   Compiling hkdf v0.12.4
-   Compiling sqlx-core v0.8.6
-   Compiling rand v0.8.8
-   Compiling libsqlite3-sys v0.30.1
-   Compiling flume v0.11.1
-   Compiling md-5 v0.10.6
-   Compiling http v1.6.0
-   Compiling sqlx-postgres v0.8.6
-   Compiling sqlx-sqlite v0.8.6
-   Compiling http-body v1.1.0
-   Compiling tower-service v0.3.3
-   Compiling try-lock v0.2.5
-   Compiling sqlx-macros-core v0.8.6
-   Compiling adler2 v2.0.1
-   Compiling simd-adler32 v0.3.10
-   Compiling miniz_oxide v0.9.1
-   Compiling sqlx-macros v0.8.6
-   Compiling want v0.3.2
-   Compiling crc32fast v1.5.6
-   Compiling httparse v1.10.1
-   Compiling crossbeam-epoch v0.9.21
-   Compiling tokio-util v0.7.20
-   Compiling sqlx v0.8.6
-   Compiling sync_wrapper v1.0.3
-   Compiling httpdate v1.0.3
-   Compiling atomic-waker v1.1.2
-   Compiling tower-layer v0.3.3
-   Compiling hyper v1.13.0
-   Compiling crossbeam-deque v0.8.8
-   Compiling flate2 v1.1.11
-   Compiling http-body-util v0.1.5
-   Compiling base64 v0.23.1
-   Compiling compression-core v0.4.34
-   Compiling ipnet v2.12.3
-   Compiling hyper-util v0.1.21
-   Compiling compression-codecs v0.4.49
-   Compiling rayon-core v1.13.0
-   Compiling tower v0.5.3
-   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
-   Compiling futures v0.3.34
-   Compiling rayon v1.12.0
-   Compiling ahash v0.8.16
-   Compiling async-compression v0.4.54
-   Compiling tokio-rustls v0.26.6
-   Compiling aho-corasick v1.1.5
-   Compiling regex-syntax v0.8.12
-   Compiling fastrand v2.5.0
-   Compiling hyper-rustls v0.27.10
-   Compiling tower-http v0.6.11
-   Compiling hashbrown v0.14.5
-   Compiling bytemuck v1.25.2
-   Compiling regex-automata v0.4.19
-   Compiling num-complex v0.4.6
-   Compiling hashlink v0.9.1
-   Compiling reqwest v0.12.28
-   Compiling libm v0.2.16
-   Compiling reborrow v0.5.5
-   Compiling fallible-iterator v0.3.0
-   Compiling fallible-streaming-iterator v0.1.9
-   Compiling rusqlite v0.32.1
-   Compiling pulp v0.21.5
-   Compiling half v2.7.1
-   Compiling mime v0.3.18
-   Compiling axum-core v0.5.6
-   Compiling oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
    Compiling serde_path_to_error v0.1.20
+   Compiling axum-core v0.5.6
    Compiling matchit v0.8.4
-   Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
-   Compiling regex v1.13.2
-   Compiling axum v0.8.9
    Compiling linux-raw-sys v0.12.1
+   Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
    Compiling rustix v1.1.6
+   Compiling axum v0.8.9
+   Compiling regex v1.13.2
    Compiling arc-swap v1.9.5
+   Compiling tempfile v3.27.0
    Compiling tree-sitter v0.25.10
    Compiling num-integer v0.1.47
    Compiling utf8parse v0.2.2
-   Compiling anstyle-parse v1.0.1
    Compiling num-bigint v0.4.8
-   Compiling tempfile v3.27.0
+   Compiling anstyle-parse v1.0.1
+   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
    Compiling backon v1.7.0
    Compiling combine v4.6.9
    Compiling itertools v0.13.0
    Compiling socket2 v0.5.10
    Compiling is_terminal_polyfill v1.70.2
    Compiling anstyle v1.0.15
+   Compiling streaming-iterator v0.1.9
    Compiling anstyle-query v1.1.6
    Compiling colorchoice v1.0.6
+   Compiling sha1_smol v1.0.1
    Compiling lazy_static v1.5.1
    Compiling powerfmt v0.2.1
-   Compiling sha1_smol v1.0.1
-   Compiling streaming-iterator v0.1.9
-   Compiling deranged v0.5.9
    Compiling sharded-slab v0.1.7
+   Compiling deranged v0.5.9
    Compiling anstream v1.0.1
-   Compiling tree-sitter-rust v0.24.2
-   Compiling tree-sitter-scala v0.26.14
-   Compiling tree-sitter-swift v0.7.4
    Compiling tree-sitter-typescript v0.23.2
    Compiling tree-sitter-bash v0.25.1
    Compiling tree-sitter-c v0.24.2
@@ -201,38 +43,59 @@
    Compiling tree-sitter-php v0.25.2
    Compiling tree-sitter-python v0.25.0
    Compiling tree-sitter-ruby v0.23.1
-   Compiling oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
-   Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
-   Compiling matchers v0.2.0
-   Compiling sysinfo v0.33.1
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-scala v0.26.14
+   Compiling tree-sitter-swift v0.7.4
    Compiling redis v0.27.6
+   Compiling oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
+   Compiling matchers v0.2.0
+   Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
+   Compiling sysinfo v0.33.1
    Compiling tracing-log v0.2.0
    Compiling tracing-serde v0.2.0
    Compiling thread_local v1.1.10
+   Compiling num-conv v0.1.0
    Compiling nu-ansi-term v0.50.3
    Compiling time-core v0.1.7
    Compiling clap_lex v1.1.2
    Compiling strsim v0.11.1
-   Compiling num-conv v0.1.0
-   Compiling time v0.3.45
    Compiling clap_builder v4.6.10
+   Compiling time v0.3.45
+   Compiling oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
    Compiling tracing-subscriber v0.3.23
    Compiling oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
-   Compiling oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
    Compiling oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
    Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
    Compiling oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
-   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
    Compiling oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
-   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
    Compiling crossbeam-channel v0.5.17
    Compiling oce-server v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-server)
    Compiling symlink v0.1.0
    Compiling tracing-appender v0.2.5
    Compiling clap v4.6.10
    Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 49.36s
-     Running unittests src/lib.rs (target/debug/build/oce-server/71e6274784f2f524/out/oce_server-71e6274784f2f524)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 04s
+     Running unittests src/lib.rs (target/debug/build/oce-alloc/1beeb97ddf92f411/out/oce_alloc-1beeb97ddf92f411)
+
+running 14 tests
+test tests::limit_arenas_is_noop_for_zero_and_safe_to_call ... ok
+test tests::parse_proc_status_reads_memory_lines ... ok
+test tests::process_memory_is_available_on_linux ... ok
+test tests::heap_stats_reflect_live_allocations ... ok
+test tests::request_trims_soon_without_waiting_for_interval ... ok
+test tests::sqlite_idle_release_override_and_default ... ok
+test tests::sqlite_memory_is_consistent ... ok
+test tests::trim_now_is_safe_to_call_repeatedly ... ok
+test tests::trim_on_drop_sends_one_request ... ok
+test tests::trims_only_after_churn ... ok
+test tests::zero_interval_disables_trimmer ... ok
+test tests::request_trim_also_covers_churn_mark ... ok
+test tests::request_within_min_gap_is_deferred_not_dropped ... ok
+test tests::burst_of_requests_coalesces_into_one_trim ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
+
+     Running unittests src/lib.rs (target/debug/build/oce-server/ea9c82650b86775d/out/oce_server-ea9c82650b86775d)
 
 running 11 tests
 test cli::tests::tilde_expands_to_home ... ok
@@ -241,63 +104,63 @@ test lenient::tests::rejects_invalid_scalars ... ok
 test logging::tests::log_path_defaults_under_data_dir ... ok
 test logging::tests::retention_parses_units ... ok
 test logging::tests::rotation_parses_size_and_interval ... ok
-test errors::tests::error_responses_unchanged ... ok
 test logging::tests::interval_rotation_and_age_retention ... ok
 test logging::tests::verbosity_maps_to_levels ... ok
+test errors::tests::error_responses_unchanged ... ok
 test logging::tests::size_rotation_splits_files_and_keeps_n ... ok
 test errors::tests::large_bodies_parse_correctly ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
 
-     Running unittests src/main.rs (target/debug/build/oce-server/1ea32b10c95b6ea1/out/oce-1ea32b10c95b6ea1)
+     Running unittests src/main.rs (target/debug/build/oce-server/b73ba6c8336b50f7/out/oce-b73ba6c8336b50f7)
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/api.rs (target/debug/build/oce-server/b48c6183f8e9ebb7/out/api-b48c6183f8e9ebb7)
+     Running tests/api.rs (target/debug/build/oce-server/afbd6de219632856/out/api-afbd6de219632856)
 
 running 36 tests
 test auth_happens_before_body_validation ... ok
+test batch_upload_validates_path_length ... ok
 test batch_upload_normalizes_checkpoint ... ok
 test admin_key_falls_back_to_api_key_when_unset ... ok
-test batch_upload_validates_path_length ... ok
 test bulk_write_requests_ask_for_heap_trim ... ok
-test checkpoint_and_blob_status ... ok
 test business_errors_map_to_status_codes ... ok
+test checkpoint_and_blob_status ... ok
 test credential_group_fields_pass_through_and_serialize ... ok
 test cors_preflight_only_when_configured ... ok
 test cors_wildcard_does_not_panic_and_allows_any_origin ... ok
-test credential_not_found_and_conflict ... ok
 test find_missing_maps_field_names ... ok
-test four_unauthorized_messages ... ok
+test credential_not_found_and_conflict ... ok
 test credentials_crud_status_codes_and_defaults ... ok
+test four_unauthorized_messages ... ok
 test health_and_version_are_public ... ok
-test hot_config_passthrough_and_gate_error ... ok
 test infrastructure_error_is_500_without_leaking_details ... ok
+test hot_config_passthrough_and_gate_error ... ok
 test malformed_json_and_type_errors_are_422_list ... ok
 test metrics_disabled_records_nothing ... ok
 test metrics_record_route_template_and_skip_health ... ok
 test model_groups_crud_and_runtime ... ok
-test model_groups_error_mapping_and_auth ... ok
 test model_groups_request_validation_422 ... ok
+test model_groups_error_mapping_and_auth ... ok
 test query_ints_accept_integral_floats ... ok
 test queue_and_gc_defaults ... ok
 test retrieval_maps_request_and_response ... ok
-test scalar_fields_accept_pydantic_lax_values ... ok
 test reports_clamp_and_validate ... ok
 test service_not_ready_is_503_with_retry_after ... ok
+test scalar_fields_accept_pydantic_lax_values ... ok
 test stats_window_is_not_clamped ... ok
-test unknown_route_and_wrong_method ... ok
 test storage_report_adds_memory_ledger ... ok
 test trailing_slash_redirects_with_307 ... ok
+test unknown_route_and_wrong_method ... ok
 test validation_error_carries_details ... ok
 test validation_error_does_not_echo_whole_body ... ok
 test body_over_2mb_is_accepted ... ok
 
-test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
 
-     Running tests/cli.rs (target/debug/build/oce-server/26735a22ebbeca41/out/cli-26735a22ebbeca41)
+     Running tests/cli.rs (target/debug/build/oce-server/472217f9e78a2a48/out/cli-472217f9e78a2a48)
 
 running 8 tests
 test commit_is_embedded_at_build_time ... ok
@@ -305,23 +168,137 @@ test missing_subcommand_exits_with_usage_error ... ok
 test serve_accepts_reload_flag_syntax ... ok
 test serve_dotenv_syntax_error_does_not_leak_line ... ok
 test serve_with_missing_env_file_exits_1 ... ok
-test verbose_flag_only_before_subcommand ... ok
 test version_subcommand_and_flag_print_same_line ... ok
+test verbose_flag_only_before_subcommand ... ok
 test init_creates_env_then_refuses_then_force_overwrites ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
 
-     Running unittests src/lib.rs (target/debug/build/oce-vector/613caf1b57fac7d4/out/oce_vector-613caf1b57fac7d4)
+     Running unittests src/lib.rs (target/debug/build/oce-store/ac8eaecd52f3a7c0/out/oce_store-ac8eaecd52f3a7c0)
 
-running 57 tests
+running 71 tests
+test ident::union_tests::aux_groups_share_a_total_budget ... ok
+test ident::union_tests::aux_candidates_never_push_base_past_the_verify_cap ... ok
+test ident_rank::tests::annotation_is_data_driven_when_defined_in_scope ... ok
+test ident_rank::tests::annotation_noise_only_dropped_when_handlers_exist ... ok
+test ident_rank::tests::csharp_and_ts_handler_usage_outscores_plain_attribute ... ok
+test ident_rank::tests::csharp_attribute_class_is_an_annotation_definition ... ok
+test ident_rank::tests::data_driven_needs_application_for_csharp_and_ts ... ok
+test ident::union_tests::union_interleaves_so_a_global_cap_keeps_every_identifier ... ok
+test ident_rank::tests::distinct_identifiers_beat_repeats_and_filenames_win ... ok
+test ident_rank::tests::handler_usage_outscores_plain_annotation ... ok
+test ident_rank::tests::language_rules_only_apply_with_definition_in_scope ... ok
+test ident_rank::tests::parse_needles_filters_and_dedups ... ok
+test ident_rank::tests::path_prior_demotes_docs_and_tests ... ok
+test ident_rank::tests::select_reserves_best_hit_per_identifier_and_caps_per_path ... ok
+test ident_rank::tests::selectivity_discounts_common_words ... ok
+test ident_rank::tests::signature_never_misses_a_substring ... ok
+test ident_rank::tests::ts_decorator_definition_needs_decorator_traits ... ok
+test ident_rank::tests::definition_check_stays_linear_on_long_lines ... ok
+test ident_tests::annotation_definition_of_longer_name_does_not_mark_prefix_as_annotation ... ok
+test ident_tests::bench_existing_db ... ignored
+test conn::tests::release_idle_restores_read_budget_and_keeps_data ... FAILED
+test ident_tests::annotation_detected_from_definition_without_at_sign ... ok
+test ident_tests::csharp_entity_and_plain_ts_function_are_not_annotations ... ok
+test ident_tests::deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries ... ok
+test ident_tests::csharp_and_ts_annotations_detected_from_definition ... ok
+test ident_tests::lookalike_definitions_without_application_keep_references ... ok
+test ident_tests::matches_brute_force_grep ... ok
+test ident_tests::multiple_selective_identifiers_are_reserved_and_common_words_are_not ... ok
+test ident_tests::no_annotation_definition_means_no_filtering ... ok
+test ident_tests::not_ready_is_reported_not_silently_empty ... ok
+test ident_tests::out_of_scope_matches_do_not_exhaust_candidate_quota ... ok
+test ident_tests::postgres_annotation_handlers_first_when_configured ... ok
+test ident_tests::postgres_concurrent_syncs_end_consistent_when_configured ... ok
+test ident_tests::postgres_late_commit_below_watermark_is_repaired_when_configured ... ok
+test ident_tests::postgres_substring_scope_and_incremental_when_configured ... ok
+test ident_tests::handler_chunk_deep_in_candidates_is_still_verified ... ok
+test ident_tests::reserve_only_from_handler_usage_when_identifier_is_everywhere ... ok
+test ident_tests::reserve_prefers_filename_match_and_never_plain_annotation_usage ... ok
+test ident_tests::single_strong_identifier_gets_reserved_handler_chunks ... ok
+test ident_tests::sqlite_annotation_handlers_first ... ok
+test conn::tests::idle_release_waits_for_write_quiet ... ok
+test ident_tests::sqlite_late_commit_below_watermark_is_repaired ... ok
+test ident_tests::sqlite_substring_scope_and_incremental ... ok
+test ident_tests::short_identifier_matches_brute_force_in_all_forms ... ok
+test ident_tests::table_creation_failure_is_retried ... ok
+test lookup::tests::begin_read_does_not_wait_for_writer_and_keeps_snapshot ... ok
+test lookup::tests::chain_members_shared_cache_follows_version ... ok
+test lookup::tests::pending_among_matches_blob_statuses ... ok
+test lookup::tests::postgres_begin_read_and_pending_when_configured ... ok
+test ident_tests::sqlite_concurrent_syncs_end_consistent ... ok
+test tests::background_wal_checkpoint_keeps_data_and_advances ... ok
+test tests::blob_upsert_overwrites_fields_and_chunks ... ok
+test tests::chain_lifecycle ... ok
+test tests::chunk_lookup_first_chunks_and_chain_members ... ok
+test tests::chunk_scope_follows_occurrence ... ok
+test tests::concurrent_checkpoints_do_not_lose_updates ... ok
+test tests::delete_cascades_and_cleans_only_orphan_chunks ... ok
+test tests::expiry_and_touch ... ok
+test ident_tests::sync_is_serialized_by_a_database_lock ... ok
+test tests::find_pending_for_blobs_orders_and_limits ... ok
+test tests::mark_status_if_only_updates_matching_status ... ok
+test tests::pending_and_staging_flow ... ok
+test tests::postgres_batch_write_paths_when_configured ... ok
+test tests::postgres_roundtrip_when_configured ... ok
+test tests::sqlite_batch_write_paths ... ok
+test tests::sqlite_content_sizes_match_get_many ... ok
+test tests::sqlite_roundtrip ... ok
+test tests::symbol_search_scoring_scope_and_limits ... ok
+test ident_tests::incremental_append_crosses_segment_boundary ... ok
+test symbol::tests::large_scope_matches_direct_scope_query ... ok
+test tests::large_lists_are_batched ... ok
+
+failures:
+
+---- conn::tests::release_idle_restores_read_budget_and_keeps_data stdout ----
+
+thread 'conn::tests::release_idle_restores_read_budget_and_keeps_data' (9502) panicked at crates/oce-store/src/conn.rs:430:13:
+assertion `left == right` failed
+  left: -16384
+ right: -2000
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    conn::tests::release_idle_restores_read_budget_and_keeps_data
+
+test result: FAILED. 69 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.14s
+
+error: test failed, to rerun pass `-p oce-store --lib`
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-store/55f1c047c63025c4/out/sqlite_idle_release-55f1c047c63025c4)
+
+running 1 test
+test metadata_db_releases_page_cache_after_write_quiet ... FAILED
+
+failures:
+
+---- metadata_db_releases_page_cache_after_write_quiet stdout ----
+SQLite 内存：基线 303976，写入后 1823744（+1519768）
+
+thread 'metadata_db_releases_page_cache_after_write_quiet' (9740) panicked at crates/oce-store/tests/sqlite_idle_release.rs:39:5:
+写入后页缓存应明显增长：303976 -> 1823744
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    metadata_db_releases_page_cache_after_write_quiet
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
+
+error: test failed, to rerun pass `-p oce-store --test sqlite_idle_release`
+     Running unittests src/lib.rs (target/debug/build/oce-vector/1900d91891c3d76f/out/oce_vector-1900d91891c3d76f)
+
+running 59 tests
 test embedded::tests::delete_between_scan_and_readback_rescans ... ok
-test embedded::tests::cancelled_queued_requests_are_skipped_and_do_not_affect_others ... ok
-test embedded::tests::concurrent_queued_searches_equal_individual ... ok
-test embedded::tests::concurrent_searches_and_writes ... ok
 test embedded::tests::delete_filter_threshold_and_empty_scope ... ok
-test embedded::tests::inline_and_blocking_paths_agree ... ok
+test embedded::tests::cancelled_queued_requests_are_skipped_and_do_not_affect_others ... ok
 test embedded::tests::fill_reports_stale_hits ... ok
+test embedded::tests::idle_tracker_releases_once_after_a_quiet_period ... ok
+test embedded::tests::concurrent_queued_searches_equal_individual ... ok
+test embedded::tests::inline_and_blocking_paths_agree ... ok
 test embedded::tests::inline_rescan_yields_so_pending_write_can_finish ... ok
+test embedded::tests::concurrent_searches_and_writes ... ok
 test embedded::tests::non_resident_keeps_no_content_in_memory ... ok
 test embedded::tests::path_search_filter_and_delete ... ok
 test embedded::tests::path_document_on_disk_only_and_path_search_bitwise ... ok
@@ -329,14 +306,15 @@ test embedded::tests::f16_scores_match_roundtrip_reference_and_f32_within_tolera
 test embedded::tests::persistent_divergence_drops_hit_instead_of_wrong_content ... ok
 test embedded::tests::persists_across_reopen ... ok
 test embedded::tests::path_table_without_quant_is_exact_and_agrees_with_quant ... ok
-test embedded::tests::queued_requests_merge_into_one_scan_bit_identical ... ok
 test embedded::tests::quantized_recall_at_30_on_random_vectors ... ok
+test embedded::tests::queued_requests_merge_into_one_scan_bit_identical ... ok
 test embedded::tests::queued_requests_with_different_keys_do_not_cross_contaminate ... ok
 test embedded::tests::random_ops_match_naive_model ... ok
 test embedded::tests::random_ops_match_naive_model_f16 ... ok
 test embedded::tests::random_ops_match_naive_model_with_quant ... ok
 test embedded::tests::random_ops_match_naive_model_with_quant_f16 ... ok
 test embedded::tests::readback_buckets_cover_all_sizes ... ok
+test embedded::tests::reader_pool_release_keeps_one_connection_and_results ... ok
 test embedded::tests::rejects_dimension_mismatch ... ok
 test embedded::tests::rewrite_between_scan_and_readback_never_returns_old_content ... ok
 test embedded::tests::search_batch_equals_individual_searches ... ok
@@ -368,24 +346,43 @@ test table::tests::resolve_blobs_cache_is_bounded ... ok
 test table::tests::resolve_blobs_cache_matches_uncached_and_invalidates ... ok
 test table::tests::resolve_blobs_cache_skips_overlong_names ... ok
 test tests::factory_opens_embedded_and_creates_parent_dir ... ok
-test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
 test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
+test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
 test embedded::tests::perf_smoke_100k_x_1024 ... ok
 
-test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.10s
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.21s
 
-     Running tests/milvus_integration.rs (target/debug/build/oce-vector/04966ca2096524b3/out/milvus_integration-04966ca2096524b3)
+     Running tests/milvus_integration.rs (target/debug/build/oce-vector/d556cc5a092b74e8/out/milvus_integration-d556cc5a092b74e8)
 
 running 5 tests
-test scope_filters_empty_small_and_delete ... ok
-test stats_and_path_collection ... ok
-test search_batch_matches_single ... ok
 test large_scope_951_and_20000_blobs ... ok
+test search_batch_matches_single ... ok
+test stats_and_path_collection ... ok
+test scope_filters_empty_small_and_delete ... ok
 test upsert_overwrite_search_and_threshold ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-vector/6e67d753c9bff3ec/out/sqlite_idle_release-6e67d753c9bff3ec)
+
+running 1 test
+test idle_release_returns_sqlite_cache_memory ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s
+
+   Doc-tests oce_alloc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
    Doc-tests oce_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_store
 
 running 0 tests
 
@@ -397,4 +394,7 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-===== [test] exit=0 (58s)
+error: 2 targets failed:
+    `-p oce-store --lib`
+    `-p oce-store --test sqlite_idle_release`
+===== [test] exit=101 (83s)
