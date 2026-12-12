@@ -1,0 +1,40 @@
+diff --git a/oce-rs/crates/oce-app/tests/sync_groups.rs b/oce-rs/crates/oce-app/tests/sync_groups.rs
+index e0e7a17..e8f442d 100644
+--- a/oce-rs/crates/oce-app/tests/sync_groups.rs
++++ b/oce-rs/crates/oce-app/tests/sync_groups.rs
+@@ -239,5 +239,9 @@ async fn first_failure_stops_taking_groups_and_marks_nothing_ready() {
+         .collect();
+     let missing = env.api().find_missing(names.clone()).await.unwrap();
+     assert!(missing.unknown.is_empty());
+-    assert_eq!(missing.nonindexed.len(), names.len(), "不能有 blob 被置 ready");
++    assert_eq!(
++        missing.nonindexed.len(),
++        names.len(),
++        "不能有 blob 被置 ready"
++    );
+ }
+diff --git a/oce-rs/crates/oce-config/src/loader.rs b/oce-rs/crates/oce-config/src/loader.rs
+index d0c1781..4805186 100644
+--- a/oce-rs/crates/oce-config/src/loader.rs
++++ b/oce-rs/crates/oce-config/src/loader.rs
+@@ -617,8 +617,7 @@ mod tests {
+         let s = Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", "100")])).unwrap();
+         assert_eq!(s.embedding.chunk_batch_size, 100);
+         for raw in ["0", "1025", "x"] {
+-            let err =
+-                Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", raw)])).unwrap_err();
++            let err = Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", raw)])).unwrap_err();
+             assert!(
+                 err.to_string().contains("EMBED_CHUNK_BATCH_SIZE"),
+                 "{raw}: {err}"
+@@ -633,8 +632,8 @@ mod tests {
+         let s = Settings::from_vars(&vars(&[("EMBED_SYNC_GROUP_CONCURRENCY", "3")])).unwrap();
+         assert_eq!(s.embedding.sync_group_concurrency, 3);
+         for raw in ["0", "17", "x"] {
+-            let err = Settings::from_vars(&vars(&[("EMBED_SYNC_GROUP_CONCURRENCY", raw)]))
+-                .unwrap_err();
++            let err =
++                Settings::from_vars(&vars(&[("EMBED_SYNC_GROUP_CONCURRENCY", raw)])).unwrap_err();
+             assert!(
+                 err.to_string().contains("EMBED_SYNC_GROUP_CONCURRENCY"),
+                 "{raw}: {err}"

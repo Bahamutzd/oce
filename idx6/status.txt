@@ -1,0 +1,8 @@
+sha=550389e172091550642fae53423b0b6ed56ba0bf
+run_id=49007706369
+scope=oce-config,oce-app
+ok=0
+fmt=1
+clippy=0
+test=0
+finished=2026-12-12T18:07:16Z
