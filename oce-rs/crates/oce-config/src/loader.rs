@@ -193,6 +193,7 @@ group!(EmbeddingSettings, "EMBED_", {
     tpm_burst_tokens: int(0, None),
     tpm_optimistic_start: boolean,
     sync_group_concurrency: int(1, Some(16)),
+    chunk_batch_size: int(1, Some(1024)),
 });
 
 group!(RerankSettings, "RERANK_", {
@@ -607,6 +608,22 @@ mod tests {
         assert_eq!(s.embedding.tpm_burst_tokens, 200_000);
         assert!(s.embedding.tpm_optimistic_start);
         assert!(Settings::from_vars(&vars(&[("EMBED_TPM_LIMIT", "-1")])).is_err());
+    }
+
+    #[test]
+    fn embed_chunk_batch_size_default_and_range() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert_eq!(s.embedding.chunk_batch_size, 64);
+        let s = Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", "100")])).unwrap();
+        assert_eq!(s.embedding.chunk_batch_size, 100);
+        for raw in ["0", "1025", "x"] {
+            let err =
+                Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", raw)])).unwrap_err();
+            assert!(
+                err.to_string().contains("EMBED_CHUNK_BATCH_SIZE"),
+                "{raw}: {err}"
+            );
+        }
     }
 
     #[test]

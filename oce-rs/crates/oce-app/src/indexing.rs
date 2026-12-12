@@ -24,8 +24,9 @@ use oce_core::{OceError, OceResult};
 use tokio::sync::{Notify, mpsc};
 use tracing::{Instrument, info, info_span, warn};
 
-/// 一批送去嵌入的 chunk 数（与 Python `embed_batch_size` 一致）。
-const EMBED_BATCH_SIZE: usize = 64;
+/// 一批送去嵌入的 chunk 数的默认值（与 Python `embed_batch_size` 一致）。
+/// 装配层按 `embedding.chunk_batch_size` 用 [`IndexingService::with_embed_batch_size`] 覆盖。
+const DEFAULT_EMBED_BATCH_SIZE: usize = 64;
 
 /// 嵌入批次并发数的默认值（真实网络 embedder 下嵌入第 N+1 批与写入第 N 批重叠）。
 /// 装配层应按 `embedding.max_concurrency` 用 [`IndexingService::with_embed_concurrency`] 覆盖。
@@ -54,6 +55,8 @@ pub struct IndexingService {
     embed_enabled: bool,
     /// 同时在途的嵌入批次数。
     embed_concurrency: usize,
+    /// 每次 `embed_documents` 的 chunk 数（逻辑批；真实 HTTP 条数由渠道再拆）。
+    embed_batch_size: usize,
     /// 正在 `embed_pending` 中的 blob 占用表：同一进程内同一 blob 不并发嵌入，避免重复工作。
     /// 跨进程（多实例）的正确性由条件状态更新（`mark_status_if`）兜底。
     in_flight: Arc<InFlight>,
@@ -138,6 +141,7 @@ impl IndexingService {
             path_store,
             embed_enabled,
             embed_concurrency: DEFAULT_EMBED_CONCURRENCY,
+            embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
             in_flight: Arc::new(InFlight::default()),
         }
     }
@@ -146,6 +150,15 @@ impl IndexingService {
     #[must_use]
     pub fn with_embed_concurrency(mut self, concurrency: usize) -> Self {
         self.embed_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// 设置每次 `embed_documents` 的 chunk 数（取 `embedding.chunk_batch_size`），至少 1。
+    /// 只决定逻辑批的切分：每条 chunk 的嵌入文本与写入内容不变，真实 HTTP 请求的条数仍受渠道
+    /// `max_batch_size` / `max_batch_chars` 约束。
+    #[must_use]
+    pub fn with_embed_batch_size(mut self, batch_size: usize) -> Self {
+        self.embed_batch_size = batch_size.max(1);
         self
     }
 
@@ -499,6 +512,7 @@ impl IndexingService {
             .map(str::to_owned)
             .collect();
         let concurrency = self.embed_concurrency;
+        let batch_size = self.embed_batch_size;
         let embedder = self.embedder.clone();
         let (tx, mut rx) = mpsc::channel::<EmbeddedBatch>(concurrency);
         // 句柄 drop（含本函数提前返回/被取消）时中止后台嵌入，避免泄漏任务。
@@ -508,7 +522,7 @@ impl IndexingService {
             // 嵌入返回后立即释放，整组不再预生成。
             let mut remaining = located.into_iter();
             let batches = std::iter::from_fn(move || {
-                let batch: Vec<LocatedChunk> = remaining.by_ref().take(EMBED_BATCH_SIZE).collect();
+                let batch: Vec<LocatedChunk> = remaining.by_ref().take(batch_size).collect();
                 (!batch.is_empty()).then_some(batch)
             });
             let mut stream = futures::stream::iter(batches.enumerate())
