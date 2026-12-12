@@ -6,6 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,7 @@ use crate::llm::{LLMReranker, QueryRewriter};
 use crate::ranking::{
     path_query_priority_factor, promote_symbol_endpoints, source_priority_factor,
 };
+use crate::segments::{ExactRun, RetrievalSegments, SegmentStats, TextCost};
 use crate::selector::{CoverageSelector, HitKey, search_hit_key};
 
 /// 路径索引每个查询变体的召回数。
@@ -79,6 +81,8 @@ pub struct RetrievalPipeline {
     rerank_split_targets: bool,
     /// 每个子问题保证进入最终结果的前几名（`RERANK_SPLIT_RESERVE`），默认 3；0 = 只合并分数、不保底。
     rerank_split_reserve: usize,
+    /// 检索分段观测写到这里；默认是进程共享的 [`SegmentStats::global`]，管理接口从它读。
+    segment_stats: Arc<SegmentStats>,
 }
 
 /// 请求内一个查询文本的嵌入结果。失败也留在单元里（`get_or_init` 而不是 `get_or_try_init`）：
@@ -119,9 +123,14 @@ struct IdentReserve {
 }
 
 /// 请求内 embedding 缓存：同一文本只 embed 一次（并发请求同一文本时共享同一次调用，失败也共享）。
+/// 顺带记分段观测：实际发起的次数、请求内命中次数、实际发起里最慢一次的耗时（在调用处计时）。
 struct EmbedCache<'a> {
     embedder: &'a dyn Embedder,
     cells: Mutex<HashMap<String, EmbedCell>>,
+    calls: AtomicUsize,
+    hits: AtomicUsize,
+    /// -1 = 没有实际发起过。
+    slowest_ms: AtomicI64,
 }
 
 impl<'a> EmbedCache<'a> {
@@ -129,7 +138,17 @@ impl<'a> EmbedCache<'a> {
         Self {
             embedder,
             cells: Mutex::new(HashMap::new()),
+            calls: AtomicUsize::new(0),
+            hits: AtomicUsize::new(0),
+            slowest_ms: AtomicI64::new(-1),
         }
+    }
+
+    fn fill_segments(&self, segments: &mut RetrievalSegments) {
+        segments.embed_calls = self.calls.load(Ordering::Relaxed);
+        segments.embed_cache_hits = self.hits.load(Ordering::Relaxed);
+        let slowest = self.slowest_ms.load(Ordering::Relaxed);
+        segments.embed_ms = (slowest >= 0).then_some(slowest);
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Arc<Vec<f32>>> {
@@ -140,19 +159,67 @@ impl<'a> EmbedCache<'a> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             cells.entry(text.to_owned()).or_default().clone()
         };
+        let mut fetched = false;
         let result = cell
-            .get_or_init(|| async {
-                self.embedder
-                    .embed_query(text)
-                    .await
-                    .map(Arc::new)
-                    .map_err(Arc::new)
+            .get_or_init(|| {
+                fetched = true;
+                async {
+                    let t = Instant::now();
+                    let result = self.embedder.embed_query(text).await;
+                    self.calls.fetch_add(1, Ordering::Relaxed);
+                    self.slowest_ms.fetch_max(elapsed_ms(t), Ordering::Relaxed);
+                    result.map(Arc::new).map_err(Arc::new)
+                }
             })
             .await;
+        if !fetched {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
         match result {
             Ok(vector) => Ok(vector.clone()),
             Err(error) => Err(clone_error(error)),
         }
+    }
+}
+
+/// 一次检索里 API 重排的输入量与拆分各路耗时（分段观测）；拆分的各路在同一任务里并发，用原子量累加。
+#[derive(Default)]
+struct RerankMeter {
+    calls: AtomicUsize,
+    unscored: AtomicUsize,
+    chars: AtomicUsize,
+    tokens: AtomicUsize,
+    /// 拆分各路里最慢一路的耗时；-1 = 没有拆分。
+    slowest_ms: AtomicI64,
+}
+
+impl RerankMeter {
+    fn new() -> Self {
+        Self {
+            slowest_ms: AtomicI64::new(-1),
+            ..Default::default()
+        }
+    }
+
+    /// 记一次重排调用：查询与文档的输入量。
+    fn sent(&self, query: &str, docs: TextCost) {
+        let cost = TextCost::of_query(query).plus(docs);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.chars.fetch_add(cost.chars, Ordering::Relaxed);
+        self.tokens.fetch_add(cost.tokens, Ordering::Relaxed);
+    }
+
+    fn unscored(&self) {
+        self.unscored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn fill_segments(&self, segments: &mut RetrievalSegments) {
+        segments.rerank_calls = self.calls.load(Ordering::Relaxed);
+        segments.rerank_unscored_calls = self.unscored.load(Ordering::Relaxed);
+        segments.rerank_chars = self.chars.load(Ordering::Relaxed);
+        segments.rerank_tokens_est = self.tokens.load(Ordering::Relaxed);
+        let slowest = self.slowest_ms.load(Ordering::Relaxed);
+        segments.split_slowest_ms = (slowest >= 0).then_some(slowest);
     }
 }
 
@@ -244,7 +311,14 @@ impl RetrievalPipeline {
             rerank_score_precision: 3,
             rerank_split_targets: true,
             rerank_split_reserve: 3,
+            segment_stats: SegmentStats::global(),
         }
+    }
+
+    /// 分段观测写到指定的实例（测试用；默认写进程共享的 [`SegmentStats::global`]）。
+    pub fn with_segment_stats(mut self, stats: Arc<SegmentStats>) -> Self {
+        self.segment_stats = stats;
+        self
     }
 
     /// rerank 返回的分数先取整到 `precision` 位小数，再按全序排序：分数降序 -> 路径 -> 起始行 -> 内容哈希。
@@ -371,16 +445,20 @@ impl RetrievalPipeline {
             || (forced_intent.is_none()
                 && self.deps.path_store.is_some()
                 && should_use_path_index(query));
-        let hits =
+        let result =
             if use_path_index && self.deps.path_store.is_some() && self.settings.path_index_enabled
             {
                 audit.path_boosted = true;
                 self.search_with_path_boost(query, scope, &strategy, detected, &cache, &mut audit)
-                    .await?
+                    .await
             } else {
                 self.search_content(query, scope, &strategy, detected, &cache, &mut audit)
-                    .await?
+                    .await
             };
+        // 失败的检索也记（查询嵌入失败正是要观测的情况之一）。
+        cache.fill_segments(&mut audit.segments);
+        self.segment_stats.record(audit.segments.clone());
+        let hits = result?;
 
         audit.hit_count = hits.len();
         audit.total_ms = elapsed_ms(started);
@@ -489,12 +567,16 @@ impl RetrievalPipeline {
         };
         let (
             (dense_result, dense_ms),
-            (exact_hits, exact_ms),
+            ((exact_hits, exact_run), exact_ms),
             (lexical_hits, lexical_ms),
             (ident_recall, ident_ms),
         ) = futures::join!(dense, exact, lexical, ident);
         audit.add_stage("dense", dense_ms);
         audit.add_stage("exact", exact_ms);
+        audit.segments.exact = match exact_run {
+            ExactRun::Ran { .. } => ExactRun::Ran { ms: exact_ms },
+            other => other,
+        };
         if self.lexical_active() {
             audit.add_stage("lexical", lexical_ms);
         }
@@ -572,8 +654,14 @@ impl RetrievalPipeline {
         // 继续评分。这样被明确淘汰的候选不会带着旧分数回流给 LLM。
         let t = Instant::now();
         let fused_order = hits.clone();
+        let meter = RerankMeter::new();
+        let docs = TextCost::of_documents(&hits);
+        audit.segments.rerank_candidates = Some(hits.len());
         let split = match &split_queries {
-            Some(queries) => self.rerank_split(queries, &hits).await,
+            Some(queries) => {
+                audit.segments.split_queries = queries.len();
+                self.rerank_split(queries, &hits, &meter, docs).await
+            }
             None => SplitOutcome::Unavailable,
         };
         let mut split_survivors: Vec<Vec<SearchHit>> = Vec::new();
@@ -598,9 +686,13 @@ impl RetrievalPipeline {
             // 直接按单查询回退规则使用（拆分只在不用 LLM 重排时进行，所以不需要续评分）。
             SplitOutcome::Original(first) => (first, Vec::new()),
             SplitOutcome::Unavailable => {
-                match self.rerank_scored(&rerank_query, hits.clone()).await {
+                meter.sent(&rerank_query, docs);
+                match self
+                    .rerank_scored(&rerank_query, hits.clone(), &meter)
+                    .await
+                {
                     Ok(first) if use_llm => {
-                        self.rerank_until_exhausted(&rerank_query, hits, first)
+                        self.rerank_until_exhausted(&rerank_query, hits, first, &meter)
                             .await
                     }
                     Ok(first) => (first, Vec::new()),
@@ -616,6 +708,7 @@ impl RetrievalPipeline {
             reranked = fused_order.clone();
         }
         audit.add_stage("rerank", elapsed_ms(t));
+        meter.fill_segments(&mut audit.segments);
 
         // 拆分时 `hits` 只含原问题的幸存者（源码优先重排、补足、下限都与不拆分时相同），
         // 只在子问题里幸存的候选另放在 `split_extra`，到选择阶段再按「原问题的选择尽量不动」接上。
@@ -773,7 +866,13 @@ impl RetrievalPipeline {
     /// 降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。这时不再等其余子问题——
     /// 原问题已评分就直接用它的结果（[`SplitOutcome::Original`]，不再重复调用），还没完成就只等原问题；
     /// 原问题自己失败或未评分时立即返回 [`SplitOutcome::Unavailable`]，由调用方按原有降级再调一次原问题。
-    async fn rerank_split(&self, queries: &[String], hits: &[SearchHit]) -> SplitOutcome {
+    async fn rerank_split(
+        &self,
+        queries: &[String],
+        hits: &[SearchHit],
+        meter: &RerankMeter,
+        docs: TextCost,
+    ) -> SplitOutcome {
         info!(
             "Rerank split into {} queries (original query included)",
             queries.len()
@@ -792,12 +891,14 @@ impl RetrievalPipeline {
                 None
             }
         };
-        let mut original = std::pin::pin!(self.rerank_sub_query(first, hits.to_vec()));
-        let mut subs: FuturesUnordered<_> = rest
-            .iter()
-            .enumerate()
-            .map(|(i, q)| async move { (i, self.rerank_sub_query(q, hits.to_vec()).await) })
-            .collect();
+        let mut original = std::pin::pin!(self.rerank_sub_query_timed(first, hits, meter, docs));
+        let mut subs: FuturesUnordered<_> =
+            rest.iter()
+                .enumerate()
+                .map(|(i, q)| async move {
+                    (i, self.rerank_sub_query_timed(q, hits, meter, docs).await)
+                })
+                .collect();
         let mut original_survivors: Option<Vec<SearchHit>> = None;
         let mut sub_survivors: Vec<Option<Vec<SearchHit>>> = vec![None; rest.len()];
         let mut sub_failed = false;
@@ -929,13 +1030,21 @@ impl RetrievalPipeline {
     /// 调用 rerank 并让结果确定：分数取整后按全序重排（远端分数每次有细微波动）。
     /// 原样返回输入（`NoopReranker`、请求失败降级为检索原顺序）时分数没有被替换，不取整、不重排，
     /// 保持融合顺序。
-    async fn rerank_scored(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+    async fn rerank_scored(
+        &self,
+        query: &str,
+        hits: Vec<SearchHit>,
+        meter: &RerankMeter,
+    ) -> OceResult<Vec<SearchHit>> {
         let input: HashMap<HitKey, f64> =
             hits.iter().map(|h| (search_hit_key(h), h.score)).collect();
         let mut out = self.deps.reranker.rerank(query, hits).await?;
         let rescored = out
             .iter()
             .any(|h| input.get(&search_hit_key(h)).is_none_or(|s| *s != h.score));
+        if !rescored {
+            meter.unscored();
+        }
         if rescored {
             for h in &mut out {
                 h.score = round_score(h.score, self.rerank_score_precision);
@@ -945,6 +1054,21 @@ impl RetrievalPipeline {
         Ok(out)
     }
 
+    /// 同 `rerank_sub_query`，另记分段观测：真正开始时记输入量（失败短路后没开始的不算），完成时记耗时（各路取最慢）。
+    async fn rerank_sub_query_timed(
+        &self,
+        query: &str,
+        hits: &[SearchHit],
+        meter: &RerankMeter,
+        docs: TextCost,
+    ) -> OceResult<Option<Vec<SearchHit>>> {
+        meter.sent(query, docs);
+        let t = Instant::now();
+        let result = self.rerank_sub_query(query, hits.to_vec(), meter).await;
+        meter.slowest_ms.fetch_max(elapsed_ms(t), Ordering::Relaxed);
+        result
+    }
+
     /// 拆分路径的一个子问题：分数来自重排模型时取整、按全序排；原样返回候选（降级）时返回 `None`。
     /// 依据 reranker 显式报告的状态区分，不凭「分数与输入相同」推断：精确召回候选原分数 1.0、
     /// 重排分数取整后也是 1.0 时，那样会把有效结果误判成降级。
@@ -952,9 +1076,11 @@ impl RetrievalPipeline {
         &self,
         query: &str,
         hits: Vec<SearchHit>,
+        meter: &RerankMeter,
     ) -> OceResult<Option<Vec<SearchHit>>> {
         let outcome = self.deps.reranker.rerank_checked(query, hits).await?;
         if !outcome.scored {
+            meter.unscored();
             return Ok(None);
         }
         let mut out = outcome.hits;
@@ -1000,6 +1126,7 @@ impl RetrievalPipeline {
         query: &str,
         all: Vec<SearchHit>,
         first: Vec<SearchHit>,
+        meter: &RerankMeter,
     ) -> (Vec<SearchHit>, Vec<SearchHit>) {
         // 每轮一次 API 调用；上限避免异常 reranker（总返回非空）造成长时间循环。
         const MAX_ROUNDS: usize = 8;
@@ -1014,7 +1141,8 @@ impl RetrievalPipeline {
             if residual.is_empty() || survivors.is_empty() {
                 return (survivors, Vec::new());
             }
-            let round = match self.rerank_scored(query, residual.clone()).await {
+            meter.sent(query, TextCost::of_documents(&residual));
+            let round = match self.rerank_scored(query, residual.clone(), meter).await {
                 Ok(round) => round,
                 Err(error) => {
                     warn!("Rerank continuation failed: {error}");
@@ -1113,22 +1241,26 @@ impl RetrievalPipeline {
     }
 
     /// 精确标识符召回：超出 scope 上限跳过，超时或失败都降级为空（不影响语义召回）。
-    async fn recall_exact(&self, query: &str, scope: &[String]) -> Vec<SearchHit> {
+    /// 另返回执行情况供分段观测（`Ran` 的耗时由调用处按墙钟填）。
+    async fn recall_exact(&self, query: &str, scope: &[String]) -> (Vec<SearchHit>, ExactRun) {
         let Some(store) = &self.deps.exact_store else {
-            return Vec::new();
+            return (Vec::new(), ExactRun::NotRun);
         };
         let limit = self.settings.exact_max_scope_blobs;
-        if limit == 0 || scope.len() > limit {
+        if limit == 0 {
+            return (Vec::new(), ExactRun::NotRun);
+        }
+        if scope.len() > limit {
             debug!(
                 "Skipping exact recall for scope size {} (limit {})",
                 scope.len(),
                 limit
             );
-            return Vec::new();
+            return (Vec::new(), ExactRun::SkippedScope);
         }
         let identifiers = (self.symbol_extractor)(query);
         if identifiers.is_empty() {
-            return Vec::new();
+            return (Vec::new(), ExactRun::NotRun);
         }
         let call = store.search_exact(&identifiers, Some(scope), self.settings.default_top_k);
         let outcome = if self.settings.exact_timeout_seconds > 0.0 {
@@ -1141,16 +1273,19 @@ impl RetrievalPipeline {
                 Ok(result) => result,
                 Err(_) => {
                     warn!("Exact identifier recall timed out; using semantic candidates");
-                    return Vec::new();
+                    return (Vec::new(), ExactRun::TimedOut);
                 }
             }
         } else {
             call.await
         };
-        outcome.unwrap_or_else(|error| {
-            warn!("Exact identifier recall failed; using semantic candidates: {error}");
-            Vec::new()
-        })
+        match outcome {
+            Ok(hits) => (hits, ExactRun::Ran { ms: 0 }),
+            Err(error) => {
+                warn!("Exact identifier recall failed; using semantic candidates: {error}");
+                (Vec::new(), ExactRun::Failed)
+            }
+        }
     }
 
     /// 标识符出现位置召回：只在查询含明确代码线索时运行；超时或失败降级为空。

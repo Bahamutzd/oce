@@ -1363,8 +1363,34 @@ async fn reports_clamp_and_validate() {
     assert_eq!(h.admin.last(), "tokens 1 hour");
     admin_get(&h, "/admin/reports/resources").await;
     assert_eq!(h.admin.last(), "resources 24 hour");
-    admin_get(&h, "/admin/reports/retrieval").await;
+    let (s, v) = admin_get(&h, "/admin/reports/retrieval").await;
+    assert_eq!(s, StatusCode::OK);
     assert_eq!(h.admin.last(), "retrieval 24 hour");
+    // 原有字段原样平铺；新增 recent_segments：本进程最近若干次检索的分段观测（p50/p95）。
+    assert_eq!(
+        (v["window_hours"].clone(), v["bucket"].clone()),
+        (json!(24), json!("hour"))
+    );
+    for key in ["buckets", "stages", "intents", "scopes"] {
+        assert!(v[key].is_array(), "{key}: {v}");
+    }
+    let segments = &v["recent_segments"];
+    assert_eq!(segments["capacity"], 512);
+    for (group, key) in [
+        ("rerank", "candidates"),
+        ("rerank", "chars"),
+        ("rerank", "tokens_est"),
+        ("split", "queries"),
+        ("split", "slowest_ms"),
+        ("embed", "ms"),
+        ("exact", "ms"),
+    ] {
+        let p = &segments[group][key];
+        assert!(
+            p.get("p50").is_some() && p.get("p95").is_some(),
+            "{group}.{key}: {segments}"
+        );
+    }
 
     let (s, v) = admin_get(&h, "/admin/reports/retrieval?bucket=week").await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);

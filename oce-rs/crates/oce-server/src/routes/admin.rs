@@ -10,9 +10,10 @@ use oce_app::api::{
 };
 use oce_core::credentials::{CredentialRecord, ModelGroupRecord};
 use oce_core::reports::{
-    ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, RetrievalReport,
-    StorageReport, TokensReport,
+    ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, StorageReport,
+    TokensReport,
 };
+use oce_retrieval::SegmentStats;
 use serde_json::Value;
 
 use super::QueryParams;
@@ -22,7 +23,7 @@ use crate::dto::{
     CredentialPatchRequest, GcRequest, ModelGroupCreateRequest, ModelGroupListResponse,
     ModelGroupPatchRequest, ModelGroupRuntimeResponse, QueueResetMode, QueueResetRequest,
     RequeueStaleRequest, RetrievalConfigPatchRequest, RetrievalConfigResponse,
-    RetrievalQueryListResponse, normalize_effective,
+    RetrievalQueryListResponse, RetrievalReportResponse, normalize_effective,
 };
 use crate::errors::{ApiError, ApiJson, ApiResult, FieldError};
 
@@ -326,9 +327,12 @@ async fn report_api_calls(
 async fn report_retrieval(
     State(state): State<AppState>,
     uri: Uri,
-) -> ApiResult<Json<RetrievalReport>> {
+) -> ApiResult<Json<RetrievalReportResponse>> {
     let (window, bucket) = window_and_bucket(&uri)?;
-    Ok(Json(state.admin.retrieval_report(window, &bucket).await?))
+    Ok(Json(RetrievalReportResponse {
+        report: state.admin.retrieval_report(window, &bucket).await?,
+        recent_segments: SegmentStats::global().snapshot(),
+    }))
 }
 
 fn window_and_limit(uri: &Uri) -> Result<(i64, i64), ApiError> {

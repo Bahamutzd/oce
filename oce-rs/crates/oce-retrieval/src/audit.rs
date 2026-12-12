@@ -3,6 +3,8 @@
 use chrono::Utc;
 use oce_core::metrics::RetrievalMetricRecord;
 
+use crate::segments::RetrievalSegments;
+
 #[derive(Debug, Clone, Default)]
 pub struct RetrievalAudit {
     /// 意图代码（S/C/R/U/P/F/O/M）；未判定时为 `None`。
@@ -20,6 +22,8 @@ pub struct RetrievalAudit {
     /// 各阶段耗时（毫秒），键名 intent/rewrite/dense/exact/fuse/rerank/llm_rerank/select；
     /// 同名阶段累加，保持首次出现的顺序。
     pub stages: Vec<(String, i64)>,
+    /// 分段观测（重排输入量、拆分、查询嵌入、exact）：只进内存里的最近 N 次统计，不进 `to_metric` 的落库记录。
+    pub segments: RetrievalSegments,
 }
 
 impl RetrievalAudit {

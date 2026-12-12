@@ -1922,6 +1922,7 @@ dependencies = [
  "oce-app",
  "oce-config",
  "oce-core",
+ "oce-retrieval",
  "serde",
  "serde_json",
  "serde_path_to_error",

@@ -20,6 +20,7 @@ oce-core.workspace = true
 oce-alloc.workspace = true
 oce-config.workspace = true
 oce-app.workspace = true
+oce-retrieval.workspace = true
 axum.workspace = true
 tower-http.workspace = true
 tokio.workspace = true
