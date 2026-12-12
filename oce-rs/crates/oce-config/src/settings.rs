@@ -295,9 +295,10 @@ impl Default for RetrievalSettings {
             final_select_k: 10,
             rrf_k: 60,
             confidence_floor: 0.0,
-            // 原为 2000：生产检索范围中位数 3386 个文件，大部分查询因此根本不走 exact。2 万覆盖现有最大的单个项目
-            // （openidea 约 9 千个文件）并留一倍余量；更大的 scope 仍跳过，限制每次建哈希集的开销。
-            exact_max_scope_blobs: 20_000,
+            // 仍为 2000。曾试过 20000（生产检索范围中位数 3386，大部分查询不走 exact），真实模型评测 openidea
+            // （9103 个文件）由 59.8 降到 58.1：大项目里 exact 候选以固定高分排在语义候选前面，把正确文件挤出
+            // 送重排的 30 个名额。放开上限要先限制大 scope 下 exact 候选数并让它参与融合排序（第二批）。
+            exact_max_scope_blobs: 2_000,
             exact_timeout_seconds: 2.0,
             query_decomposition_enabled: true,
             query_max_queries: 4,
