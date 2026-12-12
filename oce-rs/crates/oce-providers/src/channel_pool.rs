@@ -22,6 +22,10 @@ use oce_core::{OceError, OceResult};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
+use crate::channel_observe::{
+    BatchEnd, BatchMeta, ChannelLimits, ChannelObservation, ChannelObserver, ChannelRuntimeReport,
+    EmbedTraffic, InFlightClock,
+};
 use crate::embed_throttle::EmbedThrottle;
 use crate::http::{Ticket, truncate};
 
@@ -254,15 +258,30 @@ pub(crate) struct ChannelSpec {
     pub(crate) tpm_bucket: Option<u64>,
     pub(crate) embed_throttle: Option<EmbedThrottle>,
     pub(crate) timeout: Duration,
+    /// 生效的单请求条数 / 字符上限：只用于观测输出（真正的装批由嵌入池 / 重排池按渠道参数做）。
+    pub(crate) max_batch_size: Option<usize>,
+    pub(crate) max_batch_chars: Option<usize>,
 }
 
 struct ChannelState {
     in_flight: usize,
+    /// 在途数对时间的积分：与 `in_flight` 在同一把锁里同步推进。
+    clock: InFlightClock,
     rpm: Option<SlidingWindow>,
     tpm: Option<SlidingWindow>,
     cooldown_until: Option<Instant>,
     consecutive_rate_limits: u32,
     consecutive_failures: u32,
+}
+
+impl ChannelState {
+    /// 在途数改为 `next`：先按旧值把上一段时间记进在途积分。用锁内现取的时间
+    /// （调用方选渠道时取的 `now` 可能比别的线程已经记过的更旧）。
+    fn set_in_flight(&mut self, next: usize, limit: Option<usize>) {
+        self.clock.advance(Instant::now(), self.in_flight, limit);
+        self.in_flight = next;
+        self.clock.note(next);
+    }
 }
 
 /// 渠道运行时。限制与冷却都在进程内计数，热加载时随池整体重建。
@@ -287,6 +306,10 @@ pub(crate) struct Channel {
     rate_limited: AtomicU64,
     failures: AtomicU64,
     tokens: AtomicU64,
+    max_batch_size: Option<usize>,
+    max_batch_chars: Option<usize>,
+    /// 观测计数（耗时、条数分布、装批结束原因、分流量统计），全部是原子计数。
+    pub(crate) observer: ChannelObserver,
 }
 
 /// 渠道此刻能否放行一个请求。
@@ -331,6 +354,7 @@ impl Channel {
             embed_throttle: spec.embed_throttle,
             state: Mutex::new(ChannelState {
                 in_flight: 0,
+                clock: InFlightClock::new(Instant::now()),
                 rpm: spec
                     .rpm
                     .filter(|v| *v > 0)
@@ -348,6 +372,9 @@ impl Channel {
             rate_limited: AtomicU64::new(0),
             failures: AtomicU64::new(0),
             tokens: AtomicU64::new(0),
+            max_batch_size: spec.max_batch_size,
+            max_batch_chars: spec.max_batch_chars,
+            observer: ChannelObserver::default(),
         }
     }
 
@@ -429,7 +456,8 @@ impl Channel {
             )?),
             None => None,
         };
-        state.in_flight += 1;
+        let next = state.in_flight + 1;
+        state.set_in_flight(next, self.max_concurrency);
         let rpm_taken = state.rpm.as_mut().map(|rpm| rpm.take(now, 1.0));
         let tpm_taken = state.tpm.as_mut().map(|tpm| tpm.take(now, estimate as f64));
         drop(state);
@@ -498,6 +526,24 @@ impl Channel {
         state.cooldown_until = Some(state.cooldown_until.map_or(until, |old| old.max(until)));
     }
 
+    /// 新增的观测字段：在途积分在状态锁里读出（极短），其余是原子计数。
+    fn observation(&self) -> ChannelObservation {
+        let reading = {
+            let state = self.lock();
+            state
+                .clock
+                .reading(Instant::now(), state.in_flight, self.max_concurrency)
+        };
+        self.observer.snapshot(
+            ChannelLimits {
+                max_concurrency: self.max_concurrency,
+                max_batch_size: self.max_batch_size,
+                max_batch_chars: self.max_batch_chars,
+            },
+            reading,
+        )
+    }
+
     fn stats(&self) -> ChannelRuntimeStats {
         let now = Instant::now();
         let (in_flight, cooldown) = {
@@ -562,7 +608,8 @@ impl Drop for Lease {
     fn drop(&mut self) {
         {
             let mut state = self.channel.lock();
-            state.in_flight = state.in_flight.saturating_sub(1);
+            let next = state.in_flight.saturating_sub(1);
+            state.set_in_flight(next, self.channel.max_concurrency);
             if !self.started {
                 if let (Some(id), Some(rpm)) = (self.rpm_taken, state.rpm.as_mut()) {
                     rpm.remove(id);
@@ -684,6 +731,17 @@ impl ChannelSet {
 
     pub(crate) fn stats(&self) -> Vec<ChannelRuntimeStats> {
         self.channels.iter().map(|c| c.stats()).collect()
+    }
+
+    /// 原有统计 + 新增观测字段（`GET /admin/model-groups/runtime`）。
+    pub(crate) fn runtime(&self) -> Vec<ChannelRuntimeReport> {
+        self.channels
+            .iter()
+            .map(|c| ChannelRuntimeReport {
+                stats: c.stats(),
+                observation: c.observation(),
+            })
+            .collect()
     }
 
     /// 除 `chosen` 外，本轮截止前（`horizon` 内）还可能放行的渠道数：可用、并发占满（名额会释放）、
@@ -855,6 +913,18 @@ pub(crate) trait BatchWork: Sync {
     fn wait_embed_tpm(&self) -> bool {
         true
     }
+    /// 观测用：这类工作的流量类型。
+    fn traffic(&self) -> EmbedTraffic {
+        EmbedTraffic::Query
+    }
+    /// 观测用：一批的字符数（不统计时为 0）。
+    fn batch_chars(&self, _batch: &[usize]) -> u64 {
+        0
+    }
+    /// 观测用：队列没取完、也不是失败重拆时，`take_count` 在 `count` 条处停下的原因。
+    fn limit_end(&self, _channel: &Channel, _queue: &VecDeque<usize>, _count: usize) -> BatchEnd {
+        BatchEnd::FullItems
+    }
 }
 
 type Completed = (usize, Vec<usize>, Result<u64, AttemptFailure>);
@@ -901,6 +971,26 @@ fn batch_len<W: BatchWork>(
 }
 
 impl Dispatch {
+    /// 观测用：从队首取 `count` 条的这一批为什么在这里结束。含此前失败放回队首的条目，
+    /// 或检索路径在「已在该渠道失败过」的条目前截断（比渠道本来能取的少），都算失败重拆。
+    fn batch_end<W: BatchWork>(&self, work: &W, channel: &Channel, count: usize) -> BatchEnd {
+        let retried = self
+            .queue
+            .iter()
+            .take(count)
+            .any(|&item| self.failures[item] > 0 || self.first_limited[item].is_some());
+        if retried {
+            return BatchEnd::RetrySplit;
+        }
+        if count >= self.queue.len() {
+            return BatchEnd::QueueDrained;
+        }
+        if count < work.take_count(channel, &self.queue) {
+            return BatchEnd::RetrySplit;
+        }
+        work.limit_end(channel, &self.queue, count)
+    }
+
     fn give_up(&self, what: &str, reason: &str) -> OceError {
         let last = self.last_error.as_deref().unwrap_or("无");
         OceError::infra(format!("{what} 失败：{reason}（最后一次错误：{last}）"))
@@ -960,10 +1050,13 @@ async fn execute<W: BatchWork>(
     index: usize,
     batch: Vec<usize>,
     attempt_deadline: Option<Instant>,
+    meta: BatchMeta,
 ) -> Completed {
     // 第一次被 poll 才真正开始 HTTP 尝试：之前被丢弃的 Lease 会退回预留的额度。
     lease.begin();
     let channel = lease.channel.clone();
+    channel.observer.record_dispatch(&meta);
+    let started = Instant::now();
     let result = match attempt_deadline {
         // 检索路径：单次尝试有绝对截止时间（总预算的一份，且早于整轮截止）。超时按超时故障走失败记账与冷却，
         // 再切下一个渠道，而不是等外层整体超时把整轮取消（那样挂起的渠道既没有失败计数也没有冷却）。
@@ -982,6 +1075,9 @@ async fn execute<W: BatchWork>(
         Ok(tokens) => {
             lease.settle_tpm(*tokens);
             channel.record_success(*tokens);
+            channel
+                .observer
+                .record_success(meta.traffic, started.elapsed(), *tokens);
         }
         Err(failure) => channel.record_failure(failure, &policy),
     }
@@ -1063,6 +1159,7 @@ async fn run_inner<W: BatchWork>(
         query_tiers: mode == DispatchMode::Retrieval,
     };
     let base = work.base_tokens();
+    let traffic = work.traffic();
     // 建索引路径没有整轮截止：用一个到不了的时间点占位。
     let expire_at = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365));
     // 在途尝试所在的渠道（整轮截止时对未完成的尝试按超时故障记账）。
@@ -1117,7 +1214,14 @@ async fn run_inner<W: BatchWork>(
                             .max(now + Duration::from_millis(1))
                     });
                     in_flight_channels.push(index);
+                    let end = state.batch_end(work, &channel, count);
                     let batch: Vec<usize> = state.queue.drain(..count).collect();
+                    let meta = BatchMeta {
+                        items: batch.len(),
+                        chars: work.batch_chars(&batch),
+                        end,
+                        traffic,
+                    };
                     inflight.push(Box::pin(execute(
                         work,
                         policy,
@@ -1125,6 +1229,7 @@ async fn run_inner<W: BatchWork>(
                         index,
                         batch,
                         attempt_deadline,
+                        meta,
                     )));
                 }
                 Selection::Wait { hint, busy } => {
@@ -1225,6 +1330,8 @@ mod tests {
                 })
             }),
             timeout: Duration::from_secs(5),
+            max_batch_size: None,
+            max_batch_chars: None,
         }
     }
 

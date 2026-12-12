@@ -20,6 +20,7 @@ use oce_core::{OceError, OceResult};
 use reqwest::Client;
 use tokio::sync::watch;
 
+use crate::channel_observe::{BatchEnd, ChannelRuntimeReport, EmbedTraffic, index_traffic};
 use crate::channel_pool::{
     AttemptFailure, BatchWork, Channel, ChannelSet, ChannelSpec, DispatchMode, PoolPolicy,
     run_batches,
@@ -158,6 +159,8 @@ impl ChannelPoolEmbedder {
                 tpm_bucket: None,
                 embed_throttle: throttle,
                 timeout: Duration::from_secs_f64(c.timeout_seconds.max(0.001)),
+                max_batch_size: Some(c.max_batch_size),
+                max_batch_chars: Some(c.max_batch_chars),
             });
             clients.push(EmbedChannelClient {
                 client: client_for_proxy(c.proxy.as_deref())?,
@@ -207,6 +210,11 @@ impl ChannelPoolEmbedder {
         self.set.stats()
     }
 
+    /// 各渠道的运行时统计 + 观测字段（生效限制、耗时分位数、装批分布、在途积分、分流量统计）。
+    pub fn channel_runtime(&self) -> Vec<ChannelRuntimeReport> {
+        self.set.runtime()
+    }
+
     /// 切段（分组参数）→ 共享队列分批并发发送 → 按序号组装并对多段输入加权池化。
     async fn embed_texts(
         &self,
@@ -237,6 +245,10 @@ impl ChannelPoolEmbedder {
             segments: &segments,
             results: Mutex::new(vec![None; total]),
             is_document: mode == DispatchMode::Index,
+            traffic: match mode {
+                DispatchMode::Index => index_traffic(),
+                DispatchMode::Retrieval => EmbedTraffic::Query,
+            },
         };
         run_batches(&self.set, &work, total, mode, "embedding request").await?;
         let vectors: Vec<Vec<f32>> = work
@@ -319,6 +331,8 @@ struct EmbedWork<'a> {
     results: Mutex<Vec<Option<Vec<f32>>>>,
     /// 文档路径的 TPM 要等额度；查询路径只记账。
     is_document: bool,
+    /// 观测用：建索引正文 / 建索引路径 / 查询。
+    traffic: EmbedTraffic,
 }
 
 impl BatchWork for EmbedWork<'_> {
@@ -345,6 +359,31 @@ impl BatchWork for EmbedWork<'_> {
 
     fn wait_embed_tpm(&self) -> bool {
         self.is_document
+    }
+
+    fn traffic(&self) -> EmbedTraffic {
+        self.traffic
+    }
+
+    fn batch_chars(&self, batch: &[usize]) -> u64 {
+        batch
+            .iter()
+            .map(|&item| u64::try_from(self.chars[item]).unwrap_or(u64::MAX))
+            .sum()
+    }
+
+    fn limit_end(
+        &self,
+        channel: &Channel,
+        _queue: &std::collections::VecDeque<usize>,
+        count: usize,
+    ) -> BatchEnd {
+        // `take_count` 只会因条数或字符上限停下（队列取完与失败重拆由调度器先判断）。
+        if count >= self.pool.clients[channel.index].max_batch_size {
+            BatchEnd::FullItems
+        } else {
+            BatchEnd::FullChars
+        }
     }
 
     fn send<'a>(

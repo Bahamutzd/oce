@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use oce_config::{Settings, apply_hot_patch, effective_snapshot};
-use oce_core::credentials::{ChannelRuntimeStats, CredentialResolver};
+use oce_core::credentials::CredentialResolver;
 use oce_core::metrics::MetricsSink;
 use oce_core::ports::{ChunkLookup, Embedder, IdentSearchStore, LLMClient, SearchStore};
 use oce_core::{OceError, OceResult};
@@ -21,7 +21,7 @@ use oce_db::DbPool;
 use oce_intent::IntentResolver;
 use oce_lexical::LexicalSearchStore;
 use oce_providers::{
-    CredentialConfiguredEmbedder, CredentialConfiguredIntentProvider,
+    ChannelRuntimeReport, CredentialConfiguredEmbedder, CredentialConfiguredIntentProvider,
     CredentialConfiguredLLMClient, CredentialConfiguredReranker,
 };
 use oce_retrieval::{LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline};
@@ -253,12 +253,12 @@ impl RetrievalRuntime {
         self.state.load().config_result(None)
     }
 
-    /// 各渠道运行时统计（`GET /admin/model-groups/runtime`）：嵌入池 + 当前快照里的重排池；
+    /// 各渠道运行时统计与观测字段（`GET /admin/model-groups/runtime`）：嵌入池 + 当前快照里的重排池；
     /// 单条凭据模式下两者都返回空。
-    pub(crate) fn channel_stats(&self) -> Vec<ChannelRuntimeStats> {
-        let mut stats = self.deps.embedder.channel_stats();
-        stats.extend(self.state.load().reranker.channel_stats());
-        stats
+    pub(crate) fn channel_runtime(&self) -> Vec<ChannelRuntimeReport> {
+        let mut reports = self.deps.embedder.channel_runtime();
+        reports.extend(self.state.load().reranker.channel_runtime());
+        reports
     }
 
     /// 重新解析全部 kind 的生效凭据并原子替换（对应 Python `_CredentialRuntime.reload`）。

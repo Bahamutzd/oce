@@ -12,8 +12,8 @@
 use async_trait::async_trait;
 use oce_core::OceResult;
 use oce_core::credentials::{
-    ChannelRuntimeStats, CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate,
-    ModelGroupPatch, ModelGroupRecord,
+    CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate, ModelGroupPatch,
+    ModelGroupRecord,
 };
 use oce_core::reports::{
     ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, RetrievalQueryDetail,
@@ -21,6 +21,9 @@ use oce_core::reports::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
+
+/// `GET /admin/model-groups/runtime` 的每渠道一项（原有 `ChannelRuntimeStats` 字段 + 新增观测字段）。
+pub use oce_providers::ChannelRuntimeReport;
 
 // ---------------------------------------------------------------- 数据面
 
@@ -195,7 +198,7 @@ pub trait AdminApi: Send + Sync {
     /// 校验失败 → `OceError::Validation`；不自动热加载。
     async fn activate_model_group(&self, group_id: i64) -> OceResult<ModelGroupRecord>;
     /// 各渠道的运行时统计（来自模型调用层）。
-    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeStats>>;
+    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeReport>>;
 
     async fn queue_status(&self) -> OceResult<QueueStatus>;
     async fn reset_queue(&self, mode: ResetMode, requeue: bool) -> OceResult<ResetQueueResult>;

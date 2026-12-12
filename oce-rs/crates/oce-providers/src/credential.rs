@@ -23,6 +23,7 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
+use crate::channel_observe::ChannelRuntimeReport;
 use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
 use crate::embedder::{
     EmbedderConfig, OpenAIEmbedder, default_input_types, default_query_instruction,
@@ -390,6 +391,14 @@ impl CredentialConfiguredEmbedder {
         }
     }
 
+    /// 嵌入渠道池的运行时统计 + 观测字段；单条模式（或尚未初始化）返回空。
+    pub fn channel_runtime(&self) -> Vec<ChannelRuntimeReport> {
+        match self.delegate.slot.load_full().as_deref() {
+            Some(EmbedderDelegate::Pool(pool)) => pool.channel_runtime(),
+            _ => Vec::new(),
+        }
+    }
+
     /// 当前生效的并发池大小：分组模式 = 渠道数，单条模式 = 1。
     pub fn pool_size(&self) -> usize {
         match self.delegate.slot.load_full().as_deref() {
@@ -606,6 +615,15 @@ impl CredentialConfiguredReranker {
             .slot
             .load_full()
             .and_then(|d| d.pool.as_ref().map(|pool| pool.channel_stats()))
+            .unwrap_or_default()
+    }
+
+    /// 重排渠道池的运行时统计 + 观测字段；单条模式（或尚未初始化）返回空。
+    pub fn channel_runtime(&self) -> Vec<ChannelRuntimeReport> {
+        self.delegate
+            .slot
+            .load_full()
+            .and_then(|d| d.pool.as_ref().map(|pool| pool.channel_runtime()))
             .unwrap_or_default()
     }
 }

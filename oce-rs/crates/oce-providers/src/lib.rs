@@ -3,6 +3,7 @@
 //! 所有 HTTP 调用共享同一个 `reqwest::Client`（连接复用）；只有配置了代理的通道才单独建 client。
 //! 用量统一经 [`usage::UsageReporter`] 落账：先同步写请求级账本，再旁路上报 `MetricsSink`。
 
+mod channel_observe;
 mod channel_pool;
 mod credential;
 mod embed_pool;
@@ -24,6 +25,10 @@ mod pool_tests;
 #[cfg(test)]
 mod test_util;
 
+pub use channel_observe::{
+    BatchEndCounts, ChannelObservation, ChannelRuntimeReport, EmbedTraffic, HistogramBucket,
+    TrafficBreakdown, TrafficCounts, with_embed_traffic,
+};
 pub use channel_pool::PoolPolicy;
 pub use credential::{
     CredentialConfiguredEmbedder, CredentialConfiguredIntentProvider,

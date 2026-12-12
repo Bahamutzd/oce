@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use oce_core::credentials::{
-    ChannelRuntimeStats, CredentialAdminStore, CredentialCreate, CredentialPatch, CredentialRecord,
+    CredentialAdminStore, CredentialCreate, CredentialPatch, CredentialRecord,
     ModelGroupAdminStore, ModelGroupCreate, ModelGroupPatch, ModelGroupRecord,
 };
 use oce_core::ports::{Queue, VectorIndex};
@@ -20,8 +20,8 @@ use oce_core::{OceError, OceResult};
 use serde_json::{Map, Value};
 
 use crate::api::{
-    AdminApi, GcResult, QueueStatus, ReloadResult, RequeueStaleResult, ResetMode, ResetQueueResult,
-    RetrievalConfigResult,
+    AdminApi, ChannelRuntimeReport, GcResult, QueueStatus, ReloadResult, RequeueStaleResult,
+    ResetMode, ResetQueueResult, RetrievalConfigResult,
 };
 use crate::indexing::IndexingService;
 use crate::model_groups::{EmbedDefaults, ModelGroupService};
@@ -244,8 +244,8 @@ impl AdminApi for AdminService {
         self.model_groups.activate(group_id).await
     }
 
-    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeStats>> {
-        Ok(self.runtime.channel_stats())
+    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeReport>> {
+        Ok(self.runtime.channel_runtime())
     }
 
     async fn queue_status(&self) -> OceResult<QueueStatus> {

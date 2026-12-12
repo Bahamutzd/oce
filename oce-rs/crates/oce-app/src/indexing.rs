@@ -21,6 +21,7 @@ use oce_core::ports::{
     VectorItem,
 };
 use oce_core::{OceError, OceResult};
+use oce_providers::{EmbedTraffic, with_embed_traffic};
 use tokio::sync::{Notify, mpsc};
 use tracing::{Instrument, info, info_span, warn};
 
@@ -664,7 +665,13 @@ impl IndexingService {
             .iter()
             .map(|b| build_path_document(&b.path))
             .collect();
-        let vectors = match self.embedder.embed_documents(&documents).await {
+        // 路径文档单独记为「建索引路径」流量，渠道观测里与正文分开统计（只影响观测，不影响调度）。
+        let embedded = with_embed_traffic(
+            EmbedTraffic::IndexPath,
+            self.embedder.embed_documents(&documents),
+        )
+        .await;
+        let vectors = match embedded {
             Ok(v) if v.len() == indexable.len() => v,
             Ok(_) => {
                 warn!(

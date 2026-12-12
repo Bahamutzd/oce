@@ -3,9 +3,10 @@
 //! 请求：serde 默认值 + null 归一；多余字段忽略（serde 默认行为）。
 //! 响应：报表类直接序列化 `oce-core::reports` 读模型（字段名一致），时间为 UTC `Z`，None 输出 null。
 
+use oce_app::api::ChannelRuntimeReport;
 use oce_core::credentials::{
-    ChannelRuntimeStats, CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate,
-    ModelGroupPatch, ModelGroupRecord,
+    CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate, ModelGroupPatch,
+    ModelGroupRecord,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -525,7 +526,8 @@ pub struct ModelGroupListResponse {
 
 #[derive(Debug, Serialize)]
 pub struct ModelGroupRuntimeResponse {
-    pub channels: Vec<ChannelRuntimeStats>,
+    /// 每渠道一项：原有统计字段 + 新增观测字段，平铺在同一层。
+    pub channels: Vec<ChannelRuntimeReport>,
 }
 
 // ---------------------------------------------------------------- 运维面：队列 / GC / 热改

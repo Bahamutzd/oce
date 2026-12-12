@@ -19,6 +19,7 @@ use oce_core::ports::{RerankOutcome, Reranker};
 use oce_core::{OceError, OceResult};
 use reqwest::Client;
 
+use crate::channel_observe::ChannelRuntimeReport;
 use crate::channel_pool::{
     AttemptFailure, BatchWork, Channel, ChannelSet, ChannelSpec, DispatchMode, PoolPolicy,
     run_batches,
@@ -113,6 +114,8 @@ impl ChannelPoolReranker {
                 tpm_bucket: c.tpm,
                 embed_throttle: None,
                 timeout: Duration::from_secs_f64(c.timeout_seconds.max(0.001)),
+                max_batch_size: c.max_batch_size.filter(|v| *v > 0),
+                max_batch_chars: None,
             });
             clients.push(RerankChannelClient {
                 client: client_for_proxy(None)?,
@@ -147,6 +150,11 @@ impl ChannelPoolReranker {
     /// 各渠道的运行时统计（按 priority、id 升序）。
     pub fn channel_stats(&self) -> Vec<ChannelRuntimeStats> {
         self.set.stats()
+    }
+
+    /// 各渠道的运行时统计 + 观测字段（重排请求都记为查询流量）。
+    pub fn channel_runtime(&self) -> Vec<ChannelRuntimeReport> {
+        self.set.runtime()
     }
 }
 
