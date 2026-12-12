@@ -380,4 +380,102 @@ mod tests {
                 .is_empty()
         );
     }
+
+    /// 规模参考（只断言正确性，不断言耗时）：3 万个 blob、每个 8 个定义符号（24 万行）的内存库上，
+    /// 测不同 scope 大小 × 不同选择性的标识符的 exact 查询耗时，用来定 `exact_max_scope_blobs` 的默认值。
+    /// 结果直接写进程 stderr（绕过 libtest 的输出捕获），CI 日志里能看到；测试构建的 SQLite 与 Rust 都没开优化，
+    /// 数字只是 release 的上界量级。
+    #[tokio::test]
+    async fn large_scope_query_cost_reference() {
+        use std::io::Write as _;
+        use std::time::Instant;
+
+        const BLOBS: i64 = 30_000;
+        let pool = oce_db::connect_and_migrate("sqlite+aiosqlite:///:memory:", 1, 0)
+            .await
+            .unwrap();
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("内存库应是 SQLite");
+        };
+        let seed = Instant::now();
+        let n = "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 29999) ";
+        let ts = "'2024-01-01T00:00:00Z'";
+        for sql in [
+            format!(
+                "{n}INSERT INTO chunks (content_hash, content, content_size, created_at) \
+                 SELECT printf('c%063d', i), 'public class Svc' || i || ' {{ }}', 24, {ts} FROM n"
+            ),
+            format!(
+                "{n}INSERT INTO blobs (blob_name, path, status, last_seen, created_at) \
+                 SELECT printf('%064d', i), 'src/f' || i || '.java', 'ready', {ts}, {ts} FROM n"
+            ),
+            format!(
+                "{n}INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index) \
+                 SELECT printf('%064d', i), printf('c%063d', i), 1, 20, 0 FROM n"
+            ),
+            // 每个 blob 8 个符号：唯一类名、30 个文件共有、3000 个文件共有、全部文件共有（toString 式）、4 个唯一填充。
+            format!(
+                "{n}, k(j) AS (SELECT 0 UNION ALL SELECT j + 1 FROM k WHERE j < 7) \
+                 INSERT INTO symbol_occurrences (identifier, blob_name, content_hash, kind, start_line, end_line, created_at) \
+                 SELECT CASE j WHEN 0 THEN 'Svc' || i WHEN 1 THEN 'mid' || (i % 1000) \
+                   WHEN 2 THEN 'common' || (i % 10) WHEN 3 THEN 'hot' ELSE 'f' || i || '_' || j END, \
+                 printf('%064d', i), printf('c%063d', i), \
+                 CASE WHEN j = 1 AND i % 2 = 0 THEN 'endpoint' ELSE 'definition' END, 1, 20, {ts} \
+                 FROM n, k"
+            ),
+        ] {
+            sqlx::query(&sql).execute(sqlite).await.unwrap();
+        }
+        let mut report = format!(
+            "[exact 规模参考] {BLOBS} blobs / {} 符号行，建库 {:?}\n",
+            BLOBS * 8,
+            seed.elapsed()
+        );
+
+        let store = SymbolSearchStore::new(pool.clone(), 0, Duration::from_secs(60));
+        let name = |i: i64| format!("{i:064}");
+        for scope_size in [400_i64, 2_000, 5_000, 20_000, 30_000] {
+            let step = BLOBS / scope_size;
+            let scope: Vec<String> = (0..BLOBS)
+                .step_by(step as usize)
+                .take(scope_size as usize)
+                .map(name)
+                .collect();
+            let t = Instant::now();
+            let set: HashSet<&str> = scope.iter().map(String::as_str).collect();
+            let hash_ms = t.elapsed();
+            drop(set);
+            let probe = (scope_size / 2) * step;
+            for ids in [
+                vec![format!("Svc{probe}")],
+                vec!["mid7".to_owned()],
+                vec!["common3".to_owned()],
+                vec!["hot".to_owned()],
+                vec![format!("Svc{probe}"), "mid7".to_owned(), "common3".to_owned()],
+            ] {
+                let mut best = Duration::MAX;
+                let mut hits = Vec::new();
+                for _ in 0..3 {
+                    let t = Instant::now();
+                    hits = store.search_exact(&ids, Some(&scope), 30).await.unwrap();
+                    best = best.min(t.elapsed());
+                }
+                assert!(hits.len() <= 30);
+                assert!(
+                    hits.iter()
+                        .all(|h| scope.binary_search(&h.blob_name).is_ok())
+                );
+                if ids.len() == 1 && ids[0].starts_with("Svc") {
+                    assert_eq!(hits.len(), 1);
+                    assert_eq!(hits[0].blob_name, name(probe));
+                }
+                report.push_str(&format!(
+                    "  scope={scope_size:>6} ids={:<28} hits={:>2} best={best:?} (scope 建 HashSet {hash_ms:?})\n",
+                    ids.join(","),
+                    hits.len(),
+                ));
+            }
+        }
+        let _ = std::io::stderr().write_all(report.as_bytes());
+    }
 }
