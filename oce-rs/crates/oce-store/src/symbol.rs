@@ -28,17 +28,29 @@ type SymbolRow = (String, String, String, String, String, String, i64, i64);
 pub struct SymbolSearchStore {
     pool: DbPool,
     max_scope_blobs: usize,
-    timeout: Duration,
+    /// 存储层超时；`None` = 不在存储层计时，由调用方负责（见 [`Self::with_timeout`]）。
+    timeout: Option<Duration>,
 }
 
 impl SymbolSearchStore {
-    /// `max_scope_blobs = 0` 表示不限制 scope 大小。
+    /// `max_scope_blobs = 0` 表示不限制 scope 大小。查询超过 `timeout` 返回空结果（直接调用存储时的降级）。
     pub fn new(pool: DbPool, max_scope_blobs: usize, timeout: Duration) -> Self {
         Self {
             pool,
             max_scope_blobs,
-            timeout,
+            timeout: Some(timeout),
         }
+    }
+
+    /// 改设存储层超时；`None` 表示存储层不计时、超时交给调用方。
+    ///
+    /// 生产检索链路用 `None`，只让管线一层负责超时：两层用同一个期限时，任务恢复轮询时两个期限可能都已到，
+    /// 内层先处理就把超时转成空的成功结果，管线把它记成「正常完成」（`exact.ran` 偏多、`timed_out` 偏少，
+    /// 还污染成功耗时的分位数）。
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// endpoint > definition；其它未知 kind 兜底最低。
@@ -247,7 +259,8 @@ impl SymbolSearchStore {
 
 #[async_trait]
 impl ExactSearchStore for SymbolSearchStore {
-    /// scope 超过 `max_scope_blobs`、查询超时都返回空（精确召回只是增强，不应拖垮检索）。
+    /// scope 超过 `max_scope_blobs`、查询超过存储层超时都返回空（精确召回只是增强，不应拖垮检索）；
+    /// 存储层不计时（[`SymbolSearchStore::with_timeout`] 设为 `None`）时一直等到查询完成，由调用方计时。
     /// `allowed_blob_names = Some(&[])` 表示没有可搜索内容，同样返回空。
     async fn search_exact(
         &self,
@@ -272,15 +285,14 @@ impl ExactSearchStore for SymbolSearchStore {
                 return Ok(Vec::new());
             }
         }
-        match tokio::time::timeout(
-            self.timeout,
-            self.query(&identifiers, allowed_blob_names, top_k),
-        )
-        .await
-        {
+        let query = self.query(&identifiers, allowed_blob_names, top_k);
+        let Some(timeout) = self.timeout else {
+            return query.await;
+        };
+        match tokio::time::timeout(timeout, query).await {
             Ok(result) => result,
             Err(_) => {
-                tracing::warn!(timeout = ?self.timeout, "symbol exact search timed out");
+                tracing::warn!(?timeout, "symbol exact search timed out");
                 Ok(Vec::new())
             }
         }

@@ -90,11 +90,18 @@ pub(crate) fn build_stack(
     let llm = &settings.llm;
     let metrics = Some(deps.sink.clone());
 
-    let exact_store = Arc::new(SymbolSearchStore::new(
+    let exact_store = SymbolSearchStore::new(
         deps.pool.clone(),
         retrieval.exact_max_scope_blobs,
         Duration::from_secs_f64(retrieval.exact_timeout_seconds.max(0.0)),
-    ));
+    );
+    // 管线在 `exact_timeout_seconds > 0`（配置校验保证）时自己计时并把超时记为 TimedOut；存储层再用同一期限
+    // 计时的话，内层先到期会把超时转成空的成功结果、观测里记成正常完成。所以这时超时只由管线一层负责。
+    let exact_store = Arc::new(if retrieval.exact_timeout_seconds > 0.0 {
+        exact_store.with_timeout(None)
+    } else {
+        exact_store
+    });
 
     let mut llm_clients = Vec::new();
     let llm_reranker = if llm.rerank_enabled {

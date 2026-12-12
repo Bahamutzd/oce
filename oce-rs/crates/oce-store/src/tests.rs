@@ -636,6 +636,78 @@ async fn symbol_search_scoring_scope_and_limits() {
     assert_eq!(SymbolSearchStore::score_by_kind("endpoint"), 1.0);
 }
 
+/// 超时只由一层负责：直接调用存储时保持原有降级（存储层超时返回空的成功结果）；`with_timeout(None)` 时
+/// 存储层不计时，超时由调用方观察到（生产检索链路由管线计时并记为 TimedOut，不会被内层抢先转成「正常完成」）。
+#[tokio::test]
+async fn symbol_search_timeout_can_be_left_to_the_caller() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let c = chunk("def handler(): pass");
+    let uow = factory.begin().await.unwrap();
+    uow.chunks()
+        .save_many(std::slice::from_ref(&c))
+        .await
+        .unwrap();
+    uow.blobs()
+        .save_many(&[blob(1, "a.py", &[(&c, 1, 1)])])
+        .await
+        .unwrap();
+    uow.blobs()
+        .save_symbols(
+            &bname(1),
+            &[(
+                c.content_hash.clone(),
+                SymbolOccurrence {
+                    identifier: "handler".into(),
+                    kind: SymbolKind::Definition,
+                    start_line: 1,
+                    end_line: 1,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+    uow.commit().await.unwrap();
+    let ids = vec!["handler".to_owned()];
+
+    // 占满连接池：查询一直等连接，相当于 SQL 阻塞。
+    let DbPool::Sqlite(sp) = &pool else {
+        unreachable!("测试库是 SQLite")
+    };
+    let mut held = Vec::new();
+    for _ in 0..sp.options().get_max_connections() {
+        held.push(sp.acquire().await.unwrap());
+    }
+    let store_timed = SymbolSearchStore::new(pool.clone(), 0, Duration::from_millis(100));
+    assert!(
+        store_timed
+            .search_exact(&ids, None, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "直接调用存储：存储层超时降级为空结果"
+    );
+    let caller_timed = store_timed.clone().with_timeout(None);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            caller_timed.search_exact(&ids, None, 10)
+        )
+        .await
+        .is_err(),
+        "存储层不计时：超时只由调用方观察到"
+    );
+    drop(held);
+    assert_eq!(
+        caller_timed
+            .search_exact(&ids, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn large_lists_are_batched() {
     let pool = sqlite_pool().await;
