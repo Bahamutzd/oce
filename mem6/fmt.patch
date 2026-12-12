@@ -1,16 +1,131 @@
-diff --git a/oce-rs/crates/oce-server/tests/api.rs b/oce-rs/crates/oce-server/tests/api.rs
-index 065db9c..ee75ab2 100644
---- a/oce-rs/crates/oce-server/tests/api.rs
-+++ b/oce-rs/crates/oce-server/tests/api.rs
-@@ -620,7 +620,10 @@ async fn bulk_write_requests_ask_for_heap_trim() {
-     assert!(after_upload > before, "batch-upload 后应请求整理");
-     let (s, _) = admin_post(&h, "/admin/gc", json!({"dry_run": true})).await;
-     assert_eq!(s, StatusCode::OK);
--    assert!(oce_alloc::trim_request_count() > after_upload, "GC 后应请求整理");
-+    assert!(
-+        oce_alloc::trim_request_count() > after_upload,
-+        "GC 后应请求整理"
-+    );
- }
- 
- #[tokio::test]
+diff --git a/oce-rs/crates/oce-vector/src/embedded.rs b/oce-rs/crates/oce-vector/src/embedded.rs
+index 6aecb35..c4b3524 100644
+--- a/oce-rs/crates/oce-vector/src/embedded.rs
++++ b/oce-rs/crates/oce-vector/src/embedded.rs
+@@ -1483,10 +1483,19 @@ mod tests {
+                     (crate::kernel::dot(&v, &qn), d)
+                 })
+                 .collect();
+-            all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path_id.cmp(&b.1.path_id)));
++            all.sort_by(|a, b| {
++                b.0.total_cmp(&a.0)
++                    .then_with(|| a.1.path_id.cmp(&b.1.path_id))
++            });
+             all.truncate(k);
+             all.into_iter()
+-                .map(|(score, d)| (d.path.clone(), d.blob_name.clone(), f64::from(score).to_bits()))
++                .map(|(score, d)| {
++                    (
++                        d.path.clone(),
++                        d.blob_name.clone(),
++                        f64::from(score).to_bits(),
++                    )
++                })
+                 .collect::<Vec<_>>()
+         };
+         let dir = tempfile::tempdir().unwrap();
+@@ -1553,12 +1562,26 @@ mod tests {
+             .map(|i| item(&format!("c{i:03}"), &blob(i), rng.vec(dim)))
+             .collect();
+         let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+-        let both = EmbeddedVectorStore::open_with_table_quant(d1.path().join("v.db"), dim, true, true, true, false)
+-            .await
+-            .unwrap();
+-        let exact = EmbeddedVectorStore::open_with_table_quant(d2.path().join("v.db"), dim, true, false, true, false)
+-            .await
+-            .unwrap();
++        let both = EmbeddedVectorStore::open_with_table_quant(
++            d1.path().join("v.db"),
++            dim,
++            true,
++            true,
++            true,
++            false,
++        )
++        .await
++        .unwrap();
++        let exact = EmbeddedVectorStore::open_with_table_quant(
++            d2.path().join("v.db"),
++            dim,
++            true,
++            false,
++            true,
++            false,
++        )
++        .await
++        .unwrap();
+         for s in [&both, &exact] {
+             s.insert(&docs).await.unwrap();
+             s.upsert(&chunks).await.unwrap();
+@@ -1581,7 +1604,10 @@ mod tests {
+                 .filter(|d| allowed.is_none_or(|a| a.contains(&d.blob_name)))
+                 .map(|d| (crate::kernel::dot(&score_of[d.path.as_str()], &qn), d))
+                 .collect();
+-            want.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.path_id.cmp(&b.1.path_id)));
++            want.sort_by(|a, b| {
++                b.0.total_cmp(&a.0)
++                    .then_with(|| a.1.path_id.cmp(&b.1.path_id))
++            });
+             want.truncate(k);
+             let want: Vec<(String, u64)> = want
+                 .into_iter()
+@@ -1594,11 +1620,18 @@ mod tests {
+                 .into_iter()
+                 .map(|h| (h.path, h.score.to_bits()))
+                 .collect();
+-            assert_eq!(got_exact, want, "关闭路径 int8 后应是精确 top-k（第 {qi} 个查询）");
++            assert_eq!(
++                got_exact, want,
++                "关闭路径 int8 后应是精确 top-k（第 {qi} 个查询）"
++            );
+             let got_quant = both.search_paths(&q, allowed, k).await.unwrap();
+             for h in &got_quant {
+                 let s = crate::kernel::dot(&score_of[h.path.as_str()], &qn);
+-                assert_eq!(h.score.to_bits(), f64::from(s).to_bits(), "同一路径两种模式分数位模式相同");
++                assert_eq!(
++                    h.score.to_bits(),
++                    f64::from(s).to_bits(),
++                    "同一路径两种模式分数位模式相同"
++                );
+             }
+             let quant_list: Vec<(String, u64)> = got_quant
+                 .iter()
+@@ -1610,7 +1643,10 @@ mod tests {
+         }
+         let recall = agree as f64 / total as f64;
+         assert!(recall >= 0.98, "int8 粗排相对精确 top-k 的召回 {recall}");
+-        assert!(same_lists * 10 >= queries * 9, "绝大多数查询两种模式 top-k 完全一致：{same_lists}/{queries}");
++        assert!(
++            same_lists * 10 >= queries * 9,
++            "绝大多数查询两种模式 top-k 完全一致：{same_lists}/{queries}"
++        );
+         // 布局：路径表没有 int8 副本，chunk 表照旧。
+         let (sb, se) = (both.stats().await.unwrap(), exact.stats().await.unwrap());
+         let (pb, pe) = (
+@@ -1627,12 +1663,22 @@ mod tests {
+             both.search("", &q, None, 10, -2.0).await.unwrap(),
+             exact.search("", &q, None, 10, -2.0).await.unwrap(),
+         );
+-        assert_eq!(a.iter().map(hit_key).collect::<Vec<_>>(), b.iter().map(hit_key).collect::<Vec<_>>());
++        assert_eq!(
++            a.iter().map(hit_key).collect::<Vec<_>>(),
++            b.iter().map(hit_key).collect::<Vec<_>>()
++        );
+         // 重启加载后路径表仍按配置不建 int8 副本，结果不变。
+         drop(exact);
+-        let reopened = EmbeddedVectorStore::open_with_table_quant(d2.path().join("v.db"), dim, true, false, true, false)
+-            .await
+-            .unwrap();
++        let reopened = EmbeddedVectorStore::open_with_table_quant(
++            d2.path().join("v.db"),
++            dim,
++            true,
++            false,
++            true,
++            false,
++        )
++        .await
++        .unwrap();
+         assert!(!reopened.state.read().unwrap().paths.has_quant());
+         assert!(reopened.state.read().unwrap().chunks.has_quant());
+     }

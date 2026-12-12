@@ -1,20 +1,14 @@
 1:===== [fmt] cargo fmt --all --check
-14:===== [fmt] exit=1 (3s)
-15:===== [clippy] cargo clippy -p oce-alloc -p oce-vector -p oce-server -p oce-core -p oce-metrics --all-targets --locked -- -D warnings
-603:===== [clippy] exit=0 (103s)
-604:===== [test] cargo test -p oce-alloc -p oce-vector -p oce-server -p oce-core -p oce-metrics --locked --no-fail-fast
-881:test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
-901:test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-921:test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
-938:test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
-944:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-986:test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
-1000:test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
-1061:test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.47s
-1072:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1078:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1084:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1090:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1096:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1102:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1104:===== [test] exit=0 (109s)
+130:===== [fmt] exit=1 (2s)
+131:===== [clippy] cargo clippy -p oce-vector -p oce-server --all-targets --locked -- -D warnings
+719:===== [clippy] exit=0 (56s)
+720:===== [test] cargo test -p oce-vector -p oce-server --locked --no-fail-fast
+995:test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+1001:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1043:test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+1057:test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+1120:test result: ok. 57 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.10s
+1131:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1137:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1143:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1145:===== [test] exit=0 (58s)
