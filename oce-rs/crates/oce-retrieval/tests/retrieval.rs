@@ -1288,6 +1288,45 @@ async fn translate_mode_appends_english_hint_to_rerank_query() {
     assert_eq!(run(false).await, ["如何加载配置"]);
 }
 
+#[tokio::test]
+async fn translate_mode_hint_reaches_rerank_in_path_branch_too() {
+    // 路径分支同样用译文做 dense 与路径召回，重排查询也要带上译文，与内容分支一致（原先路径分支传的是 None）。
+    let run = |translate: bool| async move {
+        let store = FakeStore {
+            default: vec![hit("src/config.rs", 1, 2, 0.5)],
+            ..Default::default()
+        };
+        let path = FakePath {
+            results: vec![PathSearchResult {
+                path: "src/config.rs".into(),
+                blob_name: "blob:src/config.rs".into(),
+                score: 0.8,
+            }],
+        };
+        let mut h = deps_with(store, None, Some(path));
+        let reranker = Arc::new(RecordingReranker::default());
+        h.deps.reranker = reranker.clone();
+        let llm = FakeLlm::ok("where is the config file");
+        h.deps.rewriter = Some(QueryRewriter::new(llm, "m", 3).with_translate_only(translate));
+        let out = RetrievalPipeline::new(h.deps, settings(), true)
+            .search_with_intent(
+                "配置文件在哪里",
+                &all_blobs(&["src/config.rs"]),
+                QueryIntent::Path,
+            )
+            .await
+            .unwrap();
+        assert!(out.audit.path_boosted);
+        reranker.queries.lock().unwrap().clone()
+    };
+    assert_eq!(
+        run(true).await,
+        ["配置文件在哪里\nwhere is the config file"]
+    );
+    // 扩展模式不改重排查询。
+    assert_eq!(run(false).await, ["配置文件在哪里"]);
+}
+
 // ---------------------------------------------------------------------------
 // 标识符出现位置通道 + 选择保底
 // ---------------------------------------------------------------------------
@@ -3278,4 +3317,31 @@ async fn split_rerank_is_skipped_for_llm_rerank_and_translate_mode() {
         .await
         .unwrap();
     assert_eq!(reranker.calls(), [format!("{MULTI_Q}\n{hint}")]);
+
+    // 路径分支：翻译模式下重排查询同样带译文、同样不拆分；非翻译模式照常拆分（进入条件不变）。
+    let path_run = |translate: bool| {
+        let blobs = blobs.clone();
+        async move {
+            let mut h = deps_with(
+                FakeStore {
+                    default: split_candidates(),
+                    ..Default::default()
+                },
+                None,
+                Some(FakePath { results: vec![] }),
+            );
+            let reranker = Arc::new(split_reranker());
+            h.deps.reranker = reranker.clone();
+            h.deps.rewriter =
+                Some(QueryRewriter::new(FakeLlm::ok(hint), "m", 3).with_translate_only(translate));
+            let out = RetrievalPipeline::new(h.deps, settings(), false)
+                .search_with_intent(MULTI_Q, &blobs, QueryIntent::Path)
+                .await
+                .unwrap();
+            assert!(out.audit.path_boosted);
+            reranker.sorted_calls()
+        }
+    };
+    assert_eq!(path_run(true).await, [format!("{MULTI_Q}\n{hint}")]);
+    assert_eq!(path_run(false).await, split_queries_sorted());
 }

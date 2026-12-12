@@ -418,6 +418,21 @@ impl RetrievalPipeline {
         queries
     }
 
+    /// 翻译模式下把英文检索句附在重排查询后：重排模型同时看到原问题与译文，
+    /// 比只看中文问题更容易判断英文代码是否相关（真实模型评测里 rerank 开启时四组均不降）。
+    /// `queries` 是 rewrite 阶段的原样结果（下标 0 原问题、1 译文）；内容分支与路径分支共用，两边重排查询一致。
+    fn translate_rerank_hint(
+        &self,
+        queries: &[String],
+        strategy: &RetrievalStrategy,
+    ) -> Option<String> {
+        self.deps
+            .rewriter
+            .as_ref()
+            .filter(|r| r.translate_only && self.use_rewrite(strategy))
+            .and_then(|_| queries.get(1).cloned())
+    }
+
     async fn search_content(
         &self,
         query: &str,
@@ -434,15 +449,8 @@ impl RetrievalPipeline {
             0 => query.to_owned(),
             _ => queries.join(" "),
         };
-        // 翻译模式下把英文检索句附在重排查询后：重排模型同时看到原问题与译文，
-        // 比只看中文问题更容易判断英文代码是否相关（真实模型评测里 rerank 开启时四组均不降）。
         // 必须在复合查询拆分前取：拆分会往 `queries` 追加子句，下标 1 就不再是译文了。
-        let rerank_hint = self
-            .deps
-            .rewriter
-            .as_ref()
-            .filter(|r| r.translate_only && self.use_rewrite(strategy))
-            .and_then(|_| queries.get(1).cloned());
+        let rerank_hint = self.translate_rerank_hint(&queries, strategy);
 
         // 复合查询拆分：策略表里只有 COMPOUND 的 split_clauses 为真。
         if strategy.split_clauses {
@@ -1478,6 +1486,8 @@ impl RetrievalPipeline {
     ) -> OceResult<Vec<SearchHit>> {
         info!("Path-boosted search");
         let queries = self.rewrite_queries(query, strategy, audit).await;
+        // 与内容分支相同：翻译模式下重排查询带上译文（随之与内容分支一样不做多目标拆分）。
+        let rerank_hint = self.translate_rerank_hint(&queries, strategy);
 
         // 路径索引与内容索引共用改写变体，并发召回；同一文本的 embedding 只算一次。
         let mut variants: Vec<String> = vec![query.to_owned()];
@@ -1524,7 +1534,7 @@ impl RetrievalPipeline {
             path_query_priority_factor,
             None,
             detected,
-            None,
+            rerank_hint.as_deref(),
             &reserve,
             audit,
         )
