@@ -1,101 +1,49 @@
-   Compiling serde_path_to_error v0.1.20
-   Compiling axum-core v0.5.6
-   Compiling matchit v0.8.4
-   Compiling linux-raw-sys v0.12.1
-   Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
-   Compiling rustix v1.1.6
-   Compiling axum v0.8.9
-   Compiling regex v1.13.2
-   Compiling arc-swap v1.9.5
-   Compiling tempfile v3.27.0
-   Compiling tree-sitter v0.25.10
-   Compiling num-integer v0.1.47
-   Compiling utf8parse v0.2.2
-   Compiling num-bigint v0.4.8
-   Compiling anstyle-parse v1.0.1
-   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
-   Compiling backon v1.7.0
-   Compiling combine v4.6.9
-   Compiling itertools v0.13.0
-   Compiling socket2 v0.5.10
-   Compiling is_terminal_polyfill v1.70.2
-   Compiling anstyle v1.0.15
-   Compiling streaming-iterator v0.1.9
-   Compiling anstyle-query v1.1.6
-   Compiling colorchoice v1.0.6
-   Compiling sha1_smol v1.0.1
-   Compiling lazy_static v1.5.1
-   Compiling powerfmt v0.2.1
-   Compiling sharded-slab v0.1.7
-   Compiling deranged v0.5.9
-   Compiling anstream v1.0.1
-   Compiling tree-sitter-typescript v0.23.2
-   Compiling tree-sitter-bash v0.25.1
-   Compiling tree-sitter-c v0.24.2
-   Compiling tree-sitter-c-sharp v0.24.0
-   Compiling tree-sitter-cpp v0.23.4
-   Compiling tree-sitter-go v0.25.0
-   Compiling tree-sitter-html v0.23.2
-   Compiling tree-sitter-java v0.23.5
-   Compiling tree-sitter-javascript v0.25.0
-   Compiling tree-sitter-kotlin-ng v1.1.0
-   Compiling tree-sitter-lua v0.5.0
-   Compiling tree-sitter-php v0.25.2
-   Compiling tree-sitter-python v0.25.0
-   Compiling tree-sitter-ruby v0.23.1
-   Compiling tree-sitter-rust v0.24.2
-   Compiling tree-sitter-scala v0.26.14
-   Compiling tree-sitter-swift v0.7.4
-   Compiling redis v0.27.6
-   Compiling oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
-   Compiling matchers v0.2.0
-   Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
-   Compiling sysinfo v0.33.1
-   Compiling tracing-log v0.2.0
-   Compiling tracing-serde v0.2.0
-   Compiling thread_local v1.1.10
-   Compiling num-conv v0.1.0
-   Compiling nu-ansi-term v0.50.3
-   Compiling time-core v0.1.7
-   Compiling clap_lex v1.1.2
-   Compiling strsim v0.11.1
-   Compiling clap_builder v4.6.10
-   Compiling time v0.3.45
-   Compiling oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
-   Compiling tracing-subscriber v0.3.23
-   Compiling oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
-   Compiling oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
-   Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
-   Compiling oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
-   Compiling oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
-   Compiling crossbeam-channel v0.5.17
-   Compiling oce-server v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-server)
-   Compiling symlink v0.1.0
-   Compiling tracing-appender v0.2.5
-   Compiling clap v4.6.10
-   Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 04s
-     Running unittests src/lib.rs (target/debug/build/oce-alloc/1beeb97ddf92f411/out/oce_alloc-1beeb97ddf92f411)
+test min_keep_is_noop_when_enough_survive_or_zero ... ok
+test original_survivor_below_floor_is_kept_by_its_sub_query_score ... ok
+test multi_query_recall_uses_one_batch_and_matches_sequential_result ... ok
+test passthrough_reranker_keeps_unrounded_scores ... ok
+test path_branch_boosts_backfills_in_batch_and_embeds_once ... ok
+test path_branch_requires_path_store_and_setting ... ok
+test pending_index_is_audited_and_announced ... ok
+test path_queries_are_not_downweighted_for_docs ... ok
+test jittery_rerank_scores_give_identical_results_twenty_times ... ok
+test reserve_already_selected_is_bit_identical ... ok
+test reserve_keeps_the_rare_identifier_in_final_selection ... ok
+test rewrite_variants_are_searched_and_embedded_once ... ok
+test rewriter_filters_echo_and_long_lines ... ok
+test selector_drops_overlapping_spans_and_respects_budget ... ok
+test selector_per_path_cap_and_two_rounds ... ok
+test result_does_not_depend_on_candidate_input_order ... ok
+test selector_validates_arguments ... ok
+test selector_uses_settings_max_chunks_per_path_without_intent ... ok
+test source_priority_factors ... ok
+test single_strong_identifier_reserves_handler_chunks_missing_from_rerank ... ok
+test dense_and_exact_run_concurrently ... ok
+test split_keeps_the_original_selection_when_sub_query_tops_are_already_in ... ok
+test split_rerank_does_not_depend_on_completion_or_input_order ... ok
+test queries_without_code_clues_are_bit_identical_with_ident_channel_on_or_off ... ok
+test split_rerank_is_skipped_for_llm_rerank_and_translate_mode ... ok
+test split_rerank_judges_the_confidence_floor_on_real_scores ... ok
+test split_rerank_falls_back_to_single_query_when_a_sub_query_fails ... ok
+test split_rerank_keeps_sub_results_whose_scores_equal_the_input ... ok
+test split_rerank_lets_the_original_query_decide_the_order ... ok
+test split_rerank_reserves_each_sub_query_top_candidates ... ok
+test split_rerank_is_inert_without_multiple_strong_targets ... ok
+test split_reserve_does_not_evict_counted_identifier_members ... ok
+test split_reserve_evicts_surplus_chunks_before_single_chunk_files ... ok
+test split_reserve_evicts_the_latest_chunk_of_a_full_file ... ok
+test split_reserve_fills_in_at_its_merged_position ... ok
+test top_n_reserve_protects_counted_members_when_reselecting ... ok
+test translate_mode_skips_ascii_and_keeps_first_line ... ok
+test usage_intent_spreads_across_files ... ok
+test top_n_reserve_skips_selected_and_fills_the_missing_handler ... ok
+test translate_mode_appends_english_hint_to_rerank_query ... ok
+test weighted_rrf_fusion_ranks_shared_hits_first ... ok
+test split_rerank_keeps_the_general_query_hit_stable ... ok
 
-running 14 tests
-test tests::limit_arenas_is_noop_for_zero_and_safe_to_call ... ok
-test tests::parse_proc_status_reads_memory_lines ... ok
-test tests::process_memory_is_available_on_linux ... ok
-test tests::heap_stats_reflect_live_allocations ... ok
-test tests::request_trims_soon_without_waiting_for_interval ... ok
-test tests::sqlite_idle_release_override_and_default ... ok
-test tests::sqlite_memory_is_consistent ... ok
-test tests::trim_now_is_safe_to_call_repeatedly ... ok
-test tests::trim_on_drop_sends_one_request ... ok
-test tests::trims_only_after_churn ... ok
-test tests::zero_interval_disables_trimmer ... ok
-test tests::request_trim_also_covers_churn_mark ... ok
-test tests::request_within_min_gap_is_deferred_not_dropped ... ok
-test tests::burst_of_requests_coalesces_into_one_trim ... ok
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
 
-test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
-
-     Running unittests src/lib.rs (target/debug/build/oce-server/ea9c82650b86775d/out/oce_server-ea9c82650b86775d)
+     Running unittests src/lib.rs (target/debug/build/oce-server/46095840edb4ad91/out/oce_server-46095840edb4ad91)
 
 running 11 tests
 test cli::tests::tilde_expands_to_home ... ok
@@ -110,15 +58,15 @@ test errors::tests::error_responses_unchanged ... ok
 test logging::tests::size_rotation_splits_files_and_keeps_n ... ok
 test errors::tests::large_bodies_parse_correctly ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
 
-     Running unittests src/main.rs (target/debug/build/oce-server/b73ba6c8336b50f7/out/oce-b73ba6c8336b50f7)
+     Running unittests src/main.rs (target/debug/build/oce-server/5a1e387ad80a2dcf/out/oce-5a1e387ad80a2dcf)
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/api.rs (target/debug/build/oce-server/afbd6de219632856/out/api-afbd6de219632856)
+     Running tests/api.rs (target/debug/build/oce-server/e16feb7b5cd950ad/out/api-e16feb7b5cd950ad)
 
 running 36 tests
 test auth_happens_before_body_validation ... ok
@@ -126,24 +74,24 @@ test batch_upload_validates_path_length ... ok
 test batch_upload_normalizes_checkpoint ... ok
 test admin_key_falls_back_to_api_key_when_unset ... ok
 test bulk_write_requests_ask_for_heap_trim ... ok
-test business_errors_map_to_status_codes ... ok
 test checkpoint_and_blob_status ... ok
+test business_errors_map_to_status_codes ... ok
 test credential_group_fields_pass_through_and_serialize ... ok
 test cors_preflight_only_when_configured ... ok
 test cors_wildcard_does_not_panic_and_allows_any_origin ... ok
-test find_missing_maps_field_names ... ok
 test credential_not_found_and_conflict ... ok
-test credentials_crud_status_codes_and_defaults ... ok
+test find_missing_maps_field_names ... ok
 test four_unauthorized_messages ... ok
 test health_and_version_are_public ... ok
+test credentials_crud_status_codes_and_defaults ... ok
 test infrastructure_error_is_500_without_leaking_details ... ok
 test hot_config_passthrough_and_gate_error ... ok
 test malformed_json_and_type_errors_are_422_list ... ok
 test metrics_disabled_records_nothing ... ok
 test metrics_record_route_template_and_skip_health ... ok
 test model_groups_crud_and_runtime ... ok
-test model_groups_request_validation_422 ... ok
 test model_groups_error_mapping_and_auth ... ok
+test model_groups_request_validation_422 ... ok
 test query_ints_accept_integral_floats ... ok
 test queue_and_gc_defaults ... ok
 test retrieval_maps_request_and_response ... ok
@@ -158,23 +106,23 @@ test validation_error_carries_details ... ok
 test validation_error_does_not_echo_whole_body ... ok
 test body_over_2mb_is_accepted ... ok
 
-test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
 
-     Running tests/cli.rs (target/debug/build/oce-server/472217f9e78a2a48/out/cli-472217f9e78a2a48)
+     Running tests/cli.rs (target/debug/build/oce-server/845a74739e0c8650/out/cli-845a74739e0c8650)
 
 running 8 tests
 test commit_is_embedded_at_build_time ... ok
-test missing_subcommand_exits_with_usage_error ... ok
 test serve_accepts_reload_flag_syntax ... ok
+test missing_subcommand_exits_with_usage_error ... ok
 test serve_dotenv_syntax_error_does_not_leak_line ... ok
 test serve_with_missing_env_file_exits_1 ... ok
 test version_subcommand_and_flag_print_same_line ... ok
 test verbose_flag_only_before_subcommand ... ok
 test init_creates_env_then_refuses_then_force_overwrites ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
-     Running unittests src/lib.rs (target/debug/build/oce-store/ac8eaecd52f3a7c0/out/oce_store-ac8eaecd52f3a7c0)
+     Running unittests src/lib.rs (target/debug/build/oce-store/4677de54cd268f70/out/oce_store-4677de54cd268f70)
 
 running 71 tests
 test ident::union_tests::aux_groups_share_a_total_budget ... ok
@@ -194,14 +142,14 @@ test ident_rank::tests::select_reserves_best_hit_per_identifier_and_caps_per_pat
 test ident_rank::tests::selectivity_discounts_common_words ... ok
 test ident_rank::tests::signature_never_misses_a_substring ... ok
 test ident_rank::tests::ts_decorator_definition_needs_decorator_traits ... ok
-test ident_rank::tests::definition_check_stays_linear_on_long_lines ... ok
+test conn::tests::release_idle_restores_read_budget_and_keeps_data ... ok
 test ident_tests::annotation_definition_of_longer_name_does_not_mark_prefix_as_annotation ... ok
 test ident_tests::bench_existing_db ... ignored
-test conn::tests::release_idle_restores_read_budget_and_keeps_data ... FAILED
+test ident_rank::tests::definition_check_stays_linear_on_long_lines ... ok
 test ident_tests::annotation_detected_from_definition_without_at_sign ... ok
 test ident_tests::csharp_entity_and_plain_ts_function_are_not_annotations ... ok
-test ident_tests::deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries ... ok
 test ident_tests::csharp_and_ts_annotations_detected_from_definition ... ok
+test ident_tests::deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries ... ok
 test ident_tests::lookalike_definitions_without_application_keep_references ... ok
 test ident_tests::matches_brute_force_grep ... ok
 test ident_tests::multiple_selective_identifiers_are_reserved_and_common_words_are_not ... ok
@@ -216,27 +164,27 @@ test ident_tests::handler_chunk_deep_in_candidates_is_still_verified ... ok
 test ident_tests::reserve_only_from_handler_usage_when_identifier_is_everywhere ... ok
 test ident_tests::reserve_prefers_filename_match_and_never_plain_annotation_usage ... ok
 test ident_tests::single_strong_identifier_gets_reserved_handler_chunks ... ok
-test ident_tests::sqlite_annotation_handlers_first ... ok
 test conn::tests::idle_release_waits_for_write_quiet ... ok
+test ident_tests::sqlite_annotation_handlers_first ... ok
 test ident_tests::sqlite_late_commit_below_watermark_is_repaired ... ok
 test ident_tests::sqlite_substring_scope_and_incremental ... ok
 test ident_tests::short_identifier_matches_brute_force_in_all_forms ... ok
 test ident_tests::table_creation_failure_is_retried ... ok
 test lookup::tests::begin_read_does_not_wait_for_writer_and_keeps_snapshot ... ok
-test lookup::tests::chain_members_shared_cache_follows_version ... ok
-test lookup::tests::pending_among_matches_blob_statuses ... ok
-test lookup::tests::postgres_begin_read_and_pending_when_configured ... ok
 test ident_tests::sqlite_concurrent_syncs_end_consistent ... ok
+test lookup::tests::chain_members_shared_cache_follows_version ... ok
+test lookup::tests::postgres_begin_read_and_pending_when_configured ... ok
+test lookup::tests::pending_among_matches_blob_statuses ... ok
 test tests::background_wal_checkpoint_keeps_data_and_advances ... ok
 test tests::blob_upsert_overwrites_fields_and_chunks ... ok
 test tests::chain_lifecycle ... ok
 test tests::chunk_lookup_first_chunks_and_chain_members ... ok
 test tests::chunk_scope_follows_occurrence ... ok
 test tests::concurrent_checkpoints_do_not_lose_updates ... ok
-test tests::delete_cascades_and_cleans_only_orphan_chunks ... ok
-test tests::expiry_and_touch ... ok
 test ident_tests::sync_is_serialized_by_a_database_lock ... ok
+test tests::delete_cascades_and_cleans_only_orphan_chunks ... ok
 test tests::find_pending_for_blobs_orders_and_limits ... ok
+test tests::expiry_and_touch ... ok
 test tests::mark_status_if_only_updates_matching_status ... ok
 test tests::pending_and_staging_flow ... ok
 test tests::postgres_batch_write_paths_when_configured ... ok
@@ -249,45 +197,16 @@ test ident_tests::incremental_append_crosses_segment_boundary ... ok
 test symbol::tests::large_scope_matches_direct_scope_query ... ok
 test tests::large_lists_are_batched ... ok
 
-failures:
+test result: ok. 70 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 9.29s
 
----- conn::tests::release_idle_restores_read_budget_and_keeps_data stdout ----
-
-thread 'conn::tests::release_idle_restores_read_budget_and_keeps_data' (9502) panicked at crates/oce-store/src/conn.rs:430:13:
-assertion `left == right` failed
-  left: -16384
- right: -2000
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-
-
-failures:
-    conn::tests::release_idle_restores_read_budget_and_keeps_data
-
-test result: FAILED. 69 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.14s
-
-error: test failed, to rerun pass `-p oce-store --lib`
-     Running tests/sqlite_idle_release.rs (target/debug/build/oce-store/55f1c047c63025c4/out/sqlite_idle_release-55f1c047c63025c4)
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-store/9114bab95941f2a2/out/sqlite_idle_release-9114bab95941f2a2)
 
 running 1 test
-test metadata_db_releases_page_cache_after_write_quiet ... FAILED
+test metadata_db_releases_page_cache_after_write_quiet ... ok
 
-failures:
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.20s
 
----- metadata_db_releases_page_cache_after_write_quiet stdout ----
-SQLite 内存：基线 303976，写入后 1823744（+1519768）
-
-thread 'metadata_db_releases_page_cache_after_write_quiet' (9740) panicked at crates/oce-store/tests/sqlite_idle_release.rs:39:5:
-写入后页缓存应明显增长：303976 -> 1823744
-note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-
-
-failures:
-    metadata_db_releases_page_cache_after_write_quiet
-
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.29s
-
-error: test failed, to rerun pass `-p oce-store --test sqlite_idle_release`
-     Running unittests src/lib.rs (target/debug/build/oce-vector/1900d91891c3d76f/out/oce_vector-1900d91891c3d76f)
+     Running unittests src/lib.rs (target/debug/build/oce-vector/2be9ceb104019886/out/oce_vector-2be9ceb104019886)
 
 running 59 tests
 test embedded::tests::delete_between_scan_and_readback_rescans ... ok
@@ -298,16 +217,16 @@ test embedded::tests::idle_tracker_releases_once_after_a_quiet_period ... ok
 test embedded::tests::concurrent_queued_searches_equal_individual ... ok
 test embedded::tests::inline_and_blocking_paths_agree ... ok
 test embedded::tests::inline_rescan_yields_so_pending_write_can_finish ... ok
-test embedded::tests::concurrent_searches_and_writes ... ok
 test embedded::tests::non_resident_keeps_no_content_in_memory ... ok
+test embedded::tests::concurrent_searches_and_writes ... ok
 test embedded::tests::path_search_filter_and_delete ... ok
 test embedded::tests::path_document_on_disk_only_and_path_search_bitwise ... ok
 test embedded::tests::f16_scores_match_roundtrip_reference_and_f32_within_tolerance ... ok
 test embedded::tests::persistent_divergence_drops_hit_instead_of_wrong_content ... ok
 test embedded::tests::persists_across_reopen ... ok
 test embedded::tests::path_table_without_quant_is_exact_and_agrees_with_quant ... ok
-test embedded::tests::quantized_recall_at_30_on_random_vectors ... ok
 test embedded::tests::queued_requests_merge_into_one_scan_bit_identical ... ok
+test embedded::tests::quantized_recall_at_30_on_random_vectors ... ok
 test embedded::tests::queued_requests_with_different_keys_do_not_cross_contaminate ... ok
 test embedded::tests::random_ops_match_naive_model ... ok
 test embedded::tests::random_ops_match_naive_model_f16 ... ok
@@ -350,27 +269,111 @@ test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
 test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
 test embedded::tests::perf_smoke_100k_x_1024 ... ok
 
-test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.21s
+test result: ok. 59 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.18s
 
-     Running tests/milvus_integration.rs (target/debug/build/oce-vector/d556cc5a092b74e8/out/milvus_integration-d556cc5a092b74e8)
+     Running tests/milvus_integration.rs (target/debug/build/oce-vector/f3f69930e04e6761/out/milvus_integration-f3f69930e04e6761)
 
 running 5 tests
-test large_scope_951_and_20000_blobs ... ok
-test search_batch_matches_single ... ok
 test stats_and_path_collection ... ok
+test search_batch_matches_single ... ok
+test large_scope_951_and_20000_blobs ... ok
 test scope_filters_empty_small_and_delete ... ok
 test upsert_overwrite_search_and_threshold ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/sqlite_idle_release.rs (target/debug/build/oce-vector/6e67d753c9bff3ec/out/sqlite_idle_release-6e67d753c9bff3ec)
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-vector/3cd7cebff3caa2cd/out/sqlite_idle_release-3cd7cebff3caa2cd)
 
 running 1 test
 test idle_release_returns_sqlite_cache_memory ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.69s
 
    Doc-tests oce_alloc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_chunk
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_config
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_credentials
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_db
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_fake_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_intent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_lexical
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_metrics
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_providers
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_queue
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_retrieval
 
 running 0 tests
 
@@ -394,7 +397,4 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-error: 2 targets failed:
-    `-p oce-store --lib`
-    `-p oce-store --test sqlite_idle_release`
-===== [test] exit=101 (83s)
+===== [test] exit=0 (181s)
