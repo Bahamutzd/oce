@@ -650,3 +650,13 @@ pub struct RetrievalQueryListResponse {
     pub window_hours: i64,
     pub items: Vec<oce_core::reports::RetrievalQueryDetail>,
 }
+
+/// `/admin/reports/retrieval`：原有报表字段原样平铺，另加 `recent_segments`。
+#[derive(Debug, Serialize)]
+pub struct RetrievalReportResponse {
+    #[serde(flatten)]
+    pub report: oce_core::reports::RetrievalReport,
+    /// 本进程最近若干次检索的分段观测（送重排的候选数/字符数/token 估算、拆分路数与最慢一路、查询嵌入、exact），
+    /// 各项 p50/p95；只在内存里、不含查询原文，服务重启清零，与 `window_hours` 无关。
+    pub recent_segments: Value,
+}

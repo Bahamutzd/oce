@@ -10,6 +10,7 @@ pub mod llm;
 pub mod pipeline;
 pub mod prompts;
 pub mod ranking;
+pub mod segments;
 pub mod selector;
 
 pub use audit::RetrievalAudit;
@@ -17,4 +18,5 @@ pub use formatter::{HEADER, IDENT_PENDING_NOTICE, format_retrieval, format_retri
 pub use llm::{LLMReranker, QueryRewriter};
 pub use pipeline::{RetrievalDeps, RetrievalPipeline, SearchOutcome};
 pub use ranking::{path_query_priority_factor, source_priority_factor};
+pub use segments::{ExactRun, RetrievalSegments, SegmentStats};
 pub use selector::{CoverageSelector, search_hit_key};

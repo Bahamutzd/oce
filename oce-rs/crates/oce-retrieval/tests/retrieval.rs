@@ -16,8 +16,8 @@ use oce_core::ports::{
 use oce_core::search::{IdentRecall, IdentTerm, PathSearchResult, ReserveGroup, SearchHit};
 use oce_retrieval::selector::CoverageSelector;
 use oce_retrieval::{
-    IDENT_PENDING_NOTICE, LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline,
-    format_retrieval, format_retrieval_with_notice, source_priority_factor,
+    ExactRun, IDENT_PENDING_NOTICE, LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline,
+    SegmentStats, format_retrieval, format_retrieval_with_notice, source_priority_factor,
 };
 use serde_json::Value;
 
@@ -3344,4 +3344,154 @@ async fn split_rerank_is_skipped_for_llm_rerank_and_translate_mode() {
     };
     assert_eq!(path_run(true).await, [format!("{MULTI_Q}\n{hint}")]);
     assert_eq!(path_run(false).await, split_queries_sorted());
+}
+
+// ---------------------------------------------------------------------------
+// 检索分段观测
+// ---------------------------------------------------------------------------
+
+/// 渠道侧发给重排模型的文档文本（`File: 路径\nLines: a-b\n\n正文`）的字符数。
+fn document_chars(hits: &[SearchHit]) -> usize {
+    hits.iter()
+        .map(|h| {
+            format!(
+                "File: {}\nLines: {}-{}\n\n{}",
+                h.path, h.start_line, h.end_line, h.content
+            )
+            .chars()
+            .count()
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn segments_record_split_rerank_embedding_and_exact() {
+    let stats = Arc::new(SegmentStats::new(8));
+    let candidates = split_candidates();
+    let blobs: Vec<String> = candidates.iter().map(|c| c.blob_name.clone()).collect();
+    let run = |stats: Option<Arc<SegmentStats>>| {
+        let blobs = blobs.clone();
+        async move {
+            let mut h = deps_with(
+                FakeStore {
+                    default: split_candidates(),
+                    ..Default::default()
+                },
+                Some(FakeExact {
+                    hits: vec![hit(SM4_UTIL, 1, 20, 1.0)],
+                    ..Default::default()
+                }),
+                None,
+            );
+            h.deps.reranker = Arc::new(split_reranker());
+            let embedder = h.embedder.clone();
+            let mut pipeline = RetrievalPipeline::new(h.deps, settings(), false)
+                .with_symbol_extractor(foo_symbols);
+            if let Some(stats) = stats {
+                pipeline = pipeline.with_segment_stats(stats);
+            }
+            let out = pipeline.search(MULTI_Q, &blobs).await.unwrap();
+            let embeds = embedder.calls.lock().unwrap().len();
+            (out, embeds)
+        }
+    };
+    let (out, embeds) = run(Some(stats.clone())).await;
+    // 观测不改变结果：与写进全局实例的同一次检索逐位一致。
+    let (plain, _) = run(None).await;
+    assert_eq!(out.hits, plain.hits);
+
+    let recent = stats.recent();
+    assert_eq!(recent.len(), 1);
+    let seg = &recent[0];
+    assert_eq!(seg, &out.audit.segments);
+    // 原问题 + 3 个子问题，每路都是全部 8 个候选（精确命中与语义命中是同一片段，合并后仍 8 个）。
+    assert_eq!(seg.split_queries, 4);
+    assert_eq!(seg.rerank_calls, 4);
+    assert_eq!(seg.rerank_unscored_calls, 0);
+    assert_eq!(seg.rerank_candidates, Some(8));
+    let queries: usize = split_queries_sorted()
+        .iter()
+        .map(|q| q.chars().count())
+        .sum();
+    assert_eq!(seg.rerank_chars, queries + 4 * document_chars(&candidates));
+    assert!(seg.rerank_tokens_est > 0 && seg.rerank_tokens_est < seg.rerank_chars);
+    assert!(seg.split_slowest_ms.is_some());
+    // 查询嵌入：实际发起次数与嵌入器收到的调用一致，且有耗时。
+    assert_eq!(seg.embed_calls, embeds);
+    assert!(seg.embed_calls >= 1 && seg.embed_ms.is_some());
+    assert!(matches!(seg.exact, ExactRun::Ran { .. }), "{:?}", seg.exact);
+
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot["samples"], 1);
+    assert_eq!(snapshot["split"]["queries"]["p50"], 4);
+    assert_eq!(snapshot["rerank"]["candidates"]["p95"], 8);
+    assert_eq!(snapshot["exact"]["ran"], 1);
+}
+
+#[tokio::test]
+async fn segments_record_cache_hits_skips_and_failures() {
+    // 路径分支：路径召回与内容召回共用原问题的嵌入（1 次发起、至少 1 次请求内命中）；路径分支不做 exact；
+    // NoopReranker 原样返回，记为未评分。
+    let stats = Arc::new(SegmentStats::new(8));
+    let store = FakeStore {
+        default: vec![hit("src/a.rs", 10, 20, 0.5)],
+        ..Default::default()
+    };
+    let h = deps_with(store, None, Some(FakePath { results: vec![] }));
+    RetrievalPipeline::new(h.deps, settings(), true)
+        .with_segment_stats(stats.clone())
+        .search_with_intent(
+            "where is the a file",
+            &all_blobs(&["src/a.rs"]),
+            QueryIntent::Path,
+        )
+        .await
+        .unwrap();
+    let seg = stats.recent().pop().unwrap();
+    assert!(seg.embed_calls >= 1, "{seg:?}");
+    assert!(seg.embed_cache_hits >= 1, "{seg:?}");
+    assert_eq!(seg.exact, ExactRun::NotRun);
+    assert_eq!(seg.rerank_calls, 1);
+    assert_eq!(seg.rerank_unscored_calls, 1);
+    assert_eq!(seg.split_queries, 0);
+    assert_eq!(seg.split_slowest_ms, None);
+
+    // scope 超过 exact 上限：记为跳过。
+    let h = deps_with(
+        FakeStore {
+            default: vec![hit("a.rs", 1, 2, 0.5)],
+            ..Default::default()
+        },
+        Some(FakeExact::default()),
+        None,
+    );
+    RetrievalPipeline::new(
+        h.deps,
+        RetrievalSettings {
+            exact_max_scope_blobs: 1,
+            ..settings()
+        },
+        true,
+    )
+    .with_symbol_extractor(foo_symbols)
+    .with_segment_stats(stats.clone())
+    .search_with_intent("Foo", &all_blobs(&["a.rs", "x.rs"]), QueryIntent::Feature)
+    .await
+    .unwrap();
+    assert_eq!(stats.recent().pop().unwrap().exact, ExactRun::SkippedScope);
+
+    // 查询嵌入失败的检索也记录（只调用一次，带耗时），没有走到重排。
+    let mut h = deps_with(FakeStore::default(), None, None);
+    h.deps.embedder = Arc::new(FailingEmbedder::default());
+    let _ = RetrievalPipeline::new(h.deps, settings(), true)
+        .with_segment_stats(stats.clone())
+        .search_with_intent("anything", &all_blobs(&["a.rs"]), QueryIntent::Feature)
+        .await
+        .unwrap_err();
+    let seg = stats.recent().pop().unwrap();
+    assert_eq!(seg.embed_calls, 1);
+    assert!(seg.embed_ms.is_some());
+    assert_eq!(seg.rerank_candidates, None);
+    assert_eq!(stats.recent().len(), 3);
+    assert_eq!(stats.snapshot()["exact"]["skipped_scope"], 1);
 }
