@@ -417,8 +417,20 @@ struct ReaderPool {
     idle: Mutex<Vec<rusqlite::Connection>>,
     /// 各档位的 SQL 文本（预先拼好，`prepare_cached` 以文本为键）。
     sql: Vec<String>,
-    /// 回读次数（空闲判定用）。
+    /// 回读活动计数（空闲判定用）：借出与归还各记一次，跨过观察周期的长回读在归还时也算活动。
     uses: AtomicU64,
+    /// 正在借出的连接数：有连接在用时不释放（它们归还后才回到空闲池，此时收缩会白做）。
+    borrowed: AtomicUsize,
+}
+
+/// 借出一条只读连接期间持有：drop（含回读出错、panic）时归还借出计数并记一次活动。
+struct Borrow<'a>(&'a ReaderPool);
+
+impl Drop for Borrow<'_> {
+    fn drop(&mut self) {
+        self.0.borrowed.fetch_sub(1, Ordering::AcqRel);
+        self.0.uses.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl ReaderPool {
@@ -437,11 +449,16 @@ impl ReaderPool {
             idle: Mutex::new(Vec::new()),
             sql,
             uses: AtomicU64::new(0),
+            borrowed: AtomicUsize::new(0),
         }
     }
 
     fn uses(&self) -> u64 {
         self.uses.load(Ordering::Relaxed)
+    }
+
+    fn borrowed(&self) -> usize {
+        self.borrowed.load(Ordering::Acquire)
     }
 
     /// 空闲时释放：只留最近用过的 `keep` 条连接并让它们把页缓存还给分配器（`PRAGMA shrink_memory`），
@@ -484,6 +501,9 @@ impl ReaderPool {
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> OceResult<T> {
         self.uses.fetch_add(1, Ordering::Relaxed);
+        self.borrowed.fetch_add(1, Ordering::AcqRel);
+        // 在连接放回空闲池之后才 drop（声明在 `conn` 之前），归还计数时连接已经可以被收缩。
+        let _borrow = Borrow(self);
         let pooled = self
             .idle
             .lock()
@@ -690,9 +710,7 @@ impl IdleRelease {
                         writes.retry();
                     }
                 }
-                if reads.tick(idle.reader.uses()) {
-                    released |= idle.reader.release_idle(READER_IDLE_KEEP) > 0;
-                }
+                released |= reader_tick(&idle.reader, &mut reads);
                 drop(idle);
                 if released {
                     // SQLite 归还的页缓存回到 glibc 后仍计入 RSS：请后台整理任务择机还给系统（有防抖）。
@@ -701,6 +719,20 @@ impl IdleRelease {
             }
         });
     }
+}
+
+/// 回读一侧的一个观察周期：静默一个完整周期后释放空闲只读连接。还有借出的连接（并发回读因 SQLite 等待或调度
+/// 延迟跨过了观察周期）时不释放、保留待释放标记，下个周期再试：只停在这里的话，连接随后全部归还，
+/// 之后没有新查询就再也没有活动变化，空闲池会一直留着全部连接。
+fn reader_tick(reader: &ReaderPool, reads: &mut IdleTracker) -> bool {
+    if !reads.tick(reader.uses()) {
+        return false;
+    }
+    if reader.borrowed() > 0 {
+        reads.retry();
+        return false;
+    }
+    reader.release_idle(READER_IDLE_KEEP) > 0
 }
 
 /// 最后一个存储句柄释放时做一次同步检查点。只读连接的存在让 SQLite 不再在「最后一个连接关闭」时
@@ -1899,6 +1931,52 @@ mod tests {
             .map(hit_key)
             .collect();
         assert_eq!(before, after);
+    }
+
+    /// 长回读跨过观察周期：期间有连接借出就不释放、保留待释放标记；连接全部归还（归还也算活动）后再静默一个
+    /// 周期照常收缩到一条。原先只在借出时记活动：后台在连接全部借出时用掉了待释放标记却什么也没释放，
+    /// 连接随后归还、之后没有新查询，空闲池就一直留着全部连接。
+    #[test]
+    fn reader_pool_retries_release_after_long_reads_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (x INTEGER)")
+            .unwrap();
+        let reader = ReaderPool::new(path);
+        let mut reads = IdleTracker::new(reader.uses());
+        const READERS: usize = 4;
+        let started = std::sync::Barrier::new(READERS + 1);
+        let finish = std::sync::Barrier::new(READERS + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..READERS {
+                scope.spawn(|| {
+                    reader
+                        .with(|_| {
+                            started.wait();
+                            finish.wait();
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+            }
+            started.wait();
+            assert_eq!(reader.borrowed(), READERS);
+            // 第一个周期看到借出活动；之后的周期虽然计数不变，但连接都还借着：不释放，标记留到下次。
+            for _ in 0..3 {
+                assert!(!reader_tick(&reader, &mut reads));
+            }
+            finish.wait();
+        });
+        assert_eq!(reader.borrowed(), 0);
+        assert_eq!(reader.idle.lock().unwrap().len(), READERS);
+        // 归还算活动：先看到变化，再静默一个周期后收缩。
+        assert!(!reader_tick(&reader, &mut reads));
+        assert!(reader_tick(&reader, &mut reads));
+        assert_eq!(reader.idle.lock().unwrap().len(), READER_IDLE_KEEP);
+        // 释放过一次后没有新活动就不再重复。
+        assert!(!reader_tick(&reader, &mut reads));
     }
 
     #[tokio::test]
