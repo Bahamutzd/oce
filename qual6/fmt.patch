@@ -1,80 +1,123 @@
 diff --git a/oce-rs/crates/oce-retrieval/src/pipeline.rs b/oce-rs/crates/oce-retrieval/src/pipeline.rs
-index 0a97cc5..6c372e7 100644
+index 88756c3..9c3bc54 100644
 --- a/oce-rs/crates/oce-retrieval/src/pipeline.rs
 +++ b/oce-rs/crates/oce-retrieval/src/pipeline.rs
-@@ -589,17 +589,19 @@ impl RetrievalPipeline {
-             // 拆分不可用但原问题已评分：它就是单查询路径再调一次原问题会拿到的结果（同样取整、按全序排），
-             // 直接按单查询回退规则使用（拆分只在不用 LLM 重排时进行，所以不需要续评分）。
+@@ -687,7 +687,10 @@ impl RetrievalPipeline {
              SplitOutcome::Original(first) => (first, Vec::new()),
--            SplitOutcome::Unavailable => match self.rerank_scored(&rerank_query, hits.clone()).await {
--                Ok(first) if use_llm => {
--                    self.rerank_until_exhausted(&rerank_query, hits, first)
--                        .await
--                }
--                Ok(first) => (first, Vec::new()),
--                Err(error) => {
--                    warn!("Rerank failed: {error}, keeping fused order");
--                    (hits, Vec::new())
-+            SplitOutcome::Unavailable => {
-+                match self.rerank_scored(&rerank_query, hits.clone()).await {
-+                    Ok(first) if use_llm => {
-+                        self.rerank_until_exhausted(&rerank_query, hits, first)
-+                            .await
-+                    }
-+                    Ok(first) => (first, Vec::new()),
-+                    Err(error) => {
-+                        warn!("Rerank failed: {error}, keeping fused order");
-+                        (hits, Vec::new())
-+                    }
-                 }
--            },
-+            }
+             SplitOutcome::Unavailable => {
+                 meter.sent(&rerank_query, docs);
+-                match self.rerank_scored(&rerank_query, hits.clone(), &meter).await {
++                match self
++                    .rerank_scored(&rerank_query, hits.clone(), &meter)
++                    .await
++                {
+                     Ok(first) if use_llm => {
+                         self.rerank_until_exhausted(&rerank_query, hits, first, &meter)
+                             .await
+@@ -889,16 +892,13 @@ impl RetrievalPipeline {
+             }
          };
-         // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
-         if reranked.is_empty() && tail.is_empty() && split_extra.is_empty() {
+         let mut original = std::pin::pin!(self.rerank_sub_query_timed(first, hits, meter, docs));
+-        let mut subs: FuturesUnordered<_> = rest
+-            .iter()
+-            .enumerate()
+-            .map(|(i, q)| async move {
+-                (
+-                    i,
+-                    self.rerank_sub_query_timed(q, hits, meter, docs).await,
+-                )
+-            })
+-            .collect();
++        let mut subs: FuturesUnordered<_> =
++            rest.iter()
++                .enumerate()
++                .map(|(i, q)| async move {
++                    (i, self.rerank_sub_query_timed(q, hits, meter, docs).await)
++                })
++                .collect();
+         let mut original_survivors: Option<Vec<SearchHit>> = None;
+         let mut sub_survivors: Vec<Option<Vec<SearchHit>>> = vec![None; rest.len()];
+         let mut sub_failed = false;
+diff --git a/oce-rs/crates/oce-retrieval/src/segments.rs b/oce-rs/crates/oce-retrieval/src/segments.rs
+index 14a8f1b..36cd12f 100644
+--- a/oce-rs/crates/oce-retrieval/src/segments.rs
++++ b/oce-rs/crates/oce-retrieval/src/segments.rs
+@@ -71,7 +71,9 @@ impl TextCost {
+         for part in parts {
+             for ch in part.chars() {
+                 chars += 1;
+-                if ('\u{4e00}'..='\u{9fff}').contains(&ch) || ('\u{3040}'..='\u{30ff}').contains(&ch) {
++                if ('\u{4e00}'..='\u{9fff}').contains(&ch)
++                    || ('\u{3040}'..='\u{30ff}').contains(&ch)
++                {
+                     cjk += 1;
+                 }
+             }
 diff --git a/oce-rs/crates/oce-retrieval/tests/retrieval.rs b/oce-rs/crates/oce-retrieval/tests/retrieval.rs
-index 8556756..8d51c2a 100644
+index 7ade0ab..f79dc63 100644
 --- a/oce-rs/crates/oce-retrieval/tests/retrieval.rs
 +++ b/oce-rs/crates/oce-retrieval/tests/retrieval.rs
-@@ -900,7 +900,10 @@ async fn failed_query_embedding_is_shared_within_a_request() {
-     assert_eq!(*embedder.calls.lock().unwrap(), 1);
-     // 共享的错误保留原类别（SERVICE_NOT_READY 仍映射 503，不变成基础设施错误）。
-     assert_eq!(error.code(), "SERVICE_NOT_READY");
--    assert!(error.to_string().contains("no embedding channel"), "{error}");
-+    assert!(
-+        error.to_string().contains("no embedding channel"),
-+        "{error}"
+@@ -1319,7 +1319,10 @@ async fn translate_mode_hint_reaches_rerank_in_path_branch_too() {
+         assert!(out.audit.path_boosted);
+         reranker.queries.lock().unwrap().clone()
+     };
+-    assert_eq!(run(true).await, ["配置文件在哪里\nwhere is the config file"]);
++    assert_eq!(
++        run(true).await,
++        ["配置文件在哪里\nwhere is the config file"]
 +    );
+     // 扩展模式不改重排查询。
+     assert_eq!(run(false).await, ["配置文件在哪里"]);
+ }
+@@ -3382,8 +3385,8 @@ async fn segments_record_split_rerank_embedding_and_exact() {
+             );
+             h.deps.reranker = Arc::new(split_reranker());
+             let embedder = h.embedder.clone();
+-            let mut pipeline =
+-                RetrievalPipeline::new(h.deps, settings(), false).with_symbol_extractor(foo_symbols);
++            let mut pipeline = RetrievalPipeline::new(h.deps, settings(), false)
++                .with_symbol_extractor(foo_symbols);
+             if let Some(stats) = stats {
+                 pipeline = pipeline.with_segment_stats(stats);
+             }
+@@ -3406,7 +3409,10 @@ async fn segments_record_split_rerank_embedding_and_exact() {
+     assert_eq!(seg.rerank_calls, 4);
+     assert_eq!(seg.rerank_unscored_calls, 0);
+     assert_eq!(seg.rerank_candidates, Some(8));
+-    let queries: usize = split_queries_sorted().iter().map(|q| q.chars().count()).sum();
++    let queries: usize = split_queries_sorted()
++        .iter()
++        .map(|q| q.chars().count())
++        .sum();
+     assert_eq!(seg.rerank_chars, queries + 4 * document_chars(&candidates));
+     assert!(seg.rerank_tokens_est > 0 && seg.rerank_tokens_est < seg.rerank_chars);
+     assert!(seg.split_slowest_ms.is_some());
+@@ -3434,7 +3440,11 @@ async fn segments_record_cache_hits_skips_and_failures() {
+     let h = deps_with(store, None, Some(FakePath { results: vec![] }));
+     RetrievalPipeline::new(h.deps, settings(), true)
+         .with_segment_stats(stats.clone())
+-        .search_with_intent("where is the a file", &all_blobs(&["src/a.rs"]), QueryIntent::Path)
++        .search_with_intent(
++            "where is the a file",
++            &all_blobs(&["src/a.rs"]),
++            QueryIntent::Path,
++        )
+         .await
+         .unwrap();
+     let seg = stats.recent().pop().unwrap();
+diff --git a/oce-rs/crates/oce-server/tests/api.rs b/oce-rs/crates/oce-server/tests/api.rs
+index c5e23ab..64be732 100644
+--- a/oce-rs/crates/oce-server/tests/api.rs
++++ b/oce-rs/crates/oce-server/tests/api.rs
+@@ -1379,7 +1379,10 @@ async fn reports_clamp_and_validate() {
+         ("exact", "ms"),
+     ] {
+         let p = &segments[group][key];
+-        assert!(p.get("p50").is_some() && p.get("p95").is_some(), "{group}.{key}: {segments}");
++        assert!(
++            p.get("p50").is_some() && p.get("p95").is_some(),
++            "{group}.{key}: {segments}"
++        );
+     }
  
-     // 失败只在本次检索内共享：下一次检索重新请求。
-     let _ = pipeline
-@@ -3089,7 +3092,13 @@ async fn split_rerank_stops_waiting_once_a_sub_query_fails() {
-     let reranker = Arc::new(reranker);
-     let out = tokio::time::timeout(
-         Duration::from_secs(10),
--        run_split(reranker.clone(), split_candidates(), settings(), true, MULTI_Q),
-+        run_split(
-+            reranker.clone(),
-+            split_candidates(),
-+            settings(),
-+            true,
-+            MULTI_Q,
-+        ),
-     )
-     .await
-     .expect("子问题失败后不应再等卡住的子问题");
-@@ -3125,7 +3134,13 @@ async fn split_rerank_keeps_the_degraded_path_when_the_original_query_fails() {
-     let reranker = Arc::new(reranker);
-     let out = tokio::time::timeout(
-         Duration::from_secs(10),
--        run_split(reranker.clone(), split_candidates(), settings(), true, MULTI_Q),
-+        run_split(
-+            reranker.clone(),
-+            split_candidates(),
-+            settings(),
-+            true,
-+            MULTI_Q,
-+        ),
-     )
-     .await
-     .expect("原问题失败后不应再等子问题");
+     let (s, v) = admin_get(&h, "/admin/reports/retrieval?bucket=week").await;
