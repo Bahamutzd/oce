@@ -231,6 +231,10 @@ pub struct RetrievalSettings {
     pub final_select_k: usize,
     pub rrf_k: u32,
     pub confidence_floor: f64,
+    /// 精确符号召回（`symbol_occurrences`）的 scope 上限：超过则跳过 exact；0 = 关闭 exact
+    /// （存储层的同名参数 0 表示不限，管线侧 0 直接不调用）。scope 大于 512 时存储层按标识符先取候选 blob、
+    /// 在内存里按 scope 过滤，开销主要随标识符在全库的定义数增长，随 scope 只多一次建哈希集
+    /// （测试构建下 2 万个约 11ms，release 估计 1–2ms），见 `oce-store` 的 `large_scope_query_cost_reference`。
     pub exact_max_scope_blobs: usize,
     pub exact_timeout_seconds: f64,
     pub query_decomposition_enabled: bool,
@@ -281,7 +285,9 @@ impl Default for RetrievalSettings {
             final_select_k: 10,
             rrf_k: 60,
             confidence_floor: 0.0,
-            exact_max_scope_blobs: 2_000,
+            // 原为 2000：生产检索范围中位数 3386 个文件，大部分查询因此根本不走 exact。2 万覆盖现有最大的单个项目
+            // （openidea 约 9 千个文件）并留一倍余量；更大的 scope 仍跳过，限制每次建哈希集的开销。
+            exact_max_scope_blobs: 20_000,
             exact_timeout_seconds: 2.0,
             query_decomposition_enabled: true,
             query_max_queries: 4,
