@@ -4,6 +4,7 @@
 //! 每个 chunk 一个 4096 位的位图，记录正文（ASCII 小写化后）出现过的所有不含空白的 3 字节窗口；
 //! 查询词的 trigram 全部命中位图才可能是子串匹配（无漏判，只有少量误判，之后在正文上精确验证）。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use oce_core::search::{IdentTerm, ReserveGroup, SearchHit};
@@ -1328,26 +1329,37 @@ pub(crate) struct Scored {
     pub score: f64,
 }
 
-/// 注解噪声过滤：对注解类标识符，只要 scope 里存在「定义/处理用法」的 chunk，
-/// 就把只贴了 `@X`、没有定义/处理用法的 chunk 从该标识符的命中里去掉（贴注解的业务代码常有几十上百个，
-/// 交给融合后会把真正的处理类挤出名额）；一个命中位都不剩的 chunk 整个丢弃，仍命中其它标识符的保留。
-/// 没有任何处理用法时（例如问「@Transactional 用在哪些地方」）不过滤，贴注解的 chunk 就是仅有的证据。
-pub(crate) fn drop_annotation_noise(scored: &mut Vec<Scored>, needles: &[Needle]) {
-    let mut strip = 0u32;
-    for (i, n) in needles.iter().enumerate() {
-        let bit = 1u32 << i;
-        if n.annotation && scored.iter().any(|s| s.handler_mask & bit != 0) {
-            strip |= bit;
-        }
-    }
+/// 注解噪声位：注解类标识符只要 scope 里有任一候选 chunk 带它的「定义/处理用法」
+/// （`handler_masks` 是各候选 chunk 的 [`handler_mask`]），就返回它的位——只贴了 `@X`、没有定义/处理用法的
+/// chunk 对它的命中是噪声（贴注解的业务代码常有几十上百个，交给融合后会把真正的处理类挤出名额）。
+/// 没有任何处理用法时（例如问「@Transactional 用在哪些地方」）不算噪声，贴注解的 chunk 就是仅有的证据。
+pub(crate) fn annotation_noise_mask(
+    needles: &[Needle],
+    handler_masks: impl IntoIterator<Item = u32>,
+) -> u32 {
+    let handled = handler_masks.into_iter().fold(0u32, |m, h| m | h);
+    needles
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.annotation)
+        .fold(0u32, |m, (i, _)| m | (handled & (1 << i)))
+}
+
+/// 剥离注解噪声后参与计分的权重：`strip`（噪声位里本 chunk 没有定义/处理用法的那些）的权重置 0，
+/// [`chunk_score`] 把它们当作未命中——命中位、基础分、出现分、文件名分都不再计入，剩余命中位按同一套规则重新计分；
+/// 一个有效位都不剩的 chunk 得到 `None`，整个丢弃（不进通道输出，也不进保底）。
+/// 不能只改命中位图而沿用剥离前的总分：同时贴了 `@X` 又命中 SM4 的业务片段会带着注解的分数挤到只命中 SM4 的片段前面。
+pub(crate) fn noise_free_weights(weights: &[f64], strip: u32) -> Cow<'_, [f64]> {
     if strip == 0 {
-        return;
+        return Cow::Borrowed(weights);
     }
-    for s in scored.iter_mut() {
-        // 只剥离「命中了但没有处理用法」的注解位。
-        s.mask &= !(strip & !s.handler_mask);
-    }
-    scored.retain(|s| s.mask != 0);
+    Cow::Owned(
+        weights
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| if strip & (1 << i) != 0 { 0.0 } else { w })
+            .collect(),
+    )
 }
 
 /// 通道内选择：
@@ -1618,36 +1630,86 @@ mod tests {
         assert!(out.iter().all(|h| h.score > 0.0 && h.score <= 1.0));
     }
 
+    /// 走一遍通道里的计分：先按全部候选算注解噪声位，再逐个按剥离后的权重计分。
+    fn denoised(chunks: &[(&str, &str)], n: &[Needle]) -> Vec<Option<(u32, f64)>> {
+        let weights = vec![1.0; n.len()];
+        let features: Vec<Vec<IdentFeature>> = chunks
+            .iter()
+            .map(|(text, _)| score_content(text, n))
+            .collect();
+        let noise = annotation_noise_mask(n, features.iter().map(|f| handler_mask(f, &weights)));
+        chunks
+            .iter()
+            .zip(&features)
+            .map(|((_, path), f)| {
+                let strip = noise & !handler_mask(f, &weights);
+                chunk_score(f, &noise_free_weights(&weights, strip), n, path)
+            })
+            .collect()
+    }
+
     #[test]
     fn annotation_noise_only_dropped_when_handlers_exist() {
         let n = needles(&["@CestcIgnore", "SM4"]);
-        let mut noisy: Vec<Scored> = (0..80)
-            .map(|i| scored(&format!("c{i}.java"), 1, 0b01, 130.0))
-            .collect();
-        let mut handler = scored("h.java", 1, 0b01, 200.0);
-        handler.handler_mask = 0b01;
-        // 贴注解但同时命中 SM4 的 chunk 保留（只剥离注解位）。
-        noisy.push(scored("both.java", 1, 0b11, 220.0));
-        noisy.push(handler);
-        drop_annotation_noise(&mut noisy, &n);
-        let mut paths: Vec<&str> = noisy.iter().map(|s| s.hit.path.as_str()).collect();
-        paths.sort();
-        assert_eq!(paths, ["both.java", "h.java"]);
+        let noisy = "@cestcignore\n@getmapping(\"/x\")\npublic string x() {}";
+        let handler = "if (method.isannotationpresent(cestcignore.class)) { return; }";
+        let both = "@cestcignore\npublic string enc(string x) { return sm4.encrypt(x); }";
+        let sm4_only = "public string enc(string x) { return sm4.encrypt(x); }";
+        let out = denoised(
+            &[
+                (noisy, "c0.java"),
+                (noisy, "c1.java"),
+                (handler, "h.java"),
+                (both, "both.java"),
+            ],
+            &n,
+        );
+        // 只贴注解的 chunk 整个丢弃；处理类原样计分。
+        assert!(out[0].is_none() && out[1].is_none());
+        let w = [1.0, 1.0];
         assert_eq!(
-            noisy
-                .iter()
-                .find(|s| s.hit.path == "both.java")
-                .unwrap()
-                .mask,
-            0b10
+            out[2],
+            chunk_score(&score_content(handler, &n), &w, &n, "h.java")
+        );
+        // 贴注解又命中 SM4 的 chunk 保留，只剩 SM4 位，并且按剩余命中位重新计分：
+        // 与去掉注解行、只命中 SM4 的同一片段分数完全相同。旧实现只改位图、沿用剥离前的总分
+        // （注解的基础分 100 + 出现分 1 仍在，单测里的 both.java 剥离后仍是 220），会压过只命中 SM4 的片段。
+        let before = chunk_score(&score_content(both, &n), &w, &n, "both.java").unwrap();
+        assert_eq!(before.0, 0b11);
+        let after = out[3].unwrap();
+        assert_eq!(after.0, 0b10);
+        assert_eq!(
+            Some(after),
+            chunk_score(&score_content(sm4_only, &n), &w, &n, "both.java")
+        );
+        assert!(
+            (before.1 - after.1 - 101.0).abs() < 1e-9,
+            "{before:?} {after:?}"
         );
 
-        // 没有任何处理用法：不过滤。
-        let mut only_usage: Vec<Scored> = (0..5)
-            .map(|i| scored(&format!("c{i}.java"), 1, 0b01, 130.0))
-            .collect();
-        drop_annotation_noise(&mut only_usage, &n);
-        assert_eq!(only_usage.len(), 5);
+        // 没有任何处理用法：不过滤、不重算，贴注解的 chunk 就是仅有的证据。
+        let out = denoised(&[(noisy, "c0.java"), (both, "both.java")], &n);
+        assert_eq!(
+            out[0],
+            chunk_score(&score_content(noisy, &n), &w, &n, "c0.java")
+        );
+        assert_eq!(out[1], Some(before));
+        assert!(out[0].is_some());
+
+        // 文件名含注解名的贴用方（CestcIgnoreDemo.java）剥离后同样不再拿注解的文件名分。
+        let named = denoised(
+            &[(handler, "h.java"), (both, "web/CestcIgnoreDemo.java")],
+            &n,
+        );
+        assert_eq!(
+            named[1],
+            chunk_score(
+                &score_content(sm4_only, &n),
+                &w,
+                &n,
+                "web/CestcIgnoreDemo.java"
+            )
+        );
     }
 
     /// 测试用：原文与小写同时传入（判定接口名要看原文大小写）。

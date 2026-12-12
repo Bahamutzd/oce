@@ -1363,3 +1363,48 @@ async fn annotation_definition_of_longer_name_does_not_mark_prefix_as_annotation
         "{ranked:?}"
     );
 }
+
+/// 注解噪声剥离后按剩余命中重新计分：同时贴了 `@QzMixAnno` 又调用 SM4 的业务片段只剩 SM4 一个有效命中，
+/// 分数（101）低于 SM4 出现两次的片段（102），SM4 的通道保底与排名都落到后者；
+/// 剥离前它带着注解的基础分与出现分（共 202）排在前面、占走 SM4 的保底。
+#[tokio::test]
+async fn stripped_annotation_hits_do_not_keep_their_score() {
+    let pool = sqlite_pool().await;
+    let mut files: Vec<(String, String)> = vec![
+        (
+            "anno/QzMixAnno.java".into(),
+            "public @interface QzMixAnno {}".into(),
+        ),
+        (
+            "cfg/Handler.java".into(),
+            "class Handler { boolean skip(Method m) { return m.isAnnotationPresent(QzMixAnno.class); } }"
+                .into(),
+        ),
+        (
+            "web/MixCtl.java".into(),
+            "class MixCtl {\n  @QzMixAnno\n  String enc(String x) { return Sm4Util.encrypt(x); }\n}"
+                .into(),
+        ),
+        (
+            "crypto/Codec.java".into(),
+            "class Codec {\n  String a(String x) { return Sm4Util.encrypt(x); }\n  String b(String x) { return Sm4Util.decrypt(x); }\n}"
+                .into(),
+        ),
+    ];
+    files.extend((0..20).map(|i| (format!("src/F{i}.java"), format!("class F{i} {{}}"))));
+    let names = seed(&pool, "mixanno", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool);
+    store.sync_now().await.unwrap();
+    let recall = store
+        .search_ident(&terms(&["@QzMixAnno", "SM4"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let ranked = paths(&recall.hits);
+    let pos = |p: &str| ranked.iter().position(|x| *x == p);
+    // 贴注解又命中 SM4 的片段仍在（保留 SM4 位），但排在 SM4 命中更多的 Codec 之后。
+    let (Some(codec), Some(mix)) = (pos("crypto/Codec.java"), pos("web/MixCtl.java")) else {
+        panic!("{ranked:?}");
+    };
+    assert!(codec < mix, "{ranked:?}");
+    assert!(pos("anno/QzMixAnno.java").is_some() && pos("cfg/Handler.java").is_some());
+}

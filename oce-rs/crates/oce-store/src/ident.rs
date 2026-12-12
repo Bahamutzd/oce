@@ -42,9 +42,9 @@ use tracing::{debug, warn};
 use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
     AnnotationEvidence, Group, IdentFeature, Needle, SIG_BITS_N, SIG_BYTES, Scored,
-    annotation_evidence, build_groups, chunk_score, drop_annotation_noise, handler_mask,
-    is_selective, mark_defined_annotations, parse_needles, reserve_picks, score_content, select,
-    selectivity_weight, signature,
+    annotation_evidence, annotation_noise_mask, build_groups, chunk_score, handler_mask,
+    is_selective, mark_defined_annotations, noise_free_weights, parse_needles, reserve_picks,
+    score_content, select, selectivity_weight, signature,
 };
 
 const SEGS: &str = "ident_sig_segs";
@@ -1446,13 +1446,25 @@ impl Inner {
             .collect();
         let selective_idents: Vec<usize> = selective.iter().map(|(i, _, _)| *i).collect();
 
+        // 注解噪声：有处理用法时，只贴注解的命中按未命中计分（见 `noise_free_weights`），
+        // 一个有效命中都不剩的 chunk 不进入通道输出（也不进保底）。
+        let noise = annotation_noise_mask(
+            needles,
+            verified
+                .iter()
+                .filter(|(hash, _)| occurrences.get(hash).is_some_and(|p| !p.is_empty()))
+                .map(|(_, features)| handler_mask(features, &weights)),
+        );
         let mut scored: Vec<Scored> = Vec::new();
         for (hash, features) in &verified {
             let Some(places) = occurrences.get(hash) else {
                 continue;
             };
+            let handlers = handler_mask(features, &weights);
+            let chunk_weights = noise_free_weights(&weights, noise & !handlers);
             for (blob, path, start, end) in places {
-                let Some((mask, score)) = chunk_score(features, &weights, needles, path) else {
+                let Some((mask, score)) = chunk_score(features, &chunk_weights, needles, path)
+                else {
                     continue;
                 };
                 scored.push(Scored {
@@ -1466,13 +1478,11 @@ impl Inner {
                         end_line: *end,
                     },
                     mask,
-                    handler_mask: handler_mask(features, &weights),
+                    handler_mask: handlers,
                     score,
                 });
             }
         }
-        // 注解噪声：有处理用法时，只贴注解的 chunk 不进入通道输出（也不进保底）。
-        drop_annotation_noise(&mut scored, needles);
         // 保底候选先于 select 取（select 会消耗 scored）：来自本通道自己的排序，不依赖 rerank 幸存者。
         let mut reserved = reserve_picks(&mut scored, &selective, needles);
         let mut hits = select(scored, &selective_idents, top_k, max_per_path);
