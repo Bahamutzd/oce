@@ -3188,6 +3188,125 @@ async fn split_rerank_keeps_the_degraded_path_when_the_original_query_fails() {
     assert_eq!(reranker.calls().last().map(String::as_str), Some(MULTI_Q));
 }
 
+/// 各路共用一个先进先出的单槽资源（模拟凭据懒初始化的互斥锁，或渠道唯一的并发名额）：每路先排队占槽再请求。
+/// 子问题拿到槽后失败（模拟凭据查询失败），失败释放的槽按先进先出交给下一个排队者；
+/// 原问题等至少两个子问题排上队之后才去排队，所以排在仍在等槽的子问题后面。原问题按 `scores` 正常评分。
+struct SharedSlotReranker {
+    scores: ScriptedReranker,
+    slot: tokio::sync::Semaphore,
+    /// 已排队（含已拿到槽）的子问题数。
+    queued: tokio::sync::watch::Sender<usize>,
+}
+
+#[async_trait]
+impl Reranker for SharedSlotReranker {
+    async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        let mut rx = self.queued.subscribe();
+        if query == MULTI_Q {
+            rx.wait_for(|n| *n >= 2).await.unwrap();
+            let _slot = self.slot.acquire().await.unwrap();
+            return self.scores.rerank(query, hits).await;
+        }
+        self.queued.send_modify(|n| *n += 1);
+        let _slot = self.slot.acquire().await.unwrap();
+        // 等后面确实有子问题在排队再失败：槽释放后先交给它，而不是直接交给原问题。
+        rx.wait_for(|n| *n >= 2).await.unwrap();
+        Err(OceError::Infrastructure(
+            "credential lookup failed".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn split_rerank_drops_pending_sub_queries_holding_shared_slots() {
+    // 子问题失败后，排在原问题前面、已被分到槽的子问题必须被丢弃让出槽；原先只是不再轮询它们，
+    // 它们既不前进也不释放，原问题永远拿不到槽，整个请求挂起。
+    let off = run_split(
+        Arc::new(split_reranker()),
+        split_candidates(),
+        settings(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    let reranker = Arc::new(SharedSlotReranker {
+        scores: split_reranker(),
+        slot: tokio::sync::Semaphore::new(1),
+        queued: tokio::sync::watch::channel(0).0,
+    });
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_split(
+            reranker.clone(),
+            split_candidates(),
+            settings(),
+            true,
+            MULTI_Q,
+        ),
+    )
+    .await
+    .expect("子问题失败后应丢弃其余子问题，原问题拿到共享槽后返回");
+    // 原问题已评分：直接复用它的结果，与关闭拆分逐位一致。
+    assert_eq!(out, off);
+    assert_eq!(reranker.scores.calls(), [MULTI_Q.to_owned()]);
+    assert_eq!(reranker.slot.available_permits(), 1, "槽已全部归还");
+}
+
+/// 单渠道只剩一次 RPM 额度、没有缓存：谁先被轮询谁在第一次 poll 时同步拿走额度（与渠道池在首次 poll 里
+/// `try_acquire` 占令牌一致），拿不到的立即报限流。
+struct OneQuotaReranker {
+    scores: ScriptedReranker,
+    quota: Mutex<usize>,
+}
+
+#[async_trait]
+impl Reranker for OneQuotaReranker {
+    async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        {
+            let mut quota = self.quota.lock().unwrap();
+            if *quota == 0 {
+                return Err(OceError::Infrastructure("rate limited".to_owned()));
+            }
+            *quota -= 1;
+        }
+        self.scores.rerank(query, hits).await
+    }
+}
+
+#[tokio::test]
+async fn split_rerank_lets_the_original_query_take_the_last_quota() {
+    // 原问题总是先被轮询、先拿到最后一次额度：子问题全部被限流，直接复用原问题的结果，与关闭拆分逐位一致。
+    // 原先随机轮询时约一半的情况下子问题先拿走额度，原问题降级、再调一次也没有额度，只能沿用融合顺序。
+    let off = run_split(
+        Arc::new(split_reranker()),
+        split_candidates(),
+        settings(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    for round in 0..64 {
+        let reranker = Arc::new(OneQuotaReranker {
+            scores: split_reranker(),
+            quota: Mutex::new(1),
+        });
+        let out = run_split(
+            reranker.clone(),
+            split_candidates(),
+            settings(),
+            true,
+            MULTI_Q,
+        )
+        .await;
+        assert_eq!(out, off, "第 {round} 轮");
+        assert_eq!(
+            reranker.scores.calls(),
+            [MULTI_Q.to_owned()],
+            "第 {round} 轮"
+        );
+    }
+}
+
 /// 像 `OpenAIReranker` 一样显式报告是否评分：`passthrough` 里的查询报告「未评分」，其余都是「已评分」，
 /// 不看分数是否与输入相同。
 struct ExplicitReporting(Arc<ScriptedReranker>);

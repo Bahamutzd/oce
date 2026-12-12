@@ -866,6 +866,13 @@ impl RetrievalPipeline {
     /// 降级结果带的是融合分数，不能与 rerank 分数混在一起取最高。这时不再等其余子问题——
     /// 原问题已评分就直接用它的结果（[`SplitOutcome::Original`]，不再重复调用），还没完成就只等原问题；
     /// 原问题自己失败或未评分时立即返回 [`SplitOutcome::Unavailable`]，由调用方按原有降级再调一次原问题。
+    ///
+    /// 两条调度约束（都只影响失败与资源竞争的场景，各路都正常评分时结果与调度无关）：
+    /// - 原问题总是先被轮询（`biased`，原问题分支排在最前）：它先进凭据懒初始化的锁队列、先占渠道并发名额与
+    ///   RPM 额度。否则额度只剩一次时可能被子问题抢走，原问题降级、子问题随后失败，结果就取决于调度顺序；
+    /// - 子问题一失败就立即丢弃其余子问题的 future，再单独等原问题。没完成的子问题可能正排在原问题前面
+    ///   占着先进先出的共享资源（凭据初始化锁、单槽名额）：只停止轮询而不丢弃，它们既不前进也不让位，
+    ///   原问题会永远等下去。
     async fn rerank_split(
         &self,
         queries: &[String],
@@ -902,31 +909,36 @@ impl RetrievalPipeline {
         let mut original_survivors: Option<Vec<SearchHit>> = None;
         let mut sub_survivors: Vec<Option<Vec<SearchHit>>> = vec![None; rest.len()];
         let mut sub_failed = false;
-        // 两个分支都关闭（原问题已完成、子问题全部完成或已有子问题失败）时 `else` 退出。
+        // 两个分支都关闭（原问题已完成、子问题全部完成）时 `else` 退出；子问题失败时 `break`。
         loop {
             tokio::select! {
+                biased;
                 result = &mut original, if original_survivors.is_none() => {
                     let Some(survivors) = scored(result) else {
                         return SplitOutcome::Unavailable;
                     };
-                    if sub_failed {
-                        return SplitOutcome::Original(survivors);
-                    }
                     original_survivors = Some(survivors);
                 }
-                Some((i, result)) = subs.next(), if !sub_failed => {
+                Some((i, result)) = subs.next() => {
                     match scored(result) {
                         Some(survivors) => sub_survivors[i] = Some(survivors),
                         None => {
                             sub_failed = true;
-                            if let Some(survivors) = original_survivors.take() {
-                                return SplitOutcome::Original(survivors);
-                            }
+                            break;
                         }
                     }
                 }
                 else => break,
             }
+        }
+        if sub_failed {
+            // 先丢弃其余子问题（释放它们占着或排着的锁、名额），再单独等原问题。
+            drop(subs);
+            let survivors = match original_survivors {
+                Some(survivors) => Some(survivors),
+                None => scored(original.await),
+            };
+            return survivors.map_or(SplitOutcome::Unavailable, SplitOutcome::Original);
         }
         // 走到这里说明没有子问题失败、各路都已完成；按下标归位（第一个是原问题），与完成先后无关。
         let (Some(original), Some(sub_lists)) = (
