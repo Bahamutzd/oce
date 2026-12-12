@@ -10,6 +10,8 @@ repository.workspace = true
 [dependencies]
 oce-core.workspace = true
 oce-config.workspace = true
+# SQLite 空闲释放的节奏配置、释放后请求堆整理；测试里读 SQLite 进程级内存。
+oce-alloc.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 serde.workspace = true

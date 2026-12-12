@@ -50,6 +50,9 @@ const CONTENT_IN_BUCKETS: [usize; 4] = [8, 32, 128, 512];
 const MMAP_SIZE: i64 = 1 << 30;
 /// 空闲只读连接的保留上限。
 const READER_IDLE_MAX: usize = 8;
+/// 回读静默（见 `oce_alloc::sqlite_idle_release`）之后只读连接池保留的连接数：留一条免得下一次查询重新打开，
+/// 其余关闭（并发回读再来时按需打开）。
+const READER_IDLE_KEEP: usize = 1;
 /// 写入静默这么久之后做一次 WAL 检查点（TRUNCATE），让 WAL 回收、数据落进主库。
 const CHECKPOINT_QUIET: std::time::Duration = std::time::Duration::from_millis(1500);
 /// WAL 文件在检查点之后保留的上限（字节）。
@@ -410,9 +413,12 @@ fn scan_paths(
 /// 每个连接缓存预编译语句；只在一次查询期间持有读事务（语句跑完即复位），不会拖住 WAL 检查点。
 struct ReaderPool {
     path: PathBuf,
+    /// 空闲连接，末尾是最近归还的（`with` 从末尾取，空闲释放从头部关）。
     idle: Mutex<Vec<rusqlite::Connection>>,
     /// 各档位的 SQL 文本（预先拼好，`prepare_cached` 以文本为键）。
     sql: Vec<String>,
+    /// 回读次数（空闲判定用）。
+    uses: AtomicU64,
 }
 
 impl ReaderPool {
@@ -430,7 +436,33 @@ impl ReaderPool {
             path,
             idle: Mutex::new(Vec::new()),
             sql,
+            uses: AtomicU64::new(0),
         }
+    }
+
+    fn uses(&self) -> u64 {
+        self.uses.load(Ordering::Relaxed)
+    }
+
+    /// 空闲时释放：只留最近用过的 `keep` 条连接并让它们把页缓存还给分配器（`PRAGMA shrink_memory`），
+    /// 其余关闭（关闭释放连接的全部内存：页缓存、预编译语句、schema、lookaside）。返回处理过的连接数。
+    /// 不改变任何查询结果：下一次回读按需重新打开连接、从 OS 页缓存或 mmap 读页。
+    fn release_idle(&self, keep: usize) -> usize {
+        let (closed, kept) = {
+            let Ok(mut idle) = self.idle.lock() else {
+                return 0;
+            };
+            let n = idle.len().saturating_sub(keep);
+            let closed: Vec<rusqlite::Connection> = idle.drain(..n).collect();
+            for conn in idle.iter() {
+                let _ = conn.execute_batch("PRAGMA shrink_memory");
+            }
+            (closed, idle.len())
+        };
+        // 关闭连接放在锁外，不挡并发回读。
+        let touched = closed.len() + kept;
+        drop(closed);
+        touched
     }
 
     fn open(&self) -> rusqlite::Result<rusqlite::Connection> {
@@ -451,6 +483,7 @@ impl ReaderPool {
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> OceResult<T> {
+        self.uses.fetch_add(1, Ordering::Relaxed);
         let pooled = self
             .idle
             .lock()
@@ -585,6 +618,91 @@ fn scan_with_content(
     Ok(Vec::new())
 }
 
+/// 空闲判定：相邻两次观察之间活动计数没变、且上次释放之后有过活动，才需要释放；释放过一次后
+/// 不再重复，直到出现新的活动。所以释放发生在最后一次活动之后一到两个观察周期之间，热查询期间不动。
+struct IdleTracker {
+    seen: u64,
+    dirty: bool,
+}
+
+impl IdleTracker {
+    fn new(now: u64) -> Self {
+        Self {
+            seen: now,
+            dirty: false,
+        }
+    }
+
+    /// 每个观察周期调用一次，返回这次是否应该释放。
+    fn tick(&mut self, now: u64) -> bool {
+        if now != self.seen {
+            self.seen = now;
+            self.dirty = true;
+            return false;
+        }
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// 这次没释放成（例如连接正忙）：下个周期再试。
+    fn retry(&mut self) {
+        self.dirty = true;
+    }
+}
+
+/// 空闲释放用到的句柄。后台任务只持有它的弱引用：存储句柄全部释放后任务随之退出，不会拖住连接池。
+struct IdleRelease {
+    pool: SqlitePool,
+    reader: Arc<ReaderPool>,
+    write_epoch: Arc<AtomicU64>,
+}
+
+impl IdleRelease {
+    /// 写连接把页缓存还给分配器。写连接页缓存预算 16 MiB，批量写入之后基本是满的且不会自己归还
+    /// （sqlx 要等连接空闲 10 分钟才回收整条连接）。连接正忙或已被 sqlx 回收时跳过。
+    async fn release_writer(&self) -> bool {
+        let Some(mut conn) = self.pool.try_acquire() else {
+            return false;
+        };
+        sqlx::query("PRAGMA shrink_memory")
+            .execute(&mut *conn)
+            .await
+            .is_ok()
+    }
+
+    /// 后台循环：每个 `period` 观察一次写入与回读计数，各自静默一个完整周期后释放一次。
+    fn spawn(self: &Arc<Self>) {
+        let Some(period) = oce_alloc::sqlite_idle_release() else {
+            return;
+        };
+        let weak = Arc::downgrade(self);
+        let mut writes = IdleTracker::new(self.write_epoch.load(Ordering::Relaxed));
+        let mut reads = IdleTracker::new(self.reader.uses());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(period).await;
+                let Some(idle) = weak.upgrade() else { break };
+                let mut released = false;
+                if writes.tick(idle.write_epoch.load(Ordering::Relaxed)) {
+                    if idle.release_writer().await {
+                        released = true;
+                    } else {
+                        // 写连接此刻正被检查点或写入占用：下个周期再试。
+                        writes.retry();
+                    }
+                }
+                if reads.tick(idle.reader.uses()) {
+                    released |= idle.reader.release_idle(READER_IDLE_KEEP) > 0;
+                }
+                drop(idle);
+                if released {
+                    // SQLite 归还的页缓存回到 glibc 后仍计入 RSS：请后台整理任务择机还给系统（有防抖）。
+                    oce_alloc::request_trim();
+                }
+            }
+        });
+    }
+}
+
 /// 最后一个存储句柄释放时做一次同步检查点。只读连接的存在让 SQLite 不再在「最后一个连接关闭」时
 /// 顺带检查点，进程正常退出前（静默检查点还没来得及触发）靠它收回 WAL。
 struct CloseGuard(PathBuf);
@@ -616,6 +734,8 @@ pub struct EmbeddedVectorStore {
     /// 写入计数与「已排队的静默检查点任务」标记（见 `note_write`）。
     write_epoch: Arc<AtomicU64>,
     ckpt_pending: Arc<AtomicBool>,
+    /// 写入/回读静默后释放 SQLite 连接缓存（见 `IdleRelease`）。
+    idle: Arc<IdleRelease>,
     _close: Arc<CloseGuard>,
     state: Arc<RwLock<State>>,
     /// 串行化写入，避免「SQLite 已写、内存次序相反」的交错。
@@ -740,11 +860,19 @@ impl EmbeddedVectorStore {
                 .await
                 .map_err(|e| infra("初始化向量库表失败", e))?;
         }
+        let reader = Arc::new(ReaderPool::new(path.clone()));
+        let write_epoch = Arc::new(AtomicU64::new(0));
+        let idle = Arc::new(IdleRelease {
+            pool: pool.clone(),
+            reader: reader.clone(),
+            write_epoch: write_epoch.clone(),
+        });
         let store = Self {
             pool,
-            reader: Arc::new(ReaderPool::new(path.clone())),
-            write_epoch: Arc::new(AtomicU64::new(0)),
+            reader,
+            write_epoch,
             ckpt_pending: Arc::new(AtomicBool::new(false)),
+            idle,
             _close: Arc::new(CloseGuard(path.clone())),
             state: Arc::new(RwLock::new(State::new(dim, quant, f16))),
             write_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -758,7 +886,17 @@ impl EmbeddedVectorStore {
         store.load().await?;
         // 加载连接已关闭、没有读者：把上次运行遗留的 WAL 并回主库并截断。
         checkpoint_truncate(&store.pool).await;
+        store.idle.spawn();
         Ok(store)
+    }
+
+    /// 立即做一次空闲释放（不等静默周期）：写连接归还页缓存、只读连接池只留一条。返回是否释放了什么。
+    /// 仅测试 / 基准用；正常运行由后台任务在静默之后自动做。
+    #[doc(hidden)]
+    pub async fn release_idle_memory(&self) -> bool {
+        let writer = self.idle.release_writer().await;
+        let readers = self.reader.release_idle(READER_IDLE_KEEP);
+        writer || readers > 0
     }
 
     /// 启动加载：在一个阻塞线程里用独立的只读同步连接，于同一个读事务（WAL 快照）里顺序扫描
@@ -1681,6 +1819,73 @@ mod tests {
         .unwrap();
         assert!(!reopened.state.read().unwrap().paths.has_quant());
         assert!(reopened.state.read().unwrap().chunks.has_quant());
+    }
+
+    #[test]
+    fn idle_tracker_releases_once_after_a_quiet_period() {
+        let mut t = IdleTracker::new(5);
+        assert!(!t.tick(5), "启动后没有活动，不释放");
+        assert!(!t.tick(6), "有活动的周期不释放");
+        assert!(!t.tick(9), "仍有活动");
+        assert!(t.tick(9), "静默满一个周期后释放");
+        assert!(!t.tick(9), "释放过就不再重复");
+        assert!(!t.tick(10));
+        assert!(t.tick(10));
+        // 没释放成：下个周期再试，直到成功。
+        t.retry();
+        assert!(t.tick(10));
+        assert!(!t.tick(10));
+    }
+
+    /// 只读连接池收缩：关掉多余的空闲连接、留下最近用过的一条，回读结果不变。
+    #[tokio::test]
+    async fn reader_pool_release_keeps_one_connection_and_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 4;
+        let s =
+            EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, false, false, false)
+                .await
+                .unwrap();
+        s.upsert(&[
+            item("a", &blob(1), vec![1.0, 0.0, 0.0, 0.0]),
+            item("b", &blob(2), vec![0.0, 1.0, 0.0, 0.0]),
+        ])
+        .await
+        .unwrap();
+        let q = [1.0, 0.2, 0.0, 0.0];
+        let before: Vec<_> = s
+            .search("", &q, None, 5, -1.0)
+            .await
+            .unwrap()
+            .iter()
+            .map(hit_key)
+            .collect();
+        // 嵌套借用三条连接，归还后空闲池里有三条。
+        s.reader
+            .with(|_| {
+                let inner = s.reader.with(|_| {
+                    let innermost = s.reader.with(|_| Ok(()));
+                    assert!(innermost.is_ok());
+                    Ok(())
+                });
+                assert!(inner.is_ok());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s.reader.idle.lock().unwrap().len(), 3);
+        let uses = s.reader.uses();
+        assert_eq!(s.reader.release_idle(READER_IDLE_KEEP), 3);
+        assert_eq!(s.reader.idle.lock().unwrap().len(), READER_IDLE_KEEP);
+        assert_eq!(s.reader.uses(), uses, "释放不算回读活动");
+        assert!(s.release_idle_memory().await);
+        let after: Vec<_> = s
+            .search("", &q, None, 5, -1.0)
+            .await
+            .unwrap()
+            .iter()
+            .map(hit_key)
+            .collect();
+        assert_eq!(before, after);
     }
 
     #[tokio::test]
