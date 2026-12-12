@@ -17,7 +17,8 @@ use oce_core::search::{IdentRecall, IdentTerm, PathSearchResult, ReserveGroup, S
 use oce_retrieval::selector::CoverageSelector;
 use oce_retrieval::{
     ExactRun, IDENT_PENDING_NOTICE, LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline,
-    SegmentStats, format_retrieval, format_retrieval_with_notice, source_priority_factor,
+    RetrievalSegments, SegmentStats, format_retrieval, format_retrieval_with_notice,
+    source_priority_factor,
 };
 use serde_json::Value;
 
@@ -3613,4 +3614,83 @@ async fn segments_record_cache_hits_skips_and_failures() {
     assert_eq!(seg.rerank_candidates, None);
     assert_eq!(stats.recent().len(), 3);
     assert_eq!(stats.snapshot()["exact"]["skipped_scope"], 1);
+
+    // 空范围直接返回空结果，同样计入（各段都没运行，exact 记为没有运行）。
+    let not_run = stats.snapshot()["exact"]["not_run"].as_u64().unwrap();
+    let h = deps_with(FakeStore::default(), Some(FakeExact::default()), None);
+    let out = RetrievalPipeline::new(h.deps, settings(), true)
+        .with_symbol_extractor(foo_symbols)
+        .with_segment_stats(stats.clone())
+        .search("Foo", &[])
+        .await
+        .unwrap();
+    assert!(out.hits.is_empty());
+    assert_eq!(stats.recent().len(), 4);
+    let seg = stats.recent().pop().unwrap();
+    assert_eq!(seg, RetrievalSegments::default());
+    assert_eq!(stats.snapshot()["exact"]["not_run"], not_run + 1);
+}
+
+/// 普通（不拆分）重排的「未评分」观测取 reranker 显式报告的状态：全部候选低于 `min_score` 的空结果、
+/// 分数取整后恰好等于输入分数的结果都是真实评分。检索结果仍按原有规则，与只调用 `rerank` 时逐位相同。
+#[tokio::test]
+async fn plain_rerank_counts_unscored_from_the_explicit_report() {
+    let blobs: Vec<String> = split_candidates()
+        .iter()
+        .map(|c| c.blob_name.clone())
+        .collect();
+    let run = |reranker: Arc<dyn Reranker>| {
+        let blobs = blobs.clone();
+        async move {
+            let stats = Arc::new(SegmentStats::new(8));
+            let mut h = deps_with(
+                FakeStore {
+                    default: split_candidates(),
+                    ..Default::default()
+                },
+                Some(FakeExact {
+                    hits: vec![hit(SM4_UTIL, 1, 20, 1.0)],
+                    ..Default::default()
+                }),
+                None,
+            );
+            h.deps.reranker = reranker;
+            let hits = RetrievalPipeline::new(h.deps, settings(), false)
+                .with_symbol_extractor(foo_symbols)
+                .with_rerank_split_targets(false)
+                .with_segment_stats(stats.clone())
+                .search(MULTI_Q, &blobs)
+                .await
+                .unwrap()
+                .hits;
+            let seg = stats.recent().pop().unwrap();
+            (hits, seg.rerank_calls, seg.rerank_unscored_calls)
+        }
+    };
+    let scripted = |table: Vec<(&str, f64)>| {
+        let mut r = ScriptedReranker::new(vec![(MULTI_Q, table)]);
+        r.min_score = 0.5;
+        Arc::new(r)
+    };
+    // 1. 全部低于 min_score：模型正常返回了空结果（回退融合顺序是原有行为），是一次已评分的调用。
+    //    显式报告与端口默认实现（空结果算已评分）都不再记为未评分，结果与原来相同。
+    let below = vec![(SM4_UTIL, 0.1), (BCRYPT, 0.2)];
+    let (explicit, calls, unscored) =
+        run(Arc::new(ExplicitReporting(scripted(below.clone()))) as Arc<dyn Reranker>).await;
+    assert_eq!((calls, unscored), (1, 0));
+    let (inferred, _, unscored) = run(scripted(below) as Arc<dyn Reranker>).await;
+    assert_eq!(unscored, 0);
+    assert_eq!(explicit, inferred);
+    // 2. 精确召回候选 Sm4Util 原分数 1.0，重排只留下它且分数也是 1.0：显式报告记为已评分；
+    //    只凭分数推断的默认实现分不出来（仍记为未评分）。两者检索结果逐位相同。
+    let same = vec![(SM4_UTIL, 1.0)];
+    let (explicit, calls, unscored) =
+        run(Arc::new(ExplicitReporting(scripted(same.clone()))) as Arc<dyn Reranker>).await;
+    assert_eq!((calls, unscored), (1, 0));
+    let (inferred, _, unscored) = run(scripted(same) as Arc<dyn Reranker>).await;
+    assert_eq!(unscored, 1);
+    assert_eq!(explicit, inferred);
+    // 3. 真正未评分（Noop）仍记为未评分。
+    let (_, calls, unscored) = run(Arc::new(NoopReranker) as Arc<dyn Reranker>).await;
+    assert_eq!((calls, unscored), (1, 1));
 }

@@ -404,6 +404,9 @@ impl RetrievalPipeline {
             ..Default::default()
         };
         if allowed_blob_names.is_empty() {
+            // 空范围（合法 checkpoint 为空、added 全被 deleted 抵消）也是一次成功返回的检索，同样计入最近 N 次
+            // 的分段统计（各段都没有运行），否则环形缓冲保留的就不是「最近 N 次检索」。
+            self.segment_stats.record(audit.segments.clone());
             return Ok(SearchOutcome {
                 hits: Vec::new(),
                 audit,
@@ -1042,6 +1045,11 @@ impl RetrievalPipeline {
     /// 调用 rerank 并让结果确定：分数取整后按全序重排（远端分数每次有细微波动）。
     /// 原样返回输入（`NoopReranker`、请求失败降级为检索原顺序）时分数没有被替换，不取整、不重排，
     /// 保持融合顺序。
+    ///
+    /// 「未评分」的观测取 reranker 显式报告的 `RerankOutcome::scored`：全部候选低于 `min_score` 的空结果、
+    /// 精确召回原分数 1.0 而重排分数取整后也是 1.0，都是真实评分，不能凭「分数没变」记成未评分。
+    /// 是否取整重排仍按「有没有分数被替换」判断，与此前完全相同（各实现的 `rerank_checked().hits`
+    /// 与 `rerank()` 一致，检索结果不变）。
     async fn rerank_scored(
         &self,
         query: &str,
@@ -1050,13 +1058,14 @@ impl RetrievalPipeline {
     ) -> OceResult<Vec<SearchHit>> {
         let input: HashMap<HitKey, f64> =
             hits.iter().map(|h| (search_hit_key(h), h.score)).collect();
-        let mut out = self.deps.reranker.rerank(query, hits).await?;
+        let outcome = self.deps.reranker.rerank_checked(query, hits).await?;
+        if !outcome.scored {
+            meter.unscored();
+        }
+        let mut out = outcome.hits;
         let rescored = out
             .iter()
             .any(|h| input.get(&search_hit_key(h)).is_none_or(|s| *s != h.score));
-        if !rescored {
-            meter.unscored();
-        }
         if rescored {
             for h in &mut out {
                 h.score = round_score(h.score, self.rerank_score_precision);
