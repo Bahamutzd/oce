@@ -1,0 +1,9 @@
+sha=f155c0ce3b0c8a13bb8b337577f0e7c4efc3c34b
+run_id=49010386979
+scope=workspace
+ok=1
+fmt=0
+clippy=0
+test=0
+release=0
+finished=2026-12-12T18:39:00Z
