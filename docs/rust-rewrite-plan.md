@@ -816,7 +816,7 @@ workspace 828 个测试通过；面板经 Playwright 对测试机后端联调（
 （`dev/**` 分支只跑 Linux fmt/clippy/test，结果写回 `ci-results` 分支，本机 `/root/.claude/oce-ci.sh` 推送并用 git fetch 取结果）；
 真实模型评测改在生产服务器旁路端口（`/root/oce-eval/side.sh`，独立数据目录、复制线上模型分组：建索引走 moark、查询嵌入与重排走硅基流动，
 关闭重排缓存），评测客户端在本机经 SSH 隧道跑（`/data/oce-eval/run.sh`）。三个子 agent 并行开发（idx6 建索引、qual6 检索、mem6 内存），
-fix6 修审阅意见；codex 审阅 3 轮（第 1 轮 P1×2、P2×9；第 2 轮 P1×1、P2×5；第 3 轮见合并记录）。
+fix6 修审阅意见；codex 审阅 3 轮（第 1 轮 P1×2、P2×9；第 2 轮 P1×1、P2×5；第 3 轮 P1×2、P2×4，其中快照失败计数与 oce-perf 生效值两条已修，其余都是重分类与在途切块/嵌入的竞态、删除失败不重试等，对照原主分支 6e0a66d 属既有行为，见已知限制）。
 
 **改动**
 - 建索引：同步嵌入的 blob 组改为滚动补位（`EMBED_SYNC_GROUP_CONCURRENCY`，默认 2）；chunk 逻辑嵌入批可配（`EMBED_CHUNK_BATCH_SIZE`，默认 64）；
@@ -863,7 +863,7 @@ commonengine 生产快照 16 题 × 10 轮：SM4/BCrypt 两种问法 `EncryptDec
 线上采用第 4 组配置（moark #1、#3 `max_concurrency=8`、`max_batch_chars=64000`，`EMBED_SYNC_GROUP_CONCURRENCY=3`），每请求仍 ≤25 条。
 内存：同一语料建完索引 90 秒后服务进程匿名内存 302 MB（基线）→ 242 MB（新版，主动整理与 SQLite 空闲释放生效）。
 
-**已知限制**：重分类提交元数据后的向量删除失败不重试、在途嵌入可能在删除后写回（均与基线相同）；进程级 SQLite 空闲释放周期在同一进程多容器装配时
+**已知限制**：重分类提交元数据后的向量删除失败不重试、在途切块/嵌入可能在重分类后写回 chunk 关联与向量、混合批次里旧 blob 清理失败时新 blob 已提交未入队（均与基线相同；彻底解决需持久化清理状态并按 blob 串行化，涉及迁移）；进程级 SQLite 空闲释放周期在同一进程多容器装配时
 互相覆盖（标准单容器 `oce serve` 不受影响）；`OCE_VECTOR_QUANT`、`OCE_VECTOR_F16` 等旧开关写在 `--env-file` 里仍不生效；
 声明的 rust-version 1.85 早已不准（代码大量使用 let chains、依赖 rmcp/sha2 要求 1.88），改它会引出全工作区 `collapsible_if` 连锁改动，留待单独处理。
 
