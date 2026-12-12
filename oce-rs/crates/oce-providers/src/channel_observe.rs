@@ -5,11 +5,13 @@
 //! 用来判断建索引的瓶颈在哪：渠道名额是否被持续占满（平均在途数、占满时长）、单请求是否装满
 //! （条数分布、结束原因）、加并发后上游是否变慢（耗时分位数）、短路径文档占了多少请求。
 //!
-//! 热路径只做原子加法；在途积分随并发计数一起在渠道已有的状态锁里推进，不另加锁。
+//! 同一次派发（请求数、条数、字符数、装批结束原因、流量分类）或同一次成功（成功数、耗时、token）对应的
+//! 几项计数，在渠道的一把计数锁里一次更新、一次读出，快照里「各结束原因之和 = 请求数」「耗时样本数 = 成功数」
+//! 这类关联始终成立；每个 HTTP 请求只多两次无竞争的短加锁（派发一次、成功一次），相对请求本身可以忽略。
+//! 在途积分随并发计数一起在渠道已有的状态锁里推进。
 //! 不记录任何文本、密钥或请求内容。统计随渠道池重建（热加载）清零。
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use oce_core::credentials::ChannelRuntimeStats;
@@ -100,39 +102,36 @@ const LATENCY_BOUNDS_MS: &[u64] = &[
 /// 单个 HTTP 请求条数的桶上界（含）：24、25 各自成桶，能直接看出 moark 免费档（≤25 条）是否装满。
 const BATCH_ITEM_BOUNDS: &[u64] = &[1, 2, 4, 8, 12, 16, 20, 24, 25, 32, 48, 64, 96, 128, 256];
 
-/// 固定桶直方图：每次观测两次原子加法，没有锁、没有分配。
+/// 固定桶直方图：没有分配；由调用方在渠道计数锁里更新。
 pub(crate) struct FixedHistogram {
     bounds: &'static [u64],
     /// `bounds.len() + 1` 个桶，最后一个是溢出桶。
-    counts: Box<[AtomicU64]>,
-    sum: AtomicU64,
+    counts: Box<[u64]>,
+    sum: u64,
 }
 
 impl FixedHistogram {
     fn new(bounds: &'static [u64]) -> Self {
         Self {
             bounds,
-            counts: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
-            sum: AtomicU64::new(0),
+            counts: vec![0; bounds.len() + 1].into_boxed_slice(),
+            sum: 0,
         }
     }
 
-    pub(crate) fn observe(&self, value: u64) {
+    pub(crate) fn observe(&mut self, value: u64) {
         // 第一个 >= value 的上界；都小于 value 时落进溢出桶。
         let bucket = self.bounds.partition_point(|&bound| bound < value);
-        self.counts[bucket].fetch_add(1, Ordering::Relaxed);
-        self.sum.fetch_add(value, Ordering::Relaxed);
+        self.counts[bucket] = self.counts[bucket].saturating_add(1);
+        self.sum = self.sum.saturating_add(value);
     }
 
-    fn counts(&self) -> Vec<u64> {
-        self.counts
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
-            .collect()
+    fn counts(&self) -> &[u64] {
+        &self.counts
     }
 
     fn sum(&self) -> u64 {
-        self.sum.load(Ordering::Relaxed)
+        self.sum
     }
 }
 
@@ -269,44 +268,70 @@ impl InFlightClock {
     }
 }
 
-/// 每个渠道一份的原子计数器。
+/// 每个渠道一份的计数，整体放在渠道的计数锁里：同一次派发 / 成功的关联计数一起更新，快照一次读出。
+/// `requests`、`successes`、`tokens` 是原有统计字段（`ChannelRuntimeStats`），与新增观测放在一起，
+/// 才能保证「请求数 = 各装批结束原因之和」「成功数 = 耗时样本数」「token = 各流量 token 之和」。
 pub(crate) struct ChannelObserver {
+    requests: u64,
+    successes: u64,
+    tokens: u64,
     latency_ms: FixedHistogram,
     batch_items: FixedHistogram,
-    batch_chars: AtomicU64,
-    batch_end: [AtomicU64; BatchEnd::COUNT],
-    traffic_requests: [AtomicU64; EmbedTraffic::COUNT],
-    traffic_tokens: [AtomicU64; EmbedTraffic::COUNT],
+    batch_chars: u64,
+    batch_end: [u64; BatchEnd::COUNT],
+    traffic_requests: [u64; EmbedTraffic::COUNT],
+    traffic_tokens: [u64; EmbedTraffic::COUNT],
 }
 
 impl Default for ChannelObserver {
     fn default() -> Self {
         Self {
+            requests: 0,
+            successes: 0,
+            tokens: 0,
             latency_ms: FixedHistogram::new(LATENCY_BOUNDS_MS),
             batch_items: FixedHistogram::new(BATCH_ITEM_BOUNDS),
-            batch_chars: AtomicU64::new(0),
-            batch_end: Default::default(),
-            traffic_requests: Default::default(),
-            traffic_tokens: Default::default(),
+            batch_chars: 0,
+            batch_end: [0; BatchEnd::COUNT],
+            traffic_requests: [0; EmbedTraffic::COUNT],
+            traffic_tokens: [0; EmbedTraffic::COUNT],
         }
     }
 }
 
 impl ChannelObserver {
-    /// 一个真实 HTTP 请求即将发出（含失败后的重试）。
-    pub(crate) fn record_dispatch(&self, meta: &BatchMeta) {
+    /// 一个真实 HTTP 请求即将发出（含失败后的重试）：请求数与它的装批观测一起记。
+    pub(crate) fn record_dispatch(&mut self, meta: &BatchMeta) {
+        self.requests = self.requests.saturating_add(1);
         self.batch_items
             .observe(u64::try_from(meta.items).unwrap_or(u64::MAX));
-        self.batch_chars.fetch_add(meta.chars, Ordering::Relaxed);
-        self.batch_end[meta.end.slot()].fetch_add(1, Ordering::Relaxed);
-        self.traffic_requests[meta.traffic.slot()].fetch_add(1, Ordering::Relaxed);
+        self.batch_chars = self.batch_chars.saturating_add(meta.chars);
+        let end = &mut self.batch_end[meta.end.slot()];
+        *end = end.saturating_add(1);
+        let requests = &mut self.traffic_requests[meta.traffic.slot()];
+        *requests = requests.saturating_add(1);
     }
 
-    /// 请求成功：记耗时（发出到解析完响应）与 token。
-    pub(crate) fn record_success(&self, traffic: EmbedTraffic, elapsed: Duration, tokens: u64) {
+    /// 请求成功：成功数、耗时（发出到解析完响应）与 token 一起记。
+    pub(crate) fn record_success(&mut self, traffic: EmbedTraffic, elapsed: Duration, tokens: u64) {
+        self.successes = self.successes.saturating_add(1);
+        self.tokens = self.tokens.saturating_add(tokens);
         self.latency_ms
             .observe(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-        self.traffic_tokens[traffic.slot()].fetch_add(tokens, Ordering::Relaxed);
+        let slot = &mut self.traffic_tokens[traffic.slot()];
+        *slot = slot.saturating_add(tokens);
+    }
+
+    pub(crate) fn requests(&self) -> u64 {
+        self.requests
+    }
+
+    pub(crate) fn successes(&self) -> u64 {
+        self.successes
+    }
+
+    pub(crate) fn tokens(&self) -> u64 {
+        self.tokens
     }
 
     /// 汇总成可序列化的快照；在途积分由调用方在渠道状态锁里读出后传入。
@@ -317,10 +342,10 @@ impl ChannelObserver {
     ) -> ChannelObservation {
         let latency_counts = self.latency_ms.counts();
         let traffic = |slot: usize| TrafficCounts {
-            requests: self.traffic_requests[slot].load(Ordering::Relaxed),
-            tokens: self.traffic_tokens[slot].load(Ordering::Relaxed),
+            requests: self.traffic_requests[slot],
+            tokens: self.traffic_tokens[slot],
         };
-        let end = |slot: usize| self.batch_end[slot].load(Ordering::Relaxed);
+        let end = |slot: usize| self.batch_end[slot];
         let ratio = |part: f64| {
             if in_flight.observed_ms > 0.0 {
                 part / in_flight.observed_ms
@@ -333,13 +358,13 @@ impl ChannelObserver {
             max_concurrency: limits.max_concurrency.map(as_u64),
             max_batch_size: limits.max_batch_size.map(as_u64),
             max_batch_chars: limits.max_batch_chars.map(as_u64),
-            latency_ms_p50: quantile(LATENCY_BOUNDS_MS, &latency_counts, 0.50),
-            latency_ms_p95: quantile(LATENCY_BOUNDS_MS, &latency_counts, 0.95),
+            latency_ms_p50: quantile(LATENCY_BOUNDS_MS, latency_counts, 0.50),
+            latency_ms_p95: quantile(LATENCY_BOUNDS_MS, latency_counts, 0.95),
             latency_ms_sum: self.latency_ms.sum(),
-            latency_ms_buckets: buckets(LATENCY_BOUNDS_MS, &latency_counts),
-            batch_items_buckets: buckets(BATCH_ITEM_BOUNDS, &self.batch_items.counts()),
+            latency_ms_buckets: buckets(LATENCY_BOUNDS_MS, latency_counts),
+            batch_items_buckets: buckets(BATCH_ITEM_BOUNDS, self.batch_items.counts()),
             batch_items_sum: self.batch_items.sum(),
-            batch_chars_sum: self.batch_chars.load(Ordering::Relaxed),
+            batch_chars_sum: self.batch_chars,
             batch_end: BatchEndCounts {
                 full_items: end(BatchEnd::FullItems.slot()),
                 full_chars: end(BatchEnd::FullChars.slot()),
@@ -455,11 +480,11 @@ mod tests {
 
     #[test]
     fn histogram_buckets_are_inclusive_upper_bounds() {
-        let h = FixedHistogram::new(BATCH_ITEM_BOUNDS);
+        let mut h = FixedHistogram::new(BATCH_ITEM_BOUNDS);
         for v in [1, 2, 3, 24, 25, 25, 26, 1000] {
             h.observe(v);
         }
-        let counts = h.counts();
+        let counts = h.counts().to_vec();
         let at = |le: u64| counts[BATCH_ITEM_BOUNDS.iter().position(|&b| b == le).unwrap()];
         assert_eq!((at(1), at(2), at(4)), (1, 1, 1));
         assert_eq!((at(24), at(25), at(32)), (1, 2, 1));

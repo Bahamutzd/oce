@@ -23,8 +23,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use crate::channel_observe::{
-    BatchEnd, BatchMeta, ChannelLimits, ChannelObservation, ChannelObserver, ChannelRuntimeReport,
-    EmbedTraffic, InFlightClock,
+    BatchEnd, BatchMeta, ChannelLimits, ChannelObserver, ChannelRuntimeReport, EmbedTraffic,
+    InFlightClock,
 };
 use crate::embed_throttle::EmbedThrottle;
 use crate::http::{Ticket, truncate};
@@ -301,15 +301,13 @@ pub(crate) struct Channel {
     pub(crate) timeout: Duration,
     pub(crate) embed_throttle: Option<EmbedThrottle>,
     state: Mutex<ChannelState>,
-    requests: AtomicU64,
-    successes: AtomicU64,
     rate_limited: AtomicU64,
     failures: AtomicU64,
-    tokens: AtomicU64,
     max_batch_size: Option<usize>,
     max_batch_chars: Option<usize>,
-    /// 观测计数（耗时、条数分布、装批结束原因、分流量统计），全部是原子计数。
-    pub(crate) observer: ChannelObserver,
+    /// 请求数、成功数、token 与观测计数（耗时、条数分布、装批结束原因、分流量统计）。同一次派发 / 成功的
+    /// 关联计数在这把锁里一起更新、快照一次读出（见 [`ChannelObserver`]）；与选渠道用的状态锁分开，不加重它的竞争。
+    observer: Mutex<ChannelObserver>,
 }
 
 /// 渠道此刻能否放行一个请求。
@@ -367,19 +365,25 @@ impl Channel {
                 consecutive_rate_limits: 0,
                 consecutive_failures: 0,
             }),
-            requests: AtomicU64::new(0),
-            successes: AtomicU64::new(0),
             rate_limited: AtomicU64::new(0),
             failures: AtomicU64::new(0),
-            tokens: AtomicU64::new(0),
             max_batch_size: spec.max_batch_size,
             max_batch_chars: spec.max_batch_chars,
-            observer: ChannelObserver::default(),
+            observer: Mutex::new(ChannelObserver::default()),
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ChannelState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn observe(&self) -> std::sync::MutexGuard<'_, ChannelObserver> {
+        self.observer.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// 一个真实 HTTP 请求即将发出：请求数与装批观测在同一个临界区里记。
+    pub(crate) fn record_dispatch(&self, meta: &BatchMeta) {
+        self.observe().record_dispatch(meta);
     }
 
     /// 在已持锁的状态上评估放行条件（不修改额度，refill 除外）。
@@ -471,9 +475,9 @@ impl Channel {
         })
     }
 
-    pub(crate) fn record_success(&self, tokens: u64) {
-        self.successes.fetch_add(1, Ordering::Relaxed);
-        self.tokens.fetch_add(tokens, Ordering::Relaxed);
+    /// 请求成功：成功数、耗时、token 在同一个临界区里记，再清零连续失败计数。
+    pub(crate) fn record_success(&self, traffic: EmbedTraffic, elapsed: Duration, tokens: u64) {
+        self.observe().record_success(traffic, elapsed, tokens);
         let mut state = self.lock();
         state.consecutive_rate_limits = 0;
         state.consecutive_failures = 0;
@@ -526,22 +530,33 @@ impl Channel {
         state.cooldown_until = Some(state.cooldown_until.map_or(until, |old| old.max(until)));
     }
 
-    /// 新增的观测字段：在途积分在状态锁里读出（极短），其余是原子计数。
-    fn observation(&self) -> ChannelObservation {
-        let reading = {
+    /// 原有统计 + 新增观测字段的一致快照：状态锁里读在途数、冷却与在途积分，计数锁里一次读出全部计数，
+    /// 所以同一份报告里请求数与各装批结束原因之和、成功数与耗时样本数、token 与各流量 token 之和互相一致。
+    fn runtime_report(&self) -> ChannelRuntimeReport {
+        let (in_flight, cooldown, reading) = {
             let state = self.lock();
-            state
-                .clock
-                .reading(Instant::now(), state.in_flight, self.max_concurrency)
+            // 锁内取时间：别的线程可能刚用更新的时间戳推进过在途积分，锁外取的时间会比它旧。
+            let now = Instant::now();
+            (
+                state.in_flight,
+                state
+                    .cooldown_until
+                    .map_or(0.0, |u| u.saturating_duration_since(now).as_secs_f64()),
+                state
+                    .clock
+                    .reading(now, state.in_flight, self.max_concurrency),
+            )
         };
-        self.observer.snapshot(
-            ChannelLimits {
-                max_concurrency: self.max_concurrency,
-                max_batch_size: self.max_batch_size,
-                max_batch_chars: self.max_batch_chars,
-            },
-            reading,
-        )
+        let limits = ChannelLimits {
+            max_concurrency: self.max_concurrency,
+            max_batch_size: self.max_batch_size,
+            max_batch_chars: self.max_batch_chars,
+        };
+        let observer = self.observe();
+        ChannelRuntimeReport {
+            stats: self.runtime_stats(&observer, in_flight, cooldown),
+            observation: observer.snapshot(limits, reading),
+        }
     }
 
     fn stats(&self) -> ChannelRuntimeStats {
@@ -555,18 +570,27 @@ impl Channel {
                     .map_or(0.0, |u| u.saturating_duration_since(now).as_secs_f64()),
             )
         };
+        self.runtime_stats(&self.observe(), in_flight, cooldown)
+    }
+
+    fn runtime_stats(
+        &self,
+        observer: &ChannelObserver,
+        in_flight: usize,
+        cooldown: f64,
+    ) -> ChannelRuntimeStats {
         ChannelRuntimeStats {
             credential_id: self.id,
             kind: self.kind.clone(),
             group_id: self.group_id,
             name: self.name.clone(),
-            requests: self.requests.load(Ordering::Relaxed),
-            successes: self.successes.load(Ordering::Relaxed),
+            requests: observer.requests(),
+            successes: observer.successes(),
             rate_limited: self.rate_limited.load(Ordering::Relaxed),
             failures: self.failures.load(Ordering::Relaxed),
             in_flight: in_flight as u64,
             cooldown_seconds: cooldown,
-            tokens: self.tokens.load(Ordering::Relaxed),
+            tokens: observer.tokens(),
         }
     }
 }
@@ -597,10 +621,10 @@ impl Lease {
         }
     }
 
-    /// 即将发出 HTTP 请求：此后额度视为已消耗，并计一次请求。
-    fn begin(&mut self) {
+    /// 即将发出 HTTP 请求：此后额度视为已消耗，并计一次请求（与它的装批观测一起记）。
+    fn begin(&mut self, meta: &BatchMeta) {
         self.started = true;
-        self.channel.requests.fetch_add(1, Ordering::Relaxed);
+        self.channel.record_dispatch(meta);
     }
 }
 
@@ -733,15 +757,9 @@ impl ChannelSet {
         self.channels.iter().map(|c| c.stats()).collect()
     }
 
-    /// 原有统计 + 新增观测字段（`GET /admin/model-groups/runtime`）。
+    /// 原有统计 + 新增观测字段（`GET /admin/model-groups/runtime`），每个渠道一份一致快照。
     pub(crate) fn runtime(&self) -> Vec<ChannelRuntimeReport> {
-        self.channels
-            .iter()
-            .map(|c| ChannelRuntimeReport {
-                stats: c.stats(),
-                observation: c.observation(),
-            })
-            .collect()
+        self.channels.iter().map(|c| c.runtime_report()).collect()
     }
 
     /// 除 `chosen` 外，本轮截止前（`horizon` 内）还可能放行的渠道数：可用、并发占满（名额会释放）、
@@ -1053,9 +1071,8 @@ async fn execute<W: BatchWork>(
     meta: BatchMeta,
 ) -> Completed {
     // 第一次被 poll 才真正开始 HTTP 尝试：之前被丢弃的 Lease 会退回预留的额度。
-    lease.begin();
+    lease.begin(&meta);
     let channel = lease.channel.clone();
-    channel.observer.record_dispatch(&meta);
     let started = Instant::now();
     let result = match attempt_deadline {
         // 检索路径：单次尝试有绝对截止时间（总预算的一份，且早于整轮截止）。超时按超时故障走失败记账与冷却，
@@ -1074,10 +1091,7 @@ async fn execute<W: BatchWork>(
     match &result {
         Ok(tokens) => {
             lease.settle_tpm(*tokens);
-            channel.record_success(*tokens);
-            channel
-                .observer
-                .record_success(meta.traffic, started.elapsed(), *tokens);
+            channel.record_success(meta.traffic, started.elapsed(), *tokens);
         }
         Err(failure) => channel.record_failure(failure, &policy),
     }
@@ -1346,6 +1360,87 @@ mod tests {
         set.select(&|_| estimate, &|_| false, OPTIONS)
     }
 
+    fn test_meta() -> BatchMeta {
+        BatchMeta {
+            items: 1,
+            chars: 0,
+            end: BatchEnd::QueueDrained,
+            traffic: EmbedTraffic::Query,
+        }
+    }
+
+    /// 并发派发 / 成功的同时反复取运行时快照：同一份报告里请求数 = 各装批结束原因之和 = 条数分布样本数
+    /// = 各流量请求数之和，成功数 = 耗时样本数，token = 各流量 token 之和。原先这些是分开更新、分开读取的
+    /// 原子计数，采样时会读到「请求数还没加、结束原因已经加了」的矛盾快照。
+    #[test]
+    fn runtime_snapshot_keeps_related_counters_consistent() {
+        let set = Arc::new(ChannelSet::new(
+            vec![spec(None, None, None)],
+            PoolPolicy::default(),
+        ));
+        let ends = [
+            BatchEnd::FullItems,
+            BatchEnd::FullChars,
+            BatchEnd::QueueDrained,
+            BatchEnd::RetrySplit,
+        ];
+        let traffics = [
+            EmbedTraffic::IndexContent,
+            EmbedTraffic::IndexPath,
+            EmbedTraffic::Query,
+        ];
+        const ROUNDS: usize = 20_000;
+        let writers: Vec<_> = (0..4)
+            .map(|w| {
+                let set = set.clone();
+                std::thread::spawn(move || {
+                    let channel = &set.channels[0];
+                    for i in 0..ROUNDS {
+                        let meta = BatchMeta {
+                            items: 1 + (i + w) % 30,
+                            chars: 7,
+                            end: ends[(i + w) % ends.len()],
+                            traffic: traffics[(i + w) % traffics.len()],
+                        };
+                        channel.record_dispatch(&meta);
+                        if i % 3 != 0 {
+                            channel.record_success(meta.traffic, Duration::from_millis(3), 11);
+                        }
+                    }
+                })
+            })
+            .collect();
+        let check = |report: &ChannelRuntimeReport| {
+            let (s, o) = (&report.stats, &report.observation);
+            let e = &o.batch_end;
+            let t = &o.traffic;
+            let ends = e.full_items + e.full_chars + e.queue_drained + e.retry_split;
+            let items: u64 = o.batch_items_buckets.iter().map(|b| b.count).sum();
+            let traffic_requests =
+                t.index_content.requests + t.index_path.requests + t.query.requests;
+            let latencies: u64 = o.latency_ms_buckets.iter().map(|b| b.count).sum();
+            let traffic_tokens = t.index_content.tokens + t.index_path.tokens + t.query.tokens;
+            assert_eq!(ends, s.requests, "{report:?}");
+            assert_eq!(items, s.requests, "{report:?}");
+            assert_eq!(traffic_requests, s.requests, "{report:?}");
+            assert_eq!(o.batch_chars_sum, 7 * s.requests, "{report:?}");
+            assert_eq!(latencies, s.successes, "{report:?}");
+            assert_eq!(o.latency_ms_sum, 3 * s.successes, "{report:?}");
+            assert_eq!(traffic_tokens, s.tokens, "{report:?}");
+            assert_eq!(s.tokens, 11 * s.successes, "{report:?}");
+        };
+        while !writers.iter().all(|w| w.is_finished()) {
+            check(&set.runtime()[0]);
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        let report = &set.runtime()[0];
+        check(report);
+        assert_eq!(report.stats.requests, (4 * ROUNDS) as u64);
+        assert_eq!(set.stats()[0].requests, (4 * ROUNDS) as u64);
+    }
+
     #[test]
     fn purpose_filters_tiers_members_and_timeouts() {
         let mk = |id: i64, priority: i64, query: bool, index: bool, secs: u64| ChannelSpec {
@@ -1512,8 +1607,8 @@ mod tests {
             (Selection::Acquired { lease: a, .. }, Selection::Acquired { lease: b, .. }) => (a, b),
             _ => panic!("应放行"),
         };
-        first.begin();
-        second.begin();
+        first.begin(&test_meta());
+        second.begin(&test_meta());
         second.settle_tpm(300); // 后拿到的先完成
         first.settle_tpm(50);
         let sum = set.channels[0].lock().tpm.as_ref().unwrap().sum;
@@ -1563,7 +1658,7 @@ mod tests {
         for _ in 0..10 {
             match pick(&set, 1) {
                 Selection::Acquired { mut lease, .. } => {
-                    lease.begin();
+                    lease.begin(&test_meta());
                     started.push(lease);
                 }
                 _ => panic!("退款后应放行"),
