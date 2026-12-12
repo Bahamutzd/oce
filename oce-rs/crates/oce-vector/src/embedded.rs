@@ -151,25 +151,25 @@ fn load_state(
         &mut bufs,
         |r| {
             Ok(ChunkMeta {
-                content_hash: r.get_ref(3)?.as_str()?.to_owned(),
-                content: r.get_ref(4)?.as_str()?.to_owned(),
-                path: r.get_ref(5)?.as_str()?.to_owned(),
+                content_hash: r.get_ref(3)?.as_str()?.into(),
+                content: r.get_ref(4)?.as_str()?.into(),
+                path: r.get_ref(5)?.as_str()?.into(),
                 start_line: r.get::<_, i64>(6)? as u32,
                 end_line: r.get::<_, i64>(7)? as u32,
             })
         },
     )?;
+    // path_document 只是生成路径向量的输入，检索不读它（结果只有 path/blob_name/score），不加载进内存。
     skipped += load_table(
         &tx,
-        "SELECT path_id, blob_name, vector, path, path_document FROM paths ORDER BY rowid",
+        "SELECT path_id, blob_name, vector, path FROM paths ORDER BY rowid",
         dim,
         quant,
         &mut state.paths,
         &mut bufs,
         |r| {
             Ok(PathMeta {
-                path: r.get_ref(3)?.as_str()?.to_owned(),
-                path_document: r.get_ref(4)?.as_str()?.to_owned(),
+                path: r.get_ref(3)?.as_str()?.into(),
             })
         },
     )?;
@@ -228,10 +228,12 @@ fn insert_sql(table: &str, cols: &[&str], rows: usize) -> String {
 
 // ------------------------------------------------------------------ 内存表
 
+/// 每行常驻的 chunk 元数据。字符串写入后不再修改，用 `Box<str>`（16 字节）而不是 `String`（24 字节）：
+/// 省掉每个字段的容量字，也不会有容量余量；正文不常驻时 `content` 是不分配的空串。
 struct ChunkMeta {
-    content_hash: String,
-    content: String,
-    path: String,
+    content_hash: Box<str>,
+    content: Box<str>,
+    path: Box<str>,
     start_line: u32,
     end_line: u32,
 }
@@ -242,24 +244,25 @@ impl RowMeta for ChunkMeta {
     }
 
     fn heap_bytes(&self) -> usize {
-        heap_block(self.content.capacity())
-            + heap_block(self.path.capacity())
-            + heap_block(self.content_hash.capacity())
+        heap_block(self.content.len())
+            + heap_block(self.path.len())
+            + heap_block(self.content_hash.len())
     }
 }
 
+/// 每行常驻的路径元数据：只有检索结果要返回的 `path`。`path_document`（拆词后的路径语义文档，
+/// 平均约 200 字节）只是生成路径向量的输入，写进 SQLite 的同名列保留，但不常驻内存（检索与接口都不读它）。
 struct PathMeta {
-    path: String,
-    path_document: String,
+    path: Box<str>,
 }
 
 impl RowMeta for PathMeta {
     fn est_bytes(&self) -> usize {
-        self.path.len() + self.path_document.len()
+        self.path.len()
     }
 
     fn heap_bytes(&self) -> usize {
-        heap_block(self.path.capacity()) + heap_block(self.path_document.capacity())
+        heap_block(self.path.len())
     }
 }
 
@@ -283,13 +286,13 @@ fn chunk_row(it: &VectorItem, quant: bool, resident: bool) -> PreparedRow<ChunkM
         Arc::from(it.blob_name.as_str()),
         normalized(&it.dense_vector),
         ChunkMeta {
-            content_hash: it.content_hash.clone(),
+            content_hash: it.content_hash.as_str().into(),
             content: if resident {
-                it.content.clone()
+                it.content.as_str().into()
             } else {
-                String::new()
+                Box::default()
             },
-            path: it.path.clone(),
+            path: it.path.as_str().into(),
             start_line: it.start_line,
             end_line: it.end_line,
         },
@@ -303,8 +306,7 @@ fn path_row(d: &PathDoc, quant: bool) -> PreparedRow<PathMeta> {
         Arc::from(d.blob_name.as_str()),
         normalized(&d.path_vector),
         PathMeta {
-            path: d.path.clone(),
-            path_document: d.path_document.clone(),
+            path: d.path.as_str().into(),
         },
         quant,
     )
@@ -345,15 +347,15 @@ fn scan_chunks(
                     let m = t.meta(r);
                     SearchHit {
                         blob_name: t.blob_name(r).to_string(),
-                        path: m.path.clone(),
+                        path: m.path.to_string(),
                         // 不常驻时先放 chunk_id 作占位，由 `fill_content` 回读后换成正文。
                         content: if resident {
-                            m.content.clone()
+                            m.content.to_string()
                         } else {
                             t.id(r).to_owned()
                         },
                         score: f64::from(score),
-                        content_hash: m.content_hash.clone(),
+                        content_hash: m.content_hash.to_string(),
                         start_line: m.start_line,
                         end_line: m.end_line,
                     }
@@ -379,7 +381,7 @@ fn scan_paths(
         .unwrap_or_default()
         .into_iter()
         .map(|(score, r)| PathSearchResult {
-            path: t.meta(r).path.clone(),
+            path: t.meta(r).path.to_string(),
             blob_name: t.blob_name(r).to_string(),
             score: f64::from(score),
         })
@@ -1386,11 +1388,10 @@ mod tests {
             })
             .sum();
         assert_eq!(st.collections[0].est_bytes, want_chunks as i64);
+        // path_document 不常驻内存，不计入（口径仍是「精排副本 + 常驻字符串长度」）。
         let want_paths: usize = docs
             .iter()
-            .map(|d| {
-                dim * 2 + d.path_id.len() + d.blob_name.len() + d.path.len() + d.path_document.len()
-            })
+            .map(|d| dim * 2 + d.path_id.len() + d.blob_name.len() + d.path.len())
             .sum();
         assert_eq!(st.collections[1].est_bytes, want_paths as i64);
         for (c, rows) in st.collections.iter().zip([50usize, 10]) {
@@ -1402,6 +1403,93 @@ mod tests {
             assert!(m.total_bytes > m.vector_alloc_bytes + m.quant_alloc_bytes);
         }
         assert_eq!(st.collections[0].memory.as_ref().unwrap().live_blobs, 4);
+    }
+
+    /// path_document 照常写进 SQLite（磁盘列与 Milvus 语义不变），但内存只留 path；路径检索的结果
+    /// （顺序、path、blob、分数位模式）与独立参照实现逐位相同，重启加载后也一样。
+    #[tokio::test]
+    async fn path_document_on_disk_only_and_path_search_bitwise() {
+        assert_eq!(size_of::<PathMeta>(), size_of::<Box<str>>());
+        assert_eq!(size_of::<ChunkMeta>(), 3 * size_of::<Box<str>>() + 8);
+        let dim = 24;
+        let mut rng = Rng(31337);
+        let docs: Vec<PathDoc> = (0..60)
+            .map(|i| PathDoc {
+                path_id: format!("path_{i:03}"),
+                blob_name: blob(i % 17),
+                path: format!("src/mod{i}/file{i}.rs"),
+                path_document: format!("src mod{i} file{i} rs 路径文档 {i}"),
+                path_vector: rng.vec(dim),
+            })
+            .collect();
+        let queries: Vec<Vec<f32>> = (0..6).map(|_| rng.vec(dim)).collect();
+        let scope: Vec<String> = (0..9).map(blob).collect();
+        // 参照：f16 往返的归一化文档向量与归一化查询点积；分数降序、同分按 path_id 升序。
+        let reference = |q: &[f32], allowed: Option<&[String]>, k: usize| {
+            let qn = normalized(q);
+            let mut all: Vec<(f32, &PathDoc)> = docs
+                .iter()
+                .filter(|d| allowed.is_none_or(|a| a.contains(&d.blob_name)))
+                .map(|d| {
+                    let v = roundtrip_f16(&normalized(&d.path_vector));
+                    (crate::kernel::dot(&v, &qn), d)
+                })
+                .collect();
+            all.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| a.1.path_id.cmp(&b.1.path_id))
+            });
+            all.truncate(k);
+            all.into_iter()
+                .map(|(score, d)| {
+                    (
+                        d.path.clone(),
+                        d.blob_name.clone(),
+                        f64::from(score).to_bits(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("v.db");
+        for reopen in [false, true] {
+            let s = EmbeddedVectorStore::open_with_opts(&db, dim, true, true, false)
+                .await
+                .unwrap();
+            if !reopen {
+                s.insert(&docs).await.unwrap();
+            }
+            {
+                let st = s.state.read().unwrap();
+                assert_eq!(st.paths.len(), docs.len());
+                for r in 0..st.paths.len() as u32 {
+                    let d = docs.iter().find(|d| d.path_id == st.paths.id(r)).unwrap();
+                    assert_eq!(&*st.paths.meta(r).path, d.path.as_str());
+                }
+            }
+            let on_disk: Vec<(String, String)> =
+                sqlx::query_as("SELECT path_id, path_document FROM paths ORDER BY path_id")
+                    .fetch_all(&s.pool)
+                    .await
+                    .unwrap();
+            let want: Vec<(String, String)> = docs
+                .iter()
+                .map(|d| (d.path_id.clone(), d.path_document.clone()))
+                .collect();
+            assert_eq!(on_disk, want, "磁盘上的 path_document 保持不变");
+            for q in &queries {
+                for (allowed, k) in [(None, 20), (Some(scope.as_slice()), 7), (None, 100)] {
+                    let got: Vec<_> = s
+                        .search_paths(q, allowed, k)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|h| (h.path, h.blob_name, h.score.to_bits()))
+                        .collect();
+                    assert_eq!(got, reference(q, allowed, k), "reopen={reopen} k={k}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1581,9 +1669,9 @@ mod tests {
                     Arc::from(it.blob_name.as_str()),
                     decode_normalized(&bytes, dim).unwrap(),
                     ChunkMeta {
-                        content_hash: it.content_hash.clone(),
-                        content: it.content.clone(),
-                        path: it.path.clone(),
+                        content_hash: it.content_hash.as_str().into(),
+                        content: it.content.as_str().into(),
+                        path: it.path.as_str().into(),
                         start_line: it.start_line,
                         end_line: it.end_line,
                     },
