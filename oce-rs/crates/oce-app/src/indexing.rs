@@ -194,34 +194,14 @@ impl IndexingService {
     /// staging 多行插入，已存在的 blob 只做一条批量 `UPDATE last_seen`
     /// （不再用读到的旧快照整体覆盖，避免冲掉并发任务已提交的状态）。
     ///
-    /// 过滤规则升级后被重新判为忽略 / 二进制的旧 blob：先删它的 chunk 向量与路径向量，成功后才提交
-    /// 「无 chunk 的 ignored/binary」元数据。删除失败（或请求在此期间被取消）时元数据还是旧的正文 blob，
-    /// 客户端重传同一 blob 会再次判定并重试清理；反过来先提交元数据的话，失败后它已是 ignored、
-    /// [`may_have_index_data`] 为假，残留向量再也没有机会删掉。取舍：只在批里确实有这类 blob 时多一次
-    /// 元数据读（回滚后重读），重复上传已是 ignored 的 blob 仍然不触发任何删除。
+    /// 过滤规则升级后被重新判为忽略 / 二进制的旧 blob：先在同一个事务里提交「无 chunk 的 ignored/binary」
+    /// 元数据，提交之后再删它的 chunk 向量与路径向量。顺序不能反过来：先删向量、后提交元数据的话，
+    /// 两步之间 blob 仍是 pending，并发的嵌入 worker 可以把向量写回来，已过滤的正文重新进入检索结果。
+    /// 已知限制：提交之后向量删除失败（或请求在此期间被取消）不会重试，残留向量要靠之后的 GC 或重建清理
+    /// （chunk 向量删除失败返回错误，路径向量删除失败只记日志）。
     async fn ingest_inner(&self, items: &[IngestItem]) -> OceResult<Vec<String>> {
-        let mut cleaned: HashSet<String> = HashSet::new();
-        loop {
-            match self.ingest_once(items, &cleaned).await? {
-                IngestPass::Done(pending) => return Ok(pending),
-                // 每轮至少新清理一个 blob，批内 blob 数有限，循环必然结束（通常两轮）。
-                IngestPass::Cleanup(stale) => {
-                    self.delete_vectors(&stale, true).await?;
-                    cleaned.extend(stale);
-                }
-            }
-        }
-    }
-
-    /// 入库一轮。批里有 `cleaned` 之外的待清理旧 blob 时回滚、返回它们（由调用方先删向量再重来），
-    /// 否则提交并返回 pending blob 名。
-    async fn ingest_once(
-        &self,
-        items: &[IngestItem],
-        cleaned: &HashSet<String>,
-    ) -> OceResult<IngestPass> {
         let mut pending: Vec<String> = Vec::new();
-        let mut stale_blobs: Vec<String> = Vec::new();
+        let mut stale_vectors: Vec<String> = Vec::new();
         let mut to_save: Vec<Blob> = Vec::new();
         let mut staging: Vec<(String, String)> = Vec::new();
         let mut touch: Vec<String> = Vec::new();
@@ -242,7 +222,7 @@ impl IndexingService {
                 // 过滤规则升级后，旧版本按正文处理过的 blob 留下的 chunk、chunk 向量与路径向量要一并清掉
                 // （没有 chunk 的旧 blob 也可能写过路径向量）。
                 if existing.is_some_and(may_have_index_data) {
-                    stale_blobs.push(item.blob_name.clone());
+                    stale_vectors.push(item.blob_name.clone());
                 }
                 let mut blob = Blob::new(&item.blob_name, &item.path)?;
                 blob.status = BlobStatus::Ready;
@@ -269,24 +249,17 @@ impl IndexingService {
             staging.push((item.blob_name.clone(), item.content.clone()));
             pending.push(item.blob_name.clone());
         }
-        let uncleaned: Vec<String> = stale_blobs
-            .iter()
-            .filter(|name| !cleaned.contains(*name))
-            .cloned()
-            .collect();
-        if !uncleaned.is_empty() {
-            // 不在持有元数据事务时删向量（Milvus 删除是网络调用）：先回滚，删完再重来。
-            uow.rollback().await?;
-            return Ok(IngestPass::Cleanup(uncleaned));
-        }
-        if !stale_blobs.is_empty() {
-            uow.blobs().delete_many(&stale_blobs).await?;
+        if !stale_vectors.is_empty() {
+            uow.blobs().delete_many(&stale_vectors).await?;
         }
         uow.blobs().save_many(&to_save).await?;
         uow.blobs().save_staging_many(&staging).await?;
         uow.blobs().touch_last_seen(&touch).await?;
         uow.commit().await?;
-        Ok(IngestPass::Done(pending))
+        if !stale_vectors.is_empty() {
+            self.delete_vectors(&stale_vectors).await?;
+        }
+        Ok(pending)
     }
 
     /// 处理 pending blob：切块（如需）→ 向量化 → 写回 → 置 ready。返回嵌入的 chunk 数。
@@ -768,29 +741,23 @@ impl IndexingService {
         let uow = self.uow_factory.begin().await?;
         uow.blobs().delete_many(blob_names).await?;
         uow.commit().await?;
-        // 元数据已删，GC 重试也找不回这些 blob：路径向量删除失败只记日志（它们已不在任何检索范围里）。
-        self.delete_vectors(blob_names, false).await
+        self.delete_vectors(blob_names).await
     }
 
-    /// 删除 blob 的 chunk 向量与路径向量（GC 与过滤规则升级共用，两处删的范围必须一致）。路径向量不论
-    /// 路径索引此刻是否启用都删。chunk 向量删除失败总是返回错误；`strict_paths` 时路径向量删除失败也返回错误
-    /// （过滤规则升级时元数据还没提交，报错让客户端重传即可重试），否则只记日志。
-    async fn delete_vectors(&self, blob_names: &[String], strict_paths: bool) -> OceResult<()> {
+    /// 删除 blob 的 chunk 向量与路径向量（GC 与过滤规则升级共用，两处删的范围必须一致）。
+    /// 路径向量不论路径索引此刻是否启用都删（见 [`Self::with_path_cleanup`]）。
+    async fn delete_vectors(&self, blob_names: &[String]) -> OceResult<()> {
         self.vector_index.delete(blob_names).await?;
-        let Some(paths) = self.path_cleanup.as_ref().or(self.path_store.as_ref()) else {
-            return Ok(());
-        };
-        match paths.delete_by_blob_names(blob_names).await {
-            Ok(()) => Ok(()),
-            Err(e) if strict_paths => Err(e),
-            Err(e) => {
-                warn!(
-                    "path index delete failed for {} blobs: {e}",
-                    blob_names.len()
-                );
-                Ok(())
-            }
+        if let Some(paths) = self.path_cleanup.as_ref().or(self.path_store.as_ref())
+            && let Err(e) = paths.delete_by_blob_names(blob_names).await
+        {
+            // 路径索引删除失败不阻塞主流程。
+            warn!(
+                "path index delete failed for {} blobs: {e}",
+                blob_names.len()
+            );
         }
+        Ok(())
     }
 }
 
@@ -798,14 +765,6 @@ impl IndexingService {
 /// 本来就判为忽略 / 二进制的 blob 从未写过向量，重复上传时不必再删。
 fn may_have_index_data(blob: &Blob) -> bool {
     !blob.chunks.is_empty() || !matches!(blob.file_type.as_str(), "ignored" | "binary")
-}
-
-/// 入库一轮的结果（见 `IndexingService::ingest_inner`）。
-enum IngestPass {
-    /// 已提交；需要后续嵌入的 pending blob 名。
-    Done(Vec<String>),
-    /// 已回滚：这些被重新判为忽略 / 二进制的旧 blob 要先删向量。
-    Cleanup(Vec<String>),
 }
 
 /// 嵌入阶段的产出：只保留标记状态所需的信息（正文已在写入向量库时移动走）。
