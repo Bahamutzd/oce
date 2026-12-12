@@ -1,0 +1,17 @@
+diff --git a/oce-rs/crates/oce-store/src/symbol.rs b/oce-rs/crates/oce-store/src/symbol.rs
+index 79a9170..caa6a5b 100644
+--- a/oce-rs/crates/oce-store/src/symbol.rs
++++ b/oce-rs/crates/oce-store/src/symbol.rs
+@@ -451,7 +451,11 @@ mod tests {
+                 vec!["mid7".to_owned()],
+                 vec!["common3".to_owned()],
+                 vec!["hot".to_owned()],
+-                vec![format!("Svc{probe}"), "mid7".to_owned(), "common3".to_owned()],
++                vec![
++                    format!("Svc{probe}"),
++                    "mid7".to_owned(),
++                    "common3".to_owned(),
++                ],
+             ] {
+                 let mut best = Duration::MAX;
+                 let mut hits = Vec::new();

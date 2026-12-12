@@ -1,0 +1,8 @@
+1:===== [fmt] cargo fmt --all --check
+15:===== [fmt] exit=1 (3s)
+16:===== [clippy] cargo clippy -p oce-store --all-targets --locked -- -D warnings
+337:===== [clippy] exit=0 (39s)
+338:===== [test] cargo test -p oce-store --locked --no-fail-fast
+569:test result: ok. 69 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 8.18s
+575:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+577:===== [test] exit=0 (35s)
