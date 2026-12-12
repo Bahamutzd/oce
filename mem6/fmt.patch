@@ -1,117 +1,16 @@
-diff --git a/oce-rs/crates/oce-alloc/src/lib.rs b/oce-rs/crates/oce-alloc/src/lib.rs
-index a271c2a..169bc3a 100644
---- a/oce-rs/crates/oce-alloc/src/lib.rs
-+++ b/oce-rs/crates/oce-alloc/src/lib.rs
-@@ -217,12 +217,8 @@ mod sqlite {
-         // SAFETY: 两个函数都只读取全局内存统计（`sqlite3_memory_highwater(0)` 不重置高水位），无指针参数，
-         // 线程安全，且在 SQLite 尚未初始化时也可调用（返回 0）。
-         #[allow(unsafe_code)]
--        let (used, highwater) = unsafe {
--            (
--                ffi::sqlite3_memory_used(),
--                ffi::sqlite3_memory_highwater(0),
--            )
--        };
-+        let (used, highwater) =
-+            unsafe { (ffi::sqlite3_memory_used(), ffi::sqlite3_memory_highwater(0)) };
-         super::SqliteMemory {
-             used_bytes: used,
-             highwater_bytes: highwater,
 diff --git a/oce-rs/crates/oce-server/tests/api.rs b/oce-rs/crates/oce-server/tests/api.rs
-index ed75312..344cdca 100644
+index 065db9c..ee75ab2 100644
 --- a/oce-rs/crates/oce-server/tests/api.rs
 +++ b/oce-rs/crates/oce-server/tests/api.rs
-@@ -1393,7 +1393,13 @@ async fn storage_report_adds_memory_ledger() {
-     let (s, v) = admin_get(&h, "/admin/reports/storage").await;
+@@ -620,7 +620,10 @@ async fn bulk_write_requests_ask_for_heap_trim() {
+     assert!(after_upload > before, "batch-upload 后应请求整理");
+     let (s, _) = admin_post(&h, "/admin/gc", json!({"dry_run": true})).await;
      assert_eq!(s, StatusCode::OK);
-     // 原有字段保持不变。
--    for key in ["dialect", "total_table_bytes", "tables", "data_files", "vector"] {
-+    for key in [
-+        "dialect",
-+        "total_table_bytes",
-+        "tables",
-+        "data_files",
-+        "vector",
-+    ] {
-         assert!(v.get(key).is_some(), "缺少原有字段 {key}");
-     }
-     let sqlite = &v["sqlite_memory"];
-diff --git a/oce-rs/crates/oce-vector/src/embedded.rs b/oce-rs/crates/oce-vector/src/embedded.rs
-index 3ab656a..568cba2 100644
---- a/oce-rs/crates/oce-vector/src/embedded.rs
-+++ b/oce-rs/crates/oce-vector/src/embedded.rs
-@@ -1354,9 +1354,10 @@ mod tests {
-     async fn stats_keep_est_bytes_formula_and_add_memory() {
-         let dir = tempfile::tempdir().unwrap();
-         let dim = 8;
--        let s = EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, true, true, false)
--            .await
--            .unwrap();
-+        let s =
-+            EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, true, true, false)
-+                .await
-+                .unwrap();
-         let mut rng = Rng(5);
-         let items: Vec<VectorItem> = (0..50)
-             .map(|i| item(&format!("c{i:03}"), &blob(i % 4), rng.vec(dim)))
-@@ -1376,12 +1377,20 @@ mod tests {
-         // 正文不常驻：内存里正文为空，不计入。
-         let want_chunks: usize = items
-             .iter()
--            .map(|it| dim * 2 + it.chunk_id.len() + it.blob_name.len() + it.content_hash.len() + it.path.len())
-+            .map(|it| {
-+                dim * 2
-+                    + it.chunk_id.len()
-+                    + it.blob_name.len()
-+                    + it.content_hash.len()
-+                    + it.path.len()
-+            })
-             .sum();
-         assert_eq!(st.collections[0].est_bytes, want_chunks as i64);
-         let want_paths: usize = docs
-             .iter()
--            .map(|d| dim * 2 + d.path_id.len() + d.blob_name.len() + d.path.len() + d.path_document.len())
-+            .map(|d| {
-+                dim * 2 + d.path_id.len() + d.blob_name.len() + d.path.len() + d.path_document.len()
-+            })
-             .sum();
-         assert_eq!(st.collections[1].est_bytes, want_paths as i64);
-         for (c, rows) in st.collections.iter().zip([50usize, 10]) {
-diff --git a/oce-rs/crates/oce-vector/src/table.rs b/oce-rs/crates/oce-vector/src/table.rs
-index 5ed4954..22f3c4b 100644
---- a/oce-rs/crates/oce-vector/src/table.rs
-+++ b/oce-rs/crates/oce-vector/src/table.rs
-@@ -412,7 +412,8 @@ impl<M> Table<M> {
-                 })
-                 .sum::<usize>()
-         };
--        let total = vector_alloc + quant_alloc + row_struct + strings + hash + blob_rows + resolve_cache;
-+        let total =
-+            vector_alloc + quant_alloc + row_struct + strings + hash + blob_rows + resolve_cache;
-         let n = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
-         VectorMemoryStat {
-             quant: self.has_quant(),
-@@ -723,7 +724,10 @@ mod tests {
-             assert_eq!(m.vector_elem_bytes, elem as i64);
-             assert_eq!(m.vector_bytes, (n * dim * elem) as i64, "{ctx}");
-             assert_eq!(m.segments, 2);
--            assert!(m.vector_alloc_bytes >= (2 * SEG_ROWS * dim * elem) as i64, "{ctx}");
-+            assert!(
-+                m.vector_alloc_bytes >= (2 * SEG_ROWS * dim * elem) as i64,
-+                "{ctx}"
-+            );
-             if quant {
-                 assert_eq!(m.quant_bytes, (n * dim + n * 4) as i64);
-                 assert!(m.quant_alloc_bytes >= (2 * SEG_ROWS * dim + n * 4) as i64);
-@@ -770,7 +774,10 @@ mod tests {
-             let bytes = hash_table_bytes(cap, 24);
-             let buckets = (bytes - 16) / 25;
-             assert_eq!((bytes - 16) % 25, 0, "len={len}");
--            assert!(buckets.is_power_of_two(), "len={len} cap={cap} buckets={buckets}");
-+            assert!(
-+                buckets.is_power_of_two(),
-+                "len={len} cap={cap} buckets={buckets}"
-+            );
-             assert!(buckets > len, "len={len}");
-         }
-     }
+-    assert!(oce_alloc::trim_request_count() > after_upload, "GC 后应请求整理");
++    assert!(
++        oce_alloc::trim_request_count() > after_upload,
++        "GC 后应请求整理"
++    );
+ }
+ 
+ #[tokio::test]

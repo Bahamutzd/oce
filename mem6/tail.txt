@@ -1,88 +1,82 @@
-   Compiling dotenvy v0.15.7
-   Compiling parking_lot v0.12.5
-   Compiling spin v0.9.9
-   Compiling tinyvec v1.13.3
-   Compiling unicode-normalization v0.1.26
    Compiling ppv-lite86 v0.2.21
-   Compiling crossbeam-queue v0.3.14
-   Compiling libsqlite3-sys v0.30.1
    Compiling futures-intrusive v0.5.0
+   Compiling libsqlite3-sys v0.30.1
    Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
    Compiling tokio-stream v0.1.19
    Compiling futures-executor v0.3.34
-   Compiling unicode-bidi v0.3.18
    Compiling base64 v0.22.1
    Compiling unicode-properties v0.1.5
-   Compiling stringprep v0.1.5
+   Compiling unicode-bidi v0.3.18
    Compiling rand_chacha v0.3.1
+   Compiling stringprep v0.1.5
    Compiling atoi v2.0.0
    Compiling hmac v0.12.1
    Compiling serde_urlencoded v0.7.1
    Compiling tree-sitter-language v0.1.7
+   Compiling whoami v1.6.1
    Compiling home v0.5.11
    Compiling byteorder v1.5.1
-   Compiling whoami v1.6.1
    Compiling hkdf v0.12.4
    Compiling rand v0.8.8
    Compiling flume v0.11.1
    Compiling md-5 v0.10.6
    Compiling sqlx-core v0.8.6
    Compiling http v1.6.0
-   Compiling http-body v1.1.0
    Compiling crossbeam-epoch v0.9.21
+   Compiling http-body v1.1.0
    Compiling tower-service v0.3.3
-   Compiling sqlx-postgres v0.8.6
-   Compiling sqlx-sqlite v0.8.6
    Compiling crossbeam-deque v0.8.8
-   Compiling sqlx-macros-core v0.8.6
-   Compiling adler2 v2.0.1
    Compiling simd-adler32 v0.3.10
    Compiling try-lock v0.2.5
-   Compiling want v0.3.2
+   Compiling adler2 v2.0.1
    Compiling miniz_oxide v0.9.1
+   Compiling sqlx-postgres v0.8.6
+   Compiling sqlx-sqlite v0.8.6
+   Compiling want v0.3.2
    Compiling rayon-core v1.13.0
-   Compiling sqlx-macros v0.8.6
    Compiling crc32fast v1.5.6
    Compiling httparse v1.10.1
+   Compiling sqlx-macros-core v0.8.6
    Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
    Compiling tokio-util v0.7.20
-   Compiling sqlx v0.8.6
    Compiling sync_wrapper v1.0.3
-   Compiling atomic-waker v1.1.2
    Compiling tower-layer v0.3.3
    Compiling httpdate v1.0.3
+   Compiling atomic-waker v1.1.2
    Compiling flate2 v1.1.11
    Compiling hyper v1.13.0
    Compiling rayon v1.12.0
+   Compiling sqlx-macros v0.8.6
    Compiling http-body-util v0.1.5
+   Compiling base64 v0.23.1
+   Compiling sqlx v0.8.6
    Compiling compression-core v0.4.34
    Compiling ipnet v2.12.3
-   Compiling base64 v0.23.1
    Compiling compression-codecs v0.4.49
    Compiling tower v0.5.3
    Compiling hyper-util v0.1.21
    Compiling futures v0.3.34
-   Compiling async-compression v0.4.54
    Compiling ahash v0.8.16
+   Compiling async-compression v0.4.54
    Compiling tokio-rustls v0.26.6
    Compiling aho-corasick v1.1.5
    Compiling regex-syntax v0.8.12
    Compiling fastrand v2.5.0
-   Compiling hashbrown v0.14.5
-   Compiling hyper-rustls v0.27.10
    Compiling tower-http v0.6.11
+   Compiling hyper-rustls v0.27.10
+   Compiling hashbrown v0.14.5
    Compiling bytemuck v1.25.2
    Compiling num-complex v0.4.6
-   Compiling hashlink v0.9.1
    Compiling regex-automata v0.4.19
+   Compiling hashlink v0.9.1
    Compiling reqwest v0.12.28
    Compiling libm v0.2.16
    Compiling oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
-   Compiling reborrow v0.5.5
    Compiling fallible-iterator v0.3.0
    Compiling fallible-streaming-iterator v0.1.9
-   Compiling pulp v0.21.5
+   Compiling reborrow v0.5.5
    Compiling rusqlite v0.32.1
+   Compiling pulp v0.21.5
    Compiling half v2.7.1
    Compiling mime v0.3.18
    Compiling axum-core v0.5.6
@@ -92,19 +86,20 @@
    Compiling regex v1.13.2
    Compiling axum v0.8.9
    Compiling linux-raw-sys v0.12.1
-   Compiling rustix v1.1.6
    Compiling arc-swap v1.9.5
+   Compiling rustix v1.1.6
    Compiling sysinfo v0.33.1
    Compiling tree-sitter v0.25.10
    Compiling num-integer v0.1.47
    Compiling utf8parse v0.2.2
-   Compiling num-bigint v0.4.8
    Compiling anstyle-parse v1.0.1
+   Compiling num-bigint v0.4.8
    Compiling tempfile v3.27.0
    Compiling backon v1.7.0
    Compiling combine v4.6.9
    Compiling itertools v0.13.0
    Compiling socket2 v0.5.10
+   Compiling sha1_smol v1.0.1
    Compiling is_terminal_polyfill v1.70.2
    Compiling anstyle v1.0.15
    Compiling anstyle-query v1.1.6
@@ -112,7 +107,6 @@
    Compiling colorchoice v1.0.6
    Compiling streaming-iterator v0.1.9
    Compiling powerfmt v0.2.1
-   Compiling sha1_smol v1.0.1
    Compiling deranged v0.5.9
    Compiling anstream v1.0.1
    Compiling sharded-slab v0.1.7
@@ -162,38 +156,43 @@
    Compiling tracing-appender v0.2.5
    Compiling clap v4.6.10
    Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 57.57s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 38s
      Running unittests src/lib.rs (target/debug/build/oce-alloc/1beeb97ddf92f411/out/oce_alloc-1beeb97ddf92f411)
 
-running 8 tests
+running 13 tests
 test tests::limit_arenas_is_noop_for_zero_and_safe_to_call ... ok
 test tests::parse_proc_status_reads_memory_lines ... ok
-test tests::sqlite_memory_is_consistent ... ok
 test tests::process_memory_is_available_on_linux ... ok
-test tests::zero_interval_disables_trimmer ... ok
-test tests::trim_now_is_safe_to_call_repeatedly ... ok
 test tests::heap_stats_reflect_live_allocations ... ok
+test tests::request_trims_soon_without_waiting_for_interval ... ok
+test tests::sqlite_memory_is_consistent ... ok
+test tests::trim_now_is_safe_to_call_repeatedly ... ok
+test tests::trim_on_drop_sends_one_request ... ok
 test tests::trims_only_after_churn ... ok
+test tests::zero_interval_disables_trimmer ... ok
+test tests::request_trim_also_covers_churn_mark ... ok
+test tests::request_within_min_gap_is_deferred_not_dropped ... ok
+test tests::burst_of_requests_coalesces_into_one_trim ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
 
      Running unittests src/lib.rs (target/debug/build/oce-core/9e468aa01e29ae7e/out/oce_core-9e468aa01e29ae7e)
 
 running 14 tests
-test blob::tests::add_chunk_deduplicates ... ok
 test blob::tests::rejects_non_sha256_name ... ok
+test blob::tests::add_chunk_deduplicates ... ok
 test blob::tests::retry_overflow_marks_error_and_reset_goes_back_to_pending ... ok
 test chain::tests::token_accepts_hyphenated_uuid_and_rejects_garbage ... ok
-test chain::tests::token_round_trip ... ok
 test chain::tests::checkpoint_applies_added_then_deleted_and_bumps_version ... ok
+test chain::tests::token_round_trip ... ok
 test chunk::tests::hash_is_sha256_of_utf8 ... ok
 test chunk::tests::located_chunk_id_and_embedding_text ... ok
-test intent::tests::label_round_trip ... ok
 test chunk::tests::rejects_bad_line_range ... ok
 test intent::tests::serde_uses_single_letter_codes ... ok
+test intent::tests::label_round_trip ... ok
 test usage::tests::llm_kinds_weight_output_four_times ... ok
-test usage::tests::collect_usage_scopes_records ... ok
 test ports::tests::default_rerank_checked_infers_from_replaced_scores ... ok
+test usage::tests::collect_usage_scopes_records ... ok
 
 test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -201,21 +200,21 @@ test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 14 tests
 test tests::pg_reports_smoke ... ok
-test tests::inventory_and_storage ... ok
 test tests::api_calls_report_buckets_and_error_rate ... ok
 test tests::cleaner_deletes_old_rows_only ... ok
 test tests::reports_over_empty_db_are_empty ... ok
-test tests::sink_flushes_immediately_when_buffer_full ... ok
-test tests::sink_buffers_until_shutdown_flush ... ok
-test tests::sink_flushes_on_interval ... ok
-test tests::sink_swallows_writer_failures ... ok
-test tests::sampler_collects_and_writes_to_sink ... ok
+test tests::inventory_and_storage ... ok
 test tests::retrieval_report_stages_intents_scopes ... ok
+test tests::sink_flushes_immediately_when_buffer_full ... ok
 test tests::sink_persists_to_sqlite_end_to_end ... ok
+test tests::sink_swallows_writer_failures ... ok
+test tests::sink_buffers_until_shutdown_flush ... ok
 test tests::tokens_and_resources_reports ... ok
 test tests::writer_maps_stage_columns_and_ignores_unknown ... ok
+test tests::sink_flushes_on_interval ... ok
+test tests::sampler_collects_and_writes_to_sink ... ok
 
-test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
 
      Running unittests src/lib.rs (target/debug/build/oce-server/71e6274784f2f524/out/oce_server-71e6274784f2f524)
 
@@ -223,16 +222,16 @@ running 11 tests
 test cli::tests::tilde_expands_to_home ... ok
 test lenient::tests::accepts_lax_scalars ... ok
 test lenient::tests::rejects_invalid_scalars ... ok
-test logging::tests::interval_rotation_and_age_retention ... ok
-test errors::tests::error_responses_unchanged ... ok
 test logging::tests::log_path_defaults_under_data_dir ... ok
 test logging::tests::retention_parses_units ... ok
-test logging::tests::verbosity_maps_to_levels ... ok
 test logging::tests::rotation_parses_size_and_interval ... ok
+test logging::tests::interval_rotation_and_age_retention ... ok
+test logging::tests::verbosity_maps_to_levels ... ok
+test errors::tests::error_responses_unchanged ... ok
 test logging::tests::size_rotation_splits_files_and_keeps_n ... ok
 test errors::tests::large_bodies_parse_correctly ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
 
      Running unittests src/main.rs (target/debug/build/oce-server/1ea32b10c95b6ea1/out/oce-1ea32b10c95b6ea1)
 
@@ -242,32 +241,33 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
      Running tests/api.rs (target/debug/build/oce-server/b48c6183f8e9ebb7/out/api-b48c6183f8e9ebb7)
 
-running 35 tests
+running 36 tests
 test auth_happens_before_body_validation ... ok
 test batch_upload_validates_path_length ... ok
 test batch_upload_normalizes_checkpoint ... ok
 test admin_key_falls_back_to_api_key_when_unset ... ok
-test checkpoint_and_blob_status ... ok
+test bulk_write_requests_ask_for_heap_trim ... ok
 test business_errors_map_to_status_codes ... ok
-test credential_group_fields_pass_through_and_serialize ... ok
+test checkpoint_and_blob_status ... ok
 test cors_preflight_only_when_configured ... ok
+test credential_group_fields_pass_through_and_serialize ... ok
 test cors_wildcard_does_not_panic_and_allows_any_origin ... ok
-test find_missing_maps_field_names ... ok
-test credentials_crud_status_codes_and_defaults ... ok
-test four_unauthorized_messages ... ok
 test credential_not_found_and_conflict ... ok
+test credentials_crud_status_codes_and_defaults ... ok
+test find_missing_maps_field_names ... ok
 test health_and_version_are_public ... ok
 test hot_config_passthrough_and_gate_error ... ok
+test four_unauthorized_messages ... ok
 test infrastructure_error_is_500_without_leaking_details ... ok
 test malformed_json_and_type_errors_are_422_list ... ok
 test metrics_disabled_records_nothing ... ok
 test metrics_record_route_template_and_skip_health ... ok
 test model_groups_crud_and_runtime ... ok
-test model_groups_error_mapping_and_auth ... ok
 test model_groups_request_validation_422 ... ok
+test model_groups_error_mapping_and_auth ... ok
 test query_ints_accept_integral_floats ... ok
-test queue_and_gc_defaults ... ok
 test retrieval_maps_request_and_response ... ok
+test queue_and_gc_defaults ... ok
 test reports_clamp_and_validate ... ok
 test service_not_ready_is_503_with_retry_after ... ok
 test scalar_fields_accept_pydantic_lax_values ... ok
@@ -275,25 +275,25 @@ test stats_window_is_not_clamped ... ok
 test storage_report_adds_memory_ledger ... ok
 test trailing_slash_redirects_with_307 ... ok
 test unknown_route_and_wrong_method ... ok
-test validation_error_does_not_echo_whole_body ... ok
 test validation_error_carries_details ... ok
+test validation_error_does_not_echo_whole_body ... ok
 test body_over_2mb_is_accepted ... ok
 
-test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
 
      Running tests/cli.rs (target/debug/build/oce-server/26735a22ebbeca41/out/cli-26735a22ebbeca41)
 
 running 8 tests
 test commit_is_embedded_at_build_time ... ok
-test serve_accepts_reload_flag_syntax ... ok
 test missing_subcommand_exits_with_usage_error ... ok
+test serve_accepts_reload_flag_syntax ... ok
 test serve_dotenv_syntax_error_does_not_leak_line ... ok
 test serve_with_missing_env_file_exits_1 ... ok
-test version_subcommand_and_flag_print_same_line ... ok
 test verbose_flag_only_before_subcommand ... ok
 test init_creates_env_then_refuses_then_force_overwrites ... ok
+test version_subcommand_and_flag_print_same_line ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
      Running unittests src/lib.rs (target/debug/build/oce-vector/613caf1b57fac7d4/out/oce_vector-613caf1b57fac7d4)
 
@@ -302,9 +302,9 @@ test embedded::tests::delete_between_scan_and_readback_rescans ... ok
 test embedded::tests::delete_filter_threshold_and_empty_scope ... ok
 test embedded::tests::cancelled_queued_requests_are_skipped_and_do_not_affect_others ... ok
 test embedded::tests::fill_reports_stale_hits ... ok
+test embedded::tests::inline_and_blocking_paths_agree ... ok
 test embedded::tests::concurrent_queued_searches_equal_individual ... ok
 test embedded::tests::inline_rescan_yields_so_pending_write_can_finish ... ok
-test embedded::tests::inline_and_blocking_paths_agree ... ok
 test embedded::tests::non_resident_keeps_no_content_in_memory ... ok
 test embedded::tests::concurrent_searches_and_writes ... ok
 test embedded::tests::path_search_filter_and_delete ... ok
@@ -341,29 +341,29 @@ test milvus::tests::search_builds_filter_and_parses_hits ... ok
 test milvus::tests::upsert_body_bytes_match_old_json_construction ... ok
 test milvus::tests::upsert_truncates_content_on_char_boundary ... ok
 test scan_queue::tests::panic_in_scan_fails_only_that_batch ... ok
-test table::tests::f16_rows_round_trip_across_segments_and_swap_remove ... ok
+test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
 test table::tests::f32_mode_rows_are_bit_identical ... ok
+test table::tests::f16_rows_round_trip_across_segments_and_swap_remove ... ok
 test table::tests::heap_block_and_hash_table_model ... ok
-test table::tests::memory_stat_counts_effective_and_allocated_bytes ... ok
 test table::tests::q8_comes_from_f32_regardless_of_f16 ... ok
 test table::tests::resolve_blobs_cache_is_bounded ... ok
 test table::tests::resolve_blobs_cache_matches_uncached_and_invalidates ... ok
 test table::tests::resolve_blobs_cache_skips_overlong_names ... ok
+test table::tests::memory_stat_counts_effective_and_allocated_bytes ... ok
 test tests::factory_opens_embedded_and_creates_parent_dir ... ok
 test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
-test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
 test embedded::tests::perf_smoke_100k_x_1024 ... ok
 
-test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.58s
+test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.47s
 
      Running tests/milvus_integration.rs (target/debug/build/oce-vector/04966ca2096524b3/out/milvus_integration-04966ca2096524b3)
 
 running 5 tests
-test scope_filters_empty_small_and_delete ... ok
-test large_scope_951_and_20000_blobs ... ok
-test upsert_overwrite_search_and_threshold ... ok
-test search_batch_matches_single ... ok
 test stats_and_path_collection ... ok
+test upsert_overwrite_search_and_threshold ... ok
+test large_scope_951_and_20000_blobs ... ok
+test scope_filters_empty_small_and_delete ... ok
+test search_batch_matches_single ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
@@ -397,4 +397,4 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-===== [test] exit=0 (65s)
+===== [test] exit=0 (109s)

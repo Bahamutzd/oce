@@ -1,8 +1,8 @@
-sha=53296a8e772416328af88a4e0dd67450f5b04bfb
-run_id=49007971676
+sha=c0810cff7441455019530d41fde16c96b479da58
+run_id=49008316205
 scope=oce-alloc,oce-vector,oce-server,oce-core,oce-metrics
 ok=0
 fmt=1
-clippy=101
+clippy=0
 test=0
-finished=2026-12-12T18:09:47Z
+finished=2026-12-12T18:14:37Z
