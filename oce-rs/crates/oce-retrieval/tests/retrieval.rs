@@ -2076,7 +2076,8 @@ fn multi_subs() -> Vec<String> {
 /// 输出按分数降序、截断到 `top_n`。`order` 非空时各次调用按其中的顺序依次完成（不依赖计时：排在后面的调用
 /// 等前面的完成后才返回，若调用不是并发执行就会卡住）；`failing` 里的查询返回错误；
 /// `passthrough` 里的查询原样返回候选（模拟请求失败降级为检索原顺序）；
-/// `flip = (查询, 路径, 奇数次分数, 偶数次分数)` 模拟远端分数在取整边界附近来回波动。
+/// `flip = (查询, 路径, 奇数次分数, 偶数次分数)` 模拟远端分数在取整边界附近来回波动；
+/// `stall` 里的查询永远不返回（模拟慢到等不起的子请求）。
 #[derive(Default)]
 struct ScriptedReranker {
     scores: HashMap<String, HashMap<String, f64>>,
@@ -2085,6 +2086,7 @@ struct ScriptedReranker {
     turn: Option<tokio::sync::watch::Sender<usize>>,
     failing: Vec<String>,
     passthrough: Vec<String>,
+    stall: Vec<String>,
     flip: Option<(String, String, f64, f64)>,
     min_score: f64,
     top_n: usize,
@@ -2130,6 +2132,9 @@ impl Reranker for ScriptedReranker {
             calls.push(query.to_owned());
             calls.iter().filter(|q| *q == query).count()
         };
+        if self.stall.iter().any(|q| q == query) {
+            std::future::pending::<()>().await;
+        }
         let position = self.order.iter().position(|q| q == query);
         if let (Some(position), Some(turn)) = (position, &self.turn) {
             let mut rx = turn.subscribe();
@@ -3022,11 +3027,13 @@ async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
         )
         .await;
         assert_eq!(out, off, "{broken}");
-        // 4 次并发调用（原问题 + 3 个子问题）之后，回退路径再对原问题调一次。
+        // 原问题已评分：直接复用它的结果走单查询回退规则（结果与不拆分逐位一致），不再对原问题调第二次
+        // （原先 4 路都完成后还要再调一次原问题，共 5 次）；子问题一失败就不再等其余子问题，
+        // 还没开始的子问题可能根本不发出，所以总调用数不超过 4。
         let calls = failing.calls();
-        assert_eq!(calls.len(), 5);
-        assert_eq!(calls.last().map(String::as_str), Some(MULTI_Q));
-        assert_eq!(failing.calls_of(MULTI_Q), 2);
+        assert!(calls.len() <= 4, "{calls:?}");
+        assert!(calls.contains(broken), "{calls:?}");
+        assert_eq!(failing.calls_of(MULTI_Q), 1);
 
         // 降级为原样返回（未评分）：同样回退，不把融合分数与 rerank 分数混在一起。
         let mut degraded = split_reranker();
@@ -3041,8 +3048,8 @@ async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
         )
         .await;
         assert_eq!(out, off, "{broken}");
-        assert_eq!(degraded.calls().last().map(String::as_str), Some(MULTI_Q));
-        assert_eq!(degraded.calls_of(MULTI_Q), 2);
+        assert!(degraded.calls().len() <= 4, "{:?}", degraded.calls());
+        assert_eq!(degraded.calls_of(MULTI_Q), 1);
     }
     // 不评分的 reranker（RERANK_ENABLED=false 时的 Noop）：与关闭开关逐位一致。
     let noop_on = run_split(
@@ -3062,6 +3069,84 @@ async fn split_rerank_falls_back_to_single_query_when_a_sub_query_fails() {
     )
     .await;
     assert_eq!(noop_on, noop_off);
+}
+
+#[tokio::test]
+async fn split_rerank_stops_waiting_once_a_sub_query_fails() {
+    // 通用子问题卡住不返回，BCrypt 子问题失败：拆分已不可用，不再等卡住的那一路；
+    // 原问题在失败之后才完成，只等它，然后直接用它的结果（不再调第二次）。原先 `join_all` 会一直等下去。
+    let subs = multi_subs();
+    let off = run_split(
+        Arc::new(split_reranker()),
+        split_candidates(),
+        settings(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    let mut reranker = split_reranker();
+    reranker.stall = vec![subs[0].clone()];
+    reranker.failing = vec![subs[2].clone()];
+    reranker.order = vec![subs[1].clone(), subs[2].clone(), MULTI_Q.to_owned()];
+    reranker.turn = Some(tokio::sync::watch::channel(0).0);
+    let reranker = Arc::new(reranker);
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_split(
+            reranker.clone(),
+            split_candidates(),
+            settings(),
+            true,
+            MULTI_Q,
+        ),
+    )
+    .await
+    .expect("子问题失败后不应再等卡住的子问题");
+    assert_eq!(out, off);
+    assert!(reranker.calls().len() <= 4, "{:?}", reranker.calls());
+    assert_eq!(reranker.calls_of(MULTI_Q), 1);
+    assert_eq!(
+        *reranker.finished.lock().unwrap(),
+        [subs[1].clone(), subs[2].clone(), MULTI_Q.to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn split_rerank_keeps_the_degraded_path_when_the_original_query_fails() {
+    // 原问题自己失败：拆分与复用都不可能，立即停止等待（其余子问题卡住也不等），按原有降级再调一次原问题，
+    // 仍失败就保持融合顺序——与关闭拆分时同一个 reranker 的结果逐位一致。
+    let subs = multi_subs();
+    let failing_original = || {
+        let mut r = split_reranker();
+        r.failing = vec![MULTI_Q.to_owned()];
+        r
+    };
+    let off = run_split(
+        Arc::new(failing_original()),
+        split_candidates(),
+        settings(),
+        false,
+        MULTI_Q,
+    )
+    .await;
+    let mut reranker = failing_original();
+    reranker.stall = vec![subs[0].clone(), subs[1].clone(), subs[2].clone()];
+    let reranker = Arc::new(reranker);
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        run_split(
+            reranker.clone(),
+            split_candidates(),
+            settings(),
+            true,
+            MULTI_Q,
+        ),
+    )
+    .await
+    .expect("原问题失败后不应再等子问题");
+    assert_eq!(out, off);
+    assert_eq!(reranker.calls_of(MULTI_Q), 2);
+    assert_eq!(reranker.calls().last().map(String::as_str), Some(MULTI_Q));
 }
 
 /// 像 `OpenAIReranker` 一样显式报告是否评分：`passthrough` 里的查询报告「未评分」，其余都是「已评分」，
@@ -3130,21 +3215,23 @@ async fn split_rerank_keeps_sub_results_whose_scores_equal_the_input() {
     assert_eq!(out[0].score, 0.92);
     assert!(got.contains(&ENCRYPT_DATA), "{got:?}");
 
-    // 对照：只凭分数推断（端口的默认实现）会把这个子问题误判成降级，整个拆分被丢弃、回退到原问题。
+    // 对照：只凭分数推断（端口的默认实现）会把这个子问题误判成降级，整个拆分被丢弃、回退到原问题
+    // （EncryptDecryptData 只在通用子问题里幸存，回退后不在结果里）；原问题已评分，直接复用、不再调第二次。
     let inferred = scripted();
-    run(inferred.clone() as Arc<dyn Reranker>).await;
-    assert_eq!(inferred.calls().last().map(String::as_str), Some(MULTI_Q));
-    assert_eq!(inferred.calls_of(MULTI_Q), 2);
+    let out = run(inferred.clone() as Arc<dyn Reranker>).await;
+    assert!(!paths(&out).contains(&ENCRYPT_DATA), "{:?}", paths(&out));
+    assert_eq!(inferred.calls_of(MULTI_Q), 1);
 
-    // 显式报告「未评分」（降级）时照常回退。
+    // 显式报告「未评分」（降级）时照常回退，同样复用原问题的结果。
     let degraded = {
         let mut r = split_reranker();
         r.passthrough = vec![subs[2].clone()];
         Arc::new(r)
     };
-    run(Arc::new(ExplicitReporting(degraded.clone())) as Arc<dyn Reranker>).await;
-    assert_eq!(degraded.calls().len(), 5);
-    assert_eq!(degraded.calls().last().map(String::as_str), Some(MULTI_Q));
+    let out = run(Arc::new(ExplicitReporting(degraded.clone())) as Arc<dyn Reranker>).await;
+    assert!(!paths(&out).contains(&ENCRYPT_DATA), "{:?}", paths(&out));
+    assert!(degraded.calls().len() <= 4, "{:?}", degraded.calls());
+    assert_eq!(degraded.calls_of(MULTI_Q), 1);
 }
 
 #[tokio::test]
