@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use half::f16;
 use half::slice::HalfFloatSliceExt;
+use oce_core::reports::VectorMemoryStat;
 
 use crate::kernel::{self, RowSet, RowStore};
 
@@ -109,6 +110,19 @@ impl<T: Copy> Segs<T> {
             self.segs.pop();
         }
     }
+
+    /// 已分配容量（各段 Vec 容量 + 外层段表）与段数。
+    fn alloc_bytes(&self) -> (usize, usize) {
+        let inner: usize = self
+            .segs
+            .iter()
+            .map(|seg| seg.capacity() * size_of::<T>())
+            .sum();
+        (
+            inner + self.segs.capacity() * size_of::<Vec<T>>(),
+            self.segs.len(),
+        )
+    }
 }
 
 /// 精排向量副本：f32（`OCE_VECTOR_F16=off`）或 f16（默认，每个元素省 2 字节）。
@@ -165,11 +179,47 @@ impl VecStore {
             Self::F16(s) => s.pop(last),
         }
     }
+
+    fn alloc_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::F32(s) => s.alloc_bytes(),
+            Self::F16(s) => s.alloc_bytes(),
+        }
+    }
 }
 
-/// 估算内存占用用：每行元数据的字节数。
+/// 估算内存占用用的每行元数据信息。
 pub(crate) trait RowMeta {
+    /// 存储报表 `est_bytes` 的历史口径：元数据字符串的长度之和。
     fn est_bytes(&self) -> usize;
+    /// 元数据自己持有的堆块（按 [`heap_block`] 折算），不含结构体本身（结构体算在 `Vec<M>` 的容量里）。
+    fn heap_bytes(&self) -> usize;
+}
+
+/// 一次 `len` 字节的堆分配实际占用的字节数（glibc 64 位块模型：8 字节块头、16 字节对齐、最小 32 字节）；
+/// 0 字节不分配。只用于内存报表估算，其它分配器上是近似值。
+pub(crate) fn heap_block(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (len + 8).next_multiple_of(16).max(32)
+    }
+}
+
+/// `Arc<str>` 的堆块：强/弱两个计数 + 字符内容。
+fn arc_str_block(s: &Arc<str>) -> usize {
+    heap_block(2 * size_of::<usize>() + s.len())
+}
+
+/// std `HashMap`（hashbrown）的表占用：由 `capacity()` 反推桶数（容量 = 桶数 × 7/8，小表为桶数 − 1），
+/// 每桶一个条目 + 一个控制字节，外加一组（16 字节）尾部控制字节。
+fn hash_table_bytes(capacity: usize, entry: usize) -> usize {
+    let buckets = match capacity {
+        0 => return 0,
+        c if c < 8 => c + 1,
+        c => c / 7 * 8,
+    };
+    buckets * entry + buckets + 16
 }
 
 /// 写锁外准备好的一行（已归一化、字符串已转 `Arc<str>`），进锁后只剩 memcpy 与索引更新。
@@ -308,6 +358,80 @@ impl<M> Table<M> {
 
     pub(crate) fn len(&self) -> usize {
         self.ids.len()
+    }
+
+    /// 是否维护 int8 粗排副本。
+    pub(crate) fn has_quant(&self) -> bool {
+        self.q8.is_some()
+    }
+
+    /// 常驻内存分项估算（存储报表用）：遍历全部行与 blob，O(行数)，调用方持读锁。
+    pub(crate) fn memory_stat(&self) -> VectorMemoryStat
+    where
+        M: RowMeta,
+    {
+        let rows = self.len();
+        let elem = self.vec_elem_bytes();
+        let (vector_alloc, segments) = self.vecs.alloc_bytes();
+        let dim = match &self.vecs {
+            VecStore::F32(s) => s.width,
+            VecStore::F16(s) => s.width,
+        };
+        let (quant_bytes, quant_alloc) = match &self.q8 {
+            Some((q8, scales)) => (
+                rows * dim + rows * size_of::<f32>(),
+                q8.alloc_bytes().0 + scales.capacity() * size_of::<f32>(),
+            ),
+            None => (0, 0),
+        };
+        let row_struct = self.meta.capacity() * size_of::<M>()
+            + self.ids.capacity() * size_of::<Arc<str>>()
+            + self.row_blob.capacity() * size_of::<u32>();
+        // `id_to_row`/`blob_index` 的键与 `ids`/`blob_names` 共享同一个 Arc，字符内容只算一次。
+        let strings = self.ids.iter().map(arc_str_block).sum::<usize>()
+            + self.blob_names.iter().map(arc_str_block).sum::<usize>()
+            + self.meta.iter().map(RowMeta::heap_bytes).sum::<usize>()
+            + self.blob_names.capacity() * size_of::<Arc<str>>();
+        let entry = size_of::<(Arc<str>, u32)>();
+        let hash = hash_table_bytes(self.id_to_row.capacity(), entry)
+            + hash_table_bytes(self.blob_index.capacity(), entry);
+        let blob_rows = self.blob_rows.capacity() * size_of::<Vec<u32>>()
+            + self
+                .blob_rows
+                .iter()
+                .map(|v| heap_block(v.capacity() * size_of::<u32>()))
+                .sum::<usize>();
+        let resolve_cache = {
+            let cache = self.resolve_cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache
+                .iter()
+                .map(|e| {
+                    heap_block(2 * size_of::<usize>() + size_of::<ResolveEntry>())
+                        + heap_block(e.flat.capacity())
+                        + heap_block(e.ids.capacity() * size_of::<u32>())
+                })
+                .sum::<usize>()
+        };
+        let total =
+            vector_alloc + quant_alloc + row_struct + strings + hash + blob_rows + resolve_cache;
+        let n = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
+        VectorMemoryStat {
+            quant: self.has_quant(),
+            vector_elem_bytes: n(elem),
+            vector_bytes: n(rows * dim * elem),
+            vector_alloc_bytes: n(vector_alloc),
+            quant_bytes: n(quant_bytes),
+            quant_alloc_bytes: n(quant_alloc),
+            row_struct_bytes: n(row_struct),
+            string_bytes: n(strings),
+            hash_bytes: n(hash),
+            blob_rows_bytes: n(blob_rows),
+            resolve_cache_bytes: n(resolve_cache),
+            total_bytes: n(total),
+            interned_blobs: n(self.blob_names.len()),
+            live_blobs: n(self.blob_rows.iter().filter(|v| !v.is_empty()).count()),
+            segments: n(segments),
+        }
     }
 
     pub(crate) fn meta(&self, r: u32) -> &M {
@@ -572,6 +696,90 @@ mod tests {
 
     fn rounded(v: &[f32]) -> Vec<f32> {
         v.iter().map(|x| f16::from_f32(*x).to_f32()).collect()
+    }
+
+    impl RowMeta for () {
+        fn est_bytes(&self) -> usize {
+            0
+        }
+        fn heap_bytes(&self) -> usize {
+            0
+        }
+    }
+
+    /// 内存分项：有效字节与行数严格对应，已分配容量按整段预留，合计等于各项之和；删 blob 后 id 不回收。
+    #[test]
+    fn memory_stat_counts_effective_and_allocated_bytes() {
+        let dim = 16;
+        for (quant, f16) in [(false, true), (true, true), (true, false)] {
+            let mut t = Table::<()>::new(dim, quant, f16);
+            let n = SEG_ROWS + 10;
+            for i in 0..n {
+                t.upsert(row(i, &format!("b{}", i % 5), unit(i as u32, dim), quant));
+            }
+            let m = t.memory_stat();
+            let elem = if f16 { 2 } else { 4 };
+            let ctx = format!("quant={quant} f16={f16}");
+            assert_eq!(m.quant, quant, "{ctx}");
+            assert_eq!(m.vector_elem_bytes, elem as i64);
+            assert_eq!(m.vector_bytes, (n * dim * elem) as i64, "{ctx}");
+            assert_eq!(m.segments, 2);
+            assert!(
+                m.vector_alloc_bytes >= (2 * SEG_ROWS * dim * elem) as i64,
+                "{ctx}"
+            );
+            if quant {
+                assert_eq!(m.quant_bytes, (n * dim + n * 4) as i64);
+                assert!(m.quant_alloc_bytes >= (2 * SEG_ROWS * dim + n * 4) as i64);
+            } else {
+                assert_eq!((m.quant_bytes, m.quant_alloc_bytes), (0, 0));
+            }
+            assert_eq!((m.interned_blobs, m.live_blobs), (5, 5));
+            // 行 id 形如 "c00001"：Arc 块 = 16 字节计数 + 6 字节，按块模型 32 字节；5 个 blob 名同理。
+            assert!(m.string_bytes >= ((n + 5) * 32) as i64, "{ctx}");
+            assert!(m.row_struct_bytes >= (n * (size_of::<Arc<str>>() + 4)) as i64);
+            assert!(m.hash_bytes >= ((n + 5) * 24) as i64);
+            assert!(m.blob_rows_bytes >= (n * 4) as i64);
+            assert_eq!(
+                m.total_bytes,
+                m.vector_alloc_bytes
+                    + m.quant_alloc_bytes
+                    + m.row_struct_bytes
+                    + m.string_bytes
+                    + m.hash_bytes
+                    + m.blob_rows_bytes
+                    + m.resolve_cache_bytes
+            );
+            t.remove_blobs(&["b1".to_string()]);
+            let after = t.memory_stat();
+            assert_eq!((after.interned_blobs, after.live_blobs), (5, 4));
+            assert!(after.vector_bytes < m.vector_bytes);
+        }
+    }
+
+    /// 块模型与哈希表桶数反推：std HashMap 的容量反推出的桶数必须是 2 的幂且装得下全部条目。
+    #[test]
+    fn heap_block_and_hash_table_model() {
+        assert_eq!(heap_block(0), 0);
+        assert_eq!(heap_block(1), 32);
+        assert_eq!(heap_block(24), 32);
+        assert_eq!(heap_block(25), 48);
+        assert_eq!(hash_table_bytes(0, 24), 0);
+        for len in [1usize, 3, 7, 8, 100, 5000, 70_000] {
+            let mut map: FastMap<Arc<str>, u32> = FastMap::default();
+            for i in 0..len {
+                map.insert(Arc::from(format!("k{i}").as_str()), i as u32);
+            }
+            let cap = map.capacity();
+            let bytes = hash_table_bytes(cap, 24);
+            let buckets = (bytes - 16) / 25;
+            assert_eq!((bytes - 16) % 25, 0, "len={len}");
+            assert!(
+                buckets.is_power_of_two(),
+                "len={len} cap={cap} buckets={buckets}"
+            );
+            assert!(buckets > len, "len={len}");
+        }
     }
 
     /// f16 往返：读回值恰好等于 `f16::from_f32` 的舍入结果，相对误差不超过 2^-11；

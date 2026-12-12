@@ -10,8 +10,8 @@ use oce_app::api::{
 };
 use oce_core::credentials::{CredentialRecord, ModelGroupRecord};
 use oce_core::reports::{
-    ApiCallsReport, IndexInventoryReport, MonitoringStats, ResourcesReport, StorageReport,
-    TokensReport,
+    AllocatorStat, ApiCallsReport, IndexInventoryReport, MonitoringStats, ProcessMemoryStat,
+    ResourcesReport, SqliteMemoryStat, StorageReport, TokensReport,
 };
 use oce_retrieval::SegmentStats;
 use serde_json::Value;
@@ -387,5 +387,40 @@ async fn report_resources(
 }
 
 async fn report_storage(State(state): State<AppState>) -> ApiResult<Json<StorageReport>> {
-    Ok(Json(state.admin.storage_report().await?))
+    let mut report = state.admin.storage_report().await?;
+    fill_memory_ledger(&mut report);
+    Ok(Json(report))
+}
+
+/// 内存账本：进程内存分项、glibc 堆统计与 SQLite 进程级内存在服务层补齐（应用层只管表空间、数据目录与
+/// 向量库）。和向量表的 `memory` 分项在同一个请求里采样，便于对账：
+/// `rss_anon ≤ allocator.arena + allocator.mmap + 线程栈等`（trim 归还的整页仍计入 arena 但已不在 RSS），
+/// `allocator.in_use` 里包含向量表 `memory.total_bytes` 与 `sqlite_memory.used_bytes`，余下是其它活对象。
+fn fill_memory_ledger(report: &mut StorageReport) {
+    let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+    report.process_memory = oce_alloc::process_memory().map(|m| ProcessMemoryStat {
+        rss_bytes: n(m.rss_bytes),
+        rss_anon_bytes: n(m.rss_anon_bytes),
+        rss_file_bytes: n(m.rss_file_bytes),
+        rss_shmem_bytes: n(m.rss_shmem_bytes),
+        swap_bytes: n(m.swap_bytes),
+        threads: n(m.threads),
+    });
+    report.allocator = oce_alloc::heap_stats().map(|h| AllocatorStat {
+        arena_bytes: n(h.arena_bytes),
+        in_use_bytes: n(h.in_use_bytes),
+        free_bytes: n(h.free_bytes),
+        mmap_bytes: n(h.mmap_bytes),
+        mmap_count: n(h.mmap_count),
+        top_releasable_bytes: n(h.top_releasable_bytes),
+        free_chunks: n(h.free_chunks),
+        trim_count: n(oce_alloc::trim_count()),
+    });
+    let sqlite = oce_alloc::sqlite_memory();
+    report.sqlite_memory = Some(SqliteMemoryStat {
+        used_bytes: sqlite.used_bytes,
+        highwater_bytes: sqlite.highwater_bytes,
+        page_cache_bytes: sqlite.page_cache_bytes,
+        allocations: sqlite.allocations,
+    });
 }
