@@ -286,7 +286,8 @@ impl IndexingService {
         if blob_names.is_empty() {
             return Ok(0);
         }
-        // 阶段 1：切块。结果里 `ready` 是无需嵌入直接就绪的 blob，`pending` 是带 chunk 待嵌入的。
+        // 阶段 1：切块。结果里 `ready` 是没有有效 chunk、已直接置 ready 的 blob（不嵌入正文也不算路径向量），
+        // `pending` 是带 chunk 待嵌入的。
         let (mut pending, ready) = self.chunk_pending(blob_names).await?;
         if pending.is_empty() && ready.is_empty() {
             return Ok(0);
@@ -300,7 +301,10 @@ impl IndexingService {
 
         // 阶段 2：嵌入（事务外）。路径向量的嵌入与主嵌入并行（都是网络等待），
         // 但路径只在 blob 置 ready 之后才写入，保持「路径索引里的都是 ready blob」。
-        let path_blobs: Vec<&Blob> = pending.iter().chain(ready.iter()).collect();
+        // 只给带 chunk 的 blob 算路径向量：路径命中要靠首个 chunk 回填成结果（`ChunkLookup::first_chunks`
+        // 依赖 blob_chunks），其余召回通道也都基于 chunk。`ready` 里的 blob 没有任何有效 chunk
+        // （空文件、纯空白、切不出块），路径命中了也产生不了结果，只会白占路径 top-k 的名额和嵌入请求。
+        let path_blobs: Vec<&Blob> = pending.iter().collect();
         let (embedded, path_docs) = tokio::join!(
             self.embed_chunks(&pending_names),
             self.embed_paths(&path_blobs)
