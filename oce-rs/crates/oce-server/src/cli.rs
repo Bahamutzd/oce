@@ -151,6 +151,9 @@ async fn serve(args: ServeArgs, verbose: u8) -> u8 {
     }
     // Linux glibc 下建索引后定期把空闲堆内存还给系统（其它平台为空操作）；任务随进程结束。
     let _trimmer = oce_alloc::spawn_trimmer(oce_alloc::trim_interval_from_env());
+    // 构建容器时已把向量索引整库载入内存（加载线程的读缓冲、逐步扩容的表与哈希表、加载连接的页缓存都已释放），
+    // 这些空闲块不会自己还给系统：请后台尽快整理一次。
+    oce_alloc::request_trim();
 
     println!(
         "oce serving on http://{}:{} (data dir: {})",

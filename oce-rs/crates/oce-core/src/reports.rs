@@ -355,6 +355,8 @@ pub struct AllocatorStat {
     pub free_chunks: i64,
     /// 进程启动以来执行过的 `malloc_trim` 次数。
     pub trim_count: i64,
+    /// 收到的「尽快整理」请求数（大批量上传、GC、启动加载结束时发出；被防抖合并的也计入）。
+    pub trim_request_count: i64,
 }
 
 /// SQLite 进程级内存（sqlx 与 rusqlite 共用同一份库，覆盖全部连接，字节）。

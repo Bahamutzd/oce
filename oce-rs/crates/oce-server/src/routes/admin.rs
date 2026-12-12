@@ -273,6 +273,8 @@ async fn run_gc(
     State(state): State<AppState>,
     ApiJson(request): ApiJson<GcRequest>,
 ) -> ApiResult<Json<GcResult>> {
+    // 批量删除会释放大量向量行与临时结构：处理完（含出错、请求被取消）请后台尽快整理一次堆（有防抖）。
+    let _trim = oce_alloc::TrimOnDrop::new();
     Ok(Json(
         state
             .admin
@@ -415,6 +417,7 @@ fn fill_memory_ledger(report: &mut StorageReport) {
         top_releasable_bytes: n(h.top_releasable_bytes),
         free_chunks: n(h.free_chunks),
         trim_count: n(oce_alloc::trim_count()),
+        trim_request_count: n(oce_alloc::trim_request_count()),
     });
     let sqlite = oce_alloc::sqlite_memory();
     report.sqlite_memory = Some(SqliteMemoryStat {

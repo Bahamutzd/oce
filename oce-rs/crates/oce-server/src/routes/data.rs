@@ -40,6 +40,10 @@ async fn batch_upload(
     State(state): State<AppState>,
     ApiJson(request): ApiJson<BatchUploadRequest>,
 ) -> ApiResult<Json<BatchUploadResponse>> {
+    // 上传正文、切块、嵌入与写库会留下大量已释放的临时分配：处理完（含出错、客户端断开导致请求被取消）
+    // 请后台尽快把空闲堆内存还给系统。后台任务自带防抖（合并约 1 秒内的请求、两次整理至少隔一个检查间隔），
+    // 连续上传不会让整理变频繁。
+    let _trim = oce_alloc::TrimOnDrop::new();
     let blobs = request
         .blobs
         .into_iter()

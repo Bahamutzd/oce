@@ -607,6 +607,28 @@ async fn batch_upload_normalizes_checkpoint() {
     );
 }
 
+/// 大批量写入请求处理完会请求后台尽快整理堆（无论成败）；计数是进程级的，并行测试只会让它更大。
+#[tokio::test]
+async fn bulk_write_requests_ask_for_heap_trim() {
+    let h = harness();
+    let before = oce_alloc::trim_request_count();
+    let (s, _) = post(
+        &h,
+        "/batch-upload",
+        json!({"blobs": [{"path": "a.py", "content": "x"}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let after_upload = oce_alloc::trim_request_count();
+    assert!(after_upload > before, "batch-upload 后应请求整理");
+    let (s, _) = admin_post(&h, "/admin/gc", json!({"dry_run": true})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        oce_alloc::trim_request_count() > after_upload,
+        "GC 后应请求整理"
+    );
+}
+
 #[tokio::test]
 async fn batch_upload_validates_path_length() {
     let h = harness();
