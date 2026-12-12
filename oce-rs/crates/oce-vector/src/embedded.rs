@@ -1936,8 +1936,14 @@ mod tests {
     /// 长回读跨过观察周期：期间有连接借出就不释放、保留待释放标记；连接全部归还（归还也算活动）后再静默一个
     /// 周期照常收缩到一条。原先只在借出时记活动：后台在连接全部借出时用掉了待释放标记却什么也没释放，
     /// 连接随后归还、之后没有新查询，空闲池就一直留着全部连接。
+    ///
+    /// 出错时不会卡死：回读线程用带超时的通道等待放行，放行端在主线程作用域里，主线程无论正常结束还是
+    /// panic 都会丢掉它；借出期间只记录观察结果，全部线程放行、汇合之后再断言。
     #[test]
     fn reader_pool_retries_release_after_long_reads_return() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.db");
         rusqlite::Connection::open(&path)
@@ -1947,28 +1953,43 @@ mod tests {
         let reader = ReaderPool::new(path);
         let mut reads = IdleTracker::new(reader.uses());
         const READERS: usize = 4;
-        let started = std::sync::Barrier::new(READERS + 1);
-        let finish = std::sync::Barrier::new(READERS + 1);
-        std::thread::scope(|scope| {
+        let (ready, borrowed, ticks, results) = std::thread::scope(|scope| {
+            let pool = &reader;
+            let (ready_tx, ready_rx) = mpsc::channel::<()>();
+            let mut release = Vec::new();
+            let mut handles = Vec::new();
             for _ in 0..READERS {
-                scope.spawn(|| {
-                    reader
-                        .with(|_| {
-                            started.wait();
-                            finish.wait();
-                            Ok(())
-                        })
-                        .unwrap();
-                });
+                let ready_tx = ready_tx.clone();
+                let (release_tx, release_rx) = mpsc::channel::<()>();
+                release.push(release_tx);
+                handles.push(scope.spawn(move || {
+                    pool.with(|_| {
+                        let _ = ready_tx.send(());
+                        // 主线程放行或丢掉放行端（含 panic）时立即返回；最坏等到超时。
+                        let _ = release_rx.recv_timeout(Duration::from_secs(30));
+                        Ok(())
+                    })
+                    .is_ok()
+                }));
             }
-            started.wait();
-            assert_eq!(reader.borrowed(), READERS);
-            // 第一个周期看到借出活动；之后的周期虽然计数不变，但连接都还借着：不释放，标记留到下次。
-            for _ in 0..3 {
-                assert!(!reader_tick(&reader, &mut reads));
-            }
-            finish.wait();
+            drop(ready_tx);
+            let ready = (0..READERS)
+                .take_while(|_| ready_rx.recv_timeout(Duration::from_secs(10)).is_ok())
+                .count();
+            let borrowed = pool.borrowed();
+            // 第一个周期看到借出活动；之后的周期虽然计数不变，但连接都还借着：不应释放，标记留到下次。
+            let ticks: Vec<bool> = (0..3).map(|_| reader_tick(pool, &mut reads)).collect();
+            drop(release);
+            let results: Vec<bool> = handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .collect();
+            (ready, borrowed, ticks, results)
         });
+        assert_eq!(ready, READERS, "回读线程都应借到连接");
+        assert_eq!(borrowed, READERS);
+        assert_eq!(ticks, [false; 3], "有借出的连接时不释放");
+        assert_eq!(results, [true; READERS]);
         assert_eq!(reader.borrowed(), 0);
         assert_eq!(reader.idle.lock().unwrap().len(), READERS);
         // 归还算活动：先看到变化，再静默一个周期后收缩。
