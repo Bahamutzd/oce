@@ -530,47 +530,47 @@ impl Channel {
         state.cooldown_until = Some(state.cooldown_until.map_or(until, |old| old.max(until)));
     }
 
-    /// 原有统计 + 新增观测字段的一致快照：状态锁里读在途数、冷却与在途积分，计数锁里一次读出全部计数，
-    /// 所以同一份报告里请求数与各装批结束原因之和、成功数与耗时样本数、token 与各流量 token 之和互相一致。
+    /// 状态与计数的一致快照：先取状态锁、再在持有它的同时取计数锁（全局只有这一处同时持有两把锁，
+    /// 派发、成功、释放名额的路径都是各取各的、从不嵌套，所以不会死锁），读完立即释放，再由调用方构造报表。
+    ///
+    /// 同时持有两把锁才能保证跨锁字段的关联：真实请求必须先在状态锁里拿到名额（在途数、峰值随之更新），
+    /// 才能在计数锁里记请求数；快照持有状态锁期间不会有新的名额发出，所以不会出现
+    /// 「requests > 0 而 peak_in_flight = 0」这类不可能的组合。
+    fn snapshot(&self) -> ChannelSnapshot {
+        let state = self.lock();
+        // 锁内取时间：别的线程可能刚用更新的时间戳推进过在途积分，锁外取的时间会比它旧。
+        let now = Instant::now();
+        let observer = self.observe().clone();
+        ChannelSnapshot {
+            in_flight: state.in_flight,
+            cooldown: state
+                .cooldown_until
+                .map_or(0.0, |u| u.saturating_duration_since(now).as_secs_f64()),
+            reading: state
+                .clock
+                .reading(now, state.in_flight, self.max_concurrency),
+            observer,
+        }
+    }
+
+    /// 原有统计 + 新增观测字段（一次一致快照）：同一份报告里请求数与各装批结束原因之和、成功数与耗时样本数、
+    /// token 与各流量 token 之和互相一致，请求数与在途峰值也不会矛盾。
     fn runtime_report(&self) -> ChannelRuntimeReport {
-        let (in_flight, cooldown, reading) = {
-            let state = self.lock();
-            // 锁内取时间：别的线程可能刚用更新的时间戳推进过在途积分，锁外取的时间会比它旧。
-            let now = Instant::now();
-            (
-                state.in_flight,
-                state
-                    .cooldown_until
-                    .map_or(0.0, |u| u.saturating_duration_since(now).as_secs_f64()),
-                state
-                    .clock
-                    .reading(now, state.in_flight, self.max_concurrency),
-            )
-        };
+        let snap = self.snapshot();
         let limits = ChannelLimits {
             max_concurrency: self.max_concurrency,
             max_batch_size: self.max_batch_size,
             max_batch_chars: self.max_batch_chars,
         };
-        let observer = self.observe();
         ChannelRuntimeReport {
-            stats: self.runtime_stats(&observer, in_flight, cooldown),
-            observation: observer.snapshot(limits, reading),
+            stats: self.runtime_stats(&snap.observer, snap.in_flight, snap.cooldown),
+            observation: snap.observer.snapshot(limits, snap.reading),
         }
     }
 
     fn stats(&self) -> ChannelRuntimeStats {
-        let now = Instant::now();
-        let (in_flight, cooldown) = {
-            let state = self.lock();
-            (
-                state.in_flight,
-                state
-                    .cooldown_until
-                    .map_or(0.0, |u| u.saturating_duration_since(now).as_secs_f64()),
-            )
-        };
-        self.runtime_stats(&self.observe(), in_flight, cooldown)
+        let snap = self.snapshot();
+        self.runtime_stats(&snap.observer, snap.in_flight, snap.cooldown)
     }
 
     fn runtime_stats(
@@ -593,6 +593,14 @@ impl Channel {
             tokens: observer.tokens(),
         }
     }
+}
+
+/// [`Channel::snapshot`] 的结果：锁已释放，报表在锁外构造。
+struct ChannelSnapshot {
+    in_flight: usize,
+    cooldown: f64,
+    reading: crate::channel_observe::InFlightReading,
+    observer: ChannelObserver,
 }
 
 /// 占用中的并发名额；释放（含 future 被取消）时唤醒等待选渠道的调度循环。
@@ -1439,6 +1447,54 @@ mod tests {
         check(report);
         assert_eq!(report.stats.requests, (4 * ROUNDS) as u64);
         assert_eq!(set.stats()[0].requests, (4 * ROUNDS) as u64);
+    }
+
+    /// 经过真实的名额获取 / 释放（`select` 拿租约、`begin` 记请求、drop 归还）时并发取快照：
+    /// 请求数大于 0 时在途峰值至少为 1，当前在途数不超过峰值。原先先读状态、释放后再读计数，
+    /// 中间有请求拿到名额并记数时会读到「requests=1、peak_in_flight=0」。每轮新建渠道，
+    /// 让快照反复落在「第一次拿名额」前后。
+    #[test]
+    fn runtime_snapshot_orders_requests_after_lease_acquisition() {
+        for round in 0..500 {
+            let set = Arc::new(ChannelSet::new(
+                vec![spec(None, None, None)],
+                PoolPolicy::default(),
+            ));
+            let worker = {
+                let set = set.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..3 {
+                        match pick(&set, 1) {
+                            Selection::Acquired { mut lease, .. } => {
+                                lease.begin(&test_meta());
+                                drop(lease);
+                            }
+                            _ => panic!("应放行"),
+                        }
+                    }
+                })
+            };
+            loop {
+                let finished = worker.is_finished();
+                let report = &set.runtime()[0];
+                let (s, o) = (&report.stats, &report.observation);
+                if s.requests > 0 {
+                    assert!(o.peak_in_flight >= 1, "第 {round} 轮：{report:?}");
+                }
+                assert!(s.in_flight <= o.peak_in_flight, "第 {round} 轮：{report:?}");
+                if finished {
+                    break;
+                }
+            }
+            worker.join().unwrap();
+            let report = &set.runtime()[0];
+            assert_eq!(
+                (report.stats.requests, report.stats.in_flight),
+                (3, 0),
+                "第 {round} 轮"
+            );
+            assert_eq!(report.observation.peak_in_flight, 1, "第 {round} 轮");
+        }
     }
 
     #[test]

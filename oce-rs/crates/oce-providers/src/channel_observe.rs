@@ -103,6 +103,7 @@ const LATENCY_BOUNDS_MS: &[u64] = &[
 const BATCH_ITEM_BOUNDS: &[u64] = &[1, 2, 4, 8, 12, 16, 20, 24, 25, 32, 48, 64, 96, 128, 256];
 
 /// 固定桶直方图：没有分配；由调用方在渠道计数锁里更新。
+#[derive(Clone)]
 pub(crate) struct FixedHistogram {
     bounds: &'static [u64],
     /// `bounds.len() + 1` 个桶，最后一个是溢出桶。
@@ -271,6 +272,7 @@ impl InFlightClock {
 /// 每个渠道一份的计数，整体放在渠道的计数锁里：同一次派发 / 成功的关联计数一起更新，快照一次读出。
 /// `requests`、`successes`、`tokens` 是原有统计字段（`ChannelRuntimeStats`），与新增观测放在一起，
 /// 才能保证「请求数 = 各装批结束原因之和」「成功数 = 耗时样本数」「token = 各流量 token 之和」。
+#[derive(Clone)]
 pub(crate) struct ChannelObserver {
     requests: u64,
     successes: u64,
