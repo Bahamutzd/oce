@@ -1,7 +1,7 @@
 //! 索引/检索性能基准：进程内装配 SQLite 文件库 + 嵌入式向量库 + 零延迟确定性 embedder，
 //! 排除网络与模型耗时，只测我们自己的代码。结果以一行 JSON 打到 stdout，进度与明细走 stderr。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use clap::{Args, Parser, Subcommand};
 use oce_app::{BlobUpload, BuildOptions, Container, compute_blob_name};
-use oce_config::Settings;
+use oce_config::{MemorySettings, Settings};
 use oce_core::OceResult;
 use oce_core::metrics::{
     ApiCallRecord, MetricsSink, ResourceSampleRecord, RetrievalMetricRecord, TokenUsageRecord,
@@ -240,7 +240,25 @@ fn scaled(files: &[(String, String)], scale: usize) -> Vec<BlobUpload> {
 struct Env {
     container: Container,
     sink: Arc<AuditSink>,
+    /// 生效的内存开关（输出里记录，A/B 时据此核对）。
+    memory: MemorySettings,
     _tmp: Option<tempfile::TempDir>,
+}
+
+/// 基准程序支持的内存开关环境变量（名字与服务配置相同）。
+const MEMORY_ENV: [&str; 2] = ["OCE_VECTOR_QUANT_PATHS", "OCE_SQLITE_IDLE_RELEASE_SECS"];
+
+/// 从进程环境解析内存开关，走 oce-config 的解析与校验（非法值报错，与服务启动一致）。
+/// 服务装配不再读进程环境（值可能来自 `.env` / `--env-file`，由配置加载器统一读取）；基准程序用
+/// `Settings::defaults()` 装配，所以要在这里显式解析，A/B 时用环境变量切换才会生效。
+fn memory_from_env() -> Result<MemorySettings, String> {
+    let vars: HashMap<String, String> = MEMORY_ENV
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
+        .collect();
+    Settings::from_vars(&vars)
+        .map(|s| s.memory)
+        .map_err(|e| e.to_string())
 }
 
 async fn build_env(data_dir: Option<&PathBuf>) -> Result<Env, String> {
@@ -267,6 +285,12 @@ async fn build_env(data_dir: Option<&PathBuf>) -> Result<Env, String> {
     s.llm.rerank_enabled = false;
     s.retrieval.intent_provider_enabled = false;
     s.retrieval.query_rewrite_enabled = false;
+    s.memory = memory_from_env()?;
+    eprintln!(
+        "memory: vector_quant_paths={} sqlite_idle_release_secs={}",
+        s.memory.vector_quant_paths, s.memory.sqlite_idle_release_secs
+    );
+    let memory = s.memory.clone();
     s.validate().map_err(|e| e.to_string())?;
     let dim = s.milvus.dense_dim;
     let sink = Arc::new(AuditSink::default());
@@ -281,6 +305,7 @@ async fn build_env(data_dir: Option<&PathBuf>) -> Result<Env, String> {
     Ok(Env {
         container,
         sink,
+        memory,
         _tmp: tmp,
     })
 }
@@ -624,6 +649,7 @@ async fn run(cli: Cli, totals: SpanTotals) -> Result<(), String> {
         "batch": common.batch,
         "index_concurrency": common.concurrency,
         "env_build_ms": env_build_ms,
+        "memory": env.memory,
         "index": index.summary,
     });
     if let Some((queries, concurrency, iterations, _)) = search {
