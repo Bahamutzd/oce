@@ -1,0 +1,244 @@
+//! 路径向量的写入与清理：过滤规则升级后旧 blob 的向量残留、没有有效 chunk 的 blob 不写路径向量。
+//! 用 SQLite 文件库 + 记录型向量库 / 路径库，逐项检查写入与删除了哪些 blob。
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use oce_app::{IndexingService, IngestItem};
+use oce_core::blob::{Blob, BlobStatus};
+use oce_core::chunk::{Chunk, sha256_hex};
+use oce_core::ports::{
+    Chunker, Embedder, PathDoc, PathSearchStore, UnitOfWorkFactory, VectorIndex, VectorItem,
+};
+use oce_core::{OceResult, PathSearchResult};
+use oce_store::SqlUnitOfWorkFactory;
+
+/// 每个非空白行一个 chunk：只有空白的文件没有有效 chunk。
+struct PerLine;
+
+impl Chunker for PerLine {
+    fn chunk(&self, content: &str, _path: &str) -> Vec<Chunk> {
+        content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .filter_map(|(i, line)| {
+                let n = u32::try_from(i + 1).ok()?;
+                Chunk::new("", line, n, n, None).ok()
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct RecordingIndex {
+    upserted: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl VectorIndex for RecordingIndex {
+    async fn upsert(&self, items: &[VectorItem]) -> OceResult<()> {
+        let mut upserted = self.upserted.lock().unwrap();
+        upserted.extend(items.iter().map(|i| i.blob_name.clone()));
+        Ok(())
+    }
+    async fn delete(&self, blob_names: &[String]) -> OceResult<()> {
+        self.deleted.lock().unwrap().extend_from_slice(blob_names);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RecordingPaths {
+    inserted: Mutex<Vec<String>>,
+    deleted: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl PathSearchStore for RecordingPaths {
+    async fn search_paths(
+        &self,
+        _query_vector: &[f32],
+        _allowed_blob_names: Option<&[String]>,
+        _top_k: usize,
+    ) -> OceResult<Vec<PathSearchResult>> {
+        Ok(Vec::new())
+    }
+    async fn insert(&self, path_docs: &[PathDoc]) -> OceResult<usize> {
+        let mut inserted = self.inserted.lock().unwrap();
+        inserted.extend(path_docs.iter().map(|d| d.blob_name.clone()));
+        Ok(path_docs.len())
+    }
+    async fn delete_by_blob_names(&self, blob_names: &[String]) -> OceResult<()> {
+        self.deleted.lock().unwrap().extend_from_slice(blob_names);
+        Ok(())
+    }
+}
+
+/// 记录每次文档嵌入调用的文本。
+#[derive(Default)]
+struct RecordingEmbedder {
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl Embedder for RecordingEmbedder {
+    async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
+        self.calls.lock().unwrap().push(texts.to_vec());
+        Ok(texts.iter().map(|_| vec![0.1, 0.2, 0.3, 0.4]).collect())
+    }
+    async fn embed_query(&self, _text: &str) -> OceResult<Vec<f32>> {
+        Ok(vec![0.1, 0.2, 0.3, 0.4])
+    }
+}
+
+struct Env {
+    factory: Arc<dyn UnitOfWorkFactory>,
+    index: Arc<RecordingIndex>,
+    paths: Arc<RecordingPaths>,
+    embedder: Arc<RecordingEmbedder>,
+    svc: IndexingService,
+    db: PathBuf,
+}
+
+impl Env {
+    async fn new(tag: &str) -> Self {
+        let db =
+            std::env::temp_dir().join(format!("oce-app-paths-{tag}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let url = format!("sqlite+aiosqlite:///{}", db.display());
+        let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+        let factory: Arc<dyn UnitOfWorkFactory> = Arc::new(SqlUnitOfWorkFactory::new(pool));
+        let index = Arc::new(RecordingIndex::default());
+        let paths = Arc::new(RecordingPaths::default());
+        let embedder = Arc::new(RecordingEmbedder::default());
+        let svc = IndexingService::new(
+            factory.clone(),
+            Arc::new(PerLine),
+            embedder.clone(),
+            index.clone(),
+            Some(paths.clone()),
+            true,
+        );
+        Self {
+            factory,
+            index,
+            paths,
+            embedder,
+            svc,
+            db,
+        }
+    }
+
+    /// 入库并把返回的 pending 全部嵌入。
+    async fn index_items(&self, items: &[IngestItem]) {
+        let pending = self.svc.ingest(items).await.unwrap();
+        self.svc.embed_pending(&pending, true).await.unwrap();
+    }
+
+    async fn blob(&self, name: &str) -> Blob {
+        let uow = self.factory.begin().await.unwrap();
+        uow.blobs().get(name).await.unwrap().unwrap()
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.db);
+    }
+}
+
+fn item(name_seed: &str, path: &str, content: &str) -> IngestItem {
+    IngestItem {
+        blob_name: sha256_hex(name_seed.as_bytes()),
+        path: path.into(),
+        content: content.into(),
+    }
+}
+
+/// 旧版本当正文索引过的 blob（有 chunk、chunk 向量、路径向量），升级后被判为忽略：
+/// 与 GC 一样同时删 chunk 向量与路径向量。测试里换成被忽略的路径来模拟「规则升级后重新判定」。
+#[tokio::test]
+async fn reclassified_ignored_blob_drops_chunk_and_path_vectors() {
+    let env = Env::new("reclass-chunks").await;
+    let old = item("a", "src/a.js", "let a = 1\n");
+    env.index_items(std::slice::from_ref(&old)).await;
+    let name = old.blob_name.clone();
+    assert!(!env.embedder.calls.lock().unwrap().is_empty());
+    assert_eq!(*env.paths.inserted.lock().unwrap(), vec![name.clone()]);
+    assert!(env.index.upserted.lock().unwrap().contains(&name));
+    assert!(!env.blob(&name).await.chunks.is_empty());
+
+    let now_ignored = item("a", "node_modules/a.js", "let a = 1\n");
+    let pending = env.svc.ingest(&[now_ignored]).await.unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(*env.index.deleted.lock().unwrap(), vec![name.clone()]);
+    assert_eq!(*env.paths.deleted.lock().unwrap(), vec![name.clone()]);
+    let blob = env.blob(&name).await;
+    assert_eq!(
+        (blob.status, blob.file_type.as_str()),
+        (BlobStatus::Ready, "ignored")
+    );
+    assert!(blob.chunks.is_empty());
+}
+
+/// 只有路径向量、没有 chunk 的旧 blob（例如旧版本给空文件写过路径向量）同样要删路径向量；
+/// 原来只看「有没有 chunk」，这类残留会一直留在路径库里。
+#[tokio::test]
+async fn reclassified_ignored_blob_without_chunks_drops_path_vector() {
+    let env = Env::new("reclass-path-only").await;
+    let name = sha256_hex(b"empty");
+    {
+        let uow = env.factory.begin().await.unwrap();
+        let mut blob = Blob::new(&name, "src/empty.js").unwrap();
+        blob.status = BlobStatus::Ready;
+        uow.blobs().save_many(&[blob]).await.unwrap();
+        uow.commit().await.unwrap();
+    }
+    env.paths
+        .insert(&[PathDoc {
+            path_id: format!("path_{name}"),
+            blob_name: name.clone(),
+            path: "src/empty.js".into(),
+            path_document: "src empty js".into(),
+            path_vector: vec![0.1, 0.2, 0.3, 0.4],
+        }])
+        .await
+        .unwrap();
+
+    let pending = env
+        .svc
+        .ingest(&[item("empty", "node_modules/empty.js", "")])
+        .await
+        .unwrap();
+    assert!(pending.is_empty());
+    assert_eq!(*env.paths.deleted.lock().unwrap(), vec![name.clone()]);
+    assert_eq!(*env.index.deleted.lock().unwrap(), vec![name.clone()]);
+    assert_eq!(env.blob(&name).await.file_type, "ignored");
+}
+
+/// 本来就被忽略的 blob 重复上传：从未写过向量，不触发任何删除。
+#[tokio::test]
+async fn reuploading_already_ignored_blob_deletes_nothing() {
+    let env = Env::new("reupload-ignored").await;
+    let ignored = item("dep", "node_modules/dep/index.js", "module.exports = 1\n");
+    assert!(
+        env.svc
+            .ingest(std::slice::from_ref(&ignored))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        env.svc
+            .ingest(std::slice::from_ref(&ignored))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(env.index.deleted.lock().unwrap().is_empty());
+    assert!(env.paths.deleted.lock().unwrap().is_empty());
+    assert_eq!(env.blob(&ignored.blob_name).await.file_type, "ignored");
+}

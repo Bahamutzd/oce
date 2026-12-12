@@ -200,8 +200,9 @@ impl IndexingService {
             let existing = existing.get(&item.blob_name);
             let is_binary = is_binary_source(&item.content);
             if is_binary || is_ignored_source_path(&item.path) {
-                // 过滤规则升级后，旧版本留下的 chunk 与向量要一并清掉。
-                if existing.is_some_and(|b| !b.chunks.is_empty()) {
+                // 过滤规则升级后，旧版本按正文处理过的 blob 留下的 chunk、chunk 向量与路径向量要一并清掉
+                // （没有 chunk 的旧 blob 也可能写过路径向量）。
+                if existing.is_some_and(may_have_index_data) {
                     stale_vectors.push(item.blob_name.clone());
                 }
                 let mut blob = Blob::new(&item.blob_name, &item.path)?;
@@ -237,7 +238,7 @@ impl IndexingService {
         uow.blobs().touch_last_seen(&touch).await?;
         uow.commit().await?;
         if !stale_vectors.is_empty() {
-            self.vector_index.delete(&stale_vectors).await?;
+            self.delete_vectors(&stale_vectors).await?;
         }
         Ok(pending)
     }
@@ -711,6 +712,11 @@ impl IndexingService {
         let uow = self.uow_factory.begin().await?;
         uow.blobs().delete_many(blob_names).await?;
         uow.commit().await?;
+        self.delete_vectors(blob_names).await
+    }
+
+    /// 删除 blob 的 chunk 向量与路径向量（GC 与过滤规则升级共用，两处必须一致）。
+    async fn delete_vectors(&self, blob_names: &[String]) -> OceResult<()> {
         self.vector_index.delete(blob_names).await?;
         if let Some(path_store) = &self.path_store
             && let Err(e) = path_store.delete_by_blob_names(blob_names).await
@@ -723,6 +729,12 @@ impl IndexingService {
         }
         Ok(())
     }
+}
+
+/// 已有 blob 是否可能留有索引数据（chunk、chunk 向量或路径向量）：带 chunk，或曾按正文处理过。
+/// 本来就判为忽略 / 二进制的 blob 从未写过向量，重复上传时不必再删。
+fn may_have_index_data(blob: &Blob) -> bool {
+    !blob.chunks.is_empty() || !matches!(blob.file_type.as_str(), "ignored" | "binary")
 }
 
 /// 嵌入阶段的产出：只保留标记状态所需的信息（正文已在写入向量库时移动走）。
