@@ -1,0 +1,24 @@
+1:===== [fmt] cargo fmt --all --check
+104:===== [fmt] exit=1 (1s)
+105:===== [clippy] cargo clippy -p oce-alloc -p oce-vector -p oce-server -p oce-core -p oce-metrics --all-targets --locked -- -D warnings
+691:error: this assertion has a constant value
+692:   --> crates/oce-alloc/src/lib.rs:354:13
+702:error: could not compile `oce-alloc` (lib test) due to 1 previous error
+703:warning: build failed, waiting for other jobs to finish...
+704:===== [clippy] exit=101 (60s)
+705:===== [test] cargo test -p oce-alloc -p oce-vector -p oce-server -p oce-core -p oce-metrics --locked --no-fail-fast
+977:test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+997:test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1017:test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+1034:test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+1040:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1081:test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+1095:test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+1156:test result: ok. 55 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.58s
+1167:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1173:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1179:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1185:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1191:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1197:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1199:===== [test] exit=0 (65s)
