@@ -1,40 +1,52 @@
-diff --git a/oce-rs/crates/oce-app/tests/sync_groups.rs b/oce-rs/crates/oce-app/tests/sync_groups.rs
-index e0e7a17..e8f442d 100644
---- a/oce-rs/crates/oce-app/tests/sync_groups.rs
-+++ b/oce-rs/crates/oce-app/tests/sync_groups.rs
-@@ -239,5 +239,9 @@ async fn first_failure_stops_taking_groups_and_marks_nothing_ready() {
-         .collect();
-     let missing = env.api().find_missing(names.clone()).await.unwrap();
-     assert!(missing.unknown.is_empty());
--    assert_eq!(missing.nonindexed.len(), names.len(), "不能有 blob 被置 ready");
-+    assert_eq!(
-+        missing.nonindexed.len(),
-+        names.len(),
-+        "不能有 blob 被置 ready"
-+    );
+diff --git a/oce-rs/crates/oce-app/tests/indexing_paths.rs b/oce-rs/crates/oce-app/tests/indexing_paths.rs
+index 54dc785..19f1f03 100644
+--- a/oce-rs/crates/oce-app/tests/indexing_paths.rs
++++ b/oce-rs/crates/oce-app/tests/indexing_paths.rs
+@@ -105,7 +105,8 @@ struct Env {
+ 
+ impl Env {
+     async fn new(tag: &str) -> Self {
+-        let db = std::env::temp_dir().join(format!("oce-app-paths-{tag}-{}.db", std::process::id()));
++        let db =
++            std::env::temp_dir().join(format!("oce-app-paths-{tag}-{}.db", std::process::id()));
+         let _ = std::fs::remove_file(&db);
+         let url = format!("sqlite+aiosqlite:///{}", db.display());
+         let pool = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+@@ -144,7 +145,13 @@ impl Env {
+ 
+     /// 文档嵌入的总条数（正文 chunk + 路径文档）。
+     fn embedded_texts(&self) -> usize {
+-        self.embedder.calls.lock().unwrap().iter().map(Vec::len).sum()
++        self.embedder
++            .calls
++            .lock()
++            .unwrap()
++            .iter()
++            .map(Vec::len)
++            .sum()
+     }
  }
-diff --git a/oce-rs/crates/oce-config/src/loader.rs b/oce-rs/crates/oce-config/src/loader.rs
-index d0c1781..4805186 100644
---- a/oce-rs/crates/oce-config/src/loader.rs
-+++ b/oce-rs/crates/oce-config/src/loader.rs
-@@ -617,8 +617,7 @@ mod tests {
-         let s = Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", "100")])).unwrap();
-         assert_eq!(s.embedding.chunk_batch_size, 100);
-         for raw in ["0", "1025", "x"] {
--            let err =
--                Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", raw)])).unwrap_err();
-+            let err = Settings::from_vars(&vars(&[("EMBED_CHUNK_BATCH_SIZE", raw)])).unwrap_err();
-             assert!(
-                 err.to_string().contains("EMBED_CHUNK_BATCH_SIZE"),
-                 "{raw}: {err}"
-@@ -633,8 +632,8 @@ mod tests {
-         let s = Settings::from_vars(&vars(&[("EMBED_SYNC_GROUP_CONCURRENCY", "3")])).unwrap();
-         assert_eq!(s.embedding.sync_group_concurrency, 3);
-         for raw in ["0", "17", "x"] {
--            let err = Settings::from_vars(&vars(&[("EMBED_SYNC_GROUP_CONCURRENCY", raw)]))
--                .unwrap_err();
-+            let err =
-+                Settings::from_vars(&vars(&[("EMBED_SYNC_GROUP_CONCURRENCY", raw)])).unwrap_err();
-             assert!(
-                 err.to_string().contains("EMBED_SYNC_GROUP_CONCURRENCY"),
-                 "{raw}: {err}"
+ 
+@@ -228,8 +235,20 @@ async fn reclassified_ignored_blob_without_chunks_drops_path_vector() {
+ async fn reuploading_already_ignored_blob_deletes_nothing() {
+     let env = Env::new("reupload-ignored").await;
+     let ignored = item("dep", "node_modules/dep/index.js", "module.exports = 1\n");
+-    assert!(env.svc.ingest(std::slice::from_ref(&ignored)).await.unwrap().is_empty());
+-    assert!(env.svc.ingest(std::slice::from_ref(&ignored)).await.unwrap().is_empty());
++    assert!(
++        env.svc
++            .ingest(std::slice::from_ref(&ignored))
++            .await
++            .unwrap()
++            .is_empty()
++    );
++    assert!(
++        env.svc
++            .ingest(std::slice::from_ref(&ignored))
++            .await
++            .unwrap()
++            .is_empty()
++    );
+     assert!(env.index.deleted.lock().unwrap().is_empty());
+     assert!(env.paths.deleted.lock().unwrap().is_empty());
+     assert_eq!(env.blob(&ignored.blob_name).await.file_type, "ignored");
