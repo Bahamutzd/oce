@@ -232,6 +232,7 @@ impl Container {
             audit_enabled: audit_forced
                 || (monitoring.enabled && monitoring.retrieval_audit_enabled),
             store_query_text: monitoring.store_query_text,
+            sync_group_concurrency: settings.embedding.sync_group_concurrency,
         });
         let vector_file =
             (!settings.milvus.is_remote()).then(|| PathBuf::from(&settings.milvus.endpoint));
