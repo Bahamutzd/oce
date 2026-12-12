@@ -18,6 +18,7 @@ use oce_core::{OceError, OceResult, SearchHit};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use crate::channel_observe::{BatchEndCounts, EmbedTraffic, HistogramBucket, with_embed_traffic};
 use crate::channel_pool::PoolPolicy;
 use crate::credential::{CredentialConfiguredEmbedder, CredentialConfiguredReranker};
 use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
@@ -1972,4 +1973,164 @@ async fn retrieval_single_hung_channel_is_cooled_down_within_budget() {
 #[tokio::test]
 async fn retrieval_last_hung_channel_is_cooled_down_within_budget() {
     hung_channel_case(true).await;
+}
+
+// ---------------------------------------------------------------------------
+// 渠道观测（/admin/model-groups/runtime 新增字段）
+// ---------------------------------------------------------------------------
+
+fn observed_channel(
+    base: &str,
+    max_batch_size: usize,
+    max_batch_chars: usize,
+    max_concurrency: usize,
+) -> EmbedChannelConfig {
+    EmbedChannelConfig {
+        max_batch_size,
+        max_batch_chars,
+        max_concurrency,
+        ..embed_channel(1, 1, base, "m")
+    }
+}
+
+fn bucket(buckets: &[HistogramBucket], le: u64) -> u64 {
+    buckets
+        .iter()
+        .find(|b| b.le == Some(le))
+        .map_or(0, |b| b.count)
+}
+
+fn ends(full_items: u64, full_chars: u64, queue_drained: u64, retry_split: u64) -> BatchEndCounts {
+    BatchEndCounts {
+        full_items,
+        full_chars,
+        queue_drained,
+        retry_split,
+    }
+}
+
+#[tokio::test]
+async fn runtime_reports_limits_batch_sizes_latency_and_in_flight() {
+    let a = Mock::new(20);
+    let base = serve(&a).await;
+    let pool = embed_pool(vec![observed_channel(&base, 5, 1000, 1)]);
+    pool.embed_documents(&texts(12)).await.unwrap();
+    let report = &pool.channel_runtime()[0];
+    let (s, o) = (&report.stats, &report.observation);
+    assert_eq!((s.requests, s.successes), (3, 3));
+    assert_eq!(
+        (o.max_concurrency, o.max_batch_size, o.max_batch_chars),
+        (Some(1), Some(5), Some(1000))
+    );
+    // 12 条、每请求最多 5 条：5 + 5 + 2，前两个满条数、最后一个取完队列。
+    assert_eq!(*a.batch_sizes.lock().unwrap(), vec![5, 5, 2]);
+    assert_eq!(o.batch_items_sum, 12);
+    assert_eq!(bucket(&o.batch_items_buckets, 8), 2);
+    assert_eq!(bucket(&o.batch_items_buckets, 2), 1);
+    assert_eq!(o.batch_chars_sum, (1..=12).sum::<u64>());
+    assert_eq!(o.batch_end, ends(2, 0, 1, 0));
+    // 成功耗时：mock 每个请求至少 20ms。
+    let samples: u64 = o.latency_ms_buckets.iter().map(|b| b.count).sum();
+    assert_eq!(samples, 3);
+    assert!(o.latency_ms_sum >= 60, "{}", o.latency_ms_sum);
+    let p50 = o.latency_ms_p50.unwrap();
+    assert!(p50 >= 10.0 && o.latency_ms_p95.unwrap() >= p50, "{p50}");
+    // 并发上限 1、串行三个请求：在途积分 ≥ 3×20ms，且在途只有 0/1，积分 = 繁忙时长 = 占满时长。
+    assert!(
+        o.in_flight_integral_ms >= 60.0,
+        "{}",
+        o.in_flight_integral_ms
+    );
+    assert!((o.in_flight_integral_ms - o.busy_ms).abs() < 1e-6);
+    assert!((o.saturated_ms - o.busy_ms).abs() < 1e-6);
+    assert_eq!(o.peak_in_flight, 1);
+    assert!(o.avg_in_flight > 0.0 && o.avg_in_flight <= 1.0 + 1e-9);
+    assert!(o.busy_ratio > 0.0 && o.busy_ratio <= 1.0 + 1e-9);
+    assert!(o.observed_ms >= o.busy_ms);
+    assert_eq!(o.traffic.index_content.requests, 3);
+    assert_eq!(o.traffic.index_content.tokens, s.tokens);
+    assert_eq!(
+        (o.traffic.index_path.requests, o.traffic.query.requests),
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn runtime_counts_batches_ended_by_char_budget() {
+    let a = Mock::new(1);
+    let base = serve(&a).await;
+    let pool = embed_pool(vec![observed_channel(&base, 25, 200, 1)]);
+    let docs: Vec<String> = (0..5).map(|i| format!("{i}{}", "x".repeat(89))).collect();
+    pool.embed_documents(&docs).await.unwrap();
+    let o = &pool.channel_runtime()[0].observation;
+    // 每条 90 字符、单请求字符上限 200：2 + 2 + 1，前两个因字符上限结束。
+    assert_eq!(*a.batch_sizes.lock().unwrap(), vec![2, 2, 1]);
+    assert_eq!(o.batch_end, ends(0, 2, 1, 0));
+    assert_eq!(o.batch_chars_sum, 450);
+}
+
+#[tokio::test]
+async fn runtime_counts_retried_batches_and_only_successful_latency() {
+    let a = Mock::failing_first(1, 1, 500);
+    let base = serve(&a).await;
+    let pool = embed_pool(vec![observed_channel(&base, 5, 1000, 1)]);
+    pool.embed_documents(&texts(5)).await.unwrap();
+    let report = &pool.channel_runtime()[0];
+    let (s, o) = (&report.stats, &report.observation);
+    assert_eq!((s.requests, s.successes, s.failures), (2, 1, 1));
+    // 第一次取完队列（5 条）后 500 失败，整批放回重发，记为失败重拆；只有成功的那次计入耗时。
+    assert_eq!(o.batch_end, ends(0, 0, 1, 1));
+    assert_eq!(o.batch_items_sum, 10);
+    let samples: u64 = o.latency_ms_buckets.iter().map(|b| b.count).sum();
+    assert_eq!(samples, 1);
+    assert_eq!(o.traffic.index_content.requests, 2);
+}
+
+#[tokio::test]
+async fn runtime_splits_requests_and_tokens_by_traffic() {
+    let a = Mock::new(1);
+    let base = serve(&a).await;
+    let pool = embed_pool(vec![observed_channel(&base, 25, 1000, 4)]);
+    pool.embed_documents(&texts(3)).await.unwrap();
+    with_embed_traffic(EmbedTraffic::IndexPath, pool.embed_documents(&texts(2)))
+        .await
+        .unwrap();
+    pool.embed_query("where is main").await.unwrap();
+    let report = &pool.channel_runtime()[0];
+    let t = &report.observation.traffic;
+    assert_eq!(
+        (
+            t.index_content.requests,
+            t.index_path.requests,
+            t.query.requests
+        ),
+        (1, 1, 1)
+    );
+    assert!(t.index_content.tokens > 0 && t.index_path.tokens > 0 && t.query.tokens > 0);
+    assert_eq!(
+        t.index_content.tokens + t.index_path.tokens + t.query.tokens,
+        report.stats.tokens
+    );
+    assert_eq!(report.stats.requests, 3);
+}
+
+#[tokio::test]
+async fn rerank_runtime_reports_query_traffic_without_char_budget() {
+    let m = Mock::new(1);
+    let base = serve(&m).await;
+    let mut channel = rerank_channel(1, 1, &base, "m");
+    channel.max_batch_size = Some(4);
+    let pool = rerank_pool(vec![channel], 5);
+    pool.rerank("query", hits(10)).await.unwrap();
+    let report = &pool.channel_runtime()[0];
+    let o = &report.observation;
+    assert_eq!(
+        (o.max_concurrency, o.max_batch_size, o.max_batch_chars),
+        (None, Some(4), None)
+    );
+    // 10 篇、每请求最多 4 篇：4 + 4 + 2。
+    assert_eq!(report.stats.requests, 3);
+    assert_eq!(o.traffic.query.requests, 3);
+    assert_eq!(o.batch_end, ends(2, 0, 1, 0));
+    assert_eq!((o.batch_items_sum, o.batch_chars_sum), (10, 0));
 }

@@ -248,14 +248,17 @@ impl AdminApi for StubAdmin {
         self.record(format!("activate_group {id}"))?;
         Ok(sample_group(id))
     }
-    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeStats>> {
+    async fn model_group_runtime(&self) -> OceResult<Vec<ChannelRuntimeReport>> {
         self.record("group_runtime".into())?;
-        Ok(vec![ChannelRuntimeStats {
-            credential_id: 5,
-            kind: "embed".into(),
-            group_id: 1,
-            name: "ch".into(),
-            requests: 3,
+        Ok(vec![ChannelRuntimeReport {
+            stats: ChannelRuntimeStats {
+                credential_id: 5,
+                kind: "embed".into(),
+                group_id: 1,
+                name: "ch".into(),
+                requests: 3,
+                ..Default::default()
+            },
             ..Default::default()
         }])
     }
@@ -1099,6 +1102,10 @@ async fn model_groups_crud_and_runtime() {
     assert_eq!(h.admin.last(), "group_runtime");
     assert_eq!(v["channels"][0]["credential_id"], 5);
     assert_eq!(v["channels"][0]["requests"], 3);
+    // 新增观测字段与原有字段平铺在同一层。
+    assert!(v["channels"][0]["max_concurrency"].is_null());
+    assert_eq!(v["channels"][0]["traffic"]["index_path"]["requests"], 0);
+    assert_eq!(v["channels"][0]["batch_end"]["full_items"], 0);
 
     let (s, v) = admin_post(
         &h,

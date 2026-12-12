@@ -12,9 +12,11 @@ use axum::extract::State;
 use axum::routing::post;
 use axum::{Json, Router};
 use oce_app::{IndexingService, IngestItem};
-use oce_core::OceResult;
 use oce_core::chunk::{Chunk, sha256_hex};
-use oce_core::ports::{Chunker, UnitOfWorkFactory, VectorIndex, VectorItem};
+use oce_core::ports::{
+    Chunker, PathDoc, PathSearchStore, UnitOfWorkFactory, VectorIndex, VectorItem,
+};
+use oce_core::{OceResult, PathSearchResult};
 use oce_fake_model::{EmbeddingInput, EmbeddingRequest, embeddings_response};
 use oce_providers::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
 use oce_store::SqlUnitOfWorkFactory;
@@ -54,6 +56,31 @@ impl VectorIndex for RecordingIndex {
         Ok(())
     }
     async fn delete(&self, _blob_names: &[String]) -> OceResult<()> {
+        Ok(())
+    }
+}
+
+/// 只计数的路径库。
+#[derive(Default)]
+struct CountingPaths {
+    inserted: Mutex<usize>,
+}
+
+#[async_trait]
+impl PathSearchStore for CountingPaths {
+    async fn search_paths(
+        &self,
+        _query_vector: &[f32],
+        _allowed_blob_names: Option<&[String]>,
+        _top_k: usize,
+    ) -> OceResult<Vec<PathSearchResult>> {
+        Ok(Vec::new())
+    }
+    async fn insert(&self, path_docs: &[PathDoc]) -> OceResult<usize> {
+        *self.inserted.lock().unwrap() += path_docs.len();
+        Ok(path_docs.len())
+    }
+    async fn delete_by_blob_names(&self, _blob_names: &[String]) -> OceResult<()> {
         Ok(())
     }
 }
@@ -208,4 +235,51 @@ async fn logical_batch_never_exceeds_channel_max_and_keeps_vectors() {
     // 碎片的量级：300 条短 chunk，逻辑批 64 要 14 个请求（64 = 25+25+14），100 只要 12 个（理想值）。
     assert_eq!(expected_requests(LINES, 64), 14);
     assert_eq!(expected_requests(LINES, 100), 12);
+}
+
+/// 建索引时路径文档的嵌入请求在渠道观测里记为「建索引路径」，正文记为「建索引正文」。
+#[tokio::test]
+async fn path_embeddings_are_reported_as_index_path_traffic() {
+    let (base, rec) = spawn_model().await;
+    let embedder = pool(&base);
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite+aiosqlite:///{}",
+        dir.path().join("oce.db").display()
+    );
+    let pool_db = oce_db::connect_and_migrate(&url, 4, 0).await.unwrap();
+    let paths = Arc::new(CountingPaths::default());
+    let svc = IndexingService::new(
+        Arc::new(SqlUnitOfWorkFactory::new(pool_db)),
+        Arc::new(PerLine),
+        embedder.clone(),
+        Arc::new(RecordingIndex::default()),
+        Some(paths.clone()),
+        true,
+    );
+    let items: Vec<IngestItem> = (0..3)
+        .map(|i| {
+            let path = format!("src/mod_{i}.py");
+            let content = format!("L{i}\n");
+            IngestItem {
+                blob_name: sha256_hex(format!("{path}{content}").as_bytes()),
+                path,
+                content,
+            }
+        })
+        .collect();
+    let pending = svc.ingest(&items).await.unwrap();
+    svc.embed_pending(&pending, true).await.unwrap();
+    assert_eq!(*paths.inserted.lock().unwrap(), 3);
+
+    let reports = embedder.channel_runtime();
+    let sum = |f: &dyn Fn(&oce_providers::TrafficBreakdown) -> u64| -> u64 {
+        reports.iter().map(|r| f(&r.observation.traffic)).sum()
+    };
+    // 3 条正文 chunk 一个请求、3 条路径文档一个请求（各自不满 25 条）。
+    assert_eq!(sum(&|t| t.index_content.requests), 1);
+    assert_eq!(sum(&|t| t.index_path.requests), 1);
+    assert_eq!(sum(&|t| t.query.requests), 0);
+    assert!(sum(&|t| t.index_path.tokens) > 0);
+    assert_eq!(rec.sizes.lock().unwrap().len(), 2);
 }
