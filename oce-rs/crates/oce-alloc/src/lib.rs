@@ -13,13 +13,13 @@
 //! 另提供 [`limit_arenas`]（相当于 `MALLOC_ARENA_MAX`）：给客户端这类长驻、以 I/O 为主的进程限制 arena 数量。
 //! 服务端实测限制 arena 没有收益（并发分配多），不使用。
 //!
-//! SQLite 连接缓存的空闲释放节奏也在这里统一配置（[`sqlite_idle_release`]，元数据库与向量库共用）。
+//! SQLite 连接缓存的空闲释放节奏也在这里统一配置（[`sqlite_idle_release`]，元数据库与向量库共用；
+//! 装配层按配置 `OCE_SQLITE_IDLE_RELEASE_SECS` 调用 [`set_sqlite_idle_release`] 设定）。
 //!
 //! 内存账本（存储报表用，见 [`heap_stats`]、[`sqlite_memory`]、[`process_memory`]）：把进程匿名内存拆成
 //! 「分配器仍持有的活对象 / 已释放未归还的空闲块 / 单独 mmap 的大块」与「SQLite 自身持有的内存」，
 //! 与向量索引的分项估算一起对账，找出 RSS 里说不清来源的部分。
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -212,37 +212,34 @@ where
 /// SQLite 连接缓存空闲释放的默认静默时长。
 pub const DEFAULT_SQLITE_IDLE_RELEASE: Duration = Duration::from_secs(30);
 
-/// [`set_sqlite_idle_release`] 的覆盖值（毫秒）：`u64::MAX` 表示未覆盖，0 表示关闭。
-static SQLITE_IDLE_OVERRIDE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// [`set_sqlite_idle_release`] 设定的值（毫秒）：`u64::MAX` 表示未设定（用默认值），0 表示关闭。
+static SQLITE_IDLE_RELEASE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// 元数据库与向量库在写入/回读静默多久之后释放 SQLite 连接缓存（页缓存归还、空闲回读连接收缩）。
+/// 元数据库与向量库在写入/回读静默多久之后释放 SQLite 连接缓存（页缓存归还、空闲回读连接收缩）；`None` 表示关闭。
+/// 只在静默之后做一次，热查询期间不动；释放后第一次查询要从 OS 页缓存重新读入用到的页（每页微秒级）。
 ///
-/// 环境变量 `OCE_SQLITE_IDLE_RELEASE_SECS`（默认 30，0 关闭，返回 `None`）。只在静默之后做一次，
-/// 热查询期间不动；释放后第一次查询要从 OS 页缓存重新读入用到的页（每页微秒级）。
+/// 进程级配置：服务装配层在打开存储之前按配置 `OCE_SQLITE_IDLE_RELEASE_SECS`（默认 30，0 关闭）调用
+/// [`set_sqlite_idle_release`]；没有设定时用 [`DEFAULT_SQLITE_IDLE_RELEASE`]。这里不读进程环境变量：
+/// 这个值可能写在个人模式 `.env` 或 `--env-file` 里，只有配置加载器看得到。
 pub fn sqlite_idle_release() -> Option<Duration> {
-    let overridden = SQLITE_IDLE_OVERRIDE_MS.load(Ordering::Relaxed);
-    let period = if overridden == u64::MAX {
-        static ENV: OnceLock<Duration> = OnceLock::new();
-        *ENV.get_or_init(|| {
-            std::env::var("OCE_SQLITE_IDLE_RELEASE_SECS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map_or(DEFAULT_SQLITE_IDLE_RELEASE, Duration::from_secs)
-        })
+    let ms = SQLITE_IDLE_RELEASE_MS.load(Ordering::Relaxed);
+    let period = if ms == u64::MAX {
+        DEFAULT_SQLITE_IDLE_RELEASE
     } else {
-        Duration::from_millis(overridden)
+        Duration::from_millis(ms)
     };
     (!period.is_zero()).then_some(period)
 }
 
-/// 进程级覆盖 [`sqlite_idle_release`]（测试与基准用，只影响之后启动的释放任务）；`None` 关闭。
+/// 设定 [`sqlite_idle_release`]（`None` 关闭）：服务装配层在打开存储之前调用，测试与基准也用它调短周期。
+/// 进程级，只影响之后启动的释放任务。
 pub fn set_sqlite_idle_release(period: Option<Duration>) {
     let ms = period.map_or(0, |p| {
         u64::try_from(p.as_millis())
             .unwrap_or(u64::MAX - 1)
             .min(u64::MAX - 1)
     });
-    SQLITE_IDLE_OVERRIDE_MS.store(ms, Ordering::Relaxed);
+    SQLITE_IDLE_RELEASE_MS.store(ms, Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------ 内存账本
@@ -648,19 +645,18 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_idle_release_override_and_default() {
-        // 未覆盖时取环境变量或默认值（CI 不设环境变量时就是 30 秒）。
-        let from_env = sqlite_idle_release();
-        assert!(from_env.is_none_or(|d| !d.is_zero()));
+    fn sqlite_idle_release_setting_and_default() {
+        // 未设定时是默认值，不读进程环境变量（配置可能来自 `.env` / `--env-file`，由装配层设定）。
+        assert_eq!(sqlite_idle_release(), Some(DEFAULT_SQLITE_IDLE_RELEASE));
         set_sqlite_idle_release(Some(Duration::from_millis(250)));
         assert_eq!(sqlite_idle_release(), Some(Duration::from_millis(250)));
         set_sqlite_idle_release(None);
         assert_eq!(sqlite_idle_release(), None);
         set_sqlite_idle_release(Some(Duration::ZERO));
         assert_eq!(sqlite_idle_release(), None);
-        // 恢复「未覆盖」。
-        SQLITE_IDLE_OVERRIDE_MS.store(u64::MAX, Ordering::Relaxed);
-        assert_eq!(sqlite_idle_release(), from_env);
+        // 恢复「未设定」。
+        SQLITE_IDLE_RELEASE_MS.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(sqlite_idle_release(), Some(DEFAULT_SQLITE_IDLE_RELEASE));
     }
 
     #[test]

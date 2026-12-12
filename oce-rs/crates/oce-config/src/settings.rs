@@ -420,6 +420,35 @@ impl Default for MonitoringSettings {
     }
 }
 
+/// 内存相关的进程级开关（环境变量前缀 `OCE_`，沿用开关引入时的变量名）。装配层把有效值显式交给
+/// 向量库与 `oce_alloc`，不经进程环境，所以写在个人模式 `.env` / `--env-file` 里同样生效。
+#[derive(Debug, Clone, Serialize)]
+pub struct MemorySettings {
+    /// 个人模式向量库的路径表是否维护 int8 粗排副本（`OCE_VECTOR_QUANT_PATHS`，默认开启）；
+    /// `OCE_VECTOR_QUANT=off` 全局关闭 int8 时路径表必然关闭。关闭后路径检索改为精排全扫描，结果一致或更精确。
+    pub vector_quant_paths: bool,
+    /// 元数据库与向量库写入 / 回读静默多少秒后释放 SQLite 连接缓存（`OCE_SQLITE_IDLE_RELEASE_SECS`，
+    /// 默认 30，0 关闭）。
+    pub sqlite_idle_release_secs: u64,
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self {
+            vector_quant_paths: true,
+            sqlite_idle_release_secs: 30,
+        }
+    }
+}
+
+impl MemorySettings {
+    /// SQLite 连接缓存空闲释放的静默时长；`None` = 关闭。
+    pub fn sqlite_idle_release(&self) -> Option<std::time::Duration> {
+        (self.sqlite_idle_release_secs > 0)
+            .then(|| std::time::Duration::from_secs(self.sqlite_idle_release_secs))
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Settings {
     /// 数据面 Bearer key（无前缀 `API_KEY`）。
@@ -441,6 +470,7 @@ pub struct Settings {
     pub worker: WorkerSettings,
     pub log: LogSettings,
     pub monitoring: MonitoringSettings,
+    pub memory: MemorySettings,
 }
 
 impl Settings {

@@ -1,6 +1,6 @@
 //! 从环境变量 / `.env` 加载 [`Settings`]，并按 Python `Field(ge/le/gt)` 做范围校验。
 //!
-//! 环境变量名 = 组前缀 + 字段名大写（`DB_URL`、`RETRIEVAL_DEFAULT_TOP_K`）；
+//! 环境变量名 = 组前缀 + 字段名大写（`DB_URL`、`RETRIEVAL_DEFAULT_TOP_K`、`OCE_VECTOR_QUANT_PATHS`）；
 //! 顶层无前缀：`API_KEY`、`ADMIN_API_KEY`、`CORS_ORIGINS`。
 //! 优先级：进程环境 > `.env.local` > `.env`（后两者读 CWD）。
 //!
@@ -305,6 +305,11 @@ group!(MonitoringSettings, "MONITORING_", {
     store_query_text: boolean,
 });
 
+group!(MemorySettings, "OCE_", {
+    vector_quant_paths: boolean,
+    sqlite_idle_release_secs: int(0, None),
+});
+
 /// 把环境变量逐字段灌进一个配置组。
 fn fill_group<G: Group>(group: &mut G, vars: &HashMap<String, String>) -> Result<(), ConfigError> {
     for field in G::FIELDS {
@@ -449,6 +454,7 @@ impl Settings {
         fill_group(&mut s.worker, vars)?;
         fill_group(&mut s.log, vars)?;
         fill_group(&mut s.monitoring, vars)?;
+        fill_group(&mut s.memory, vars)?;
         s.validate()?;
         Ok(s)
     }
@@ -638,6 +644,37 @@ mod tests {
                 err.to_string().contains("EMBED_SYNC_GROUP_CONCURRENCY"),
                 "{raw}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn memory_switches_default_and_parse() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert!(s.memory.vector_quant_paths);
+        assert_eq!(s.memory.sqlite_idle_release_secs, 30);
+        assert_eq!(
+            s.memory.sqlite_idle_release(),
+            Some(std::time::Duration::from_secs(30))
+        );
+        let s = Settings::from_vars(&vars(&[
+            ("OCE_VECTOR_QUANT_PATHS", "off"),
+            ("OCE_SQLITE_IDLE_RELEASE_SECS", "0"),
+        ]))
+        .unwrap();
+        assert!(!s.memory.vector_quant_paths);
+        assert_eq!(s.memory.sqlite_idle_release(), None);
+        let s = Settings::from_vars(&vars(&[("OCE_SQLITE_IDLE_RELEASE_SECS", "5")])).unwrap();
+        assert_eq!(
+            s.memory.sqlite_idle_release(),
+            Some(std::time::Duration::from_secs(5))
+        );
+        for (var, raw) in [
+            ("OCE_VECTOR_QUANT_PATHS", "maybe"),
+            ("OCE_SQLITE_IDLE_RELEASE_SECS", "-1"),
+            ("OCE_SQLITE_IDLE_RELEASE_SECS", "x"),
+        ] {
+            let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
+            assert!(err.to_string().contains(var), "{var}={raw}: {err}");
         }
     }
 

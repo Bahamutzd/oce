@@ -5,7 +5,9 @@
 //! - `milvus.*`（`endpoint` 以 `http(s)://` 开头走 Milvus REST，否则当作本地文件路径走嵌入式向量库）；
 //! - `embedding.*`（无 DB 凭据时作为回落；`dimensions` 必须等于 `milvus.dense_dim`）；
 //! - `worker.enabled=true` 时需要可连接的 Redis（`redis.url` / `redis.queue_name`），否则走同步嵌入；
-//! - `monitoring.enabled` 控制 sink / 资源采样 / 清理任务是否装配。
+//! - `monitoring.enabled` 控制 sink / 资源采样 / 清理任务是否装配；
+//! - `memory.*`（`OCE_VECTOR_QUANT_PATHS`、`OCE_SQLITE_IDLE_RELEASE_SECS`）在打开存储之前显式下发给向量库与
+//!   `oce_alloc`（进程级的 SQLite 空闲释放节奏），不经进程环境。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -85,13 +87,17 @@ impl Container {
         settings.validate().map_err(OceError::infra)?;
         let monitoring = &settings.monitoring;
 
+        // 内存开关的有效值（可能来自个人模式 `.env` / `--env-file`）显式交给各存储，不经进程环境：
+        // SQLite 空闲释放节奏是进程级的（元数据库与向量库共用），必须在打开存储之前设定。
+        oce_alloc::set_sqlite_idle_release(settings.memory.sqlite_idle_release());
         let pool = connect_and_migrate(
             &settings.database.url,
             settings.database.pool_size,
             settings.database.max_overflow,
         )
         .await?;
-        let backend = open_vector_backend(&settings.milvus).await?;
+        let backend =
+            open_vector_backend(&settings.milvus, settings.memory.vector_quant_paths).await?;
 
         // 监控 sink 先于其它部件构造：模型客户端与检索审计都要拿它作为上报落点。
         // 构造无副作用，后台落库任务在 `start()` 才拉起。

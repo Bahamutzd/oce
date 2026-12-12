@@ -322,4 +322,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&cwd);
     }
+
+    /// 内存开关写在个人模式 `.env` 或 `--env-file` 里同样生效（原先由各 crate 直接读进程环境，文件里的值被忽略）。
+    #[test]
+    fn memory_switches_from_env_files() {
+        let data = tmp("mem-data");
+        let cwd = tmp("mem-cwd");
+        std::fs::write(
+            data.join(".env"),
+            "OCE_VECTOR_QUANT_PATHS=off\nOCE_SQLITE_IDLE_RELEASE_SECS=0\n",
+        )
+        .unwrap();
+        let s = Settings::load_personal_from(HashMap::new(), &cwd, &data, None).unwrap();
+        assert!(!s.memory.vector_quant_paths);
+        assert_eq!(s.memory.sqlite_idle_release(), None);
+        let ef = data.join("x.env");
+        std::fs::write(&ef, "OCE_SQLITE_IDLE_RELEASE_SECS=7\n").unwrap();
+        let s = Settings::load_personal_from(HashMap::new(), &cwd, &data, Some(&ef)).unwrap();
+        assert!(s.memory.vector_quant_paths, "--env-file 不读 data_dir/.env");
+        assert_eq!(s.memory.sqlite_idle_release_secs, 7);
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
 }

@@ -274,7 +274,7 @@ struct State {
     paths: Table<PathMeta>,
 }
 
-/// 两张表各自是否维护 int8 粗排副本（见 `kernel::quant_enabled`、`kernel::quant_paths_enabled`）。
+/// 两张表各自是否维护 int8 粗排副本（见 `kernel::quant_enabled`、`EmbeddedVectorStore::open_with_quant_paths`）。
 #[derive(Debug, Clone, Copy)]
 struct TableQuant {
     chunks: bool,
@@ -742,7 +742,7 @@ pub struct EmbeddedVectorStore {
     write_gate: Arc<tokio::sync::Mutex<()>>,
     path: PathBuf,
     dim: usize,
-    /// 两张表各自是否维护 int8 粗排副本（见 `kernel::quant_enabled`、`kernel::quant_paths_enabled`）。
+    /// 两张表各自是否维护 int8 粗排副本（见 `kernel::quant_enabled`、[`Self::open_with_quant_paths`]）。
     quant: TableQuant,
     /// 精排副本是否存 f16（见 `kernel::f16_enabled`）。
     f16: bool,
@@ -753,13 +753,26 @@ pub struct EmbeddedVectorStore {
 }
 
 impl EmbeddedVectorStore {
-    /// 打开（不存在则创建）SQLite 文件并把全部向量载入内存。int8 粗排副本按 `OCE_VECTOR_QUANT`
-    /// （两张表）与 `OCE_VECTOR_QUANT_PATHS`（只路径表）决定，默认两张表都维护。
+    /// 打开（不存在则创建）SQLite 文件并把全部向量载入内存。int8 粗排副本按 `OCE_VECTOR_QUANT` 决定
+    /// （默认两张表都维护）。
     pub async fn open(path: impl AsRef<Path>, dim: usize) -> OceResult<Self> {
+        Self::open_with_quant_paths(path, dim, true).await
+    }
+
+    /// 同 [`Self::open`]，另由调用方指定路径表是否维护 int8 粗排副本（装配层传入配置
+    /// `OCE_VECTOR_QUANT_PATHS` 的有效值）；`OCE_VECTOR_QUANT=off` 全局关闭时路径表必然关闭。
+    ///
+    /// 关闭后路径检索改为对 scope 内每一行做精确点积，返回精确 top-k：同一行两种模式的分数逐位相同，
+    /// 所以结果与开启时一致或更精确；省下路径行数 × (维度 + 4) 字节，代价是扫描读 f16 而不是 int8 副本。
+    pub async fn open_with_quant_paths(
+        path: impl AsRef<Path>,
+        dim: usize,
+        quant_paths: bool,
+    ) -> OceResult<Self> {
         let quant = kernel::quant_enabled();
         let quant = TableQuant {
             chunks: quant,
-            paths: quant && kernel::quant_paths_enabled(),
+            paths: quant && quant_paths,
         };
         Self::open_inner(path, dim, quant, kernel::f16_enabled(), content_resident()).await
     }

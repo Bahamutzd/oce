@@ -516,7 +516,9 @@ mod tests {
         let pool = connect_and_migrate(&settings.database.url, 2, 0)
             .await
             .unwrap();
-        let backend = open_vector_backend(&settings.milvus).await.unwrap();
+        let backend = open_vector_backend(&settings.milvus, settings.memory.vector_quant_paths)
+            .await
+            .unwrap();
         let resolver = Arc::new(TestResolver::default());
         let sink: Arc<dyn MetricsSink> = Arc::new(NoopMetricsSink);
         let resolver_dyn: Arc<dyn CredentialResolver> = resolver.clone();

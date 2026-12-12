@@ -176,22 +176,16 @@ pub(crate) fn quant_enabled() -> bool {
     })
 }
 
-/// 路径表是否也维护 int8 粗排副本（在 [`quant_enabled`] 之上按表关闭；全局关闭时路径表必然关闭）。
-/// 默认开启，与引入本开关之前一致；`OCE_VECTOR_QUANT_PATHS=off` 只关路径表。
-///
-/// 关闭后路径检索的打分路径：[`search`] 里 `use_quant == false`，对 scope 内每一行用精排副本（f16 时先转 f32）
-/// 与查询做精确点积，堆里保留 top-k（同分按 path_id 升序），返回的就是精确 top-k。开启时先用 int8 近似分取
-/// `max(10k, 100)` 个候选，再对候选用同一个精确点积重排取 top-k：同一行两种模式的分数逐位相同，只有真 top-k
-/// 落在粗排候选池之外时开启模式才会漏掉它，所以关闭后的结果与开启时一致或更精确。
-/// 代价是扫描读 f16 副本（每行 2×维度字节）而不是 int8（每行 1×维度字节）；路径表行数约为 chunk 表的 40%，
-/// 检索 top_k = 20 且 scope 限定在工作集内，精排全扫描的绝对耗时小。省下的内存 = 路径行数 × (维度 + 4) 字节。
-pub(crate) fn quant_paths_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("OCE_VECTOR_QUANT_PATHS")
-            .map_or(true, |v| !matches!(v.as_str(), "off" | "0" | "false"))
-    })
-}
+// 路径表是否也维护 int8 粗排副本（`OCE_VECTOR_QUANT_PATHS`，在 [`quant_enabled`] 之上按表关闭）由配置加载器读取、
+// 装配层经 `open_vector_backend` 显式传入（见 `EmbeddedVectorStore::open_with_quant_paths`），这里不读进程环境：
+// 它可能写在个人模式 `.env` 或 `--env-file` 里。
+//
+// 关闭后路径检索的打分路径：[`search`] 里 `use_quant == false`，对 scope 内每一行用精排副本（f16 时先转 f32）
+// 与查询做精确点积，堆里保留 top-k（同分按 path_id 升序），返回的就是精确 top-k。开启时先用 int8 近似分取
+// `max(10k, 100)` 个候选，再对候选用同一个精确点积重排取 top-k：同一行两种模式的分数逐位相同，只有真 top-k
+// 落在粗排候选池之外时开启模式才会漏掉它，所以关闭后的结果与开启时一致或更精确。
+// 代价是扫描读 f16 副本（每行 2×维度字节）而不是 int8（每行 1×维度字节）；路径表行数约为 chunk 表的 40%，
+// 检索 top_k = 20 且 scope 限定在工作集内，精排全扫描的绝对耗时小。省下的内存 = 路径行数 × (维度 + 4) 字节。
 
 /// 是否把精排向量副本存成 f16（省一半内存，分数误差约 1e-5 量级，实测 Top-1 不变）。默认开启；
 /// `OCE_VECTOR_F16=off` 回到 f32 副本（结果与未引入 f16 时逐位相同）。

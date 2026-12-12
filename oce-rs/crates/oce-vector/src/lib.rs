@@ -28,7 +28,11 @@ pub struct VectorBackend {
 }
 
 /// `settings.is_remote()` 走 Milvus REST（并确保集合就绪）；否则 `endpoint` 视为本地文件路径走嵌入式。
-pub async fn open_vector_backend(settings: &MilvusSettings) -> OceResult<VectorBackend> {
+/// `quant_paths`：嵌入式向量库的路径表是否维护 int8 粗排副本（配置 `OCE_VECTOR_QUANT_PATHS`，Milvus 不适用）。
+pub async fn open_vector_backend(
+    settings: &MilvusSettings,
+    quant_paths: bool,
+) -> OceResult<VectorBackend> {
     if settings.is_remote() {
         let store = Arc::new(MilvusRestStore::new(settings)?);
         store.ensure_collections().await?;
@@ -44,7 +48,10 @@ pub async fn open_vector_backend(settings: &MilvusSettings) -> OceResult<VectorB
                 oce_core::OceError::Infrastructure(format!("创建向量库目录失败 {parent:?}: {e}"))
             })?;
         }
-        let store = Arc::new(EmbeddedVectorStore::open(&path, settings.dense_dim).await?);
+        let store = Arc::new(
+            EmbeddedVectorStore::open_with_quant_paths(&path, settings.dense_dim, quant_paths)
+                .await?,
+        );
         Ok(VectorBackend {
             search: store.clone(),
             index: store.clone(),
@@ -65,8 +72,30 @@ mod tests {
             dense_dim: 4,
             ..Default::default()
         };
-        let backend = open_vector_backend(&settings).await.unwrap();
+        let backend = open_vector_backend(&settings, true).await.unwrap();
         let stat = backend.index.stats().await.unwrap();
         assert_eq!(stat.mode, "embedded");
+    }
+
+    /// 路径表 int8 副本由调用方显式指定（装配层传入配置值），不再读进程环境。
+    #[tokio::test]
+    async fn factory_applies_explicit_path_quant_switch() {
+        if !crate::kernel::quant_enabled() {
+            // 全局关闭 int8（`OCE_VECTOR_QUANT=off`）时两张表都没有粗排副本，这里无从区分。
+            return;
+        }
+        for quant_paths in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let settings = MilvusSettings {
+                endpoint: dir.path().join("vec.db").to_string_lossy().into_owned(),
+                dense_dim: 4,
+                ..Default::default()
+            };
+            let backend = open_vector_backend(&settings, quant_paths).await.unwrap();
+            let stat = backend.index.stats().await.unwrap();
+            let memory = |i: usize| stat.collections[i].memory.clone().unwrap();
+            assert!(memory(0).quant, "chunk 表不受影响");
+            assert_eq!(memory(1).quant, quant_paths);
+        }
     }
 }
