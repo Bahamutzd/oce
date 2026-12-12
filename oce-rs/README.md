@@ -172,6 +172,18 @@ docker compose up -d --build
   开启 LLM 重排、翻译模式都不拆分，与关闭时一致；任一子问题调用失败或降级时回退到整句重排。
 - `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10，0 关闭）：Linux glibc 下，建索引之后按此间隔调用一次 `malloc_trim(0)`，
   把分配器留住的空闲堆内存还给系统（大仓库建完索引可少占约 200 MB）；其它平台无效。
+  `/batch-upload`、`/admin/gc` 处理完与启动加载完成后也会请求一次整理（约 1 秒内合并，两次整理至少间隔一个检查周期）。
+- `OCE_SQLITE_IDLE_RELEASE_SECS`（默认 30，0 关闭）：向量库与元数据库的 SQLite 连接静默满这么久后释放页缓存，
+  向量库回读连接池只保留最近用过的 1 条空闲连接；只在空闲时做，不影响热查询。
+- `OCE_VECTOR_QUANT_PATHS`（默认开启）：设为 `off` 时只给路径表关闭 int8 粗排副本（路径检索改为对 f16 副本精确扫描），
+  生产规模约省 28 MB；`OCE_VECTOR_QUANT=off` 时两张表都没有 int8 副本。
+- `EMBED_CHUNK_BATCH_SIZE`（默认 64）/ `EMBED_SYNC_GROUP_CONCURRENCY`（默认 2）：建索引的逻辑嵌入批大小与同步上传同时在途的
+  blob 组数（滚动补位）。渠道实际单请求条数、字符上限、并发在模型分组的渠道上设置（`max_batch_size` / `max_batch_chars` /
+  `max_concurrency`）；moark 每个密钥的吞吐基本固定，并发调高只会拉长单请求耗时，见方案 §9.15。
+- 观测：`/admin/model-groups/runtime` 的每个渠道给出生效的并发与装批上限、成功请求耗时 p50/p95、每请求条数分布与装批结束原因、
+  平均在途数与繁忙占比、按流量类型（建索引正文 / 建索引路径 / 查询）的请求数与 token；`/admin/reports/retrieval` 的
+  `recent_segments` 给出最近 512 次检索送重排的候选数与输入量、拆分子问题数与最慢一路、查询嵌入、exact 执行情况的 p50/p95；
+  `/admin/reports/storage` 给出进程内存、glibc 堆（在用 / 空闲 / 可归还）、SQLite 内存与两张向量表的分项内存。
 
 与 Python 版行为不同之处：
 
