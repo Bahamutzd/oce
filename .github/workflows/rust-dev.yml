@@ -1,0 +1,139 @@
+name: Rust dev
+
+# 开发分支（dev/**）的快速检查：只跑 Linux 上的 fmt / clippy / test，结果写回 ci-results 分支。
+# 原 8 核测试机已撤，子 agent 没有本地 cargo；匿名 GitHub API 每小时只有 60 次且下载日志要登录，
+# 所以把结果（状态、错误摘要、日志、rustfmt 补丁）提交到 ci-results 分支，用 git fetch 取，不占 API 配额。
+# 提交信息里可写 [ci-crates: a,b] 只检查这些 crate，写 [ci-release] 额外构建 release 二进制并上传 artifact。
+on:
+  push:
+    branches: ["dev/**"]
+
+concurrency:
+  group: rust-dev-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+defaults:
+  run:
+    working-directory: oce-rs
+
+jobs:
+  # 作业 id 与 rust.yml 的 check 相同，rust-cache 的键一致，新分支第一次就能恢复 master 的编译缓存。
+  check:
+    name: dev check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: oce-rs
+
+      - name: 解析检查范围
+        id: scope
+        run: |
+          msg=$(git log -1 --format=%B)
+          crates=$(printf '%s\n' "$msg" | sed -n 's/.*\[ci-crates: *\([^]]*\)\].*/\1/p' | head -1 | tr -d ' ')
+          args="--workspace"
+          if [ -n "$crates" ]; then
+            args=""
+            IFS=, read -ra list <<< "$crates"
+            for c in "${list[@]}"; do args="$args -p $c"; done
+          fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+          echo "crates=${crates:-workspace}" >> "$GITHUB_OUTPUT"
+          if printf '%s' "$msg" | grep -q '\[ci-release\]'; then echo "release=1" >> "$GITHUB_OUTPUT"; fi
+
+      - name: fmt / clippy / test
+        id: run
+        env:
+          ARGS: ${{ steps.scope.outputs.args }}
+          RELEASE: ${{ steps.scope.outputs.release }}
+        run: |
+          set +e
+          : > ci.log; : > rcs.txt
+          step() {
+            local name=$1; shift
+            echo "===== [$name] $*" >> ci.log
+            local t0=$SECONDS
+            "$@" >> ci.log 2>&1
+            local rc=$?
+            echo "===== [$name] exit=$rc ($((SECONDS - t0))s)" >> ci.log
+            echo "$name=$rc" >> rcs.txt
+          }
+          step fmt cargo fmt --all --check
+          # 生成可直接 git apply 的格式化补丁（子 agent 本地没有 rustfmt）。
+          cargo fmt --all && git diff > fmt.patch && git checkout -- .
+          step clippy cargo clippy $ARGS --all-targets --locked -- -D warnings
+          step test cargo test $ARGS --locked --no-fail-fast
+          if [ "$RELEASE" = 1 ]; then
+            step release cargo build --release --locked --bin oce --bin oce-fake-model
+            if [ -f target/release/oce ]; then
+              tar -C target/release -czf oce-linux-x86_64.tar.gz oce oce-fake-model
+            fi
+          fi
+          if grep -qv '=0$' rcs.txt; then echo "ok=0" >> "$GITHUB_OUTPUT"; else echo "ok=1" >> "$GITHUB_OUTPUT"; fi
+
+      - name: 上传 release 二进制
+        if: steps.scope.outputs.release == '1' && hashFiles('oce-rs/oce-linux-x86_64.tar.gz') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: oce-linux-x86_64
+          path: oce-rs/oce-linux-x86_64.tar.gz
+          retention-days: 7
+
+      - name: 写回 ci-results 分支
+        if: always()
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCOPE: ${{ steps.scope.outputs.crates }}
+          OK: ${{ steps.run.outputs.ok }}
+        run: |
+          set -u
+          name=${GITHUB_REF_NAME#dev/}; name=${name//\//-}
+          out=$(mktemp -d)/$name; mkdir -p "$out"
+          src=oce-rs
+          {
+            echo "sha=$GITHUB_SHA"
+            echo "run_id=$GITHUB_RUN_ID"
+            echo "scope=$SCOPE"
+            echo "ok=${OK:-0}"
+            cat "$src/rcs.txt" 2>/dev/null || echo "rcs=missing"
+            echo "finished=$(date -u +%FT%TZ)"
+          } > "$out/status.txt"
+          if [ -f "$src/ci.log" ]; then
+            # 错误摘要：编译错误/警告的定位行、失败测试、panic 与各步结果。
+            grep -nE '^(error|warning)(\[|:)|^ *--> |FAILED|panicked at|^test result|^failures:|^---- |===== \[' "$src/ci.log" | head -400 > "$out/summary.txt"
+            tail -n 400 "$src/ci.log" > "$out/tail.txt"
+            gzip -9c "$src/ci.log" > "$out/ci.log.gz"
+          fi
+          [ -s "$src/fmt.patch" ] && cp "$src/fmt.patch" "$out/fmt.patch" || rm -f "$out/fmt.patch"
+          repo="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          for i in 1 2 3 4 5 6; do
+            work=$(mktemp -d)
+            if git clone -q --depth 1 --branch ci-results "$repo" "$work" 2>/dev/null; then :; else
+              git init -q "$work" && git -C "$work" checkout -q --orphan ci-results
+            fi
+            rm -rf "$work/$name" && cp -r "$out" "$work/$name"
+            git -C "$work" add -A
+            git -C "$work" -c user.name=oce-ci -c user.email=oce-ci@users.noreply.github.com \
+              commit -q -m "ci-results: $name ${GITHUB_SHA:0:12}" || true
+            if git -C "$work" push -q "$repo" HEAD:refs/heads/ci-results; then exit 0; fi
+            sleep $((i * 3))
+          done
+          echo "写回 ci-results 失败" >&2; exit 1
+
+      - name: 结论
+        if: steps.run.outputs.ok != '1'
+        run: exit 1
