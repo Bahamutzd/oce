@@ -90,6 +90,10 @@ pub struct EmbeddingSettings {
     pub tpm_burst_tokens: u64,
     /// 乐观启动（`EMBED_TPM_OPTIMISTIC_START`，默认关闭）：首次 429 前不限速，之后切到稳态速率。
     pub tpm_optimistic_start: bool,
+    /// 同步嵌入（无队列的个人模式）同时在途的 blob 组数（`EMBED_SYNC_GROUP_CONCURRENCY`，默认 2）。
+    /// 每组 32 个文件，任一组完成立即补下一组；组内嵌入并发另受渠道 `max_concurrency` 约束，
+    /// 调大会同时增加驻留原文与对上游的在途请求。
+    pub sync_group_concurrency: usize,
 }
 
 impl Default for EmbeddingSettings {
@@ -113,6 +117,7 @@ impl Default for EmbeddingSettings {
             tpm_limit: 0,
             tpm_burst_tokens: 0,
             tpm_optimistic_start: false,
+            sync_group_concurrency: 2,
         }
     }
 }

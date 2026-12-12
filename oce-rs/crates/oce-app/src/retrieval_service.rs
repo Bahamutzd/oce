@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
 use oce_core::blob::BlobStatus;
 use oce_core::chain::Chain;
 use oce_core::metrics::MetricsSink;
@@ -103,6 +105,8 @@ pub struct RetrievalService {
     /// 监控开启且 `retrieval_audit_enabled`。
     audit_enabled: bool,
     store_query_text: bool,
+    /// 同步嵌入同时在途的 blob 组数（`embedding.sync_group_concurrency`）。
+    sync_group_concurrency: usize,
     added_cache: AddedScopeCache,
 }
 
@@ -116,6 +120,7 @@ pub(crate) struct RetrievalServiceDeps {
     pub sink: Arc<dyn MetricsSink>,
     pub audit_enabled: bool,
     pub store_query_text: bool,
+    pub sync_group_concurrency: usize,
 }
 
 impl RetrievalService {
@@ -129,6 +134,7 @@ impl RetrievalService {
             sink,
             audit_enabled,
             store_query_text,
+            sync_group_concurrency,
         } = deps;
         Self {
             uow_factory,
@@ -139,30 +145,39 @@ impl RetrievalService {
             sink,
             audit_enabled,
             store_query_text,
+            sync_group_concurrency,
             added_cache: AddedScopeCache::default(),
         }
     }
 
-    /// 同步模式下把 pending blob 嵌入完。分组避免一次装载过多原文；每两组并发，
-    /// 让一组的切块与写库和另一组的嵌入网络等待重叠（组内嵌入并发已受 max_concurrency 约束，
-    /// 只开两组，避免对上游模型服务的总并发翻倍以上）。
+    /// 同步模式下把 pending blob 嵌入完。分组避免一次装载过多原文；最多 `sync_group_concurrency` 组在途，
+    /// 任一组完成立即补下一组（滚动补位）：一组的切块与写库和其它组的嵌入网络等待重叠，
+    /// 慢组也不会让其它槽位空等到它结束。组内嵌入并发已受 max_concurrency 约束，组数不宜开大，
+    /// 避免对上游模型服务的总并发成倍增加。
+    ///
+    /// 首个错误立即返回：其余在途组随 `running` 一起被丢弃（与原来成对 `try_join!` 的语义一致），
+    /// 之后不再取新组；被丢弃的组走不到置 ready 那一步，blob 保持 pending。
     async fn embed_sync(&self, names: &[String]) -> OceResult<()> {
-        // 两两成对并发；不用 stream 组合子的闭包，避免 async_trait 下的高阶生命周期推断失败。
+        // 在途组统一装成 boxed future 再放进 FuturesUnordered：不用 stream 组合子的闭包，
+        // 避免 async_trait 下的高阶生命周期推断失败。
+        let limit = self.sync_group_concurrency.max(1);
         let mut groups = names.chunks(SYNC_EMBED_BLOB_BATCH);
-        while let Some(first) = groups.next() {
-            match groups.next() {
-                Some(second) => {
-                    futures::try_join!(
-                        self.indexing.embed_pending(first, true),
-                        self.indexing.embed_pending(second, true)
-                    )?;
+        let mut running: FuturesUnordered<BoxFuture<'_, OceResult<usize>>> =
+            FuturesUnordered::new();
+        loop {
+            while running.len() < limit {
+                let Some(group) = groups.next() else {
+                    break;
+                };
+                running.push(Box::pin(self.indexing.embed_pending(group, true)));
+            }
+            match running.next().await {
+                Some(result) => {
+                    result?;
                 }
-                None => {
-                    self.indexing.embed_pending(first, true).await?;
-                }
+                None => return Ok(()),
             }
         }
-        Ok(())
     }
 
     /// 推进或新建 checkpoint 链，返回新 token。
