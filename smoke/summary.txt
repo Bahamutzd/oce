@@ -1,0 +1,10 @@
+1:===== [fmt] cargo fmt --all --check
+2:===== [fmt] exit=0 (2s)
+3:===== [clippy] cargo clippy -p oce-alloc --all-targets --locked -- -D warnings
+44:===== [clippy] exit=0 (14s)
+45:===== [test] cargo test -p oce-alloc --locked --no-fail-fast
+67:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+73:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+75:===== [test] exit=0 (6s)
+76:===== [release] cargo build --release --locked --bin oce --bin oce-fake-model
+671:===== [release] exit=0 (203s)
