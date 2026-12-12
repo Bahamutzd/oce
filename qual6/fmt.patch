@@ -1,17 +1,60 @@
+diff --git a/oce-rs/crates/oce-store/src/ident_rank.rs b/oce-rs/crates/oce-store/src/ident_rank.rs
+index 0c0a189..4db46d8 100644
+--- a/oce-rs/crates/oce-store/src/ident_rank.rs
++++ b/oce-rs/crates/oce-store/src/ident_rank.rs
+@@ -1633,8 +1633,10 @@ mod tests {
+     /// 走一遍通道里的计分：先按全部候选算注解噪声位，再逐个按剥离后的权重计分。
+     fn denoised(chunks: &[(&str, &str)], n: &[Needle]) -> Vec<Option<(u32, f64)>> {
+         let weights = vec![1.0; n.len()];
+-        let features: Vec<Vec<IdentFeature>> =
+-            chunks.iter().map(|(text, _)| score_content(text, n)).collect();
++        let features: Vec<Vec<IdentFeature>> = chunks
++            .iter()
++            .map(|(text, _)| score_content(text, n))
++            .collect();
+         let noise = annotation_noise_mask(n, features.iter().map(|f| handler_mask(f, &weights)));
+         chunks
+             .iter()
+@@ -1680,7 +1682,10 @@ mod tests {
+             Some(after),
+             chunk_score(&score_content(sm4_only, &n), &w, &n, "both.java")
+         );
+-        assert!((before.1 - after.1 - 101.0).abs() < 1e-9, "{before:?} {after:?}");
++        assert!(
++            (before.1 - after.1 - 101.0).abs() < 1e-9,
++            "{before:?} {after:?}"
++        );
+ 
+         // 没有任何处理用法：不过滤、不重算，贴注解的 chunk 就是仅有的证据。
+         let out = denoised(&[(noisy, "c0.java"), (both, "both.java")], &n);
+@@ -1698,7 +1703,12 @@ mod tests {
+         );
+         assert_eq!(
+             named[1],
+-            chunk_score(&score_content(sm4_only, &n), &w, &n, "web/CestcIgnoreDemo.java")
++            chunk_score(
++                &score_content(sm4_only, &n),
++                &w,
++                &n,
++                "web/CestcIgnoreDemo.java"
++            )
+         );
+     }
+ 
 diff --git a/oce-rs/crates/oce-store/src/symbol.rs b/oce-rs/crates/oce-store/src/symbol.rs
-index 79a9170..caa6a5b 100644
+index a2e00c4..5311ff6 100644
 --- a/oce-rs/crates/oce-store/src/symbol.rs
 +++ b/oce-rs/crates/oce-store/src/symbol.rs
-@@ -451,7 +451,11 @@ mod tests {
-                 vec!["mid7".to_owned()],
-                 vec!["common3".to_owned()],
-                 vec!["hot".to_owned()],
--                vec![format!("Svc{probe}"), "mid7".to_owned(), "common3".to_owned()],
-+                vec![
-+                    format!("Svc{probe}"),
-+                    "mid7".to_owned(),
-+                    "common3".to_owned(),
-+                ],
-             ] {
-                 let mut best = Duration::MAX;
-                 let mut hits = Vec::new();
+@@ -494,7 +494,11 @@ mod tests {
+                 .unwrap();
+             let count_only = t.elapsed();
+             let t = Instant::now();
+-            let rows = sqlx::query(narrow_sql).bind(id).fetch_all(sqlite).await.unwrap();
++            let rows = sqlx::query(narrow_sql)
++                .bind(id)
++                .fetch_all(sqlite)
++                .await
++                .unwrap();
+             let fetch_all = t.elapsed();
+             assert_eq!(rows.len() as i64, count);
+             let t = Instant::now();
