@@ -2,7 +2,10 @@
 //!
 //! glibc malloc 不会主动把已释放的内存还给操作系统：建完大仓库索引后，各线程 arena 里会留下几百 MB
 //! 已释放但仍计入 RSS 的空闲块（openidea 7432 文件：建完 822 MB，`malloc_trim(0)` 后约 595 MB，重启加载后 453 MB）。
-//! 这里提供一个后台任务：建索引等大批量分配之后（[`note_heap_churn`]），按固定间隔调用一次 `malloc_trim(0)`。
+//! 这里提供一个后台任务（[`spawn_trimmer`]），有两种触发：
+//! - [`note_heap_churn`]：只打标记，后台任务每个检查间隔看一次，有标记才 `malloc_trim(0)`（建索引的每一批之后）；
+//! - [`request_trim`]：「请尽快整理一次」，唤醒后台任务，合并约 1 秒内的请求后整理（大批量上传处理完、
+//!   启动加载完等阶段性大分配结束时）。两次整理之间至少隔一个检查间隔，所以整理频率上限与只用标记时相同。
 //!
 //! 只在 Linux + glibc 下生效；其它平台（macOS、Windows、musl）全部是空操作。
 //! 间隔由环境变量 `OCE_MALLOC_TRIM_INTERVAL_SECS` 控制（默认 10 秒，0 关闭）。
@@ -17,20 +20,86 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use tokio::sync::Notify;
+use tokio::time::Instant;
+
 /// 当前平台是否支持把空闲堆内存还给操作系统（Linux + glibc）。
 pub const SUPPORTED: bool = cfg!(all(target_os = "linux", target_env = "gnu"));
 
 /// 默认检查间隔。
 pub const DEFAULT_TRIM_INTERVAL: Duration = Duration::from_secs(10);
 
-/// 自上次整理以来是否发生过大批量分配/释放。
-static CHURN: AtomicBool = AtomicBool::new(false);
+/// [`request_trim`] 到达后先等这么久再整理：一个阶段的释放常分几步完成（处理函数返回后响应体、请求体才释放，
+/// 并发的另一批也可能马上收尾），等一小会儿把它们并成一次整理。
+const REQUEST_SETTLE: Duration = Duration::from_secs(1);
+
+/// 后台整理任务的触发信号。全局只有一份（[`SIGNAL`]），测试可以另建实例驱动独立的整理循环。
+struct TrimSignal {
+    /// 自上次整理以来是否发生过大批量分配/释放（[`note_heap_churn`]）。
+    churn: AtomicBool,
+    /// 是否有未处理的「尽快整理」请求（[`request_trim`]）。
+    requested: AtomicBool,
+    /// 收到过的「尽快整理」请求数（观测用）。
+    requests: AtomicU64,
+    /// 唤醒后台任务；`notify_one` 在没有等待者时保留一个许可，请求不会丢。
+    wake: Notify,
+}
+
+impl TrimSignal {
+    const fn new() -> Self {
+        Self {
+            churn: AtomicBool::new(false),
+            requested: AtomicBool::new(false),
+            requests: AtomicU64::new(0),
+            wake: Notify::const_new(),
+        }
+    }
+
+    fn request(&self) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.requested.store(true, Ordering::Release);
+        self.wake.notify_one();
+    }
+}
+
+static SIGNAL: TrimSignal = TrimSignal::new();
 /// 已执行的整理次数（观测与测试用）。
 static TRIMS: AtomicU64 = AtomicU64::new(0);
 
 /// 标记刚发生过大批量分配/释放（例如建索引的一批完成后）；成本只是一次原子写。
 pub fn note_heap_churn() {
-    CHURN.store(true, Ordering::Relaxed);
+    SIGNAL.churn.store(true, Ordering::Relaxed);
+}
+
+/// 请求后台任务尽快整理一次（阶段性的大分配刚结束时调用，例如大批量上传处理完、启动加载完）。
+///
+/// 只是置位并唤醒，成本是一次原子写加一次唤醒，可以在请求处理路径上随手调用。防抖由后台任务负责：
+/// 先等约 1 秒合并同一阶段的多次请求，且与上一次整理至少隔一个检查间隔（期间的请求并入下一次，不会丢）。
+/// 后台任务没有启动（不支持的平台、间隔为 0）时什么也不做。
+pub fn request_trim() {
+    SIGNAL.request();
+}
+
+/// 已收到的「尽快整理」请求数（含被合并的）。
+pub fn trim_request_count() -> u64 {
+    SIGNAL.requests.load(Ordering::Relaxed)
+}
+
+/// 作用域结束时（正常返回、`?` 提前返回或请求被取消而丢弃 future）调用一次 [`request_trim`]。
+#[must_use = "守卫被丢弃时才发出整理请求，请绑定到变量上"]
+#[derive(Debug, Default)]
+pub struct TrimOnDrop(());
+
+impl TrimOnDrop {
+    pub fn new() -> Self {
+        Self(())
+    }
+}
+
+impl Drop for TrimOnDrop {
+    fn drop(&mut self) {
+        request_trim();
+    }
 }
 
 /// 已执行的整理次数。
@@ -68,27 +137,71 @@ pub fn trim_interval_from_env() -> Duration {
         .map_or(DEFAULT_TRIM_INTERVAL, Duration::from_secs)
 }
 
-/// 启动后台整理任务：每隔 `interval` 检查一次，期间调用过 [`note_heap_churn`] 才整理（在阻塞线程池里执行）。
-/// 不支持的平台或 `interval` 为 0 时不启动，返回 `None`。必须在 tokio 运行时内调用。
+/// 后台整理的节奏。
+#[derive(Debug, Clone, Copy)]
+struct TrimPolicy {
+    /// 检查 [`note_heap_churn`] 标记的间隔。
+    interval: Duration,
+    /// 「尽快整理」请求的合并等待。
+    settle: Duration,
+    /// 因请求而整理时，与上一次整理的最小间隔。
+    min_gap: Duration,
+}
+
+/// 启动后台整理任务（整理在阻塞线程池里执行）：
+/// - 每隔 `interval` 检查一次，期间调用过 [`note_heap_churn`] 才整理；
+/// - 收到 [`request_trim`] 时立即醒来，合并约 1 秒内的请求后整理，但与上一次整理至少隔 `interval`
+///   （不足时推迟到满 `interval`，期间的请求并入这一次）；每次整理后检查节拍重新计时。
+///
+/// 两种触发合起来，整理频率上限仍是每 `interval` 一次。不支持的平台或 `interval` 为 0 时不启动，返回 `None`。
+/// 必须在 tokio 运行时内调用。
 pub fn spawn_trimmer(interval: Duration) -> Option<tokio::task::JoinHandle<()>> {
     if !SUPPORTED || interval.is_zero() {
         return None;
     }
-    Some(tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await; // 第一次立即返回，跳过。
-        loop {
-            ticker.tick().await;
-            if !CHURN.swap(false, Ordering::Relaxed) {
-                continue;
-            }
-            match tokio::task::spawn_blocking(trim_now).await {
-                Ok(released) => tracing::debug!(released, "malloc_trim 完成"),
-                Err(error) => tracing::warn!(%error, "malloc_trim 任务失败"),
-            }
+    let policy = TrimPolicy {
+        interval,
+        settle: REQUEST_SETTLE.min(interval),
+        min_gap: interval,
+    };
+    Some(tokio::spawn(trim_loop(&SIGNAL, policy, trim_now)))
+}
+
+async fn trim_loop<F>(signal: &'static TrimSignal, policy: TrimPolicy, trim: F)
+where
+    F: Fn() -> bool + Clone + Send + 'static,
+{
+    let mut ticker = tokio::time::interval(policy.interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await; // 第一次立即返回，跳过。
+    let mut last: Option<Instant> = None;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            () = signal.wake.notified() => {}
         }
-    }))
+        if signal.requested.swap(false, Ordering::AcqRel) {
+            // 防抖：先等合并窗口，再补足与上次整理的最小间隔；等待期间新到的请求都并入这一次。
+            tokio::time::sleep(policy.settle).await;
+            if let Some(gap) = last.map(|t| t.elapsed())
+                && gap < policy.min_gap
+            {
+                tokio::time::sleep(policy.min_gap - gap).await;
+            }
+            signal.requested.store(false, Ordering::Release);
+        } else if !signal.churn.load(Ordering::Acquire) {
+            continue;
+        }
+        // 这次整理同时覆盖了标记（若有）。
+        signal.churn.store(false, Ordering::Release);
+        match tokio::task::spawn_blocking(trim.clone()).await {
+            Ok(released) => tracing::debug!(released, "malloc_trim 完成"),
+            Err(error) => tracing::warn!(%error, "malloc_trim 任务失败"),
+        }
+        last = Some(Instant::now());
+        // 节拍从这次整理之后重新计时：标记触发的下一次整理至少再隔一个间隔。
+        ticker.reset();
+    }
 }
 
 // ------------------------------------------------------------------ 内存账本
@@ -331,16 +444,135 @@ mod tests {
         note_heap_churn();
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            if !CHURN.load(Ordering::Relaxed) && trim_count() > before {
+            if !SIGNAL.churn.load(Ordering::Relaxed) && trim_count() > before {
                 break;
             }
         }
         assert!(
-            !CHURN.load(Ordering::Relaxed),
+            !SIGNAL.churn.load(Ordering::Relaxed),
             "标记后应在若干个间隔内被后台任务取走"
         );
         assert!(trim_count() > before, "取走标记后应整理一次");
         handle.abort();
+    }
+
+    /// 用独立的信号与计数驱动整理循环（不碰全局状态，和其它测试并行也互不干扰）。
+    fn start_loop(
+        signal: &'static TrimSignal,
+        count: &'static AtomicU64,
+        interval: Duration,
+        settle: Duration,
+        min_gap: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let policy = TrimPolicy {
+            interval,
+            settle,
+            min_gap,
+        };
+        tokio::spawn(trim_loop(signal, policy, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            true
+        }))
+    }
+
+    async fn wait_until(deadline: Duration, cond: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < deadline {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cond()
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// 请求在合并窗口后立即整理，不必等检查间隔（这里间隔是 1 小时）；紧接着的请求受最小间隔约束，不会马上再整理。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_trims_soon_without_waiting_for_interval() {
+        static SIG: TrimSignal = TrimSignal::new();
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let handle = start_loop(&SIG, &COUNT, HOUR, Duration::from_millis(10), HOUR);
+        SIG.request();
+        assert!(
+            wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) == 1).await,
+            "请求后应很快整理一次"
+        );
+        for _ in 0..20 {
+            SIG.request();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(COUNT.load(Ordering::SeqCst), 1, "最小间隔内不应再整理");
+        handle.abort();
+    }
+
+    /// 合并窗口内的一串请求只整理一次。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn burst_of_requests_coalesces_into_one_trim() {
+        static SIG: TrimSignal = TrimSignal::new();
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let handle = start_loop(
+            &SIG,
+            &COUNT,
+            HOUR,
+            Duration::from_millis(300),
+            Duration::from_millis(1),
+        );
+        for _ in 0..50 {
+            SIG.request();
+        }
+        assert!(wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) >= 1).await);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(SIG.requests.load(Ordering::SeqCst), 50);
+        handle.abort();
+    }
+
+    /// 最小间隔内到达的请求被推迟到间隔满后再整理（不丢）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_within_min_gap_is_deferred_not_dropped() {
+        static SIG: TrimSignal = TrimSignal::new();
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let min_gap = Duration::from_millis(600);
+        let handle = start_loop(&SIG, &COUNT, HOUR, Duration::from_millis(5), min_gap);
+        SIG.request();
+        assert!(wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) == 1).await);
+        let first = Instant::now();
+        SIG.request();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(COUNT.load(Ordering::SeqCst), 1, "间隔未满不整理");
+        assert!(wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) == 2).await);
+        assert!(first.elapsed() >= min_gap - Duration::from_millis(100));
+        handle.abort();
+    }
+
+    /// 请求触发的整理同时清掉标记，且节拍重新计时：不会紧跟着再因标记整理一次。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_trim_also_covers_churn_mark() {
+        static SIG: TrimSignal = TrimSignal::new();
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let interval = Duration::from_millis(500);
+        let handle = start_loop(&SIG, &COUNT, interval, Duration::from_millis(5), interval);
+        SIG.churn.store(true, Ordering::SeqCst);
+        SIG.request();
+        assert!(wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) == 1).await);
+        assert!(!SIG.churn.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(COUNT.load(Ordering::SeqCst), 1);
+        // 之后再打标记：照常在后面的节拍整理。
+        SIG.churn.store(true, Ordering::SeqCst);
+        assert!(wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) == 2).await);
+        handle.abort();
+    }
+
+    #[test]
+    fn trim_on_drop_sends_one_request() {
+        let before = trim_request_count();
+        {
+            let _guard = TrimOnDrop::new();
+        }
+        assert!(trim_request_count() > before);
     }
 
     /// 堆统计：支持的平台上各项自洽，且持有一块大分配时能看到它（在用或 mmap 大块里）。
