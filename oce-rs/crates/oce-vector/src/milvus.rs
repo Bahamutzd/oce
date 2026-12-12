@@ -582,6 +582,8 @@ impl VectorIndex for MilvusRestStore {
                     name: name.clone(),
                     rows,
                     est_bytes: rows * (self.settings.dense_dim as i64 * 4),
+                    // 向量在 Milvus 进程里，本进程不持有，没有内存分项。
+                    memory: None,
                 }),
                 Ok(None) => {}
                 Err(e) => error = Some(e.to_string()),

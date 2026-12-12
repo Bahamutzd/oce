@@ -1652,6 +1652,7 @@ name = "oce-alloc"
 version = "0.3.1"
 dependencies = [
  "libc",
+ "libsqlite3-sys",
  "tokio",
  "tracing",
 ]

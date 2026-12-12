@@ -272,11 +272,49 @@ pub struct DataFileStat {
     pub bytes: i64,
 }
 
+/// `est_bytes` 是历史口径：精排副本（f16/f32）+ 常驻字符串长度，不含 int8 粗排副本与各种结构开销。
+/// 真实常驻内存看 `memory`（只有嵌入式后端给出，Milvus 为 null）。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct VectorCollectionStat {
     pub name: String,
     pub rows: i64,
     pub est_bytes: i64,
+    pub memory: Option<VectorMemoryStat>,
+}
+
+/// 嵌入式向量表常驻内存的分项估算（字节）。按各容器的已分配容量计；小块字符串按 glibc 64 位块模型
+/// （8 字节块头、16 字节对齐、最小 32 字节）折算，哈希表按 hashbrown 的桶数折算；不含分配器碎片。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VectorMemoryStat {
+    /// 是否维护 int8 粗排副本。
+    pub quant: bool,
+    /// 精排副本每个元素的字节数（f16 = 2，f32 = 4）。
+    pub vector_elem_bytes: i64,
+    /// 精排副本有效字节（行数 × 维度 × 元素字节）。
+    pub vector_bytes: i64,
+    /// 精排副本已分配容量（按每段 8192 行整段预留，含末段未用部分）。
+    pub vector_alloc_bytes: i64,
+    /// int8 粗排副本有效字节（行数 × 维度）+ 每行缩放系数；未启用为 0。
+    pub quant_bytes: i64,
+    /// int8 粗排副本与缩放系数的已分配容量。
+    pub quant_alloc_bytes: i64,
+    /// 每行定长结构（元数据结构体、id 句柄、行 → blob 映射）的 Vec 容量。
+    pub row_struct_bytes: i64,
+    /// 堆上字符串：行 id 与 blob 名（含 Arc 计数头）、元数据字符串（路径、content_hash、常驻正文）。
+    pub string_bytes: i64,
+    /// 行 id → 行号、blob 名 → blob id 两张哈希表。
+    pub hash_bytes: i64,
+    /// blob → 行号倒排（外层与各 blob 的行号 Vec 容量）。
+    pub blob_rows_bytes: i64,
+    /// blob 名单解析缓存。
+    pub resolve_cache_bytes: i64,
+    /// 以上各项（用已分配容量）之和。
+    pub total_bytes: i64,
+    /// 已分配的 blob id 数（id 不回收，含删除后留下的空槽）与仍有行的 blob 数。
+    pub interned_blobs: i64,
+    pub live_blobs: i64,
+    /// 精排副本的段数。
+    pub segments: i64,
 }
 
 /// mode: "embedded"（本地文件）| "remote"（Milvus）| "unavailable"。
@@ -288,6 +326,49 @@ pub struct VectorStoreStat {
     pub error: Option<String>,
 }
 
+/// 进程内存分项（Linux `/proc/self/status`，字节）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ProcessMemoryStat {
+    pub rss_bytes: i64,
+    pub rss_anon_bytes: i64,
+    pub rss_file_bytes: i64,
+    pub rss_shmem_bytes: i64,
+    pub swap_bytes: i64,
+    pub threads: i64,
+}
+
+/// glibc 分配器统计（`mallinfo2`，全部 arena 汇总，字节）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AllocatorStat {
+    /// 各 arena 向系统申请、仍未归还的堆总量（不含单独 mmap 的大块）。
+    pub arena_bytes: i64,
+    /// 其中被活对象持有的部分。
+    pub in_use_bytes: i64,
+    /// 其中已释放、滞留在分配器里的空闲块（trim 只能归还其中的整页）。
+    pub free_bytes: i64,
+    /// 单独 mmap 的大块总量与个数（释放即归还，不会滞留）。
+    pub mmap_bytes: i64,
+    pub mmap_count: i64,
+    /// 主堆顶可直接截掉的空闲量。
+    pub top_releasable_bytes: i64,
+    /// 空闲块个数（碎片程度的粗略指标）。
+    pub free_chunks: i64,
+    /// 进程启动以来执行过的 `malloc_trim` 次数。
+    pub trim_count: i64,
+}
+
+/// SQLite 进程级内存（sqlx 与 rusqlite 共用同一份库，覆盖全部连接，字节）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SqliteMemoryStat {
+    pub used_bytes: i64,
+    pub highwater_bytes: i64,
+    /// 其中页缓存走堆分配的部分。
+    pub page_cache_bytes: i64,
+    /// 未释放的分配个数。
+    pub allocations: i64,
+}
+
+/// `process_memory` / `allocator` / `sqlite_memory` 由服务层在返回前填入（拿不到的平台为 null）。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct StorageReport {
     pub dialect: String,
@@ -297,6 +378,9 @@ pub struct StorageReport {
     pub data_files: Vec<DataFileStat>,
     pub data_dir_total_bytes: i64,
     pub vector: Option<VectorStoreStat>,
+    pub process_memory: Option<ProcessMemoryStat>,
+    pub allocator: Option<AllocatorStat>,
+    pub sqlite_memory: Option<SqliteMemoryStat>,
 }
 
 // ---------------------------------------------------------------- reader 端口

@@ -9,6 +9,10 @@
 //!
 //! 另提供 [`limit_arenas`]（相当于 `MALLOC_ARENA_MAX`）：给客户端这类长驻、以 I/O 为主的进程限制 arena 数量。
 //! 服务端实测限制 arena 没有收益（并发分配多），不使用。
+//!
+//! 内存账本（存储报表用，见 [`heap_stats`]、[`sqlite_memory`]、[`process_memory`]）：把进程匿名内存拆成
+//! 「分配器仍持有的活对象 / 已释放未归还的空闲块 / 单独 mmap 的大块」与「SQLite 自身持有的内存」，
+//! 与向量索引的分项估算一起对账，找出 RSS 里说不清来源的部分。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -87,6 +91,143 @@ pub fn spawn_trimmer(interval: Duration) -> Option<tokio::task::JoinHandle<()>> 
     }))
 }
 
+// ------------------------------------------------------------------ 内存账本
+
+/// glibc 分配器统计（`mallinfo2`，汇总全部 arena），单位字节。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeapStats {
+    /// 各 arena 经 brk/mmap 堆段向系统申请、仍未归还的总量（`arena`，不含单独 mmap 的大块）。
+    pub arena_bytes: u64,
+    /// 其中仍被活对象持有的部分（`uordblks`）。
+    pub in_use_bytes: u64,
+    /// 其中已释放、留在分配器里的空闲块（`fordblks`）；`malloc_trim` 只能把其中的整页还给系统，
+    /// 被活对象夹住的碎片还不回去，所以它不等于 trim 能省下的量。
+    pub free_bytes: u64,
+    /// 单独 mmap 的大块（`hblkhd`）及其个数（`hblks`）：这类块释放时立即还给系统，不会滞留。
+    pub mmap_bytes: u64,
+    pub mmap_count: u64,
+    /// 主堆顶可以直接截掉的空闲量（`keepcost`）。
+    pub top_releasable_bytes: u64,
+    /// 空闲块个数（`ordblks`）：碎片程度的粗略指标。
+    pub free_chunks: u64,
+}
+
+/// 读取 glibc 分配器统计；非 Linux glibc 平台为 `None`。
+///
+/// `mallinfo2` 会依次锁住每个 arena 并遍历空闲链表，大堆上约毫秒级，只适合报表这类按需调用。
+pub fn heap_stats() -> Option<HeapStats> {
+    imp::heap_stats()
+}
+
+/// SQLite 自身分配器的进程级统计（字节）。
+///
+/// 计数是 SQLite 库级的全局量：sqlx（元数据库、向量库写连接）与 rusqlite（向量库加载/回读连接）链接的是
+/// 同一份 libsqlite3-sys 静态库（Cargo 只允许一个 `links = "sqlite3"` 的包），所以覆盖进程里全部 SQLite 连接。
+/// 页缓存、预编译语句、schema、lookaside 都经 `sqlite3_malloc` 计入；内存映射读的页不计入（那是文件映射）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SqliteMemory {
+    /// 当前持有的字节（`sqlite3_memory_used`）。
+    pub used_bytes: i64,
+    /// 进程启动以来的高水位（`sqlite3_memory_highwater`，不重置）。
+    pub highwater_bytes: i64,
+    /// 其中页缓存走堆分配的部分（`SQLITE_STATUS_PAGECACHE_OVERFLOW`；未配置静态页缓存时就是页缓存本身，
+    /// 但不含每条连接首次批量预分配的那一小批页）。
+    pub page_cache_bytes: i64,
+    /// 未释放的分配个数（`SQLITE_STATUS_MALLOC_COUNT`）。
+    pub allocations: i64,
+}
+
+/// 读取 SQLite 进程级内存统计（任何平台可用；从未打开过连接时全为 0）。
+pub fn sqlite_memory() -> SqliteMemory {
+    sqlite::memory()
+}
+
+/// 进程内存分项（Linux `/proc/self/status`，字节）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcessMemory {
+    /// 常驻集（`VmRSS`）= 匿名 + 文件映射 + 共享内存。
+    pub rss_bytes: u64,
+    /// 匿名常驻（`RssAnon`）：堆、线程栈、SQLite 页缓存等都在这里。
+    pub rss_anon_bytes: u64,
+    /// 文件映射常驻（`RssFile`）：程序本身、共享库、向量库 mmap 读触碰过的页。
+    pub rss_file_bytes: u64,
+    pub rss_shmem_bytes: u64,
+    /// 被换出到交换区的部分（`VmSwap`）。
+    pub swap_bytes: u64,
+    pub threads: u64,
+}
+
+/// 读取进程内存分项；非 Linux 平台或读取失败为 `None`。
+pub fn process_memory() -> Option<ProcessMemory> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .map(|text| parse_proc_status(&text))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// 解析 `/proc/<pid>/status`：内存行形如 `VmRSS:\t  12345 kB`，`Threads:` 是个数。缺失的行记 0。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_proc_status(text: &str) -> ProcessMemory {
+    let mut out = ProcessMemory::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let mut parts = value.split_whitespace();
+        let Some(n) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        let bytes = if parts.next() == Some("kB") {
+            n.saturating_mul(1024)
+        } else {
+            n
+        };
+        match key {
+            "VmRSS" => out.rss_bytes = bytes,
+            "RssAnon" => out.rss_anon_bytes = bytes,
+            "RssFile" => out.rss_file_bytes = bytes,
+            "RssShmem" => out.rss_shmem_bytes = bytes,
+            "VmSwap" => out.swap_bytes = bytes,
+            "Threads" => out.threads = n,
+            _ => {}
+        }
+    }
+    out
+}
+
+mod sqlite {
+    use libsqlite3_sys as ffi;
+
+    fn status(op: std::os::raw::c_int) -> i64 {
+        let (mut current, mut highwater) = (0i64, 0i64);
+        // SAFETY: `sqlite3_status64` 只读取库内的全局统计并写入两个调用方提供的有效 i64 出参；
+        // reset 参数为 0 不修改统计；SQLite 以 THREADSAFE=1 编译，统计读取自带互斥，任何线程可调用。
+        #[allow(unsafe_code)]
+        let rc = unsafe { ffi::sqlite3_status64(op, &mut current, &mut highwater, 0) };
+        if rc == ffi::SQLITE_OK { current } else { 0 }
+    }
+
+    pub(crate) fn memory() -> super::SqliteMemory {
+        // SAFETY: 两个函数都只读取全局内存统计（`sqlite3_memory_highwater(0)` 不重置高水位），无指针参数，
+        // 线程安全，且在 SQLite 尚未初始化时也可调用（返回 0）。
+        #[allow(unsafe_code)]
+        let (used, highwater) =
+            unsafe { (ffi::sqlite3_memory_used(), ffi::sqlite3_memory_highwater(0)) };
+        super::SqliteMemory {
+            used_bytes: used,
+            highwater_bytes: highwater,
+            page_cache_bytes: status(ffi::SQLITE_STATUS_PAGECACHE_OVERFLOW),
+            allocations: status(ffi::SQLITE_STATUS_MALLOC_COUNT),
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod imp {
     pub(crate) fn trim() -> bool {
@@ -107,6 +248,23 @@ mod imp {
         let ok = unsafe { libc::mallopt(libc::M_ARENA_MAX, value) };
         ok == 1
     }
+
+    pub(crate) fn heap_stats() -> Option<super::HeapStats> {
+        // SAFETY: `mallinfo2`（glibc ≥ 2.33；Linux 发布包在 ubuntu-latest 上构建，本来就要求更新的 glibc）
+        // 按值返回统计结构体，内部逐个加锁遍历 arena，只读不改任何分配状态，线程安全。
+        #[allow(unsafe_code)]
+        let info = unsafe { libc::mallinfo2() };
+        let n = |v: usize| v as u64;
+        Some(super::HeapStats {
+            arena_bytes: n(info.arena),
+            in_use_bytes: n(info.uordblks),
+            free_bytes: n(info.fordblks),
+            mmap_bytes: n(info.hblkhd),
+            mmap_count: n(info.hblks),
+            top_releasable_bytes: n(info.keepcost),
+            free_chunks: n(info.ordblks),
+        })
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -117,6 +275,10 @@ mod imp {
 
     pub(crate) fn set_arena_max(_max: usize) -> bool {
         false
+    }
+
+    pub(crate) fn heap_stats() -> Option<super::HeapStats> {
+        None
     }
 }
 
@@ -179,5 +341,66 @@ mod tests {
         );
         assert!(trim_count() > before, "取走标记后应整理一次");
         handle.abort();
+    }
+
+    /// 堆统计：支持的平台上各项自洽，且持有一块大分配时能看到它（在用或 mmap 大块里）。
+    #[test]
+    fn heap_stats_reflect_live_allocations() {
+        assert_eq!(heap_stats().is_some(), SUPPORTED, "只有 glibc 平台有堆统计");
+        let Some(before) = heap_stats() else {
+            return;
+        };
+        assert!(before.in_use_bytes > 0);
+        // 64 MiB 超过 glibc 动态 mmap 阈值的上限（64 位 32 MiB），必然单独 mmap。并行的其它测试也会分配/释放，
+        // 所以只断言绝对量：这块还活着时 mmap 大块总量至少有 64 MiB。
+        let block = vec![7u8; 64 << 20];
+        let during = heap_stats().expect("同一平台");
+        assert!(
+            during.mmap_bytes >= 64 << 20 && during.mmap_count >= 1,
+            "大分配应体现在统计里：{before:?} -> {during:?}"
+        );
+        // 同一次 mallinfo2 里每个 arena 都满足「在用 + 空闲 = 向系统申请的量」。
+        assert_eq!(during.in_use_bytes + during.free_bytes, during.arena_bytes);
+        drop(block);
+    }
+
+    /// SQLite 统计：计数自洽（高水位不低于当前值，页缓存是总量的一部分）；本测试进程里可能没有任何 SQLite
+    /// 连接，所以不要求非零。
+    #[test]
+    fn sqlite_memory_is_consistent() {
+        let m = sqlite_memory();
+        assert!(m.used_bytes >= 0 && m.allocations >= 0);
+        assert!(m.highwater_bytes >= m.used_bytes);
+        assert!(m.page_cache_bytes <= m.highwater_bytes);
+    }
+
+    #[test]
+    fn parse_proc_status_reads_memory_lines() {
+        let text = "Name:\toce\nVmRSS:\t  2048 kB\nRssAnon:\t  1024 kB\nRssFile:\t   512 kB\n\
+                    RssShmem:\t     0 kB\nVmSwap:\t     8 kB\nThreads:\t9\nbogus line\n";
+        let m = parse_proc_status(text);
+        assert_eq!(
+            m,
+            ProcessMemory {
+                rss_bytes: 2048 * 1024,
+                rss_anon_bytes: 1024 * 1024,
+                rss_file_bytes: 512 * 1024,
+                rss_shmem_bytes: 0,
+                swap_bytes: 8 * 1024,
+                threads: 9,
+            }
+        );
+    }
+
+    #[test]
+    fn process_memory_is_available_on_linux() {
+        let m = process_memory();
+        if cfg!(target_os = "linux") {
+            let m = m.expect("Linux 上应能读 /proc/self/status");
+            assert!(m.rss_bytes > 0 && m.threads >= 1);
+            assert!(m.rss_anon_bytes <= m.rss_bytes);
+        } else {
+            assert!(m.is_none());
+        }
     }
 }

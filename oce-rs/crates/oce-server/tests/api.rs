@@ -1386,6 +1386,53 @@ async fn reports_clamp_and_validate() {
     }
 }
 
+/// 存储报表补齐内存账本：进程内存、glibc 堆统计（非 glibc 平台为 null）与 SQLite 进程级内存，只新增字段。
+#[tokio::test]
+async fn storage_report_adds_memory_ledger() {
+    let h = harness();
+    let (s, v) = admin_get(&h, "/admin/reports/storage").await;
+    assert_eq!(s, StatusCode::OK);
+    // 原有字段保持不变。
+    for key in [
+        "dialect",
+        "total_table_bytes",
+        "tables",
+        "data_files",
+        "vector",
+    ] {
+        assert!(v.get(key).is_some(), "缺少原有字段 {key}");
+    }
+    let sqlite = &v["sqlite_memory"];
+    assert!(sqlite["used_bytes"].as_i64().unwrap() >= 0);
+    assert!(sqlite["highwater_bytes"].as_i64().unwrap() >= sqlite["used_bytes"].as_i64().unwrap());
+    assert!(sqlite["page_cache_bytes"].is_i64() && sqlite["allocations"].is_i64());
+    if cfg!(all(target_os = "linux", target_env = "gnu")) {
+        let a = &v["allocator"];
+        assert!(a["in_use_bytes"].as_i64().unwrap() > 0);
+        for key in [
+            "arena_bytes",
+            "free_bytes",
+            "mmap_bytes",
+            "mmap_count",
+            "top_releasable_bytes",
+            "free_chunks",
+            "trim_count",
+        ] {
+            assert!(a[key].is_i64(), "allocator.{key}");
+        }
+    } else {
+        assert_eq!(v["allocator"], Value::Null);
+    }
+    if cfg!(target_os = "linux") {
+        let p = &v["process_memory"];
+        assert!(p["rss_bytes"].as_i64().unwrap() > 0);
+        assert!(p["rss_anon_bytes"].as_i64().unwrap() <= p["rss_bytes"].as_i64().unwrap());
+        assert!(p["threads"].as_i64().unwrap() >= 1);
+    } else {
+        assert_eq!(v["process_memory"], Value::Null);
+    }
+}
+
 #[tokio::test]
 async fn stats_window_is_not_clamped() {
     let h = harness();

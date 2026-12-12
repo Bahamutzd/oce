@@ -18,7 +18,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
 use crate::kernel::{self, RowStore as _, dot};
 use crate::scan_queue::{ScanKey, ScanQueue};
-use crate::table::{PreparedRow, RowMeta, Table};
+use crate::table::{PreparedRow, RowMeta, Table, heap_block};
 
 const CHUNKS_TABLE: &str = "chunks";
 const PATHS_TABLE: &str = "paths";
@@ -240,6 +240,12 @@ impl RowMeta for ChunkMeta {
     fn est_bytes(&self) -> usize {
         self.content.len() + self.path.len() + self.content_hash.len()
     }
+
+    fn heap_bytes(&self) -> usize {
+        heap_block(self.content.capacity())
+            + heap_block(self.path.capacity())
+            + heap_block(self.content_hash.capacity())
+    }
 }
 
 struct PathMeta {
@@ -250,6 +256,10 @@ struct PathMeta {
 impl RowMeta for PathMeta {
     fn est_bytes(&self) -> usize {
         self.path.len() + self.path_document.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        heap_block(self.path.capacity()) + heap_block(self.path_document.capacity())
     }
 }
 
@@ -300,6 +310,7 @@ fn path_row(d: &PathDoc, quant: bool) -> PreparedRow<PathMeta> {
     )
 }
 
+/// `est_bytes` 保持历史口径（精排副本 + 字符串长度，blob 名按行重复计）；真实常驻分项在 `memory`。
 fn table_stat<M: RowMeta>(name: &str, t: &Table<M>, dim: usize) -> VectorCollectionStat {
     let vec_bytes = dim * t.vec_elem_bytes();
     let est: usize = t
@@ -310,6 +321,7 @@ fn table_stat<M: RowMeta>(name: &str, t: &Table<M>, dim: usize) -> VectorCollect
         name: name.to_owned(),
         rows: t.len() as i64,
         est_bytes: est as i64,
+        memory: Some(t.memory_stat()),
     }
 }
 
@@ -1334,6 +1346,62 @@ mod tests {
         assert_eq!(st.mode, "embedded");
         assert_eq!(st.collections[1].rows, 1);
         assert!(st.file_bytes > 0);
+    }
+
+    /// 存储报表：`est_bytes` 保持历史口径（精排副本 + 字符串长度，blob 名按行计），新增的 `memory` 分项
+    /// 与行数、量化开关对得上。
+    #[tokio::test]
+    async fn stats_keep_est_bytes_formula_and_add_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let dim = 8;
+        let s =
+            EmbeddedVectorStore::open_with_opts(dir.path().join("v.db"), dim, true, true, false)
+                .await
+                .unwrap();
+        let mut rng = Rng(5);
+        let items: Vec<VectorItem> = (0..50)
+            .map(|i| item(&format!("c{i:03}"), &blob(i % 4), rng.vec(dim)))
+            .collect();
+        s.upsert(&items).await.unwrap();
+        let docs: Vec<PathDoc> = (0..10)
+            .map(|i| PathDoc {
+                path_id: format!("path_{i}"),
+                blob_name: blob(i),
+                path: format!("src/m{i}.rs"),
+                path_document: format!("src m{i} rs"),
+                path_vector: rng.vec(dim),
+            })
+            .collect();
+        s.insert(&docs).await.unwrap();
+        let st = s.stats().await.unwrap();
+        // 正文不常驻：内存里正文为空，不计入。
+        let want_chunks: usize = items
+            .iter()
+            .map(|it| {
+                dim * 2
+                    + it.chunk_id.len()
+                    + it.blob_name.len()
+                    + it.content_hash.len()
+                    + it.path.len()
+            })
+            .sum();
+        assert_eq!(st.collections[0].est_bytes, want_chunks as i64);
+        let want_paths: usize = docs
+            .iter()
+            .map(|d| {
+                dim * 2 + d.path_id.len() + d.blob_name.len() + d.path.len() + d.path_document.len()
+            })
+            .sum();
+        assert_eq!(st.collections[1].est_bytes, want_paths as i64);
+        for (c, rows) in st.collections.iter().zip([50usize, 10]) {
+            let m = c.memory.as_ref().expect("嵌入式后端给出内存分项");
+            assert!(m.quant);
+            assert_eq!(m.vector_bytes, (rows * dim * 2) as i64);
+            assert_eq!(m.quant_bytes, (rows * dim + rows * 4) as i64);
+            assert_eq!(m.segments, 1);
+            assert!(m.total_bytes > m.vector_alloc_bytes + m.quant_alloc_bytes);
+        }
+        assert_eq!(st.collections[0].memory.as_ref().unwrap().live_blobs, 4);
     }
 
     #[tokio::test]

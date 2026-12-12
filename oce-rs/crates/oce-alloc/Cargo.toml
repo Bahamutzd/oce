@@ -1,6 +1,6 @@
 [package]
 name = "oce-alloc"
-description = "分配器维护：Linux glibc 下定期把空闲堆内存还给操作系统"
+description = "分配器维护与内存账本：Linux glibc 下把空闲堆内存还给操作系统，并提供堆、SQLite、进程内存统计"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,9 @@ repository.workspace = true
 [dependencies]
 tokio.workspace = true
 tracing.workspace = true
+# SQLite 进程级内存统计（`sqlite3_memory_used` 等）。sqlx 与 rusqlite 链接的就是这同一份库（lock 里只有一个
+# libsqlite3-sys），这里不新增第二份 SQLite；显式打开 bundled 只是让单独编译本 crate 时不去找系统库。
+libsqlite3-sys = { version = "0.30", features = ["bundled"] }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc.workspace = true
@@ -17,8 +20,9 @@ libc.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 
-# 工作区统一 `unsafe_code = "forbid"`；本 crate 是唯一例外，只有一处对 glibc `malloc_trim` 的 FFI 调用，
-# 所以这里改成 deny（仍默认禁止，只在那一行用 #[allow] 放行），其余 lint 与工作区一致。
+# 工作区统一 `unsafe_code = "forbid"`；本 crate 是唯一例外：glibc（`malloc_trim`/`mallopt`/`mallinfo2`）与
+# SQLite 状态查询（`sqlite3_memory_used` 等）的 FFI 调用都集中在这里，所以改成 deny（仍默认禁止，只在这几处
+# 用 #[allow] 放行），其余 lint 与工作区一致。
 [lints.rust]
 unsafe_code = "deny"
 
