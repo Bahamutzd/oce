@@ -179,22 +179,26 @@ where
     ticker.tick().await; // 第一次立即返回，跳过。
     let mut last: Option<Instant> = None;
     loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            () = signal.wake.notified() => {}
-        }
+        let notified = tokio::select! {
+            _ = ticker.tick() => false,
+            () = signal.wake.notified() => true,
+        };
         if signal.requested.swap(false, Ordering::AcqRel) {
-            // 防抖：先等合并窗口，再补足与上次整理的最小间隔；等待期间新到的请求都并入这一次。
+            // 防抖：先等合并窗口；等待期间新到的请求都并入这一次。
             tokio::time::sleep(policy.settle).await;
-            if let Some(gap) = last.map(|t| t.elapsed())
-                && gap < policy.min_gap
-            {
-                tokio::time::sleep(policy.min_gap - gap).await;
-            }
-            signal.requested.store(false, Ordering::Release);
-        } else if !signal.churn.load(Ordering::Acquire) {
+        } else if notified || !signal.churn.load(Ordering::Acquire) {
+            // 被通知唤醒却没有未处理的请求：那是已并入上一次整理的请求留下的许可（`notify_one` 在没有等待者时
+            // 保留一个），不是新请求。标记（若有）照常留给检查节拍，不在这里立即整理。
             continue;
         }
+        // 所有真正执行整理的路径统一补足与上次整理的最小间隔（节拍在每次整理后重置，本来就满足；
+        // 请求路径在这里推迟），等待期间新到的请求同样并入这一次。
+        if let Some(gap) = last.map(|t| t.elapsed())
+            && gap < policy.min_gap
+        {
+            tokio::time::sleep(policy.min_gap - gap).await;
+        }
+        signal.requested.store(false, Ordering::Release);
         // 这次整理同时覆盖了标记（若有）。
         signal.churn.store(false, Ordering::Release);
         match tokio::task::spawn_blocking(trim.clone()).await {
@@ -601,6 +605,34 @@ mod tests {
         // 之后再打标记：照常在后面的节拍整理。
         SIG.churn.store(true, Ordering::SeqCst);
         assert!(wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) == 2).await);
+        handle.abort();
+    }
+
+    /// 合并窗口里第二次请求留下的通知许可在整理之后才被取走；整理期间又打了标记。这个过期许可不能绕过最小间隔
+    /// 立即再整理一次（原先此时 `requested=false`、`churn=true`，直接整理）。标记仍保留，交给之后的检查节拍。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_wakeup_does_not_bypass_min_gap() {
+        static SIG: TrimSignal = TrimSignal::new();
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let policy = TrimPolicy {
+            interval: HOUR,
+            settle: Duration::from_millis(300),
+            min_gap: HOUR,
+        };
+        // 整理期间有一批建索引完成：打标记。
+        let handle = tokio::spawn(trim_loop(&SIG, policy, || {
+            COUNT.fetch_add(1, Ordering::SeqCst);
+            SIG.churn.store(true, Ordering::SeqCst);
+            true
+        }));
+        SIG.request();
+        // 第二次请求落在合并窗口里：并入第一次整理，但留下一个通知许可。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        SIG.request();
+        assert!(wait_until(Duration::from_secs(5), || COUNT.load(Ordering::SeqCst) == 1).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(COUNT.load(Ordering::SeqCst), 1, "最小间隔内不应再整理");
+        assert!(SIG.churn.load(Ordering::SeqCst), "标记留给之后的检查节拍");
         handle.abort();
     }
 
