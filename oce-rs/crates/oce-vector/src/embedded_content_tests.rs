@@ -1114,7 +1114,10 @@ async fn matched_identity_sweeps_only_below_orphan_ratio_threshold() {
     let stat = s.content_stat();
     assert_eq!(stat.orphan_rows_deleted, 0);
     assert!(
-        stat.sweep_skipped.as_deref().unwrap_or("").contains("安全阈值"),
+        stat.sweep_skipped
+            .as_deref()
+            .unwrap_or("")
+            .contains("安全阈值"),
         "{stat:?}"
     );
     assert_eq!(stored(&db).len(), 30, "一行都没删");
@@ -1507,8 +1510,5 @@ async fn refill_completes_when_missing_rows_vanished_meanwhile() {
     .unwrap();
     let rest = migrate_batch(&mut conn, &pool, ContentState::Refilling, 1000, 2500, true).unwrap();
     assert!(rest.done && rest.stalled.is_none(), "{rest:?}");
-    assert_eq!(
-        kv_get(&conn, META_STATE).unwrap().as_deref(),
-        Some("local")
-    );
+    assert_eq!(kv_get(&conn, META_STATE).unwrap().as_deref(), Some("local"));
 }

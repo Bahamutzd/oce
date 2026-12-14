@@ -1401,10 +1401,14 @@ fn sweep_batch(
     if dry {
         // 只数孤儿行（按整个 blob 计，与真正删除的口径一致），不写库。
         let mut count = tx
-            .prepare_cached(&format!("SELECT COUNT(*) FROM {table} WHERE blob_name = ?1"))
+            .prepare_cached(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE blob_name = ?1"
+            ))
             .map_err(db)?;
         for name in &orphans {
-            deleted += count.query_row([name], |r| r.get::<_, i64>(0)).map_err(db)?;
+            deleted += count
+                .query_row([name], |r| r.get::<_, i64>(0))
+                .map_err(db)?;
         }
         drop(count);
         drop(tx);
@@ -2029,7 +2033,10 @@ async fn bind_identity(pool: &SqlitePool, meta: &Path) -> OceResult<Result<(), S
                 meta.display()
             )));
         };
-        let hit = sample.iter().filter(|n| present.contains(n.as_str())).count();
+        let hit = sample
+            .iter()
+            .filter(|n| present.contains(n.as_str()))
+            .count();
         let ratio = hit as f64 / sample.len() as f64;
         if ratio < ASSOC_MIN_RATIO {
             return Ok(Err(format!(
@@ -2178,7 +2185,9 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
                 match bind_identity(pool, meta).await? {
                     Ok(()) => confirmed = true,
                     Err(why) => {
-                        tracing::error!("向量库与元数据库的关联核验没有通过，身份保持未确认（不做破坏性清理）: {why}");
+                        tracing::error!(
+                            "向量库与元数据库的关联核验没有通过，身份保持未确认（不做破坏性清理）: {why}"
+                        );
                         bind_blocked = Some(why);
                     }
                 }

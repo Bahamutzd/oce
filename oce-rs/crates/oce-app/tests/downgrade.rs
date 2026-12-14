@@ -278,7 +278,18 @@ async fn downgrade_inspects_vector_file_for_real() {
 
     // 配错向量库路径：正常启动会建出一个空向量库（状态 local、没有空正文行），旧版本启动后 dense 索引为空。
     // 必须拒绝（元数据库有就绪切块的 blob，向量库里没有对应向量）。
-    std::fs::rename(&file, &moved).unwrap();
+    let sidecars = |from: &Path, to: &Path| {
+        for suffix in ["", "-wal", "-shm"] {
+            let (a, b) = (
+                format!("{}{suffix}", from.display()),
+                format!("{}{suffix}", to.display()),
+            );
+            if Path::new(&a).exists() {
+                std::fs::rename(a, b).unwrap();
+            }
+        }
+    };
+    sidecars(&file, &moved);
     let url = format!("sqlite+aiosqlite:///{}", file.display());
     let pool = oce_db::connect(&url, 1, 0).await.unwrap();
     let DbPool::Sqlite(sqlite) = &pool else {
@@ -300,7 +311,7 @@ async fn downgrade_inspects_vector_file_for_real() {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
     }
-    std::fs::rename(&moved, &file).unwrap();
+    sidecars(&moved, &file);
 
     // 记录的状态是 local，但有空正文行（历史错误状态）：同样拒绝，且不改元数据库。
     let url = format!("sqlite+aiosqlite:///{}", file.display());

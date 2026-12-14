@@ -110,9 +110,7 @@ static SCRIPT_DECL: Pattern = Lazy::new(|| {
 /// JS/TS 模块顶层的 `const/let/var`：只认顶格的行。函数体、`describe(() => { … })` 里的局部变量都有缩进；
 /// 切块保留原文缩进，所以按行首判断在 chunk 内同样成立。
 static SCRIPT_TOP_BINDING: Pattern = Lazy::new(|| {
-    compile(
-        r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
-    )
+    compile(r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)")
 });
 /// `export const/let/var`：任意缩进（`namespace`/`declare module` 里的导出成员）。
 static SCRIPT_EXPORT_BINDING: Pattern = Lazy::new(|| {
@@ -293,7 +291,21 @@ const NOT_A_DEFINITION_NAME: &[&str] = &[
 /// 只对这一条声明模式生效（`Rules::pattern_reject`）：变量绑定模式里 `var implements = 3` 在非严格模式下合法，
 /// 照常提取；`const enum Color` 由绑定模式自己跳过 `enum`（捕获 `Color`），不再靠排除表。
 /// `async`、`static`、`type` 等在 JS 里是合法的绑定名（`const async = require('async')`），不排除。
-const SCRIPT_DECL_REJECT: &[&str] = &["extends", "implements"];
+/// 保留字（`class` / `function` 等）后名字可以换行，所以下一行开头的声明关键字也会被捕获成名字
+/// （`const x =\n  class\nconst y = 1`）：它们是保留字，不可能是定义名。
+const SCRIPT_DECL_REJECT: &[&str] = &[
+    "extends",
+    "implements",
+    "const",
+    "let",
+    "var",
+    "export",
+    "import",
+    "function",
+    "class",
+    "default",
+    "return",
+];
 /// JS/TS 变量绑定模式在 `const enum` 之后换行 / 夹注释时会误捕的保留字 `enum`。
 const SCRIPT_BINDING_REJECT: &[&str] = &["enum"];
 /// C# 类型声明的关键字：`record struct` / `record class` 的可选部分回退时可能被捕获为名字；C# 标识符不带 `@`
@@ -871,7 +883,10 @@ mod tests {
         let src = "export default function\nfetchValue() { return 1 }\n\nexport class\nWidget {}\n\nexport const enum\nColor { Red }\n\nconst enum\nMode { A }\n\nexport const enum /* explanation */ Hidden { B }\nconst value =\n  type\nconst next = 2\n";
         for path in ["a.ts", "a.js"] {
             let defs = defs_of(path, src);
-            assert_has(&defs, &["fetchValue", "Widget", "Color", "Mode", "value", "next"]);
+            assert_has(
+                &defs,
+                &["fetchValue", "Widget", "Color", "Mode", "value", "next"],
+            );
             assert_lacks(&defs, &["enum"]);
             // `type` 后不跨行：下一行的 `const` 不是定义名。
             assert_lacks(&defs, &["const"]);

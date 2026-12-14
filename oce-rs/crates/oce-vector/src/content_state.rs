@@ -81,7 +81,10 @@ pub fn inspect_for_downgrade(path: &Path) -> OceResult<Option<VectorDowngradeChe
 /// 元数据库没有 `blobs` / `blob_chunks` 表或没有 ready 的切块 blob 时没有可核对的内容，返回 `None`。
 pub fn verify_vector_matches_meta(vector: &Path, meta: &Path) -> OceResult<Option<String>> {
     let err = |e: rusqlite::Error| {
-        OceError::Infrastructure(format!("核对向量库与元数据库失败 {}: {e}", vector.display()))
+        OceError::Infrastructure(format!(
+            "核对向量库与元数据库失败 {}: {e}",
+            vector.display()
+        ))
     };
     let open = |p: &Path| {
         rusqlite::Connection::open_with_flags(
@@ -260,8 +263,11 @@ mod tests {
         for i in 0..20 {
             m.execute("INSERT INTO blobs VALUES (?1, 'ready')", [format!("b{i}")])
                 .unwrap();
-            m.execute("INSERT INTO blob_chunks VALUES (?1, 'h')", [format!("b{i}")])
-                .unwrap();
+            m.execute(
+                "INSERT INTO blob_chunks VALUES (?1, 'h')",
+                [format!("b{i}")],
+            )
+            .unwrap();
         }
         m.execute_batch(
             "INSERT INTO blobs VALUES ('pending1', 'pending'); INSERT INTO blobs VALUES ('nochunk', 'ready')",
@@ -285,7 +291,11 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(verify_vector_matches_meta(&vector, &meta).unwrap().is_some());
+        assert!(
+            verify_vector_matches_meta(&vector, &meta)
+                .unwrap()
+                .is_some()
+        );
         // 全覆盖放行。
         for i in 10..20 {
             v.execute(
@@ -310,7 +320,8 @@ mod tests {
         .unwrap();
         assert_eq!(verify_vector_matches_meta(&vector, &meta).unwrap(), None);
         // 元数据库没有就绪切块：没有可核对的内容。
-        m.execute_batch("UPDATE blobs SET status = 'pending'").unwrap();
+        m.execute_batch("UPDATE blobs SET status = 'pending'")
+            .unwrap();
         v.execute_batch("DELETE FROM chunks").unwrap();
         assert_eq!(verify_vector_matches_meta(&vector, &meta).unwrap(), None);
     }
