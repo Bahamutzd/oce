@@ -598,6 +598,14 @@ impl Validate for GcRequest {
     fn validate(&self, _: &mut Vec<FieldError>) {}
 }
 
+/// `/admin/reports/index-inventory`：原有报表字段原样平铺，另加 `gc`（自动清理配置、下次运行时间与最近一次结果）。
+#[derive(Debug, Serialize)]
+pub struct IndexInventoryResponse {
+    #[serde(flatten)]
+    pub report: oce_core::reports::IndexInventoryReport,
+    pub gc: oce_app::api::GcStatus,
+}
+
 /// 热改请求：值类型不在此层约束（CLI 会传 `"30"`/`"false"` 字符串），白名单与范围由应用层校验。
 #[derive(Debug, Default, Deserialize)]
 pub struct RetrievalConfigPatchRequest {

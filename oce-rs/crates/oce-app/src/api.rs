@@ -10,6 +10,7 @@
 //! - 其它 → 500
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use oce_core::OceResult;
 use oce_core::credentials::{
     CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate, ModelGroupPatch,
@@ -141,7 +142,7 @@ pub struct RequeueStaleResult {
     pub requeued_count: i64,
 }
 
-/// `/admin/gc` 的结果。原有字段的含义不变，只是 blob 的「过期」收紧为「过期且不被任何存活链引用」。
+/// `/admin/gc` 与自动清理的结果。原有字段的含义不变，只是 blob 的「过期」收紧为「过期且不被任何存活链引用」。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GcResult {
     pub dry_run: bool,
@@ -162,6 +163,29 @@ pub struct GcResult {
     /// 实际执行的删除批数（每批一个短写事务）。
     pub batches: i64,
     pub elapsed_ms: i64,
+}
+
+/// 一次自动清理的记录。
+#[derive(Debug, Clone, Serialize)]
+pub struct GcRunRecord {
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+    /// 已有清理（手动 GC / 按链删除）在运行，本轮跳过。
+    pub skipped: bool,
+    pub result: Option<GcResult>,
+    pub error: Option<String>,
+}
+
+/// 清理状态：自动清理的配置、下次运行时间与最近一次自动清理的结果（只在内存里，重启清零）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GcStatus {
+    pub auto_enabled: bool,
+    pub auto_interval_hours: i64,
+    pub ttl_days: i64,
+    /// 是否有会删数据的清理正在运行。
+    pub running: bool,
+    pub next_auto_at: Option<DateTime<Utc>>,
+    pub last_auto: Option<GcRunRecord>,
 }
 
 /// `/admin/bench/retrieval-config` 的响应体。
@@ -216,6 +240,7 @@ pub trait AdminApi: Send + Sync {
     async fn requeue_stale(&self, stale_hours: i64, limit: i64) -> OceResult<RequeueStaleResult>;
     /// 有会删数据的清理正在运行时（非 dry_run）返回 `OceError::Conflict`。
     async fn run_gc(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult>;
+    async fn gc_status(&self) -> OceResult<GcStatus>;
 
     async fn monitoring_stats(&self, window_hours: i64) -> OceResult<MonitoringStats>;
     async fn api_calls_report(&self, window_hours: i64, bucket: &str) -> OceResult<ApiCallsReport>;

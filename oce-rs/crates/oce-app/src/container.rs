@@ -9,7 +9,8 @@
 //! - `memory.*`（`OCE_VECTOR_QUANT_PATHS`、`OCE_SQLITE_IDLE_RELEASE_SECS`）在打开存储之前显式下发给向量库与
 //!   `oce_alloc`（进程级的 SQLite 空闲释放节奏），不经进程环境；
 //! - `network.*`（`OCE_HTTP_CONNECT_TIMEOUT_SECONDS` 等）在构造任何模型 client 之前显式下发给 `oce_providers::configure_http`；
-//!   `OCE_MODEL_WARMUP` 打开时 `start()` 拉起模型连接预热（见 `warmup`）。
+//!   `OCE_MODEL_WARMUP` 打开时 `start()` 拉起模型连接预热（见 `warmup`）；
+//! - `gc.*`（`GC_AUTO_INTERVAL_HOURS`、`GC_TTL_DAYS` 等）：自动清理默认开启，`start()` 拉起（见 `gc`）。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use tracing::{info, warn};
 
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
 use crate::api::{AdminApi, RetrievalApi};
-use crate::gc::IndexGc;
+use crate::gc::{AutoGc, IndexGc};
 use crate::indexing::IndexingService;
 use crate::model_groups::EmbedDefaults;
 use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
@@ -66,6 +67,7 @@ struct Lifecycle {
     sampler: Option<Arc<ResourceSampler>>,
     cleaner: Option<Arc<MonitoringCleaner>>,
     warmup: Option<ModelWarmup>,
+    auto_gc: Option<AutoGc>,
 }
 
 /// 进程级容器：HTTP 层从这里取门面与监控 sink。
@@ -238,8 +240,9 @@ impl Container {
             ))
         });
 
-        // 手动 GC 共用一个实例：会删数据的清理同一时刻只有一个。
-        let gc = Arc::new(IndexGc::new(indexing.clone(), queue.clone()));
+        // 手动 GC、按链删除与自动清理共用一个实例：会删数据的清理同一时刻只有一个。
+        let gc = Arc::new(IndexGc::new(indexing.clone(), queue.clone(), &settings.gc));
+        let auto_gc = AutoGc::new(gc.clone(), &settings.gc);
 
         // 预热任务只拿检索运行时的弱引用：容器释放后不会被它留在内存里。
         let warmup = settings.network.model_warmup.then(|| {
@@ -288,9 +291,10 @@ impl Container {
         });
 
         info!(
-            "container assembled (worker={}, monitoring={})",
+            "container assembled (worker={}, monitoring={}, auto_gc={})",
             worker.is_some(),
-            monitoring.enabled
+            monitoring.enabled,
+            auto_gc.is_some()
         );
         Ok(Self {
             settings,
@@ -304,11 +308,12 @@ impl Container {
                 sampler,
                 cleaner,
                 warmup,
+                auto_gc,
             }),
         })
     }
 
-    /// 启动后台任务：worker（若启用）、监控 flush、资源采样、清理、模型连接预热（若启用）。
+    /// 启动后台任务：worker（若启用）、监控 flush、资源采样、清理、模型连接预热（若启用）、索引自动清理（若启用）。
     pub async fn start(&self) -> OceResult<()> {
         let Some(life) = &self.lifecycle else {
             return Ok(());
@@ -329,6 +334,9 @@ impl Container {
             // 后台异步：远端模型是否可达不是启动的前提。
             warmup.start();
         }
+        if let Some(auto_gc) = &life.auto_gc {
+            auto_gc.start();
+        }
         Ok(())
     }
 
@@ -339,6 +347,10 @@ impl Container {
         };
         if let Some(warmup) = &life.warmup {
             warmup.shutdown().await;
+        }
+        // 先停清理：它的写事务要在连接池关闭之前收尾。
+        if let Some(auto_gc) = &life.auto_gc {
+            auto_gc.shutdown().await;
         }
         if let Some(worker) = &life.worker {
             worker.stop().await;

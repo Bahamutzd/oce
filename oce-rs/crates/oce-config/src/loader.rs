@@ -321,6 +321,13 @@ group!(NetworkSettings, "OCE_", {
     model_warmup_idle_secs: int(5, Some(3600)),
 });
 
+group!(GcSettings, "GC_", {
+    auto_interval_hours: int(0, Some(8760)),
+    ttl_days: int(0, Some(36500)),
+    auto_initial_delay_seconds: int(0, Some(86400)),
+    batch_size: int(1, Some(5000)),
+});
+
 /// 把环境变量逐字段灌进一个配置组。
 fn fill_group<G: Group>(group: &mut G, vars: &HashMap<String, String>) -> Result<(), ConfigError> {
     for field in G::FIELDS {
@@ -467,6 +474,7 @@ impl Settings {
         fill_group(&mut s.monitoring, vars)?;
         fill_group(&mut s.memory, vars)?;
         fill_group(&mut s.network, vars)?;
+        fill_group(&mut s.gc, vars)?;
         s.validate()?;
         Ok(s)
     }
@@ -744,6 +752,45 @@ mod tests {
             ("OCE_HTTP_CONNECT_TIMEOUT_SECONDS", "-1"),
             ("OCE_MODEL_WARMUP", "x"),
             ("OCE_MODEL_WARMUP_IDLE_SECS", "4"),
+        ] {
+            let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
+            assert!(err.to_string().contains(var), "{var}={raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn gc_switches_default_and_parse() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert_eq!(s.gc.auto_interval_hours, 24);
+        assert_eq!(s.gc.ttl_days, 30);
+        assert_eq!(s.gc.auto_initial_delay_seconds, 600);
+        assert_eq!(s.gc.batch_size, 500);
+        assert!(s.gc.auto_enabled(), "自动清理默认开启");
+        let s = Settings::from_vars(&vars(&[
+            ("GC_AUTO_INTERVAL_HOURS", "6"),
+            ("GC_TTL_DAYS", "90"),
+            ("GC_AUTO_INITIAL_DELAY_SECONDS", "0"),
+            ("GC_BATCH_SIZE", "200"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (
+                s.gc.auto_interval_hours,
+                s.gc.ttl_days,
+                s.gc.auto_initial_delay_seconds,
+                s.gc.batch_size
+            ),
+            (6, 90, 0, 200)
+        );
+        for off in [("GC_AUTO_INTERVAL_HOURS", "0"), ("GC_TTL_DAYS", "0")] {
+            let s = Settings::from_vars(&vars(&[off])).unwrap();
+            assert!(!s.gc.auto_enabled(), "{off:?} 关闭自动清理");
+        }
+        for (var, raw) in [
+            ("GC_AUTO_INTERVAL_HOURS", "-1"),
+            ("GC_TTL_DAYS", "x"),
+            ("GC_BATCH_SIZE", "0"),
+            ("GC_AUTO_INITIAL_DELAY_SECONDS", "86401"),
         ] {
             let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={raw}: {err}");

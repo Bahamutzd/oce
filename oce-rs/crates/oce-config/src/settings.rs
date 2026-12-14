@@ -499,6 +499,40 @@ impl Default for NetworkSettings {
     }
 }
 
+/// 索引清理（GC，环境变量前缀 `GC_`）。自动清理默认开启：每 `auto_interval_hours` 小时删除
+/// `ttl_days` 天内既没同步、也没被检索使用的链，以及不被任何存活链引用、且这么多天没再上传/同步的 blob。
+/// 手动 `POST /admin/gc` 与按链删除不受这里的开关影响（`batch_size` 除外）。
+#[derive(Debug, Clone, Serialize)]
+pub struct GcSettings {
+    /// 自动清理间隔小时数（`GC_AUTO_INTERVAL_HOURS`，默认 24；0 = 关闭自动清理）。
+    pub auto_interval_hours: u64,
+    /// 自动清理的过期天数（`GC_TTL_DAYS`，默认 30；0 = 关闭自动清理）。
+    pub ttl_days: i64,
+    /// 服务启动后首次自动清理前等待的秒数（`GC_AUTO_INITIAL_DELAY_SECONDS`，默认 600）：
+    /// 避开启动加载与客户端重连后的首轮同步。
+    pub auto_initial_delay_seconds: u64,
+    /// 每批（一个写事务）最多删除的 blob 数（`GC_BATCH_SIZE`，默认 500）；批间暂停让出写锁。
+    pub batch_size: usize,
+}
+
+impl Default for GcSettings {
+    fn default() -> Self {
+        Self {
+            auto_interval_hours: 24,
+            ttl_days: 30,
+            auto_initial_delay_seconds: 600,
+            batch_size: 500,
+        }
+    }
+}
+
+impl GcSettings {
+    /// 自动清理是否开启：间隔与过期天数都大于 0。
+    pub fn auto_enabled(&self) -> bool {
+        self.auto_interval_hours > 0 && self.ttl_days > 0
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Settings {
     /// 数据面 Bearer key（无前缀 `API_KEY`）。
@@ -522,6 +556,7 @@ pub struct Settings {
     pub monitoring: MonitoringSettings,
     pub memory: MemorySettings,
     pub network: NetworkSettings,
+    pub gc: GcSettings,
 }
 
 impl Settings {
