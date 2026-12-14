@@ -324,6 +324,73 @@ pub struct VectorStoreStat {
     pub collections: Vec<VectorCollectionStat>,
     pub file_bytes: i64,
     pub error: Option<String>,
+    /// 增量建索引复用向量的累计计数（进程内，重启清零）；后端不记时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embed_reuse: Option<EmbedReuseStat>,
+    /// 嵌入式向量库的正文存放与迁移进度；其它后端省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<VectorContentStat>,
+}
+
+/// 增量建索引复用向量的计数（出现位置 / 路径条数）。
+/// 「复用」= 按嵌入输入指纹从向量库取已有的原始向量直接写成新行；「同轮去重」= 同一轮里嵌入输入逐字相同的
+/// 多个位置只嵌入一次、共用结果。两者都省掉一次模型输入。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct EmbedReuseStat {
+    /// 按指纹查过已有向量的 chunk 出现位置数（复用开启且嵌入器给出指纹时）。
+    pub chunk_lookups: i64,
+    /// 直接复用已有向量写入的 chunk 出现位置数。
+    pub chunk_reused: i64,
+    /// 同轮去重：与同轮另一位置嵌入输入相同、共用其结果的 chunk 数。
+    pub chunk_deduped: i64,
+    /// 实际送去模型的 chunk 文本数。
+    pub chunk_embedded: i64,
+    pub path_lookups: i64,
+    pub path_reused: i64,
+    pub path_deduped: i64,
+    pub path_embedded: i64,
+    /// 节省的模型输入条数 = 四类复用 / 去重之和。
+    pub saved_embeddings: i64,
+}
+
+impl EmbedReuseStat {
+    /// 逐项累加（`saved_embeddings` 由各项重新求和）。
+    pub fn add(&mut self, other: &Self) {
+        self.chunk_lookups += other.chunk_lookups;
+        self.chunk_reused += other.chunk_reused;
+        self.chunk_deduped += other.chunk_deduped;
+        self.chunk_embedded += other.chunk_embedded;
+        self.path_lookups += other.path_lookups;
+        self.path_reused += other.path_reused;
+        self.path_deduped += other.path_deduped;
+        self.path_embedded += other.path_embedded;
+        self.saved_embeddings =
+            self.chunk_reused + self.chunk_deduped + self.path_reused + self.path_deduped;
+    }
+}
+
+/// 嵌入式向量库 chunk 正文的存放方式与一次性迁移的进度。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VectorContentStat {
+    /// 期望的存放方式：`"meta_db"`（不在向量库重复保存，检索命中后按 content_hash 从元数据库回读）|
+    /// `"vector_db"`（向量库每行各存一份，旧方式）。
+    pub target: String,
+    /// 当前状态：`local`（各行都有正文）| `stripping`（正在去掉）| `meta`（已去掉）| `refilling`（正在补回）。
+    pub state: String,
+    /// 检索命中后从哪里回读正文：`"meta_db"` | `"vector_db"`。
+    pub read_from: String,
+    /// 本进程迁移处理过的行数（去掉或补回正文的行）。
+    pub migrated_rows: i64,
+    /// 迁移游标（已处理到的 rowid）与本轮迁移的终点；没有进行中的迁移时为 null。
+    pub cursor: Option<i64>,
+    pub cursor_end: Option<i64>,
+    /// 去掉正文之后的 VACUUM：`pending` | `running` | `done` | `disabled` | `failed` | `none`（无需）。
+    pub vacuum: String,
+    /// 最近一次迁移 / VACUUM 的耗时（毫秒）与回收的字节数。
+    pub last_migration_ms: Option<i64>,
+    pub last_vacuum_ms: Option<i64>,
+    pub vacuum_reclaimed_bytes: Option<i64>,
+    pub last_error: Option<String>,
 }
 
 /// 进程内存分项（Linux `/proc/self/status`，字节）。

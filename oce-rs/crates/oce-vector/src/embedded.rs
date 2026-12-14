@@ -1346,6 +1346,7 @@ impl VectorIndex for EmbeddedVectorStore {
             collections: vec![chunks, paths],
             file_bytes,
             error: None,
+            ..Default::default()
         })
     }
 }
@@ -1472,6 +1473,7 @@ mod tests {
             start_line: 3,
             end_line: 9,
             dense_vector: v,
+            embed_key: None,
         }
     }
 
@@ -1564,6 +1566,7 @@ mod tests {
                     path: "a.rs".into(),
                     path_document: "doc".into(),
                     path_vector: vec![0.0, 1.0],
+                    embed_key: None,
                 }],
             )
             .await
@@ -1603,6 +1606,7 @@ mod tests {
                 path: format!("src/m{i}.rs"),
                 path_document: format!("src m{i} rs"),
                 path_vector: rng.vec(dim),
+                embed_key: None,
             })
             .collect();
         s.insert(&docs).await.unwrap();
@@ -1651,6 +1655,7 @@ mod tests {
                 path: format!("src/mod{i}/file{i}.rs"),
                 path_document: format!("src mod{i} file{i} rs 路径文档 {i}"),
                 path_vector: rng.vec(dim),
+                embed_key: None,
             })
             .collect();
         let queries: Vec<Vec<f32>> = (0..6).map(|_| rng.vec(dim)).collect();
@@ -1739,6 +1744,7 @@ mod tests {
                 path: format!("p/{i}.rs"),
                 path_document: String::new(),
                 path_vector: rng.vec(dim),
+                embed_key: None,
             })
             .collect();
         let chunks: Vec<VectorItem> = (0..50)
@@ -2047,6 +2053,7 @@ mod tests {
             path: format!("{id}.rs"),
             path_document: "d".into(),
             path_vector: v,
+            embed_key: None,
         };
         let n = PathSearchStore::insert(
             &s,
@@ -2143,6 +2150,7 @@ mod tests {
                 path: format!("src/p{i}.rs"),
                 path_document: format!("doc {i}"),
                 path_vector: rng.vec(dim),
+                embed_key: None,
             })
             .collect();
         for (quant, f16) in [(false, false), (true, false), (false, true), (true, true)] {

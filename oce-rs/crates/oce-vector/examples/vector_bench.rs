@@ -109,6 +109,7 @@ async fn main() {
                 start_line: 1,
                 end_line: 20,
                 dense_vector: rng.vec(dim),
+                embed_key: None,
             })
             .collect();
         s.upsert(&items).await.expect("upsert");

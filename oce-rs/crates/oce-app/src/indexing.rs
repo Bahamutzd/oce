@@ -621,6 +621,7 @@ impl IndexingService {
                             start_line: chunk.start_line,
                             end_line: chunk.end_line,
                             dense_vector: vector,
+                            embed_key: None,
                         }),
                 );
             }
@@ -714,6 +715,7 @@ impl IndexingService {
                     path: blob.path.clone(),
                     path_document: document,
                     path_vector: vector,
+                    embed_key: None,
                 })
                 .collect(),
         )

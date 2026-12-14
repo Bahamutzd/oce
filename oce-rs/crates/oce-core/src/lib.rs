@@ -19,7 +19,7 @@ pub mod usage;
 
 pub use blob::{Blob, BlobStatus};
 pub use chain::Chain;
-pub use chunk::{Chunk, ChunkRef, LocatedChunk};
+pub use chunk::{Chunk, ChunkRef, EmbedKey, LocatedChunk};
 pub use errors::{OceError, OceResult};
 pub use intent::QueryIntent;
 pub use search::{PathSearchResult, SearchHit};

@@ -124,6 +124,16 @@ pub enum EmbedderDelegate {
     Pool(Box<ChannelPoolEmbedder>),
 }
 
+impl EmbedderDelegate {
+    /// 文档嵌入的配置指纹（见 `Embedder::document_fingerprint`）。
+    pub fn document_config_fingerprint(&self) -> String {
+        match self {
+            Self::Single(embedder) => embedder.document_config_fingerprint(),
+            Self::Pool(pool) => pool.document_config_fingerprint(),
+        }
+    }
+}
+
 #[async_trait]
 impl Embedder for EmbedderDelegate {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
@@ -131,6 +141,18 @@ impl Embedder for EmbedderDelegate {
             Self::Single(embedder) => embedder.embed_documents(texts).await,
             Self::Pool(pool) => pool.embed_documents(texts).await,
         }
+    }
+
+    async fn document_fingerprint(&self) -> OceResult<Option<String>> {
+        Ok(Some(self.document_config_fingerprint()))
+    }
+
+    async fn embed_documents_fingerprinted(
+        &self,
+        texts: &[String],
+    ) -> OceResult<(Vec<Vec<f32>>, Option<String>)> {
+        let vectors = self.embed_documents(texts).await?;
+        Ok((vectors, Some(self.document_config_fingerprint())))
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
@@ -428,6 +450,21 @@ impl CredentialConfiguredEmbedder {
 impl Embedder for CredentialConfiguredEmbedder {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
         self.delegate().await?.embed_documents(texts).await
+    }
+
+    /// 当前生效委托的指纹；委托构造失败（凭据未就绪等）照常返回错误。
+    async fn document_fingerprint(&self) -> OceResult<Option<String>> {
+        Ok(Some(self.delegate().await?.document_config_fingerprint()))
+    }
+
+    /// 向量与指纹取自同一个委托：嵌入期间凭据重载换了委托，也不会把旧委托的向量标成新配置的指纹。
+    async fn embed_documents_fingerprinted(
+        &self,
+        texts: &[String],
+    ) -> OceResult<(Vec<Vec<f32>>, Option<String>)> {
+        let delegate = self.delegate().await?;
+        let vectors = delegate.embed_documents(texts).await?;
+        Ok((vectors, Some(delegate.document_config_fingerprint())))
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
@@ -1202,6 +1239,67 @@ mod tests {
             e.embed_query("x").await,
             Err(OceError::ServiceNotReady(_))
         ));
+    }
+
+    /// 文档嵌入指纹跟随生效委托：模型与切段窗口变了指纹就变，只换密钥 / 端点不变；
+    /// `embed_documents_fingerprinted` 的指纹与向量取自同一个委托。凭据未就绪时照常报错。
+    #[tokio::test]
+    async fn document_fingerprint_follows_active_delegate() {
+        let (_h, base) = start().await;
+        let resolver = Arc::new(MemResolver::default());
+        let not_ready = CredentialConfiguredEmbedder::new(
+            resolver.clone(),
+            embed_settings(&base, None),
+            4,
+            None,
+        );
+        assert!(matches!(
+            not_ready.document_fingerprint().await,
+            Err(OceError::ServiceNotReady(_))
+        ));
+
+        let e = CredentialConfiguredEmbedder::new(
+            resolver.clone(),
+            embed_settings(&base, Some("env-key")),
+            4,
+            None,
+        );
+        let env_fp = e.document_fingerprint().await.unwrap().unwrap();
+        assert!(env_fp.contains("dimensions=4"), "{env_fp}");
+        let (vectors, fp) = e
+            .embed_documents_fingerprinted(&["a".into()])
+            .await
+            .unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(fp.as_deref(), Some(env_fp.as_str()));
+
+        let mut c = cred("embed", 7);
+        c.endpoint = Some(format!("{base}/v1/embeddings"));
+        c.model = Some(EmbeddingSettings::default().model);
+        resolver.set(c.clone());
+        e.reload().await.unwrap();
+        assert_eq!(
+            e.document_fingerprint().await.unwrap().unwrap(),
+            env_fp,
+            "只换密钥与端点：指纹不变"
+        );
+
+        c.model = Some("cred-model".into());
+        resolver.set(c.clone());
+        e.reload().await.unwrap();
+        let model_fp = e.document_fingerprint().await.unwrap().unwrap();
+        assert_ne!(model_fp, env_fp);
+
+        c.max_input_chars = Some(1000);
+        resolver.set(c);
+        e.reload().await.unwrap();
+        let window_fp = e.document_fingerprint().await.unwrap().unwrap();
+        assert_ne!(window_fp, model_fp);
+        let (_, fp) = e
+            .embed_documents_fingerprinted(&["b".into()])
+            .await
+            .unwrap();
+        assert_eq!(fp.as_deref(), Some(window_fp.as_str()));
     }
 
     #[tokio::test]

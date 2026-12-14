@@ -16,9 +16,9 @@ use serde_json::Value;
 
 use crate::blob::{Blob, BlobStatus};
 use crate::chain::{Chain, ChainSummary};
-use crate::chunk::{Chunk, ChunkRef, LocatedChunk};
+use crate::chunk::{Chunk, ChunkRef, EmbedKey, LocatedChunk};
 use crate::errors::OceResult;
-use crate::reports::VectorStoreStat;
+use crate::reports::{EmbedReuseStat, VectorStoreStat};
 use crate::search::{IdentRecall, IdentTerm, PathSearchResult, SearchHit, SelectiveExact};
 use crate::symbols::SymbolOccurrence;
 
@@ -410,6 +410,9 @@ pub struct VectorItem {
     pub start_line: u32,
     pub end_line: u32,
     pub dense_vector: Vec<f32>,
+    /// 嵌入输入指纹（[`EmbedKey`]）：嵌入器给出了配置指纹时才有。后端可以存下它，供之后内容不变的
+    /// 出现位置按指纹复用这条向量（[`VectorIndex::vectors_by_embed_keys`]）；不支持的后端忽略。
+    pub embed_key: Option<EmbedKey>,
 }
 
 #[async_trait]
@@ -423,6 +426,16 @@ pub trait VectorIndex: Send + Sync {
             ..Default::default()
         })
     }
+    /// 按嵌入输入指纹取已存的原始向量（增量建索引复用：新 blob 里逐字未变的出现位置不再重新嵌入）。
+    /// 返回命中的指纹 → 写入时的原始向量（逐位不变）；没有的指纹不出现。默认不支持：返回空，调用方照常嵌入。
+    async fn vectors_by_embed_keys(
+        &self,
+        _keys: &[EmbedKey],
+    ) -> OceResult<HashMap<EmbedKey, Vec<f32>>> {
+        Ok(HashMap::new())
+    }
+    /// 记一笔增量复用的观测，累加进存储报表的 `vector.embed_reuse`。默认不记。
+    fn record_embed_reuse(&self, _delta: &EmbedReuseStat) {}
 }
 
 /// 路径文档（文件名语义检索）。
@@ -433,6 +446,8 @@ pub struct PathDoc {
     pub path: String,
     pub path_document: String,
     pub path_vector: Vec<f32>,
+    /// 路径文档的嵌入输入指纹（`embed_key(指纹, path_document)`），含义同 [`VectorItem::embed_key`]。
+    pub embed_key: Option<EmbedKey>,
 }
 
 #[async_trait]
@@ -446,6 +461,13 @@ pub trait PathSearchStore: Send + Sync {
     /// 返回插入条数。
     async fn insert(&self, path_docs: &[PathDoc]) -> OceResult<usize>;
     async fn delete_by_blob_names(&self, blob_names: &[String]) -> OceResult<()>;
+    /// 按嵌入输入指纹取已存的原始路径向量（同 [`VectorIndex::vectors_by_embed_keys`]）。默认不支持。
+    async fn path_vectors_by_embed_keys(
+        &self,
+        _keys: &[EmbedKey],
+    ) -> OceResult<HashMap<EmbedKey, Vec<f32>>> {
+        Ok(HashMap::new())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -458,6 +480,20 @@ pub trait Embedder: Send + Sync {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>>;
     /// 查询向量化（与文档同 model + 同维度）。
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>>;
+    /// 文档嵌入的配置指纹：决定结果的全部参数（模型、维度、文档侧 input_type、切段窗口与重叠），
+    /// 同一指纹下逐字相同的输入可以互换结果（见 [`crate::chunk::EmbedKey`]）。
+    /// `None` = 给不出（不参与增量复用）。默认 `None`。
+    async fn document_fingerprint(&self) -> OceResult<Option<String>> {
+        Ok(None)
+    }
+    /// 同 [`Self::embed_documents`]，并返回实际产出这批向量的那份配置的指纹（与向量取自同一个委托，
+    /// 不会因为并发重载凭据而张冠李戴）。默认指纹为 `None`。
+    async fn embed_documents_fingerprinted(
+        &self,
+        texts: &[String],
+    ) -> OceResult<(Vec<Vec<f32>>, Option<String>)> {
+        Ok((self.embed_documents(texts).await?, None))
+    }
 }
 
 /// 一次重排的结果，以及分数是否来自重排模型。

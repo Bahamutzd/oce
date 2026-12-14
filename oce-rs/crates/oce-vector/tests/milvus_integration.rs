@@ -47,6 +47,7 @@ fn item(blob_idx: usize, k: usize) -> VectorItem {
         start_line: 1 + k as u32,
         end_line: 10 + k as u32,
         dense_vector: vector(seed),
+        embed_key: None,
     }
 }
 
@@ -241,6 +242,7 @@ milvus_test!(stats_and_path_collection, |h| {
             path: format!("src/p{i}.rs"),
             path_document: format!("src p{i} rs"),
             path_vector: vector(500 + i as u64),
+            embed_key: None,
         })
         .collect();
     assert_eq!(h.store.insert(&docs).await.unwrap(), 12);

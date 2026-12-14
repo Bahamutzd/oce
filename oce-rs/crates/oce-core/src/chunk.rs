@@ -117,6 +117,43 @@ impl LocatedChunk {
             None => format!("File: {}\n\n{}", self.path, self.content),
         }
     }
+
+    /// 本出现位置的嵌入输入指纹：与 `embed_key(fingerprint, &self.embedding_text())` 逐位相同，
+    /// 但按同样的字节顺序直接喂给哈希，不拼接嵌入文本。
+    pub fn embed_key(&self, fingerprint: &str) -> EmbedKey {
+        let mut h = embed_key_hasher(fingerprint);
+        h.update(b"File: ");
+        h.update(self.path.as_bytes());
+        if let Some(scope) = self.scope.as_deref().filter(|s| !s.is_empty()) {
+            h.update(b"\nScope: ");
+            h.update(scope.as_bytes());
+        }
+        h.update(b"\n\n");
+        h.update(self.content.as_bytes());
+        h.finalize().into()
+    }
+}
+
+/// 嵌入输入指纹：`sha256(文档嵌入指纹 + "\0" + 完整嵌入文本)`。
+///
+/// 「文档嵌入指纹」由嵌入器给出（`Embedder::document_fingerprint`：模型、维度、文档侧 input_type、
+/// 切段窗口与重叠），完整嵌入文本含 `File:` / `Scope:` 头，所以相同正文出现在不同路径或作用域下指纹不同——
+/// 只有「同一配置、逐字相同的模型输入」才会撞上，可以直接复用已有向量而不改变结果。
+/// 指纹由嵌入器按固定格式生成、不含 NUL，`\0` 分隔没有歧义。
+pub type EmbedKey = [u8; 32];
+
+/// 任意嵌入文本（如路径文档）的指纹，定义见 [`EmbedKey`]。
+pub fn embed_key(fingerprint: &str, text: &str) -> EmbedKey {
+    let mut h = embed_key_hasher(fingerprint);
+    h.update(text.as_bytes());
+    h.finalize().into()
+}
+
+fn embed_key_hasher(fingerprint: &str) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(fingerprint.as_bytes());
+    h.update([0u8]);
+    h
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -177,5 +214,54 @@ mod tests {
             scoped.embedding_text(),
             "File: src/a.py\nScope: class A > def f\n\nprint(1)"
         );
+    }
+
+    /// 出现位置的指纹与「拼出嵌入文本再求指纹」逐位相同（含有无作用域、空作用域）；
+    /// 指纹、路径、作用域、正文任一不同，指纹都不同；行号与 blob 不参与。
+    #[test]
+    fn located_embed_key_matches_embedding_text() {
+        let base = LocatedChunk {
+            blob_name: "b".into(),
+            content_hash: "h".into(),
+            path: "src/a.py".into(),
+            content: "print(1)\n".into(),
+            start_line: 1,
+            end_line: 2,
+            scope: None,
+        };
+        let variants = [
+            base.clone(),
+            LocatedChunk {
+                scope: Some("class A > def f".into()),
+                ..base.clone()
+            },
+            LocatedChunk {
+                scope: Some(String::new()),
+                ..base.clone()
+            },
+        ];
+        for c in &variants {
+            assert_eq!(c.embed_key("fp"), embed_key("fp", &c.embedding_text()));
+        }
+        assert_eq!(variants[0].embed_key("fp"), variants[2].embed_key("fp"));
+        assert_ne!(variants[0].embed_key("fp"), variants[1].embed_key("fp"));
+        assert_ne!(base.embed_key("fp"), base.embed_key("fp2"));
+        let moved = LocatedChunk {
+            blob_name: "other".into(),
+            start_line: 10,
+            end_line: 11,
+            ..base.clone()
+        };
+        assert_eq!(base.embed_key("fp"), moved.embed_key("fp"));
+        let renamed = LocatedChunk {
+            path: "src/b.py".into(),
+            ..base.clone()
+        };
+        assert_ne!(base.embed_key("fp"), renamed.embed_key("fp"));
+        let edited = LocatedChunk {
+            content: "print(2)\n".into(),
+            ..base.clone()
+        };
+        assert_ne!(base.embed_key("fp"), edited.embed_key("fp"));
     }
 }

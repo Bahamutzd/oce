@@ -27,8 +27,8 @@ use crate::channel_pool::{
 };
 use crate::embed_throttle::{EmbedThrottle, ThrottleConfig};
 use crate::embedder::{
-    EmbeddingRequest, FlightRole, FlightState, QUERY_CACHE_CAPACITY, QueryCache, join_flight,
-    parse_embedding_response, pool_weighted, split_text,
+    EmbeddingRequest, FlightRole, FlightState, QUERY_CACHE_CAPACITY, QueryCache,
+    document_fingerprint, join_flight, parse_embedding_response, pool_weighted, split_text,
 };
 use crate::http::{
     QUERY_ERROR_BODY_TIMEOUT, Ticket, WarmTarget, client_for_proxy, read_error_body,
@@ -207,6 +207,18 @@ impl ChannelPoolEmbedder {
     }
 
     /// 渠道数。
+    /// 文档嵌入的配置指纹：分组 model、维度、文档侧 input_type 与组级切段参数
+    /// （见 `embedder::document_fingerprint`；渠道各自的模型名与调用参数不参与）。
+    pub fn document_config_fingerprint(&self) -> String {
+        document_fingerprint(
+            &self.group_model,
+            self.dimensions,
+            &self.document_input_type,
+            self.max_input_chars,
+            self.input_overlap_chars,
+        )
+    }
+
     pub fn channel_count(&self) -> usize {
         self.set.len()
     }
@@ -481,6 +493,18 @@ impl Embedder for ChannelPoolEmbedder {
     async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
         self.embed_texts(texts, &self.document_input_type, DispatchMode::Index)
             .await
+    }
+
+    async fn document_fingerprint(&self) -> OceResult<Option<String>> {
+        Ok(Some(self.document_config_fingerprint()))
+    }
+
+    async fn embed_documents_fingerprinted(
+        &self,
+        texts: &[String],
+    ) -> OceResult<(Vec<Vec<f32>>, Option<String>)> {
+        let vectors = self.embed_documents(texts).await?;
+        Ok((vectors, Some(self.document_config_fingerprint())))
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {

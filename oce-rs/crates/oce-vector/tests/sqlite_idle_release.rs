@@ -52,6 +52,7 @@ async fn idle_release_returns_sqlite_cache_memory() {
                     start_line: 1,
                     end_line: 2,
                     dense_vector: vec_of(n, dim),
+                    embed_key: None,
                 }
             })
             .collect();

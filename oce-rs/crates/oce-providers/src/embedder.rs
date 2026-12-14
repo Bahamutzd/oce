@@ -178,6 +178,23 @@ pub(crate) fn join_flight<'a>(
     })
 }
 
+/// 文档嵌入的配置指纹（`Embedder::document_fingerprint`）：只含决定结果的参数——模型、维度、文档侧
+/// `input_type`、切段窗口与重叠（超长输入按 [`split_text`] 切段、[`pool_weighted`] 加权合并）。
+/// 端点、密钥、渠道、批大小、并发、超时只决定「怎么调用」，不参与；模型与查询缓存键一样以模型名为准
+/// （分组模式取分组 model，渠道各自的模型名不参与）。切段或合并算法改变时必须改版本号 `v1`，
+/// 让旧向量不再被当成新配置的结果复用。
+pub(crate) fn document_fingerprint(
+    model: &str,
+    dimensions: usize,
+    document_input_type: &str,
+    max_input_chars: usize,
+    input_overlap_chars: usize,
+) -> String {
+    format!(
+        "oce-embed-doc/v1\nmodel={model}\ndimensions={dimensions}\ninput_type={document_input_type}\nwindow={max_input_chars}\noverlap={input_overlap_chars}"
+    )
+}
+
 /// 超长输入按窗口分段（单条凭据嵌入器与渠道池共用，保证同一分组参数下切段结果完全一致）。
 pub(crate) fn split_text(text: &str, max: usize, overlap: usize) -> Vec<Cow<'_, str>> {
     // 短输入（绝大多数）只数到 max+1 个字符，不构造 Vec<char>（4 字节/字符）。
@@ -567,6 +584,17 @@ impl OpenAIEmbedder {
         batches
     }
 
+    /// 文档嵌入的配置指纹（见 [`document_fingerprint`]）。
+    pub fn document_config_fingerprint(&self) -> String {
+        document_fingerprint(
+            &self.config.model,
+            self.config.dimensions,
+            &self.config.document_input_type,
+            self.config.max_input_chars,
+            self.config.input_overlap_chars,
+        )
+    }
+
     /// 超长输入按窗口分段，尽量在换行/空格处断开（只在窗口后半段找断点），相邻段重叠。
     fn split_input<'t>(&self, text: &'t str) -> Vec<Cow<'t, str>> {
         split_text(
@@ -664,6 +692,18 @@ impl Embedder for OpenAIEmbedder {
             true,
         )
         .await
+    }
+
+    async fn document_fingerprint(&self) -> OceResult<Option<String>> {
+        Ok(Some(self.document_config_fingerprint()))
+    }
+
+    async fn embed_documents_fingerprinted(
+        &self,
+        texts: &[String],
+    ) -> OceResult<(Vec<Vec<f32>>, Option<String>)> {
+        let vectors = self.embed_documents(texts).await?;
+        Ok((vectors, Some(self.document_config_fingerprint())))
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {

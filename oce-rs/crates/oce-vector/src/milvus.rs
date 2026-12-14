@@ -594,6 +594,7 @@ impl VectorIndex for MilvusRestStore {
             collections,
             file_bytes: 0,
             error,
+            ..Default::default()
         })
     }
 }
@@ -824,6 +825,7 @@ mod tests {
             start_line: 1,
             end_line: 2,
             dense_vector: vec![0.0; 4],
+            embed_key: None,
         }])
         .await
         .unwrap();
@@ -892,6 +894,7 @@ mod tests {
             start_line: 3,
             end_line: 9,
             dense_vector: vector,
+            embed_key: None,
         }
     }
 
@@ -933,6 +936,7 @@ mod tests {
             path: "x".repeat(MAX_PATH_BYTES + 50),
             path_document: "\u{6c49}".repeat(900),
             path_vector: vec![0.3f32, 0.7, -1.5, 123_456.79],
+            embed_key: None,
         };
         let old = json!({"collectionName": "pc", "data": [json!({
             "path_id": doc.path_id,

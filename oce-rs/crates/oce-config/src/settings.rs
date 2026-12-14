@@ -98,6 +98,10 @@ pub struct EmbeddingSettings {
     /// 对应 Python `IndexingPipeline(embed_batch_size=64)`，Python 版没有对应配置）。真实 HTTP 请求的条数
     /// 仍由渠道 `max_batch_size` / `max_batch_chars` 在逻辑批内部再拆，调大只减少逻辑批之间的尾批碎片。
     pub chunk_batch_size: usize,
+    /// 增量建索引复用向量（`EMBED_REUSE_VECTORS`，默认开启）：嵌入输入（嵌入配置指纹 + 含 `File:` / `Scope:` 头的
+    /// 完整文本）与向量库已有行逐字相同的 chunk / 路径直接复用原始向量，同一轮里相同的输入只嵌入一次。
+    /// 同一配置下复用的向量与重新嵌入逐位相同（确定性模型），所以不改变结果；关闭时送模型的输入与旧版完全一致。
+    pub reuse_vectors: bool,
 }
 
 impl Default for EmbeddingSettings {
@@ -123,6 +127,7 @@ impl Default for EmbeddingSettings {
             tpm_optimistic_start: false,
             sync_group_concurrency: 2,
             chunk_batch_size: 64,
+            reuse_vectors: true,
         }
     }
 }
@@ -444,6 +449,13 @@ pub struct MemorySettings {
     /// 元数据库与向量库写入 / 回读静默多少秒后释放 SQLite 连接缓存（`OCE_SQLITE_IDLE_RELEASE_SECS`，
     /// 默认 30，0 关闭）。
     pub sqlite_idle_release_secs: u64,
+    /// 个人模式向量库不重复保存 chunk 正文（`OCE_VECTOR_DEDUP_CONTENT`，默认开启；元数据库是 SQLite 文件时才生效）：
+    /// 检索命中后按 content_hash 从元数据库回读，结果逐位不变；存量由后台分批在线迁移。关闭则把正文补回向量库
+    /// （退回不认识该状态的旧版本之前必须先这样做）。
+    pub vector_dedup_content: bool,
+    /// 去掉正文完成后做一次 VACUUM 收回磁盘（`OCE_VECTOR_VACUUM_AFTER_DEDUP`，默认开启）：需要约两倍新文件大小的
+    /// 临时磁盘，期间暂停向量写入（检索不受影响）；磁盘紧张时可先关闭、腾出空间后再打开。
+    pub vector_vacuum_after_dedup: bool,
 }
 
 impl Default for MemorySettings {
@@ -451,6 +463,8 @@ impl Default for MemorySettings {
         Self {
             vector_quant_paths: true,
             sqlite_idle_release_secs: 30,
+            vector_dedup_content: true,
+            vector_vacuum_after_dedup: true,
         }
     }
 }

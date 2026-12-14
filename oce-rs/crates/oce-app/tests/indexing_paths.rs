@@ -222,6 +222,7 @@ async fn reclassified_ignored_blob_without_chunks_drops_path_vector() {
             path: "src/empty.js".into(),
             path_document: "src empty js".into(),
             path_vector: vec![0.1, 0.2, 0.3, 0.4],
+            embed_key: None,
         }])
         .await
         .unwrap();
@@ -320,6 +321,7 @@ async fn path_vectors_are_deleted_even_when_path_index_is_disabled() {
                 path: it.path.clone(),
                 path_document: it.path.clone(),
                 path_vector: vec![0.1, 0.2, 0.3, 0.4],
+                embed_key: None,
             }])
             .await
             .unwrap();

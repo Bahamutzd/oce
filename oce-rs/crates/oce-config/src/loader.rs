@@ -194,6 +194,7 @@ group!(EmbeddingSettings, "EMBED_", {
     tpm_optimistic_start: boolean,
     sync_group_concurrency: int(1, Some(16)),
     chunk_batch_size: int(1, Some(1024)),
+    reuse_vectors: boolean,
 });
 
 group!(RerankSettings, "RERANK_", {
@@ -311,6 +312,8 @@ group!(MonitoringSettings, "MONITORING_", {
 group!(MemorySettings, "OCE_", {
     vector_quant_paths: boolean,
     sqlite_idle_release_secs: int(0, None),
+    vector_dedup_content: boolean,
+    vector_vacuum_after_dedup: boolean,
 });
 
 group!(NetworkSettings, "OCE_", {
@@ -701,6 +704,31 @@ mod tests {
                 err.to_string().contains("EMBED_SYNC_GROUP_CONCURRENCY"),
                 "{raw}: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn vector_reuse_and_content_switches_default_and_parse() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert!(s.embedding.reuse_vectors);
+        assert!(s.memory.vector_dedup_content);
+        assert!(s.memory.vector_vacuum_after_dedup);
+        let s = Settings::from_vars(&vars(&[
+            ("EMBED_REUSE_VECTORS", "0"),
+            ("OCE_VECTOR_DEDUP_CONTENT", "off"),
+            ("OCE_VECTOR_VACUUM_AFTER_DEDUP", "false"),
+        ]))
+        .unwrap();
+        assert!(!s.embedding.reuse_vectors);
+        assert!(!s.memory.vector_dedup_content);
+        assert!(!s.memory.vector_vacuum_after_dedup);
+        for var in [
+            "EMBED_REUSE_VECTORS",
+            "OCE_VECTOR_DEDUP_CONTENT",
+            "OCE_VECTOR_VACUUM_AFTER_DEDUP",
+        ] {
+            let err = Settings::from_vars(&vars(&[(var, "maybe")])).unwrap_err();
+            assert!(err.to_string().contains(var), "{var}: {err}");
         }
     }
 

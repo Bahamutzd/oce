@@ -80,6 +80,7 @@ async fn main() {
                 start_line: 1,
                 end_line: 1,
                 dense_vector: gen_vec(&mut rng),
+                embed_key: None,
             })
             .collect();
         exact.insert_memory_only(items.clone());
