@@ -10,8 +10,6 @@ repository.workspace = true
 [dependencies]
 oce-core.workspace = true
 oce-config.workspace = true
-# 重排 evidence 输入模式复用查询里的标识符线索提取（与标识符召回通道同一套规则）。
-oce-intent.workspace = true
 async-trait.workspace = true
 reqwest.workspace = true
 serde.workspace = true

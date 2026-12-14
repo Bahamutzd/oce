@@ -2,8 +2,7 @@
 //!
 //! 远端 rerank 模型对同一输入每次返回的分数有细微波动，取整只能消除小于精度的噪声，
 //! 跨过取整边界或 `min_score` 阈值的候选仍会时有时无。缓存让「候选不变的同一查询」直接复用上次的
-//! 幸存者与分数，结果逐位一致。键为（查询文本、rerank 模型、指令、输入裁剪标识、按顺序的候选内容哈希）的 SHA-256：
-//! 裁剪方式或参数（`RERANK_INPUT_*`）不同时送给模型的文本不同，分数不能混用。
+//! 幸存者与分数，结果逐位一致。键为（查询文本、rerank 模型、指令、按顺序的候选内容哈希）的 SHA-256。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -130,17 +129,10 @@ fn hit_digest(hit: &SearchHit) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// `input` 是输入裁剪标识（`RerankInputConfig::cache_tag`：模式、预算、算法版本等）。
-pub fn cache_key(
-    query: &str,
-    model: &str,
-    instruct: Option<&str>,
-    input: &str,
-    hits: &[SearchHit],
-) -> CacheKey {
+pub fn cache_key(query: &str, model: &str, instruct: Option<&str>, hits: &[SearchHit]) -> CacheKey {
     let mut h = Sha256::new();
     // 各字段带长度前缀，避免字段边界歧义。
-    for part in [query, model, instruct.unwrap_or(""), input] {
+    for part in [query, model, instruct.unwrap_or("")] {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
@@ -177,31 +169,15 @@ mod tests {
     }
 
     #[test]
-    fn key_depends_on_query_model_input_and_ordered_candidates() {
+    fn key_depends_on_query_model_and_ordered_candidates() {
         let a = [hit("a", "1"), hit("b", "2")];
         let b = [hit("b", "2"), hit("a", "1")];
-        let chars = "chars:32000";
-        let k = cache_key("q", "m", None, chars, &a);
-        assert_eq!(k, cache_key("q", "m", None, chars, &a));
-        assert_ne!(k, cache_key("q2", "m", None, chars, &a));
-        assert_ne!(k, cache_key("q", "m2", None, chars, &a));
-        assert_ne!(k, cache_key("q", "m", Some("i"), chars, &a));
-        assert_ne!(k, cache_key("q", "m", None, chars, &b));
-        // 裁剪方式或参数不同：新旧模式不会串用缓存。
-        assert_ne!(k, cache_key("q", "m", None, "chars:24000", &a));
-        assert_ne!(
-            k,
-            cache_key("q", "m", None, "evidence-v1:8000:64:512:4:head", &a)
-        );
-        assert_ne!(
-            cache_key("q", "m", None, "evidence-v1:8000:64:512:4:head", &a),
-            cache_key("q", "m", None, "evidence-v1:6000:64:512:4:head", &a)
-        );
-        // 长度前缀：字段边界移动不会撞键。
-        assert_ne!(
-            cache_key("q", "m", Some("ab"), "c", &a),
-            cache_key("q", "m", Some("a"), "bc", &a)
-        );
+        let k = cache_key("q", "m", None, &a);
+        assert_eq!(k, cache_key("q", "m", None, &a));
+        assert_ne!(k, cache_key("q2", "m", None, &a));
+        assert_ne!(k, cache_key("q", "m2", None, &a));
+        assert_ne!(k, cache_key("q", "m", Some("i"), &a));
+        assert_ne!(k, cache_key("q", "m", None, &b));
     }
 
     #[test]

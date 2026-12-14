@@ -15,7 +15,6 @@ use serde_json::Value;
 use crate::channel_pool::AttemptFailure;
 use crate::http::{client_for_proxy, retry_after, truncate};
 use crate::rerank_cache::{RerankCache, cache_key, round_score};
-use crate::rerank_input::{RerankInputConfig, documents_cost, rerank_documents};
 use crate::usage::UsageReporter;
 
 #[derive(Debug, Clone)]
@@ -28,10 +27,8 @@ pub struct RerankerConfig {
     pub min_score: f64,
     pub timeout_seconds: f64,
     pub instruct: Option<String>,
-    /// 发送文档的总字符预算（远端 n_ctx=32768 tokens，CJK 最坏约 0.76 token/字）；`chars` 输入模式用。
+    /// 发送文档的总字符预算（远端 n_ctx=32768 tokens，CJK 最坏约 0.76 token/字）。
     pub char_budget: usize,
-    /// 送给重排模型的文档怎么裁剪（`RERANK_INPUT_*`）；默认 `chars`，按 `char_budget` 裁剪。
-    pub input: RerankInputConfig,
     pub credential_id: i64,
     /// 分数保留的小数位数：先取整再比较 `min_score` 与排序，抹平远端模型的细微波动。
     pub score_precision: usize,
@@ -51,7 +48,6 @@ impl RerankerConfig {
             timeout_seconds: 60.0,
             instruct: None,
             char_budget: 32_000,
-            input: RerankInputConfig::default(),
             credential_id: 0,
             score_precision: 3,
             cache_size: 512,
@@ -68,7 +64,7 @@ pub fn default_rerank_instruction(model: &str) -> Option<&'static str> {
     )
 }
 
-/// 按总字符预算削减发送候选，返回 (文档文本, 对应的原始下标)（`chars` 输入模式，单条凭据重排器与渠道池共用）。
+/// 按总字符预算削减发送候选，返回 (文档文本, 对应的原始下标)（单条凭据重排器与渠道池共用）。
 /// 预算超限时给每个候选按「水位线」均分：短文档原样保留，省下的额度让给长文档，
 /// 每个候选截断时保留开头（含 `File:` 头），保证全部候选都能被评分，而不是只发前几个。
 /// 远端 `results[].index` 相对【发送列表】，必须经下标映射回原 hit，否则会静默取错文档。
@@ -263,8 +259,6 @@ pub struct OpenAIReranker {
     config: RerankerConfig,
     usage: UsageReporter,
     cache: Option<RerankCache>,
-    /// 缓存键里的输入裁剪标识（模式与参数），构造时算好。
-    input_tag: String,
 }
 
 impl OpenAIReranker {
@@ -276,19 +270,17 @@ impl OpenAIReranker {
         let client = client_for_proxy(None)?;
         let usage = UsageReporter::new(metrics, config.credential_id);
         let cache = RerankCache::new(config.cache_size, config.cache_ttl_seconds);
-        let input_tag = config.input.cache_tag(config.char_budget);
         Ok(Self {
             client,
             config,
             usage,
             cache,
-            input_tag,
         })
     }
 
-    /// 按输入裁剪配置生成发送文本，返回 (文档文本, 对应的原始下标)。
-    fn slim_documents(&self, query: &str, hits: &[SearchHit]) -> (Vec<String>, Vec<usize>) {
-        rerank_documents(query, hits, self.config.char_budget, &self.config.input)
+    /// 按总字符预算削减发送候选，返回 (文档文本, 对应的原始下标)。
+    fn slim_documents(&self, hits: &[SearchHit]) -> (Vec<String>, Vec<usize>) {
+        slim_hits(hits, self.config.char_budget)
     }
 
     async fn request(&self, query: &str, documents: &[String]) -> Result<Value, String> {
@@ -320,7 +312,7 @@ struct RerankRequest<'a> {
 }
 
 /// 水位线：使 `sum(min(len, cap)) <= budget` 的最大 cap；总长不超预算时返回 `usize::MAX`。
-pub(crate) fn per_document_cap(lengths: &[usize], budget: usize) -> usize {
+fn per_document_cap(lengths: &[usize], budget: usize) -> usize {
     if lengths.iter().sum::<usize>() <= budget {
         return usize::MAX;
     }
@@ -352,7 +344,7 @@ fn tie_break(a: &SearchHit, b: &SearchHit) -> std::cmp::Ordering {
         .then_with(|| ident(a).cmp(&ident(b)))
 }
 
-pub(crate) fn document_text(hit: &SearchHit) -> String {
+fn document_text(hit: &SearchHit) -> String {
     if hit.path.is_empty() {
         return hit.content.clone();
     }
@@ -373,11 +365,6 @@ impl Reranker for OpenAIReranker {
     async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
         self.run(query, hits).await
     }
-
-    /// 按本重排器的输入裁剪规则算一遍发送文本的量（与 `run` 发送的文档相同）。
-    async fn input_cost(&self, query: &str, hits: &[SearchHit]) -> Option<(usize, usize)> {
-        Some(documents_cost(&self.slim_documents(query, hits).0))
-    }
 }
 
 impl OpenAIReranker {
@@ -397,7 +384,6 @@ impl OpenAIReranker {
                 query,
                 &self.config.model,
                 self.config.instruct.as_deref(),
-                &self.input_tag,
                 &hits,
             )
         });
@@ -409,7 +395,7 @@ impl OpenAIReranker {
                 });
             }
         }
-        let (documents, keep) = self.slim_documents(query, &hits);
+        let (documents, keep) = self.slim_documents(&hits);
         if documents.is_empty() {
             return Ok(passthrough(hits.into_iter().take(top_n).collect()));
         }
@@ -560,59 +546,6 @@ mod tests {
             .collect();
         assert!(lens.iter().all(|l| *l <= 20), "{lens:?}");
         assert!(docs[1].as_str().unwrap().starts_with("File: b.rs"));
-    }
-
-    #[tokio::test]
-    async fn evidence_mode_sends_windows_and_returns_original_hits() {
-        let (mock, url) = start(
-            StatusCode::OK,
-            json!({"results": [
-                {"index": 0, "relevance_score": 0.9},
-                {"index": 1, "relevance_score": 0.5},
-            ]}),
-        )
-        .await;
-        let mut cfg = RerankerConfig::new(url, "k".into(), "rm".into());
-        cfg.min_score = 0.0;
-        cfg.input = RerankInputConfig {
-            mode: crate::rerank_input::RerankInputMode::Evidence,
-            min_doc_tokens: 16,
-            max_doc_tokens: 64,
-            ..RerankInputConfig::default()
-        };
-        let r = OpenAIReranker::new(cfg, None).unwrap();
-        let long = format!(
-            "{}fn needle_target() {{\n    body();\n}}\n",
-            "// filler line\n".repeat(200)
-        );
-        let hits = vec![
-            SearchHit {
-                content_hash: "h1".into(),
-                ..hit("a", &long)
-            },
-            hit("b", "B"),
-        ];
-        let query = "needle_target 在哪里";
-        let cost = r.input_cost(query, &hits).await.unwrap();
-        let out = r.rerank(query, hits).await.unwrap();
-        // 返回给调用方的是完整正文与原内容哈希，只有分数被替换。
-        assert_eq!(out[0].blob_name, "a");
-        assert_eq!(out[0].content, long);
-        assert_eq!(out[0].content_hash, "h1");
-        assert_eq!(out[0].score, 0.9);
-        let req = mock.requests.lock().unwrap()[0].clone();
-        let docs: Vec<String> = req["documents"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|d| d.as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(docs.len(), 2);
-        assert!(docs[0].starts_with("File: a.rs\nLines: 1-3\n\n"));
-        assert!(docs[0].contains("fn needle_target() {"), "{}", docs[0]);
-        assert!(crate::estimate_tokens(&docs[0]) <= 64);
-        assert_eq!(docs[1], "File: b.rs\nLines: 1-3\n\nB");
-        assert_eq!(cost, documents_cost(&docs));
     }
 
     #[tokio::test]
