@@ -526,6 +526,37 @@ impl Default for GcSettings {
     }
 }
 
+/// 启动后的后台维护任务（环境变量前缀 `OCE_`）。都不阻塞监听；写在个人模式 `.env` / `--env-file` 里同样生效。
+#[derive(Debug, Clone, Serialize)]
+pub struct MaintenanceSettings {
+    /// 符号提取规则版本（`oce_chunk::SYMBOL_RULES_VERSION`）与库里记录的已完成版本不同时，服务启动后在后台
+    /// 按新规则从已存 chunk 正文重写全部 blob 的符号（`OCE_SYMBOL_BACKFILL`，默认开启；不重新切块、不重新嵌入）。
+    /// 关闭后仍可经 `POST /admin/symbols/backfill` 手动触发。
+    pub symbol_backfill: bool,
+    /// 回填每批 blob 数（`OCE_SYMBOL_BACKFILL_BATCH`，默认 200）：每批一个短写事务。
+    pub symbol_backfill_batch: usize,
+    /// 回填每批之后的最短停顿毫秒（`OCE_SYMBOL_BACKFILL_PAUSE_MS`，默认 100）；停顿同时不短于该批耗时（占空比 ≤ 50%）。
+    pub symbol_backfill_pause_ms: u64,
+    /// 标识符通道数据启动预热（`OCE_IDENT_WARMUP`，默认开启）：开始监听后在后台追平签名水位、
+    /// 预读签名表与正文表的数据库页，重启后的第一个带代码线索的问题不再为冷读多付时间。
+    pub ident_warmup: bool,
+    /// 签名跟随周期秒数（`OCE_IDENT_FOLLOW_SECS`，默认 5；0 关闭）：后台每隔这么久比一次 `MAX(blob_chunks.id)`
+    /// 与签名水位，新写入静默一个周期（或最长等 60 秒）后增量补齐，查询就不必在 `ensure_fresh` 里等待。
+    pub ident_follow_secs: u64,
+}
+
+impl Default for MaintenanceSettings {
+    fn default() -> Self {
+        Self {
+            symbol_backfill: true,
+            symbol_backfill_batch: 200,
+            symbol_backfill_pause_ms: 100,
+            ident_warmup: true,
+            ident_follow_secs: 5,
+        }
+    }
+}
+
 impl GcSettings {
     /// 自动清理是否开启：间隔与过期天数都大于 0。
     pub fn auto_enabled(&self) -> bool {
@@ -557,6 +588,7 @@ pub struct Settings {
     pub memory: MemorySettings,
     pub network: NetworkSettings,
     pub gc: GcSettings,
+    pub maintenance: MaintenanceSettings,
 }
 
 impl Settings {

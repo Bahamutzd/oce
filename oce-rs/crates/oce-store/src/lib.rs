@@ -19,11 +19,11 @@ mod uow;
 pub use blob::SqlBlobRepository;
 pub use chain::SqlChainRepository;
 pub use chunk::SqlChunkRepository;
-pub use ident::SqlIdentSearchStore;
+pub use ident::{IdentWarmPages, SqlIdentSearchStore};
 pub use lookup::SqlChunkLookup;
 pub use symbol::SymbolSearchStore;
 pub use symbol_backfill::{
-    BackfillBlob, BackfillChunk, BackfillProgress, BatchOutcome, SymbolBackfillStore,
+    BackfillBlob, BackfillChunk, BackfillProgress, BatchOutcome, SymbolBackfillStore, SymbolRow,
 };
 pub use uow::{SqlUnitOfWork, SqlUnitOfWorkFactory};
 

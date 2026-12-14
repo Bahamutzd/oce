@@ -404,6 +404,35 @@ impl AdminApi for StubAdmin {
             reranker_reloaded: Some(true),
         })
     }
+    // 状态查询不记录调用：存储报表也会读它，避免改变既有用例里 `last()` 的值。
+    async fn symbol_backfill_status(&self) -> OceResult<SymbolBackfillStatus> {
+        Ok(sample_backfill("running"))
+    }
+    async fn trigger_symbol_backfill(&self, force: bool) -> OceResult<SymbolBackfillStatus> {
+        self.record(format!("backfill {force}"))?;
+        Ok(sample_backfill("running"))
+    }
+    fn ident_warmup_status(&self) -> Option<IdentWarmupStatus> {
+        Some(IdentWarmupStatus {
+            enabled: true,
+            state: "done".into(),
+            elapsed_ms: Some(1234),
+            follow_secs: 5,
+            ..Default::default()
+        })
+    }
+}
+
+fn sample_backfill(state: &str) -> SymbolBackfillStatus {
+    SymbolBackfillStatus {
+        rules_version: 2,
+        done_version: Some(1),
+        state: state.into(),
+        trigger: Some("startup".into()),
+        total_blobs: 45_000,
+        processed_blobs: 1_200,
+        ..Default::default()
+    }
 }
 
 #[derive(Default)]
@@ -1558,6 +1587,41 @@ async fn chain_admin_routes_and_inventory_gc_status() {
     assert_eq!(v["gc"]["ttl_days"], 30);
     assert_eq!(v["gc"]["auto_interval_hours"], 24);
     assert_eq!(v["gc"]["last_auto"], Value::Null);
+}
+
+/// 符号回填管理接口：GET 读状态，POST 触发（`force` 查询参数，非法值 422）；存储报表只新增
+/// `symbol_backfill` 与 `ident_warmup` 两个字段，原有字段不变。
+#[tokio::test]
+async fn symbol_backfill_routes_and_storage_fields() {
+    let h = harness();
+    let (s, v) = admin_get(&h, "/admin/symbols/backfill").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["rules_version"], 2);
+    assert_eq!(v["done_version"], 1);
+    assert_eq!(v["state"], "running");
+    assert_eq!(v["processed_blobs"], 1_200);
+    let (s, _) = admin_post(&h, "/admin/symbols/backfill", json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "backfill false");
+    let (s, _) = admin_post(&h, "/admin/symbols/backfill?force=true", json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "backfill true");
+    let (s, _) = admin_post(&h, "/admin/symbols/backfill?force=maybe", json!({})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(h.admin.last(), "backfill true");
+    // 运维面鉴权照旧。
+    let (s, _, _) = send(&h, Method::GET, "/admin/symbols/backfill", Some(KEY), None).await;
+    assert_ne!(s, StatusCode::OK);
+
+    let (s, v) = admin_get(&h, "/admin/reports/storage").await;
+    assert_eq!(s, StatusCode::OK);
+    for key in ["dialect", "total_table_bytes", "tables", "data_files", "vector"] {
+        assert!(v.get(key).is_some(), "缺少原有字段 {key}");
+    }
+    assert_eq!(h.admin.last(), "storage");
+    assert_eq!(v["symbol_backfill"]["total_blobs"], 45_000);
+    assert_eq!(v["ident_warmup"]["state"], "done");
+    assert_eq!(v["ident_warmup"]["elapsed_ms"], 1234);
 }
 
 /// 存储报表补齐内存账本：进程内存、glibc 堆统计（非 glibc 平台为 null）与 SQLite 进程级内存，只新增字段。

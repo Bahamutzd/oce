@@ -77,6 +77,17 @@ impl BackfillBlob {
     }
 }
 
+/// `symbol_occurrences` 的一行（[`SymbolBackfillStore::symbol_rows`] 导出用）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SymbolRow {
+    pub blob_name: String,
+    pub identifier: String,
+    pub content_hash: String,
+    pub kind: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
 /// 持久化的回填进度（`symbol_backfill_meta`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackfillProgress {
@@ -537,6 +548,38 @@ impl SymbolBackfillStore {
             Ok::<_, sqlx::Error>(())
         })?;
         Ok(outcome)
+    }
+
+    /// 导出若干 blob 当前的符号行（核对回填结果与诊断用），按 (blob, identifier, content_hash, kind) 排序。
+    pub async fn symbol_rows(&self, blob_names: &[String]) -> OceResult<Vec<SymbolRow>> {
+        let mut out: Vec<SymbolRow> = Vec::new();
+        with_pool_conn!(&self.pool, conn, {
+            for group in batches(blob_names, IN_BATCH) {
+                let rows: Vec<SymbolRow> = on!(&mut conn, |c, Db| {
+                    let mut qb = QueryBuilder::<Db>::new(
+                        "SELECT blob_name, identifier, content_hash, kind, start_line, end_line \
+                         FROM symbol_occurrences WHERE blob_name IN ",
+                    );
+                    push_in_list(&mut qb, group);
+                    let rows = qb.build().persistent(false).fetch_all(&mut *c).await?;
+                    let mut parsed = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        parsed.push(SymbolRow {
+                            blob_name: r.try_get("blob_name")?,
+                            identifier: r.try_get("identifier")?,
+                            content_hash: r.try_get("content_hash")?,
+                            kind: r.try_get("kind")?,
+                            start_line: to_u32(r.try_get("start_line")?),
+                            end_line: to_u32(r.try_get("end_line")?),
+                        });
+                    }
+                    Ok::<_, sqlx::Error>(parsed)
+                })?;
+                out.extend(rows);
+            }
+        });
+        out.sort();
+        Ok(out)
     }
 
     /// 取回填锁（带租约）：别的进程持有且租约未过期时返回 `false`。

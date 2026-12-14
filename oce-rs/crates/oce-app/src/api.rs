@@ -24,6 +24,9 @@ use oce_core::reports::{
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+pub use crate::ident_warmup::IdentWarmupStatus;
+pub use crate::symbol_backfill::SymbolBackfillStatus;
+
 /// `GET /admin/model-groups/runtime` 的每渠道一项（原有 `ChannelRuntimeStats` 字段 + 新增观测字段）。
 pub use oce_providers::ChannelRuntimeReport;
 
@@ -313,6 +316,26 @@ pub trait AdminApi: Send + Sync {
     -> OceResult<ResourcesReport>;
     /// 表空间 + 数据目录文件 + 向量库统计。
     async fn storage_report(&self) -> OceResult<StorageReport>;
+
+    /// 符号存量回填状态（`GET /admin/symbols/backfill`）：没有在跑时先从库里刷新已完成版本与最近一轮的计数。
+    async fn symbol_backfill_status(&self) -> OceResult<SymbolBackfillStatus> {
+        Err(oce_core::OceError::NotFound(
+            "symbol backfill not available".to_owned(),
+        ))
+    }
+
+    /// 触发符号存量回填（`POST /admin/symbols/backfill`）：已在跑时返回当前状态；版本已是最新且不 `force` 时不做事；
+    /// `force` 从头重跑（例如恢复了旧备份）。立即返回，回填在后台进行。
+    async fn trigger_symbol_backfill(&self, _force: bool) -> OceResult<SymbolBackfillStatus> {
+        Err(oce_core::OceError::NotFound(
+            "symbol backfill not available".to_owned(),
+        ))
+    }
+
+    /// 标识符数据启动预热与签名跟随的状态（标识符通道关闭时 `None`）。
+    fn ident_warmup_status(&self) -> Option<IdentWarmupStatus> {
+        None
+    }
 
     async fn retrieval_config(&self) -> OceResult<RetrievalConfigResult>;
     /// `patch` 结构 `{"retrieval":{..},"flags":{..},"milvus":{..},"rerank":{..}}`，值可为字符串（服务端强转）。

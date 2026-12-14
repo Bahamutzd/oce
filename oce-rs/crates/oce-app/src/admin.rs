@@ -25,9 +25,11 @@ use crate::api::{
     RetrievalConfigResult,
 };
 use crate::gc::IndexGc;
+use crate::ident_warmup::{IdentWarmup, IdentWarmupStatus};
 use crate::indexing::IndexingService;
 use crate::model_groups::{EmbedDefaults, ModelGroupService};
 use crate::runtime::RetrievalRuntime;
+use crate::symbol_backfill::{SymbolBackfill, SymbolBackfillStatus};
 use crate::worker::EmbedWorker;
 
 /// 热改闸门环境变量：`oce bench serve` 注入 "allow" 才放行；正常 `oce serve` 永不设置。
@@ -71,6 +73,8 @@ pub struct AdminService {
     /// 嵌入式向量库文件路径（统计文件体积用）；远程 Milvus 时为 `None`。
     vector_file: Option<PathBuf>,
     hot_gate: HotConfigGate,
+    symbol_backfill: Arc<SymbolBackfill>,
+    ident_warmup: Option<Arc<IdentWarmup>>,
 }
 
 pub(crate) struct AdminDeps {
@@ -91,6 +95,8 @@ pub(crate) struct AdminDeps {
     pub data_dir: Option<PathBuf>,
     pub vector_file: Option<PathBuf>,
     pub hot_gate: HotConfigGate,
+    pub symbol_backfill: Arc<SymbolBackfill>,
+    pub ident_warmup: Option<Arc<IdentWarmup>>,
 }
 
 impl AdminService {
@@ -113,6 +119,8 @@ impl AdminService {
             data_dir: deps.data_dir,
             vector_file: deps.vector_file,
             hot_gate: deps.hot_gate,
+            symbol_backfill: deps.symbol_backfill,
+            ident_warmup: deps.ident_warmup,
         }
     }
 
@@ -412,6 +420,18 @@ impl AdminApi for AdminService {
         }
         report.vector = Some(vector);
         Ok(report)
+    }
+
+    async fn symbol_backfill_status(&self) -> OceResult<SymbolBackfillStatus> {
+        Ok(self.symbol_backfill.refresh_status().await)
+    }
+
+    async fn trigger_symbol_backfill(&self, force: bool) -> OceResult<SymbolBackfillStatus> {
+        self.symbol_backfill.trigger(force).await
+    }
+
+    fn ident_warmup_status(&self) -> Option<IdentWarmupStatus> {
+        self.ident_warmup.as_ref().map(|w| w.status())
     }
 
     async fn retrieval_config(&self) -> OceResult<RetrievalConfigResult> {

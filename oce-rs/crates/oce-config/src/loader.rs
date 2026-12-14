@@ -328,6 +328,14 @@ group!(GcSettings, "GC_", {
     batch_size: int(1, Some(5000)),
 });
 
+group!(MaintenanceSettings, "OCE_", {
+    symbol_backfill: boolean,
+    symbol_backfill_batch: int(1, Some(5000)),
+    symbol_backfill_pause_ms: int(0, Some(60_000)),
+    ident_warmup: boolean,
+    ident_follow_secs: int(0, Some(3600)),
+});
+
 /// 把环境变量逐字段灌进一个配置组。
 fn fill_group<G: Group>(group: &mut G, vars: &HashMap<String, String>) -> Result<(), ConfigError> {
     for field in G::FIELDS {
@@ -475,6 +483,7 @@ impl Settings {
         fill_group(&mut s.memory, vars)?;
         fill_group(&mut s.network, vars)?;
         fill_group(&mut s.gc, vars)?;
+        fill_group(&mut s.maintenance, vars)?;
         s.validate()?;
         Ok(s)
     }
@@ -791,6 +800,40 @@ mod tests {
             ("GC_TTL_DAYS", "x"),
             ("GC_BATCH_SIZE", "0"),
             ("GC_AUTO_INITIAL_DELAY_SECONDS", "86401"),
+        ] {
+            let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
+            assert!(err.to_string().contains(var), "{var}={raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn maintenance_switches_default_and_parse() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert!(s.maintenance.symbol_backfill);
+        assert_eq!(s.maintenance.symbol_backfill_batch, 200);
+        assert_eq!(s.maintenance.symbol_backfill_pause_ms, 100);
+        assert!(s.maintenance.ident_warmup);
+        assert_eq!(s.maintenance.ident_follow_secs, 5);
+        let s = Settings::from_vars(&vars(&[
+            ("OCE_SYMBOL_BACKFILL", "0"),
+            ("OCE_SYMBOL_BACKFILL_BATCH", "50"),
+            ("OCE_SYMBOL_BACKFILL_PAUSE_MS", "0"),
+            ("OCE_IDENT_WARMUP", "false"),
+            ("OCE_IDENT_FOLLOW_SECS", "0"),
+        ]))
+        .unwrap();
+        assert!(!s.maintenance.symbol_backfill);
+        assert_eq!(s.maintenance.symbol_backfill_batch, 50);
+        assert_eq!(s.maintenance.symbol_backfill_pause_ms, 0);
+        assert!(!s.maintenance.ident_warmup);
+        assert_eq!(s.maintenance.ident_follow_secs, 0);
+        for (var, raw) in [
+            ("OCE_SYMBOL_BACKFILL", "maybe"),
+            ("OCE_SYMBOL_BACKFILL_BATCH", "0"),
+            ("OCE_SYMBOL_BACKFILL_BATCH", "5001"),
+            ("OCE_SYMBOL_BACKFILL_PAUSE_MS", "-1"),
+            ("OCE_IDENT_WARMUP", "x"),
+            ("OCE_IDENT_FOLLOW_SECS", "3601"),
         ] {
             let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={raw}: {err}");

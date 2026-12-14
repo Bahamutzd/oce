@@ -7,10 +7,12 @@ pub mod admin;
 pub mod api;
 pub mod container;
 mod gc;
+pub mod ident_warmup;
 pub mod indexing;
 mod model_groups;
 pub mod retrieval_service;
 mod runtime;
+pub mod symbol_backfill;
 mod warmup;
 pub mod worker;
 
@@ -22,6 +24,8 @@ pub use api::{
     ResetQueueResult, RetrievalApi, RetrievalConfigResult, RetrieveResult,
 };
 pub use container::{BuildOptions, Container};
+pub use ident_warmup::{IdentWarmup, IdentWarmupStatus};
 pub use indexing::{IndexingService, IngestItem};
 pub use retrieval_service::{RetrievalService, compute_blob_name};
+pub use symbol_backfill::{SymbolBackfill, SymbolBackfillStatus};
 pub use worker::EmbedWorker;

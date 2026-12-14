@@ -6,7 +6,7 @@ use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use oce_app::api::{
     ChainListResult, DeleteChainsResult, GcResult, QueueStatus, ReloadResult, RequeueStaleResult,
-    ResetMode, ResetQueueResult, RetrievalConfigResult,
+    ResetMode, ResetQueueResult, RetrievalConfigResult, SymbolBackfillStatus,
 };
 use oce_core::credentials::{CredentialRecord, ModelGroupRecord};
 use oce_core::reports::{
@@ -67,6 +67,10 @@ pub fn router() -> Router<AppState> {
         .route("/admin/gc", post(run_gc))
         .route("/admin/chains", get(list_chains))
         .route("/admin/chains/delete", post(delete_chains))
+        .route(
+            "/admin/symbols/backfill",
+            get(symbol_backfill_status).post(trigger_symbol_backfill),
+        )
         .route("/admin/stats", get(admin_stats))
         .route("/admin/reports/api-calls", get(report_api_calls))
         .route("/admin/reports/retrieval", get(report_retrieval))
@@ -305,6 +309,31 @@ async fn delete_chains(
     ))
 }
 
+// ---------------------------------------------------------------- 符号回填
+
+async fn symbol_backfill_status(
+    State(state): State<AppState>,
+) -> ApiResult<Json<SymbolBackfillStatus>> {
+    Ok(Json(state.admin.symbol_backfill_status().await?))
+}
+
+/// `POST /admin/symbols/backfill?force=true`：立即返回当前状态，回填在后台进行。
+async fn trigger_symbol_backfill(
+    State(state): State<AppState>,
+    uri: Uri,
+) -> ApiResult<Json<SymbolBackfillStatus>> {
+    let raw = QueryParams::from_uri(&uri)?.string("force", "false");
+    let force = crate::lenient::parse_bool_str(&raw).ok_or_else(|| {
+        ApiError::validation(FieldError::new(
+            "bool_parsing",
+            vec!["query".into(), "force".into()],
+            "Input should be a valid boolean, unable to interpret input",
+            Value::String(raw.clone()),
+        ))
+    })?;
+    Ok(Json(state.admin.trigger_symbol_backfill(force).await?))
+}
+
 // ---------------------------------------------------------------- 统计与报表
 
 /// `/admin/stats` 的 window_hours 不 clamp（与 Python 一致）。
@@ -413,10 +442,27 @@ async fn report_resources(
     Ok(Json(state.admin.resources_report(window, &bucket).await?))
 }
 
-async fn report_storage(State(state): State<AppState>) -> ApiResult<Json<StorageReport>> {
+/// 存储报表；另补两项后台维护的观测（只加字段）：`symbol_backfill`（符号回填进度，读不到时为 null）
+/// 与 `ident_warmup`（标识符数据预热完成时间与跟随同步次数，通道关闭时为 null）。
+async fn report_storage(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let mut report = state.admin.storage_report().await?;
     fill_memory_ledger(&mut report);
-    Ok(Json(report))
+    let backfill = state.admin.symbol_backfill_status().await.ok();
+    let warmup = state.admin.ident_warmup_status();
+    let mut value = serde_json::to_value(&report).map_err(|e| {
+        ApiError::from(oce_core::OceError::infra(format!("storage report: {e}")))
+    })?;
+    if let Value::Object(map) = &mut value {
+        map.insert(
+            "symbol_backfill".to_owned(),
+            serde_json::to_value(backfill).unwrap_or(Value::Null),
+        );
+        map.insert(
+            "ident_warmup".to_owned(),
+            serde_json::to_value(warmup).unwrap_or(Value::Null),
+        );
+    }
+    Ok(Json(value))
 }
 
 /// 内存账本：进程内存分项、glibc 堆统计与 SQLite 进程级内存在服务层补齐（应用层只管表空间、数据目录与

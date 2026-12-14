@@ -11,6 +11,9 @@
 //! - `network.*`（`OCE_HTTP_CONNECT_TIMEOUT_SECONDS` 等）在构造任何模型 client 之前显式下发给 `oce_providers::configure_http`；
 //!   `OCE_MODEL_WARMUP` 打开时 `start()` 拉起模型连接预热（见 `warmup`）；
 //! - `gc.*`（`GC_AUTO_INTERVAL_HOURS`、`GC_TTL_DAYS` 等）：自动清理默认开启，`start()` 拉起（见 `gc`）。
+//! - `maintenance.*`：`start()` 拉起标识符数据预热与签名跟随（`OCE_IDENT_WARMUP` / `OCE_IDENT_FOLLOW_SECS`，
+//!   见 `ident_warmup`），预热结束后检查符号提取规则版本，不同则后台回填存量符号（`OCE_SYMBOL_BACKFILL`，
+//!   见 `symbol_backfill`）。都不阻塞监听。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,10 +41,12 @@ use tracing::{info, warn};
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
 use crate::api::{AdminApi, RetrievalApi};
 use crate::gc::{AutoGc, IndexGc};
+use crate::ident_warmup::IdentWarmup;
 use crate::indexing::IndexingService;
 use crate::model_groups::EmbedDefaults;
 use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
 use crate::runtime::{RetrievalRuntime, StackDeps};
+use crate::symbol_backfill::SymbolBackfill;
 use crate::warmup::{ModelWarmup, WarmSource};
 use crate::worker::EmbedWorker;
 
@@ -68,6 +73,11 @@ struct Lifecycle {
     cleaner: Option<Arc<MonitoringCleaner>>,
     warmup: Option<ModelWarmup>,
     auto_gc: Option<AutoGc>,
+    /// 标识符数据预热与签名跟随（标识符通道关闭时为 `None`）。
+    ident_warmup: Option<Arc<IdentWarmup>>,
+    symbol_backfill: Arc<SymbolBackfill>,
+    /// 启动时是否自动检查并回填（`OCE_SYMBOL_BACKFILL`）。
+    auto_symbol_backfill: bool,
 }
 
 /// 进程级容器：HTTP 层从这里取门面与监控 sink。
@@ -164,6 +174,23 @@ impl Container {
                 Err(error) => tracing::warn!("标识符签名启动同步失败: {error}"),
             }
         }
+        // 开始监听之后的后台维护：标识符数据预热 / 签名跟随、符号存量回填（见 `start()`）。
+        let ident_warmup = settings.retrieval.ident_enabled.then(|| {
+            IdentWarmup::new(
+                ident_store.clone(),
+                settings.maintenance.ident_warmup,
+                settings.maintenance.ident_follow_secs,
+            )
+        });
+        let symbol_backfill = SymbolBackfill::new(
+            pool.clone(),
+            settings
+                .retrieval
+                .ident_enabled
+                .then(|| ident_store.clone()),
+            settings.maintenance.symbol_backfill_batch,
+            Duration::from_millis(settings.maintenance.symbol_backfill_pause_ms),
+        );
         let embedder = Arc::new(CredentialConfiguredEmbedder::new(
             resolver.clone(),
             settings.embedding.clone(),
@@ -288,6 +315,8 @@ impl Container {
             data_dir,
             vector_file,
             hot_gate: options.hot_config,
+            symbol_backfill: symbol_backfill.clone(),
+            ident_warmup: ident_warmup.clone(),
         });
 
         info!(
@@ -309,6 +338,9 @@ impl Container {
                 cleaner,
                 warmup,
                 auto_gc,
+                ident_warmup,
+                symbol_backfill,
+                auto_symbol_backfill: settings.maintenance.symbol_backfill,
             }),
         })
     }
@@ -337,6 +369,14 @@ impl Container {
         if let Some(auto_gc) = &life.auto_gc {
             auto_gc.start();
         }
+        if let Some(ident) = &life.ident_warmup {
+            ident.start();
+        }
+        if life.auto_symbol_backfill {
+            // 排在标识符预热之后（两者都大量读库），版本相同时只读一次进度。
+            life.symbol_backfill
+                .start_on_boot(life.ident_warmup.clone());
+        }
         Ok(())
     }
 
@@ -351,6 +391,10 @@ impl Container {
         // 先停清理：它的写事务要在连接池关闭之前收尾。
         if let Some(auto_gc) = &life.auto_gc {
             auto_gc.shutdown().await;
+        }
+        life.symbol_backfill.shutdown().await;
+        if let Some(ident) = &life.ident_warmup {
+            ident.shutdown().await;
         }
         if let Some(worker) = &life.worker {
             worker.stop().await;
