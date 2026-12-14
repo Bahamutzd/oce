@@ -1,0 +1,14 @@
+1:===== [fmt] cargo fmt --all --check
+293:===== [fmt] exit=1 (3s)
+294:===== [clippy] cargo clippy -p oce-core -p oce-providers -p oce-config -p oce-vector -p oce-app --all-targets --locked -- -D warnings
+800:error[E0282]: type annotations needed
+801:    --> crates/oce-vector/src/embedded.rs:1288:19
+839:error: could not compile `oce-vector` (lib) due to 1 previous error
+840:warning: build failed, waiting for other jobs to finish...
+841:===== [clippy] exit=101 (47s)
+842:===== [test] cargo test -p oce-core -p oce-providers -p oce-config -p oce-vector -p oce-app --locked --no-fail-fast
+1032:error[E0282]: type annotations needed
+1033:    --> crates/oce-vector/src/embedded.rs:1288:19
+1058:error: could not compile `oce-vector` (lib) due to 1 previous error
+1059:warning: build failed, waiting for other jobs to finish...
+1060:===== [test] exit=101 (30s)
