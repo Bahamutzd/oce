@@ -1,0 +1,16 @@
+diff --git a/oce-rs/crates/oce-client/src/mcp_server.rs b/oce-rs/crates/oce-client/src/mcp_server.rs
+index 3988596..8b5feef 100644
+--- a/oce-rs/crates/oce-client/src/mcp_server.rs
++++ b/oce-rs/crates/oce-client/src/mcp_server.rs
+@@ -1110,7 +1110,10 @@ fn acquire_slot_blocking(
+ /// 在当前线程上阻塞等待 `future`，至多等到 `deadline`（`None` 不设限）；到期返回 `None`（future 随之丢弃，
+ /// 排队中的名额请求随之撤销）。tokio 的同步原语不依赖运行时，唤醒用线程 park / unpark，
+ /// 同步入口不需要（也不能假设有）tokio 运行时。
+-fn block_on_until<F: std::future::Future>(future: F, deadline: Option<Instant>) -> Option<F::Output> {
++fn block_on_until<F: std::future::Future>(
++    future: F,
++    deadline: Option<Instant>,
++) -> Option<F::Output> {
+     struct ThreadWaker(std::thread::Thread);
+     impl std::task::Wake for ThreadWaker {
+         fn wake(self: Arc<Self>) {
