@@ -524,15 +524,20 @@ pub(crate) async fn read_error_body_within(mut response: Response, limit: Durati
     let mut body: Vec<u8> = Vec::new();
     let read = async {
         while let Ok(Some(chunk)) = response.chunk().await {
-            body.extend_from_slice(&chunk);
-            if body.len() >= DRAIN_LIMIT_BYTES {
+            if append_capped(&mut body, &chunk, DRAIN_LIMIT_BYTES) {
                 break;
             }
         }
     };
     let _ = tokio::time::timeout(limit, read).await;
-    body.truncate(DRAIN_LIMIT_BYTES);
     String::from_utf8_lossy(&body).into_owned()
+}
+
+/// 把 `chunk` 追加到 `body`，但只复制到 `cap` 字节为止（大块不会先整块复制再截断）；返回是否已达上限。
+fn append_capped(body: &mut Vec<u8>, chunk: &[u8], cap: usize) -> bool {
+    let room = cap.saturating_sub(body.len());
+    body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    body.len() >= cap
 }
 
 /// 退避附加小幅抖动（+0%..+10%，上限 1 秒；不是 full jitter），避免同一轮 429 的请求同时醒来再次碰撞。
@@ -1255,6 +1260,51 @@ mod tests {
         assert_eq!(outcomes[0].status, Some(401));
         assert_eq!(heads.lock().unwrap().len(), 1);
         assert!(prober.paused.is_empty());
+    }
+
+    #[test]
+    fn error_body_copies_at_most_the_cap() {
+        // 已有 6 KiB，下一块又是 6 KiB：只复制 2 KiB，缓冲区从不超过 8 KiB。
+        let mut body = Vec::with_capacity(DRAIN_LIMIT_BYTES);
+        assert!(!append_capped(&mut body, &[b'a'; 6 * 1024], DRAIN_LIMIT_BYTES));
+        assert!(append_capped(&mut body, &[b'b'; 6 * 1024], DRAIN_LIMIT_BYTES));
+        assert_eq!(body.len(), DRAIN_LIMIT_BYTES);
+        assert_eq!(body.capacity(), DRAIN_LIMIT_BYTES, "不应为整块扩容");
+        assert_eq!(body.iter().filter(|&&b| b == b'b').count(), 2 * 1024);
+        // 已满之后的块一个字节也不复制。
+        assert!(append_capped(&mut body, b"more", DRAIN_LIMIT_BYTES));
+        assert_eq!(body.len(), DRAIN_LIMIT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn large_error_body_is_read_up_to_the_cap() {
+        // 一次写出 64 KiB 的错误体（跨越 8 KiB 上限的大块）：读到的错误文本恰好 8 KiB。
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let body = vec![b'x'; 64 * 1024];
+            let head = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            let mut reply = head.into_bytes();
+            reply.extend_from_slice(&body);
+            let _ = socket.write_all(&reply).await;
+            let _ = socket.shutdown().await;
+        });
+        let response = Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap();
+        let text = read_error_body_within(response, Duration::from_secs(2)).await;
+        assert_eq!(text.len(), DRAIN_LIMIT_BYTES);
+        assert!(text.bytes().all(|b| b == b'x'));
     }
 
     #[test]
