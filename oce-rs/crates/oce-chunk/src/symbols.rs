@@ -12,6 +12,11 @@
 //!   C# 类型声明认特性 `[X]` 与 `internal/partial/file` 等修饰符；Kotlin 补 `typealias`。
 //! - 端点模式按语言启用（Java 里 `@Controller("x") public class` 曾被记成名为 `public` 的端点）。
 //! - 没有专门规则的语言（C/C++、PHP、Markdown 文档里的代码块等）用通用规则：原有的类型/函数模式，去掉变量类。
+//! - 「不可能是定义名」的排除表按语言给出（`Rules::reject`）：只排除该语言的模式确实会误捕的词
+//!   （JS/TS 的 `class extends Base`、`const enum`，通用规则里 C++ 的 `enum class` 等）。Python 的 `def static():`、
+//!   Go 的 `func fn()` 这类合法定义照常提取。
+//! - JS/TS 标识符可以含 `$`：模式末尾不再接 ASCII 词边界（`foo$` 后的 `\b` 会让匹配回退成 `foo`），
+//!   字符类贪婪匹配本身就取到完整的标识符。
 //!
 //! 规则有任何改动都要把 [`SYMBOL_RULES_VERSION`] 加一：服务启动时据此从已存的 chunk 正文回填存量符号。
 
@@ -21,9 +26,11 @@ use regex::Regex;
 
 use crate::lang::detect_language;
 
-/// 提取规则版本。1 = 早先「所有模式对所有语言生效」的规则；2 = 按语言分组（本模块说明）。
+/// 提取规则版本。1 = 早先「所有模式对所有语言生效」的规则；2 = 按语言分组（本模块说明）；
+/// 3 = 「不可能是定义名」的排除表按语言限定（Python/Go 等不再误删 `static`、`fn` 之类的合法定义名），
+/// JS/TS 标识符结尾支持 `$`。
 /// 只能增大：库里记录的已完成版本与它不同时，服务启动后在后台按新规则重写全部 blob 的符号。
-pub const SYMBOL_RULES_VERSION: i64 = 2;
+pub const SYMBOL_RULES_VERSION: i64 = 3;
 
 /// 词边界一律用 ASCII 版 `(?-u:\b)`：Unicode 版 `\b` 会让 regex 的 DFA 在遇到任何非 ASCII 字节（中文注释、
 /// 字符串里的 emoji）时放弃，整段退回逐位置回溯的慢路径（剖析里占索引 CPU 近 9%）。标识符本身只含 ASCII，
@@ -58,7 +65,7 @@ static PY_ENDPOINT: Pattern = Lazy::new(|| {
 /// TypeScript/JavaScript 装饰器（Express/NestJS）。
 static NEST_ENDPOINT: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)@(?:Get|Post|Put|Patch|Delete|Controller)\([^\n]*\)\s*(?:async\s+)?(?:function\s+)?([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)",
+        r"(?m)@(?:Get|Post|Put|Patch|Delete|Controller)\([^\n]*\)\s*(?:async\s+)?(?:function\s+)?([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 
@@ -90,18 +97,18 @@ static PY_TYPE_ALIAS: Pattern =
 /// `const enum`、生成器 `function*`。任意缩进都算（嵌套函数也是定义）。
 static SCRIPT_DECL: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|function\*?|class|interface|type|enum|namespace)\s+([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)",
+        r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|function\*?|class|interface|type|enum|namespace)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 /// JS/TS 模块顶层的 `const/let/var`：只认顶格的行。函数体、`describe(() => { … })` 里的局部变量都有缩进；
 /// 切块保留原文缩进，所以按行首判断在 chunk 内同样成立。
 static SCRIPT_TOP_BINDING: Pattern = Lazy::new(|| {
-    compile(r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)")
+    compile(r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)")
 });
 /// `export const/let/var`：任意缩进（`namespace`/`declare module` 里的导出成员）。
 static SCRIPT_EXPORT_BINDING: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)^[ \t]*export[ \t]+(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)",
+        r"(?m)^[ \t]*export[ \t]+(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 
@@ -252,7 +259,10 @@ const NOT_A_METHOD_NAME: &[&str] = &[
     "nameof",
     "when",
 ];
-/// 只可能是误解析的「名字」（`const enum`、`class extends Base`、`pub const fn`）。
+/// 通用规则的排除表：通用规则把各语言的模式混在一起用在语言未知的文件上，这些词在那里确实会被误捕
+/// （C++ 的 `enum class Color` / `enum struct` 经 Rust 条目模式记成 `class` / `struct`，`public record class Foo`
+/// 经 JVM 类型模式记成 `class`，文档里 JS 的 `class extends Base` 经 Python/JS 模式记成 `extends` 等），整体保留。
+/// 有专门规则的语言用各自更窄的表（见 `Rules::reject`）。
 const NOT_A_DEFINITION_NAME: &[&str] = &[
     "extends",
     "implements",
@@ -270,47 +280,66 @@ const NOT_A_DEFINITION_NAME: &[&str] = &[
     "static",
 ];
 
+/// JS/TS 定义模式确实会误捕的词：匿名类表达式 `class extends Base` / TS `class implements I`（`SCRIPT_DECL`），
+/// `const enum Color`、`declare const enum`（顶层 / 导出 `const` 模式先于 `const enum` 匹配到 `enum`）。
+/// `async`、`static`、`type` 等在 JS 里是合法的绑定名（`const async = require('async')`），不排除。
+const SCRIPT_REJECT: &[&str] = &["extends", "implements", "enum"];
+/// C# 类型声明的关键字：`record struct` / `record class` 的可选部分回退时可能被捕获为名字；C# 标识符不带 `@`
+/// 时不可能是这两个关键字，排除没有误伤。
+const CSHARP_REJECT: &[&str] = &["class", "struct"];
+
 /// 一种语言的规则：端点模式、定义模式（捕获 1 = 名字）、方法模式（捕获 1 = 返回类型、2 = 名字）。
 struct Rules {
     endpoints: &'static [&'static Pattern],
     definitions: &'static [&'static Pattern],
     methods: &'static [&'static Pattern],
+    /// 定义模式捕获到这些词时不记（只列该语言的模式确实会误捕的词）。Python、Go、Rust、Java、Kotlin 的模式
+    /// 都以声明关键字开头、名字位置不可能是本语言的关键字，排除表为空：`def static():`、`def interface():`、
+    /// `func fn()` 都是合法定义。端点与方法模式不看这张表（方法另有返回类型 / 方法名的排除表）。
+    reject: &'static [&'static str],
 }
 
 static RUST_RULES: Rules = Rules {
     endpoints: &[&TAURI_ENDPOINT],
     definitions: &[&RUST_ITEM, &RUST_CONST, &RUST_MACRO],
     methods: &[],
+    reject: &[],
 };
 static PYTHON_RULES: Rules = Rules {
     endpoints: &[&TAURI_ENDPOINT, &PY_ENDPOINT],
     definitions: &[&PY_DEF, &PY_TYPE_ALIAS],
     methods: &[],
+    reject: &[],
 };
 static SCRIPT_RULES: Rules = Rules {
     endpoints: &[&NEST_ENDPOINT],
     definitions: &[&SCRIPT_DECL, &SCRIPT_TOP_BINDING, &SCRIPT_EXPORT_BINDING],
     methods: &[],
+    reject: SCRIPT_REJECT,
 };
 static JAVA_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&JAVA_TYPE, &JAVA_RECORD],
     methods: &[&METHOD_PATTERN, &PLAIN_METHOD],
+    reject: &[],
 };
 static KOTLIN_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&KOTLIN_TYPE, &KOTLIN_FUN, &KOTLIN_TYPEALIAS],
     methods: &[],
+    reject: &[],
 };
 static CSHARP_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&CSHARP_TYPE],
     methods: &[&METHOD_PATTERN, &PLAIN_METHOD],
+    reject: CSHARP_REJECT,
 };
 static GO_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&GO_FUNC, &GO_TYPE, &GO_TOP_VALUE],
     methods: &[],
+    reject: &[],
 };
 /// 通用规则（语言未知或没有专门规则）：早先的全部模式，去掉 `let/const/var` 与 Rust 的 `const/static`。
 static GENERIC_RULES: Rules = Rules {
@@ -327,6 +356,7 @@ static GENERIC_RULES: Rules = Rules {
         &GO_FUNC,
     ],
     methods: &[&METHOD_PATTERN],
+    reject: NOT_A_DEFINITION_NAME,
 };
 
 /// 已编译成功的模式（编译失败的已在 [`compile`] 里丢弃为 `None`）。
@@ -400,7 +430,7 @@ pub fn extract_symbols_for_language(
                 continue;
             };
             if id.chars().count() >= 2
-                && !NOT_A_DEFINITION_NAME.contains(&id)
+                && !rules.reject.contains(&id)
                 && !has(&symbols, id, SymbolKind::Endpoint)
                 && !has(&symbols, id, SymbolKind::Definition)
             {
@@ -708,6 +738,52 @@ mod tests {
         let defs = defs_of("math.c", c);
         assert_eq!(defs, ["point", "add"]);
         assert_lacks(&defs, &["int", "sum"]);
+    }
+
+    /// 规则版本 3：排除表按语言限定。Python / Go 里与别的语言关键字同名的合法定义照常提取
+    /// （基线能提取，规则版本 2 的统一排除表把它们删掉了）。
+    #[test]
+    fn 排除表按语言_python_与_go_的合法定义照常提取() {
+        let py = "def static():\n    pass\n\ndef interface():\n    pass\n\nasync def function():\n    pass\n\ndef var(x): ...\nclass enum:\n    def mut(self): ...\n";
+        let defs = defs_of("pkg/compat.py", py);
+        assert_has(
+            &defs,
+            &["static", "interface", "function", "var", "enum", "mut"],
+        );
+        let go = "package fp\n\nfunc fn() {}\nfunc static(x int) int { return x }\ntype class struct{}\nfunc (c *class) interface() {}\n";
+        let defs = defs_of("fp/fn.go", go);
+        assert_has(&defs, &["fn", "static", "class", "interface"]);
+    }
+
+    /// JS/TS 仍排除真实存在歧义的词（匿名类的 `extends` / `implements`、`const enum` 的 `enum`），
+    /// 但 `async` 这类合法绑定名照常提取；标识符结尾的 `$` 计入名字（规则版本 2 会把 `foo$` 截成 `foo`）。
+    #[test]
+    fn 脚本语言标识符含美元符号且只排除歧义词() {
+        let src = "const foo$ = 1\nexport function $init() {}\nexport class Foo$ {}\nexport const bar$ = () => 1\nconst async = require('async')\nconst $$ = 2\nexport default class extends Base {}\nexport default class implements Runnable {}\nconst enum Color { Red }\ndeclare const enum Mode { A }\n";
+        for path in ["a.js", "a.ts", "a.tsx"] {
+            let defs = defs_of(path, src);
+            assert_has(
+                &defs,
+                &["foo$", "$init", "Foo$", "bar$", "async", "$$", "Color", "Mode"],
+            );
+            assert_lacks(&defs, &["foo", "bar", "Foo", "extends", "implements", "enum"]);
+        }
+        let s = extract_symbols_for_path("a.ts", "@Get('/a')\nasync find$() {}\n", 1, 2);
+        assert_eq!(ids(&s, SymbolKind::Endpoint), vec!["find$"]);
+    }
+
+    /// 通用规则（语言没有专门规则）把各语言模式混用，保留完整的排除表：C++ 的 `enum class` / `enum struct`
+    /// 不会记出 `class` / `struct`；C# 的 `record class` 同样不记 `class`。
+    #[test]
+    fn 通用规则与_csharp_保留歧义词排除() {
+        let cpp = "enum class Color { Red };\nenum struct Kind { A };\nstruct Point { int x; };\n";
+        let defs = defs_of("geo/color.cpp", cpp);
+        assert_has(&defs, &["Point"]);
+        assert_lacks(&defs, &["class", "struct"]);
+        let cs = "public record class Person(string Name);\npublic readonly record struct Money(decimal V);\n";
+        let defs = defs_of("Models/Person.cs", cs);
+        assert_has(&defs, &["Person", "Money"]);
+        assert_lacks(&defs, &["class", "struct"]);
     }
 
     #[test]
