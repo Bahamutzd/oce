@@ -1,8 +1,8 @@
-sha=7bb93b1a9baa7aecf744351aa23b9a4a5c06ea44
-run_id=49270792540
-scope=oce-chunk,oce-store,oce-app
-ok=0
-fmt=1
+sha=6989f68454d9a2320a44049d7389f891a4e3e2cb
+run_id=49271423830
+scope=oce-chunk
+ok=1
+fmt=0
 clippy=0
 test=0
-finished=2026-12-14T11:02:53Z
+finished=2026-12-14T11:04:15Z
