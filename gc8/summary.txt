@@ -1,7 +1,14 @@
 1:===== [fmt] cargo fmt --all --check
-2:===== [fmt] exit=0 (3s)
-3:===== [clippy] cargo clippy --workspace --all-targets --locked -- -D warnings
-25:===== [clippy] exit=0 (22s)
-26:===== [test] cargo test --workspace --locked --no-fail-fast
-66:test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
-97:test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
+33:===== [fmt] exit=1 (2s)
+34:===== [clippy] cargo clippy --workspace --all-targets --locked -- -D warnings
+55:error[E0432]: unresolved import `sqlx::types::chrono::Duration`
+56:   --> crates/oce-db/src/lib.rs:210:45
+66:error: could not compile `oce-db` (lib test) due to 1 previous error
+67:warning: build failed, waiting for other jobs to finish...
+68:===== [clippy] exit=101 (18s)
+69:===== [test] cargo test --workspace --locked --no-fail-fast
+89:error[E0432]: unresolved import `sqlx::types::chrono::Duration`
+90:   --> crates/oce-db/src/lib.rs:210:45
+100:error: could not compile `oce-db` (lib test) due to 1 previous error
+101:warning: build failed, waiting for other jobs to finish...
+102:===== [test] exit=101 (51s)

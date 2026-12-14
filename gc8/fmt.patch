@@ -1,0 +1,35 @@
+diff --git a/oce-rs/crates/oce-db/src/lib.rs b/oce-rs/crates/oce-db/src/lib.rs
+index 032a3c1..cd86733 100644
+--- a/oce-rs/crates/oce-db/src/lib.rs
++++ b/oce-rs/crates/oce-db/src/lib.rs
+@@ -241,9 +241,27 @@ mod tests {
+         };
+         let before = "SELECT COUNT(*) FROM chains WHERE last_used_at < ?";
+         let after = "SELECT COUNT(*) FROM chains WHERE last_used_at > ?";
+-        assert_eq!(count(before, Utc::now() + Duration::seconds(2)).await.unwrap().0, 1);
+-        assert_eq!(count(after, Utc::now() - Duration::seconds(60)).await.unwrap().0, 1);
+-        assert_eq!(count(before, Utc::now() - Duration::days(30)).await.unwrap().0, 0);
++        assert_eq!(
++            count(before, Utc::now() + Duration::seconds(2))
++                .await
++                .unwrap()
++                .0,
++            1
++        );
++        assert_eq!(
++            count(after, Utc::now() - Duration::seconds(60))
++                .await
++                .unwrap()
++                .0,
++            1
++        );
++        assert_eq!(
++            count(before, Utc::now() - Duration::days(30))
++                .await
++                .unwrap()
++                .0,
++            0
++        );
+     }
+ 
+     #[tokio::test]

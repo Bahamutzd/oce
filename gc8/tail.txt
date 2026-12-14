@@ -1,5 +1,36 @@
 ===== [fmt] cargo fmt --all --check
-===== [fmt] exit=0 (3s)
+Diff in /home/runner/work/oce/oce/oce-rs/crates/oce-db/src/lib.rs:241:
+         };
+         let before = "SELECT COUNT(*) FROM chains WHERE last_used_at < ?";
+         let after = "SELECT COUNT(*) FROM chains WHERE last_used_at > ?";
+-        assert_eq!(count(before, Utc::now() + Duration::seconds(2)).await.unwrap().0, 1);
+-        assert_eq!(count(after, Utc::now() - Duration::seconds(60)).await.unwrap().0, 1);
+-        assert_eq!(count(before, Utc::now() - Duration::days(30)).await.unwrap().0, 0);
++        assert_eq!(
++            count(before, Utc::now() + Duration::seconds(2))
++                .await
++                .unwrap()
++                .0,
++            1
++        );
++        assert_eq!(
++            count(after, Utc::now() - Duration::seconds(60))
++                .await
++                .unwrap()
++                .0,
++            1
++        );
++        assert_eq!(
++            count(before, Utc::now() - Duration::days(30))
++                .await
++                .unwrap()
++                .0,
++            0
++        );
+     }
+ 
+     #[tokio::test]
+===== [fmt] exit=1 (2s)
 ===== [clippy] cargo clippy --workspace --all-targets --locked -- -D warnings
     Updating crates.io index
     Checking oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
@@ -13,16 +44,28 @@
     Checking oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
     Checking oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
     Checking oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
-    Checking oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
     Checking oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
-    Checking oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
-    Checking oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
+    Checking oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
     Checking oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
+    Checking oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
+    Checking oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
     Checking oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
     Checking oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
     Checking oce-perf v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-perf)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.93s
-===== [clippy] exit=0 (22s)
+error[E0432]: unresolved import `sqlx::types::chrono::Duration`
+   --> crates/oce-db/src/lib.rs:210:45
+    |
+210 |         use sqlx::types::chrono::{DateTime, Duration, Utc};
+    |                                             ^^^^^^^^ no `Duration` in `types::chrono`
+    |
+    = help: consider importing one of these structs instead:
+            crate::Duration
+            std::time::Duration
+
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `oce-db` (lib test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+===== [clippy] exit=101 (18s)
 ===== [test] cargo test --workspace --locked --no-fail-fast
    Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
    Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
@@ -35,84 +78,25 @@
    Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
    Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
    Compiling oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
-   Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
    Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
-   Compiling oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
+   Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
    Compiling oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
    Compiling oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
+   Compiling oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
    Compiling oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
    Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
    Compiling oce-perf v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-perf)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 59.87s
-     Running unittests src/lib.rs (target/debug/build/oce-alloc/364f0dd9ec2f4329/out/oce_alloc-364f0dd9ec2f4329)
+error[E0432]: unresolved import `sqlx::types::chrono::Duration`
+   --> crates/oce-db/src/lib.rs:210:45
+    |
+210 |         use sqlx::types::chrono::{DateTime, Duration, Utc};
+    |                                             ^^^^^^^^ no `Duration` in `types::chrono`
+    |
+    = help: consider importing one of these structs instead:
+            crate::Duration
+            std::time::Duration
 
-running 15 tests
-test tests::limit_arenas_is_noop_for_zero_and_safe_to_call ... ok
-test tests::parse_proc_status_reads_memory_lines ... ok
-test tests::process_memory_is_available_on_linux ... ok
-test tests::heap_stats_reflect_live_allocations ... ok
-test tests::request_trims_soon_without_waiting_for_interval ... ok
-test tests::sqlite_idle_release_setting_and_default ... ok
-test tests::sqlite_memory_is_consistent ... ok
-test tests::request_trim_also_covers_churn_mark ... ok
-test tests::trim_now_is_safe_to_call_repeatedly ... ok
-test tests::trim_on_drop_sends_one_request ... ok
-test tests::trims_only_after_churn ... ok
-test tests::zero_interval_disables_trimmer ... ok
-test tests::request_within_min_gap_is_deferred_not_dropped ... ok
-test tests::burst_of_requests_coalesces_into_one_trim ... ok
-test tests::stale_wakeup_does_not_bypass_min_gap ... ok
-
-test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
-
-     Running unittests src/lib.rs (target/debug/build/oce-app/a1aec8b0e8a580fd/out/oce_app-a1aec8b0e8a580fd)
-
-running 25 tests
-test gc::tests::normalize_chain_ids_dedups_tokens_and_bounds ... ok
-test gc::tests::chain_usage_is_throttled_per_chain ... ok
-test model_groups::tests::blank_query_instruction_is_normalized ... ok
-test model_groups::tests::activate_requires_a_usable_channel_for_each_path ... ok
-test model_groups::tests::activate_requires_matching_dimensions_and_usable_channel ... ok
-test model_groups::tests::channel_batch_budget_must_cover_group_window ... ok
-test model_groups::tests::create_validates_required_fields ... ok
-test model_groups::tests::credential_dimensions_must_match_group ... ok
-test model_groups::tests::delete_maps_not_found_and_conflict ... ok
-test model_groups::tests::disabling_group_skips_activation_checks ... ok
-test model_groups::tests::group_windows_validated_on_create_and_update ... ok
-test retrieval_service::tests::added_scope_cache_hits_only_identical_lists ... ok
-test model_groups::tests::patch_status_active_goes_through_activation_checks ... ok
-test model_groups::tests::patch_activation_uses_merged_window_and_overlap ... ok
-test retrieval_service::tests::added_scope_cache_skips_overlong_names ... ok
-test retrieval_service::tests::merge_scope_matches_set_semantics ... ok
-test model_groups::tests::reactivating_channel_and_group_activation_respect_batch_budget ... ok
-test retrieval_service::tests::added_scope_cache_is_bounded ... ok
-test runtime::tests::failed_prepare_leaves_running_state_untouched ... ok
-test warmup::tests::shutdown_interrupts_a_probe_in_flight ... ok
-test warmup::tests::warm_is_due_only_after_both_probe_and_query_went_idle ... ok
-test worker::tests::groups_respect_byte_budget_and_keep_order ... ok
-test runtime::tests::config_reads_never_tear_between_settings_and_generation ... ok
-test warmup::tests::released_source_ends_the_loop ... ok
-test warmup::tests::dropping_without_shutdown_stops_the_task ... ok
-
-test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.61s
-
-     Running tests/app.rs (target/debug/build/oce-app/550a41265c33f872/out/app-550a41265c33f872)
-
-running 18 tests
-test binary_and_ignored_files_are_ready_without_chunks ... ok
-test embed_disabled_chunks_but_stays_pending ... ok
-test batch_upload_names_are_sha256_of_path_plus_content ... ok
-test checkpoint_version_increments_and_upload_advances_chain ... ok
-test hot_enabling_path_index_after_disabled_start_is_unsupported ... ok
-test missing_embedding_credential_is_service_not_ready_and_recoverable ... ok
-test gc_dry_run_then_delete ... ok
-test hot_config_gate_coercion_generation_and_validation ... ok
-test monitoring_omits_query_text_when_not_stored ... ok
-test monitoring_records_retrieval_and_storage_report ... ok
-test personal_mode_has_no_queue ... ok
-test reload_reports_not_ready_when_nothing_configured ... ok
-test queue_admin_status_reset_requeue_and_stale ... ok
-test retrieve_error_mapping ... ok
-test uploaded_repo_is_indexed ... ok
-test retrieve_by_added_blobs_and_by_checkpoint ... ok
-test worker_consumes_queue_and_indexes ... ok
+For more information about this error, try `rustc --explain E0432`.
+error: could not compile `oce-db` (lib test) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+===== [test] exit=101 (51s)
