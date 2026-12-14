@@ -289,9 +289,7 @@ impl CredentialConfiguredEmbedder {
             self.metrics.clone(),
         )
         .map_err(|e| OceError::ServiceNotReady(format!("Invalid embedding group: {e}")))?;
-        Ok(pool
-            .with_query_hedge(millis(fb.query_hedge_ms))
-            .with_query_deadline(millis(fb.query_deadline_ms)))
+        Ok(pool.with_query_deadline(millis(fb.query_deadline_ms)))
     }
 
     async fn build(&self) -> OceResult<Arc<EmbedderDelegate>> {

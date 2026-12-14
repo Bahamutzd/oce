@@ -283,7 +283,6 @@ pub(crate) struct ChannelObserver {
     batch_end: [u64; BatchEnd::COUNT],
     traffic_requests: [u64; EmbedTraffic::COUNT],
     traffic_tokens: [u64; EmbedTraffic::COUNT],
-    hedge: HedgeCounts,
 }
 
 impl Default for ChannelObserver {
@@ -298,7 +297,6 @@ impl Default for ChannelObserver {
             batch_end: [0; BatchEnd::COUNT],
             traffic_requests: [0; EmbedTraffic::COUNT],
             traffic_tokens: [0; EmbedTraffic::COUNT],
-            hedge: HedgeCounts::default(),
         }
     }
 }
@@ -324,18 +322,6 @@ impl ChannelObserver {
             .observe(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
         let slot = &mut self.traffic_tokens[traffic.slot()];
         *slot = slot.saturating_add(tokens);
-    }
-
-    /// 查询嵌入对冲的一次事件（请求数本身仍由 `record_dispatch` 记：对冲请求也是真实 HTTP 请求）。
-    pub(crate) fn record_hedge(&mut self, event: HedgeEvent) {
-        let slot = match event {
-            HedgeEvent::Triggered => &mut self.hedge.triggered,
-            HedgeEvent::Skipped => &mut self.hedge.skipped,
-            HedgeEvent::PrimaryWon => &mut self.hedge.primary_won,
-            HedgeEvent::Sent => &mut self.hedge.sent,
-            HedgeEvent::Won => &mut self.hedge.won,
-        };
-        *slot = slot.saturating_add(1);
     }
 
     pub(crate) fn requests(&self) -> u64 {
@@ -399,36 +385,8 @@ impl ChannelObserver {
                 index_path: traffic(EmbedTraffic::IndexPath.slot()),
                 query: traffic(EmbedTraffic::Query.slot()),
             },
-            hedge: self.hedge.clone(),
         }
     }
-}
-
-/// 查询嵌入对冲（`EMBED_QUERY_HEDGE_MS`）的一次事件。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HedgeEvent {
-    /// 本渠道的主请求超过阈值，对冲请求已发往另一渠道。
-    Triggered,
-    /// 本渠道的主请求超过阈值，但此刻没有可放行（或一次装不下整批）的其它渠道，没有对冲。
-    Skipped,
-    /// 已对冲的主请求仍先成功返回。
-    PrimaryWon,
-    /// 本渠道作为对冲方发出了请求。
-    Sent,
-    /// 本渠道的对冲请求先成功返回、胜出。
-    Won,
-}
-
-/// 查询嵌入对冲计数（只有开启 `EMBED_QUERY_HEDGE_MS` 的嵌入渠道会非零）。主请求一方记
-/// `triggered` / `skipped` / `primary_won`，对冲一方记 `sent` / `won`；被另一方抢先而取消的请求
-/// 不记成功也不记失败（渠道没有出错），它仍计入 `requests`。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct HedgeCounts {
-    pub triggered: u64,
-    pub skipped: u64,
-    pub primary_won: u64,
-    pub sent: u64,
-    pub won: u64,
 }
 
 /// 渠道生效的限制（已按「渠道 → 环境变量默认值」回落）。
@@ -506,8 +464,6 @@ pub struct ChannelObservation {
     pub busy_ratio: f64,
     pub peak_in_flight: u64,
     pub traffic: TrafficBreakdown,
-    /// 查询嵌入对冲计数（新增字段；未开启对冲时全为 0）。
-    pub hedge: HedgeCounts,
 }
 
 /// `GET /admin/model-groups/runtime` 的每渠道一项：原有统计字段与新增观测字段平铺在同一层 JSON 里，
@@ -648,38 +604,5 @@ mod tests {
         assert_eq!(v["batch_end"]["full_items"], 0);
         assert_eq!(v["traffic"]["index_path"]["requests"], 0);
         assert!(v["avg_in_flight"].is_number() && v["busy_ratio"].is_number());
-        assert_eq!(v["hedge"]["triggered"], 0);
-        assert_eq!(v["hedge"]["won"], 0);
-    }
-
-    #[test]
-    fn hedge_events_are_counted_per_kind() {
-        let mut observer = ChannelObserver::default();
-        for event in [
-            HedgeEvent::Triggered,
-            HedgeEvent::Triggered,
-            HedgeEvent::Skipped,
-            HedgeEvent::PrimaryWon,
-            HedgeEvent::Sent,
-            HedgeEvent::Won,
-        ] {
-            observer.record_hedge(event);
-        }
-        let snap = observer.snapshot(
-            ChannelLimits::default(),
-            InFlightClock::new(Instant::now()).reading(Instant::now(), 0, None),
-        );
-        assert_eq!(
-            snap.hedge,
-            HedgeCounts {
-                triggered: 2,
-                skipped: 1,
-                primary_won: 1,
-                sent: 1,
-                won: 1,
-            }
-        );
-        // 对冲事件不改请求数（请求数只由派发记）。
-        assert_eq!(observer.requests(), 0);
     }
 }

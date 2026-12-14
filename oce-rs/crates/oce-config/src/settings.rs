@@ -98,14 +98,9 @@ pub struct EmbeddingSettings {
     /// 对应 Python `IndexingPipeline(embed_batch_size=64)`，Python 版没有对应配置）。真实 HTTP 请求的条数
     /// 仍由渠道 `max_batch_size` / `max_batch_chars` 在逻辑批内部再拆，调大只减少逻辑批之间的尾批碎片。
     pub chunk_batch_size: usize,
-    /// 查询嵌入的延迟对冲阈值毫秒（`EMBED_QUERY_HEDGE_MS`，默认 0 = 关闭，只对分组渠道池生效）：
-    /// 检索路径的查询嵌入请求超过这么久仍未返回、且组内另一个渠道此刻可放行（并发、RPM / TPM、冷却照常准入）时，
-    /// 向它并发发送同一请求，先成功的一方胜出、另一方取消；每次查询最多额外发一次。建索引与重排不对冲。
-    /// 跨平台渠道的向量数值可能略有差异，胜出方不同会让个别查询的召回有细微变化。
-    pub query_hedge_ms: u64,
     /// 查询嵌入整轮截止上限毫秒（`EMBED_QUERY_DEADLINE_MS`，默认 0 = 不另设，只对分组渠道池生效）。
     /// 原有整轮截止 = 检索路径渠道里最长的超时（默认 60 秒）；设了取两者较小值，单次尝试、故障切换、
-    /// 无可放行渠道时的等待（`retrieval_max_wait` 2 秒）与对冲都消耗这同一份预算。太短会让正常的慢请求判超时、
+    /// 无可放行渠道时的等待（`retrieval_max_wait` 2 秒）都消耗这同一份预算。太短会让正常的慢请求判超时、
     /// 渠道冷却并使检索失败。
     pub query_deadline_ms: u64,
 }
@@ -133,7 +128,6 @@ impl Default for EmbeddingSettings {
             tpm_optimistic_start: false,
             sync_group_concurrency: 2,
             chunk_batch_size: 64,
-            query_hedge_ms: 0,
             query_deadline_ms: 0,
         }
     }
@@ -503,7 +497,7 @@ pub struct NetworkSettings {
     /// HTTP/2 连接空闲时的 PING 间隔秒数（`OCE_HTTP2_KEEPALIVE_SECS`，默认 0 = 不发；只在 `OCE_HTTP2` 打开且协商出 h2 时生效）。
     pub http2_keepalive_secs: u64,
     /// 模型连接预热（`OCE_MODEL_WARMUP`，默认关闭）：服务启动后、以及查询路径空闲超过
-    /// `model_warmup_idle_secs` 后，对查询嵌入与重排的首选渠道（开启查询嵌入对冲时含备用渠道）
+    /// `model_warmup_idle_secs` 后，对查询嵌入与重排的首选渠道
     /// 发一个 `GET …/models`（不推理、不计费，绕过渠道池统计），让连接池里保持一条已握手的连接。
     pub model_warmup: bool,
     /// 预热的空闲阈值秒数（`OCE_MODEL_WARMUP_IDLE_SECS`，默认 45）：距上次查询路径模型调用或上次预热超过它就再探一次；

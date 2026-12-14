@@ -18,9 +18,7 @@ use oce_core::{OceError, OceResult, SearchHit};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::channel_observe::{
-    BatchEndCounts, EmbedTraffic, HedgeCounts, HistogramBucket, with_embed_traffic,
-};
+use crate::channel_observe::{BatchEndCounts, EmbedTraffic, HistogramBucket, with_embed_traffic};
 use crate::channel_pool::PoolPolicy;
 use crate::credential::{CredentialConfiguredEmbedder, CredentialConfiguredReranker};
 use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
@@ -69,10 +67,8 @@ struct Mock {
     /// 预热探针（`GET /v1/models`）次数与鉴权头；不计入 `calls`。
     warm_calls: AtomicUsize,
     warm_auth: Mutex<Vec<String>>,
-    /// 嵌入向量第 3 维写入的标记（默认 0）：对冲测试据此看出结果来自哪个渠道。
+    /// 嵌入向量第 3 维写入的标记（默认 0）：故障切换测试据此看出结果来自哪个渠道。
     tag: AtomicUsize,
-    /// 运行中改延迟（毫秒，0 = 用构造时的 `latency`）。
-    latency_override_ms: AtomicUsize,
 }
 
 impl Mock {
@@ -92,12 +88,7 @@ impl Mock {
             warm_calls: AtomicUsize::new(0),
             warm_auth: Mutex::new(Vec::new()),
             tag: AtomicUsize::new(0),
-            latency_override_ms: AtomicUsize::new(0),
         })
-    }
-
-    fn set_latency_ms(&self, ms: usize) {
-        self.latency_override_ms.store(ms, Ordering::SeqCst);
     }
 
     fn tagged(latency_ms: u64, tag: usize) -> Arc<Self> {
@@ -194,11 +185,7 @@ async fn enter(
     }
     let cur = mock.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     mock.max_in_flight.fetch_max(cur, Ordering::SeqCst);
-    let latency = match mock.latency_override_ms.load(Ordering::SeqCst) {
-        0 => mock.latency,
-        ms => Duration::from_millis(ms as u64),
-    };
-    tokio::time::sleep(latency).await;
+    tokio::time::sleep(mock.latency).await;
     mock.in_flight.fetch_sub(1, Ordering::SeqCst);
     None
 }
@@ -2284,240 +2271,6 @@ async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
 }
 
 // ---------------------------------------------------------------------------
-// 查询嵌入对冲（EMBED_QUERY_HEDGE_MS）
-// ---------------------------------------------------------------------------
-
-/// 主渠道 A（检索优先）与备用渠道 B；向量第 3 维是各自的标记（A = 1、B = 2），能看出结果来自哪一方。
-async fn hedge_pair(
-    a_ms: u64,
-    b_ms: u64,
-    hedge_ms: Option<u64>,
-) -> (Arc<Mock>, Arc<Mock>, ChannelPoolEmbedder) {
-    let (a, b) = (Mock::tagged(a_ms, 1), Mock::tagged(b_ms, 2));
-    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
-    let pool = embed_pool(vec![
-        embed_channel(1, 1, &base_a, "m"),
-        embed_channel(2, 2, &base_b, "m"),
-    ])
-    .with_query_hedge(hedge_ms.map(Duration::from_millis));
-    (a, b, pool)
-}
-
-fn hedge_counts(pool: &ChannelPoolEmbedder) -> Vec<HedgeCounts> {
-    pool.channel_runtime()
-        .into_iter()
-        .map(|r| r.observation.hedge)
-        .collect()
-}
-
-fn no_hedge(pool: &ChannelPoolEmbedder) -> bool {
-    hedge_counts(pool)
-        .iter()
-        .all(|h| *h == HedgeCounts::default())
-}
-
-#[tokio::test]
-async fn hedge_off_keeps_waiting_for_the_slow_primary() {
-    // 未设置与显式 0 都是关闭：慢主渠道照样等满，不向备用渠道发请求，对冲计数全为 0。
-    for hedge in [None, Some(0)] {
-        let (a, b, pool) = hedge_pair(400, 1, hedge).await;
-        let started = Instant::now();
-        let v = pool.embed_query("hello").await.unwrap();
-        assert!(started.elapsed() >= Duration::from_millis(380));
-        assert_eq!(v[2], 1.0, "结果来自主渠道");
-        assert_eq!((a.calls(), b.calls()), (1, 0));
-        assert!(no_hedge(&pool));
-    }
-}
-
-#[tokio::test]
-async fn hedge_sends_backup_after_threshold_and_cancels_the_loser() {
-    let (a, b, pool) = hedge_pair(1500, 20, Some(100)).await;
-    let started = Instant::now();
-    let v = pool.embed_query("hello").await.unwrap();
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(900),
-        "{elapsed:?}"
-    );
-    assert_eq!(v[2], 2.0, "备用渠道先返回，结果来自它");
-    assert_eq!((a.calls(), b.calls()), (1, 1));
-    let h = hedge_counts(&pool);
-    assert_eq!(
-        h[0],
-        HedgeCounts {
-            triggered: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        h[1],
-        HedgeCounts {
-            sent: 1,
-            won: 1,
-            ..Default::default()
-        }
-    );
-    // 被取消的主请求：计一次请求，但不记成功、不记失败、不冷却，名额已释放。
-    let stats = pool.channel_stats();
-    assert_eq!(
-        (stats[0].requests, stats[0].successes, stats[0].failures),
-        (1, 0, 0)
-    );
-    assert_eq!(stats[0].cooldown_seconds, 0.0);
-    assert_eq!(stats[0].in_flight, 0);
-    assert_eq!((stats[1].requests, stats[1].successes), (1, 1));
-    // 结果进了查询缓存：同一问题不再发请求。
-    pool.embed_query("hello").await.unwrap();
-    assert_eq!((a.calls(), b.calls()), (1, 1));
-}
-
-#[tokio::test]
-async fn hedge_is_not_sent_when_the_primary_answers_in_time() {
-    let (a, b, pool) = hedge_pair(20, 1, Some(300)).await;
-    for q in ["one", "two", "three"] {
-        let v = pool.embed_query(q).await.unwrap();
-        assert_eq!(v[2], 1.0);
-    }
-    assert_eq!((a.calls(), b.calls()), (3, 0));
-    assert!(no_hedge(&pool));
-}
-
-#[tokio::test]
-async fn hedge_error_is_never_the_winner() {
-    // 对冲方立刻 500：不能当成胜出者，继续等主请求；对冲方的失败照常记账。
-    let a = Mock::tagged(400, 1);
-    let b = Mock::with_mode(1, Mode::Status(500, None));
-    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
-    let pool = embed_pool(vec![
-        embed_channel(1, 1, &base_a, "m"),
-        embed_channel(2, 2, &base_b, "m"),
-    ])
-    .with_policy(PoolPolicy {
-        failure_cooldown_base: Duration::from_secs(30),
-        failure_cooldown_max: Duration::from_secs(30),
-        ..fast_policy()
-    })
-    .with_query_hedge(Some(Duration::from_millis(50)));
-    let v = pool.embed_query("hello").await.unwrap();
-    assert_eq!(v[2], 1.0);
-    assert_eq!((a.calls(), b.calls()), (1, 1));
-    let h = hedge_counts(&pool);
-    assert_eq!(
-        h[0],
-        HedgeCounts {
-            triggered: 1,
-            primary_won: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        h[1],
-        HedgeCounts {
-            sent: 1,
-            ..Default::default()
-        }
-    );
-    let stats = pool.channel_stats();
-    assert_eq!((stats[0].successes, stats[0].failures), (1, 0));
-    assert_eq!(stats[1].failures, 1);
-    assert!(stats[1].cooldown_seconds > 0.0);
-}
-
-#[tokio::test]
-async fn hedge_failover_before_threshold_is_not_a_hedge() {
-    // 主渠道在阈值之前就失败：走原有的故障切换，不算对冲。
-    let a = Mock::with_mode(1, Mode::Status(500, None));
-    let b = Mock::tagged(1, 2);
-    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
-    let pool = embed_pool(vec![
-        embed_channel(1, 1, &base_a, "m"),
-        embed_channel(2, 2, &base_b, "m"),
-    ])
-    .with_query_hedge(Some(Duration::from_millis(200)));
-    let v = pool.embed_query("hello").await.unwrap();
-    assert_eq!(v[2], 2.0);
-    assert_eq!((a.calls(), b.calls()), (1, 1));
-    assert!(no_hedge(&pool));
-}
-
-#[tokio::test]
-async fn hedge_sends_at_most_one_extra_request() {
-    // 三个渠道：A、B 都慢，C 快。到点只对冲一次（发往检索次优的 B），不再发往 C。
-    let (a, b, c) = (
-        Mock::tagged(500, 1),
-        Mock::tagged(800, 2),
-        Mock::tagged(1, 3),
-    );
-    let (base_a, base_b, base_c) = (serve(&a).await, serve(&b).await, serve(&c).await);
-    let pool = embed_pool(vec![
-        embed_channel(1, 1, &base_a, "m"),
-        embed_channel(2, 2, &base_b, "m"),
-        embed_channel(3, 3, &base_c, "m"),
-    ])
-    .with_query_hedge(Some(Duration::from_millis(50)));
-    let v = pool.embed_query("hello").await.unwrap();
-    assert_eq!(v[2], 1.0, "主请求先返回");
-    assert_eq!((a.calls(), b.calls(), c.calls()), (1, 1, 0));
-    let h = hedge_counts(&pool);
-    assert_eq!(
-        (h[0].triggered, h[0].primary_won, h[1].sent, h[1].won),
-        (1, 1, 1, 0)
-    );
-    assert_eq!(h[2], HedgeCounts::default());
-}
-
-#[tokio::test]
-async fn hedge_respects_backup_admission() {
-    // 备用渠道 B 的 RPM（1）已被建索引用掉：到点不可放行，不对冲（记 skipped），查询照常等主渠道 A。
-    let a = Mock::tagged(300, 1);
-    let b = Mock::tagged(1, 2);
-    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
-    let mut cb = embed_channel(1, 1, &base_b, "m");
-    cb.rpm = Some(1);
-    cb.query_priority = Some(2);
-    let mut ca = embed_channel(2, 2, &base_a, "m");
-    ca.query_priority = Some(1);
-    let pool = embed_pool(vec![cb, ca]).with_query_hedge(Some(Duration::from_millis(50)));
-    pool.embed_documents(&texts(1)).await.unwrap();
-    assert_eq!((a.calls(), b.calls()), (0, 1), "建索引走 B");
-    let started = Instant::now();
-    let v = pool.embed_query("hello").await.unwrap();
-    assert!(started.elapsed() >= Duration::from_millis(280));
-    assert_eq!(v[2], 1.0);
-    assert_eq!((a.calls(), b.calls()), (1, 1), "B 没有收到对冲请求");
-    // 渠道按 (priority, id) 排序：下标 0 = B，1 = A。
-    let h = hedge_counts(&pool);
-    assert_eq!(
-        h[1],
-        HedgeCounts {
-            skipped: 1,
-            ..Default::default()
-        }
-    );
-    assert_eq!(h[0], HedgeCounts::default());
-}
-
-#[tokio::test]
-async fn indexing_and_rerank_never_hedge() {
-    let (a, b, pool) = hedge_pair(300, 1, Some(50)).await;
-    pool.embed_documents(&texts(1)).await.unwrap();
-    assert_eq!((a.calls(), b.calls()), (1, 0));
-    assert!(no_hedge(&pool));
-    let (ra, rb) = (Mock::new(300), Mock::new(1));
-    let (base_ra, base_rb) = (serve(&ra).await, serve(&rb).await);
-    let pool = rerank_pool(
-        vec![
-            rerank_channel(1, 1, &base_ra, "r"),
-            rerank_channel(2, 2, &base_rb, "r"),
-        ],
-        3,
-    );
-    pool.rerank("q", hits(4)).await.unwrap();
-    assert_eq!((ra.calls(), rb.calls()), (1, 0));
-}
-
-// ---------------------------------------------------------------------------
 // 检索路径快速失败（查询错误体短上限、整轮截止上限）
 // ---------------------------------------------------------------------------
 
@@ -2650,127 +2403,4 @@ async fn rerank_deadline_degrades_within_budget_in_both_modes() {
             started.elapsed()
         );
     }
-}
-
-// ---------------------------------------------------------------------------
-// 对冲的精确计时（开启对冲但不触发时没有额外等待；被取消的一方不拖慢后续请求）
-// ---------------------------------------------------------------------------
-
-/// 线上拓扑：moark #1、#3（建索引 priority 100、检索 200，慢）与硅基流动 #6（建索引 200、检索 100，快）。
-async fn production_like(
-    hedge_ms: Option<u64>,
-) -> (Arc<Mock>, Arc<Mock>, Arc<Mock>, ChannelPoolEmbedder) {
-    let (m1, m3, sf) = (
-        Mock::tagged(800, 1),
-        Mock::tagged(800, 3),
-        Mock::tagged(100, 6),
-    );
-    let (b1, b3, b6) = (serve(&m1).await, serve(&m3).await, serve(&sf).await);
-    let mut c1 = embed_channel(1, 100, &b1, "m");
-    let mut c3 = embed_channel(3, 100, &b3, "m");
-    let mut c6 = embed_channel(6, 200, &b6, "m");
-    c1.query_priority = Some(200);
-    c3.query_priority = Some(200);
-    c6.query_priority = Some(100);
-    let pool = embed_pool(vec![c1, c3, c6]).with_query_hedge(hedge_ms.map(Duration::from_millis));
-    (m1, m3, sf, pool)
-}
-
-#[tokio::test]
-async fn hedge_enabled_but_not_triggered_adds_no_wait() {
-    // 主渠道 100 毫秒返回、对冲阈值 250 毫秒：开对冲时单次耗时必须 ≈100 毫秒（远小于 250），与关闭时相同。
-    for hedge in [None, Some(250)] {
-        let (m1, m3, sf, pool) = production_like(hedge).await;
-        for i in 0..8 {
-            let started = Instant::now();
-            let v = pool.embed_query(&format!("q{i}")).await.unwrap();
-            let elapsed = started.elapsed();
-            assert_eq!(v[2], 6.0, "结果来自硅基流动");
-            assert!(
-                elapsed >= Duration::from_millis(95) && elapsed < Duration::from_millis(200),
-                "hedge={hedge:?} 第 {i} 次 {elapsed:?}"
-            );
-        }
-        // 并发子问题（检索的拆分 / 改写会同时算几条查询向量）：每条同样 ≈100 毫秒。
-        for round in 0..3 {
-            let started = Instant::now();
-            let texts: Vec<String> = (0..4).map(|i| format!("r{round}-{i}")).collect();
-            let all = futures::future::join_all(texts.iter().map(|t| pool.embed_query(t))).await;
-            let elapsed = started.elapsed();
-            assert!(all.iter().all(|v| v.as_ref().unwrap()[2] == 6.0));
-            assert!(
-                elapsed < Duration::from_millis(200),
-                "hedge={hedge:?} 第 {round} 轮并发 {elapsed:?}"
-            );
-        }
-        assert_eq!((m1.calls(), m3.calls(), sf.calls()), (0, 0, 20));
-        assert!(no_hedge(&pool));
-    }
-}
-
-#[tokio::test]
-async fn cancelled_hedge_does_not_slow_later_requests() {
-    // 对冲方输掉被取消：之后的请求照常 ≈100 毫秒，被取消的一方名额已释放、没有失败与冷却。
-    let (m1, m3, sf, pool) = production_like(Some(250)).await;
-    sf.set_latency_ms(600);
-    let started = Instant::now();
-    let v = pool.embed_query("slow").await.unwrap();
-    assert_eq!(v[2], 6.0, "主请求 600 毫秒先于 moark（250 + 800 毫秒）返回");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(590) && elapsed < Duration::from_millis(800),
-        "{elapsed:?}"
-    );
-    assert_eq!(m1.calls() + m3.calls(), 1, "只对冲一次");
-    sf.set_latency_ms(0);
-    for i in 0..6 {
-        let started = Instant::now();
-        pool.embed_query(&format!("after{i}")).await.unwrap();
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(95) && elapsed < Duration::from_millis(200),
-            "第 {i} 次 {elapsed:?}"
-        );
-    }
-    assert_eq!(m1.calls() + m3.calls(), 1, "之后的请求不再对冲");
-    for s in pool.channel_stats() {
-        assert_eq!((s.in_flight, s.failures), (0, 0), "{s:?}");
-        assert_eq!(s.cooldown_seconds, 0.0, "{s:?}");
-    }
-    let h = hedge_counts(&pool);
-    assert_eq!((h[2].triggered, h[2].primary_won), (1, 1));
-    assert_eq!(h[0].sent + h[1].sent, 1);
-}
-
-#[tokio::test]
-async fn cancelled_primary_releases_its_only_slot() {
-    // 主渠道只允许 1 个在途：对冲方胜出、主请求被取消后，名额立刻释放，下一条查询仍走主渠道且不慢，
-    // 不会因为名额被占而借用备用渠道。
-    let (a, b) = (Mock::tagged(1000, 1), Mock::tagged(50, 2));
-    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
-    let mut ca = embed_channel(1, 1, &base_a, "m");
-    ca.max_concurrency = 1;
-    let pool = embed_pool(vec![ca, embed_channel(2, 2, &base_b, "m")])
-        .with_query_hedge(Some(Duration::from_millis(100)));
-    let started = Instant::now();
-    let v = pool.embed_query("slow").await.unwrap();
-    assert_eq!(v[2], 2.0, "对冲方胜出");
-    assert!(started.elapsed() < Duration::from_millis(400));
-    assert_eq!(
-        pool.channel_stats()[0].in_flight,
-        0,
-        "被取消的主请求已释放名额"
-    );
-    a.set_latency_ms(30);
-    for i in 0..4 {
-        let started = Instant::now();
-        let v = pool.embed_query(&format!("next{i}")).await.unwrap();
-        let elapsed = started.elapsed();
-        assert_eq!(v[2], 1.0, "第 {i} 次仍走主渠道");
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "第 {i} 次 {elapsed:?}"
-        );
-    }
-    assert_eq!((a.calls(), b.calls()), (5, 1));
 }

@@ -107,8 +107,6 @@ pub struct ChannelPoolEmbedder {
     clients: Vec<EmbedChannelClient>,
     query_cache: Mutex<QueryCache>,
     flights: Mutex<HashMap<String, Arc<crate::embedder::Flight>>>,
-    /// 查询嵌入的延迟对冲阈值（`EMBED_QUERY_HEDGE_MS`）；`None` = 不对冲（默认）。
-    query_hedge: Option<Duration>,
 }
 
 impl ChannelPoolEmbedder {
@@ -192,21 +190,12 @@ impl ChannelPoolEmbedder {
             clients,
             query_cache: Mutex::new(QueryCache::new(QUERY_CACHE_CAPACITY)),
             flights: Mutex::new(HashMap::new()),
-            query_hedge: None,
         })
     }
 
     /// 检索路径（查询嵌入）整轮截止的上限（`EMBED_QUERY_DEADLINE_MS`）；`None` = 按检索路径渠道最长超时（原行为）。
     pub fn with_query_deadline(mut self, deadline: Option<Duration>) -> Self {
         self.set.policy.retrieval_deadline = deadline.filter(|d| !d.is_zero());
-        self
-    }
-
-    /// 查询嵌入的延迟对冲（`EMBED_QUERY_HEDGE_MS`）：检索路径的请求超过 `after` 仍未返回、且另一个渠道
-    /// 此刻可放行（并发、RPM / TPM、冷却照常准入）时，向它并发发送同一请求，先成功的一方胜出、另一方取消；
-    /// 每次查询最多额外发一次。`None` 或 0 = 不对冲。建索引不对冲。
-    pub fn with_query_hedge(mut self, after: Option<Duration>) -> Self {
-        self.query_hedge = after.filter(|after| !after.is_zero());
         self
     }
 
@@ -238,12 +227,10 @@ impl ChannelPoolEmbedder {
         self.set.runtime()
     }
 
-    /// 连接预热目标（`OCE_MODEL_WARMUP`）：检索路径首选层（按检索优先级）的渠道，用各自的 client；
-    /// 开启查询对冲时连下一层一起（对冲请求会发到那里，冷连接会吃掉对冲的收益）。
+    /// 连接预热目标（`OCE_MODEL_WARMUP`）：检索路径首选层（按检索优先级）的渠道，用各自的 client。
     pub fn warm_targets(&self) -> Vec<WarmTarget> {
-        let depth = if self.query_hedge.is_some() { 2 } else { 1 };
         self.set
-            .leading_query_channels(depth)
+            .first_query_tier()
             .into_iter()
             .filter_map(|index| {
                 let c = &self.clients[index];
@@ -409,15 +396,6 @@ impl BatchWork for EmbedWork<'_> {
             .sum()
     }
 
-    fn hedge_after(&self) -> Option<Duration> {
-        // 只对查询嵌入对冲：建索引批量大、不在检索的关键路径上。
-        if self.is_document {
-            None
-        } else {
-            self.pool.query_hedge
-        }
-    }
-
     fn limit_end(
         &self,
         channel: &Channel,
@@ -497,13 +475,7 @@ impl BatchWork for EmbedWork<'_> {
             }
             let mut results = self.results.lock().unwrap_or_else(|p| p.into_inner());
             for (&item, vector) in batch.iter().zip(vectors) {
-                // 先写者胜：对冲时同一批可能有两份请求，调度器取先成功返回的一方并取消另一方，
-                // 这里再保证后到的结果（不同平台的数值可能略有差异）不会覆盖已提交的结果。
-                // 不对冲时每个条目只会被成功写入一次，行为不变。
-                let slot = &mut results[item];
-                if slot.is_none() {
-                    *slot = Some(vector);
-                }
+                results[item] = Some(vector);
             }
             Ok(tokens)
         })
