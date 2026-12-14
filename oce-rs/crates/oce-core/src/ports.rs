@@ -159,6 +159,16 @@ pub trait BlobRepository: Send + Sync {
         gc_unsupported()
     }
 
+    /// `blob_names` 里已登记、且除 `exclude_chains` 之外不被任何链引用的名字（按链删除的 dry_run 用：
+    /// 把将要删除的链当作已删除）。`exclude_chains` 不超过 100 个。
+    async fn find_unreferenced(
+        &self,
+        _blob_names: &[String],
+        _exclude_chains: &[String],
+    ) -> OceResult<Vec<String>> {
+        gc_unsupported()
+    }
+
     /// 这些 blob 的 blob_chunks 关联行数（≈ 片段向量条数）。
     async fn count_chunk_links(&self, _blob_names: &[String]) -> OceResult<i64> {
         gc_unsupported()

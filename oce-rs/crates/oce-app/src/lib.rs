@@ -16,10 +16,10 @@ pub mod worker;
 
 pub use admin::{AdminService, HOT_CONFIG_ENV, HotConfigGate};
 pub use api::{
-    AdminApi, BatchUploadResult, BlobStatusResult, BlobUpload, ChannelRuntimeReport,
-    CheckpointResult, FindMissingResult, GcResult, GcRunRecord, GcStatus, QueueStatus,
-    ReloadResult, RequeueStaleResult, ResetMode, ResetQueueResult, RetrievalApi,
-    RetrievalConfigResult, RetrieveResult,
+    AdminApi, BatchUploadResult, BlobStatusResult, BlobUpload, ChainListItem, ChainListResult,
+    ChannelRuntimeReport, CheckpointResult, DeleteChainsResult, FindMissingResult, GcResult,
+    GcRunRecord, GcStatus, QueueStatus, ReloadResult, RequeueStaleResult, ResetMode,
+    ResetQueueResult, RetrievalApi, RetrievalConfigResult, RetrieveResult,
 };
 pub use container::{BuildOptions, Container};
 pub use indexing::{IndexingService, IngestItem};

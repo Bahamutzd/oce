@@ -747,6 +747,41 @@ impl BlobRepository for SqlBlobRepository {
         })
     }
 
+    async fn find_unreferenced(
+        &self,
+        blob_names: &[String],
+        exclude_chains: &[String],
+    ) -> OceResult<Vec<String>> {
+        if blob_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        acquire!(self.shared, conn);
+        let names = dedup_names(blob_names);
+        let mut out = Vec::new();
+        for group in batches(&names, IN_BATCH.saturating_sub(exclude_chains.len()).max(1)) {
+            let found: Vec<String> = on!(&mut conn, |c, Db| {
+                let mut qb = QueryBuilder::<Db>::new(
+                    "SELECT b.blob_name FROM blobs b WHERE b.blob_name IN ",
+                );
+                push_in_list(&mut qb, group);
+                qb.push(" AND NOT EXISTS (SELECT 1 FROM chain_members cm WHERE cm.blob_name = b.blob_name");
+                if !exclude_chains.is_empty() {
+                    qb.push(" AND cm.chain_id NOT IN ");
+                    push_in_list(&mut qb, exclude_chains);
+                }
+                qb.push(")");
+                let rows = qb.build().fetch_all(&mut *c).await?;
+                let mut names = Vec::with_capacity(rows.len());
+                for r in rows {
+                    names.push(r.try_get::<String, _>(0)?);
+                }
+                Ok::<_, sqlx::Error>(names)
+            })?;
+            out.extend(found);
+        }
+        Ok(out)
+    }
+
     async fn count_chunk_links(&self, blob_names: &[String]) -> OceResult<i64> {
         if blob_names.is_empty() {
             return Ok(0);
