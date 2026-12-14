@@ -367,7 +367,9 @@ fn assign(
         }
         if size > ctx.max {
             flush(&mut cur, windows);
-            if size <= ctx.intact && carries_body(node, 3) && !(ctx.vue_script && is_container(node))
+            if size <= ctx.intact
+                && carries_body(node, 3)
+                && !(ctx.vue_script && is_container(node))
             {
                 windows.push((start, node.end_byte()));
             } else {
@@ -450,7 +452,9 @@ fn is_container(node: Node) -> bool {
         "pair" => node
             .child_by_field_name("value")
             .is_some_and(|v| v.kind() == "object"),
-        "call_expression" => node.parent().is_some_and(|p| p.kind() == "export_statement"),
+        "call_expression" => node
+            .parent()
+            .is_some_and(|p| p.kind() == "export_statement"),
         _ => false,
     }
 }
