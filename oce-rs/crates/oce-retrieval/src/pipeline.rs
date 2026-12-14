@@ -1645,6 +1645,10 @@ impl RetrievalPipeline {
     /// 只由 exact 召回、不在其中的候选（至多 `exact_large_scope_max_hits` 条，占用 top_k 之外的追加名额）。
     /// exact 候选已在名单里时只按 RRF 提前，不重复计数。返回 `(名单, 追加条数)`。
     ///
+    /// 权重为 0 时 exact 不参与排序：原语义融合结果的顺序与分数原样保留（只有一路时就是原始分数，
+    /// 不能因为多了一路而被 RRF 改写，否则重排关闭或降级时 `confidence_floor` 的过滤结果会变），
+    /// 只在末尾追加去重后的 exact 候选，分数为 0（它们在加权 RRF 里的得分）。
+    ///
     /// 不用固定高分（endpoint 1.0 / definition 0.95）与语义候选比较：那样几十个低价值定义会整体排在前面，
     /// 把正确文件挤出 top_k（第六轮 openidea Q03、Q24）。
     fn fuse_with_limited_exact(
@@ -1657,12 +1661,24 @@ impl RetrievalPipeline {
         if exact_hits.is_empty() {
             return (self.fuse_channels(dense_lists, lexical_hits, ident), 0);
         }
+        let weight = self.settings.exact_large_scope_weight;
+        if weight <= 0.0 {
+            let mut merged = self.fuse_channels(dense_lists, lexical_hits, ident);
+            let mut seen: HashSet<HitKey> = merged.iter().map(search_hit_key).collect();
+            let before = merged.len();
+            merged.extend(exact_hits.into_iter().filter_map(|hit| {
+                seen.insert(search_hit_key(&hit))
+                    .then_some(SearchHit { score: 0.0, ..hit })
+            }));
+            let appended = merged.len() - before;
+            return (merged, appended);
+        }
         let semantic = self.fuse_channels(dense_lists.clone(), lexical_hits.clone(), ident.clone());
         let protected: HashSet<HitKey> = semantic.iter().map(search_hit_key).collect();
         let exact_keys: HashSet<HitKey> = exact_hits.iter().map(search_hit_key).collect();
         let (mut lists, mut tail_weights) = self.channel_lists(dense_lists, lexical_hits, ident);
         lists.push(exact_hits);
-        tail_weights.push(self.settings.exact_large_scope_weight);
+        tail_weights.push(weight);
         let mut appended = 0;
         let merged: Vec<SearchHit> = self
             .fuse_weighted_limit(lists, &tail_weights, usize::MAX)

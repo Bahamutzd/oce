@@ -501,6 +501,88 @@ async fn weight_only_changes_the_order() {
     assert_ne!(zero_input, &default.rerank_inputs[0]);
 }
 
+/// 原样返回候选、报告「未评分」的重排器（重排关闭 / 降级）：记下每次收到的完整候选。
+struct PassThroughReranker {
+    seen: Mutex<Vec<Vec<SearchHit>>>,
+}
+
+#[async_trait]
+impl Reranker for PassThroughReranker {
+    async fn rerank(&self, _query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        self.seen.lock().unwrap().push(hits.clone());
+        Ok(hits)
+    }
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        Ok(RerankOutcome {
+            hits: self.rerank(query, hits).await?,
+            scored: false,
+        })
+    }
+}
+
+async fn run_unscored(
+    settings: RetrievalSettings,
+    exact: Option<SymbolTable>,
+) -> (SearchOutcome, Vec<SearchHit>) {
+    let reranker = Arc::new(PassThroughReranker {
+        seen: Mutex::new(Vec::new()),
+    });
+    let deps = RetrievalDeps {
+        embedder: Arc::new(ConstEmbedder),
+        store: Arc::new(DenseStore(semantic_hits())),
+        exact_store: exact.map(|e| Arc::new(e) as Arc<dyn ExactSearchStore>),
+        path_store: None,
+        lexical_store: None,
+        ident_store: None,
+        chunk_lookup: None,
+        reranker: reranker.clone(),
+        llm_reranker: None,
+        rewriter: None,
+        intent_resolver: None,
+    };
+    let outcome = RetrievalPipeline::new(deps, settings, false)
+        .with_rerank_split_targets(false)
+        .search_with_intent(Q03, &scope(), QueryIntent::Symbol)
+        .await
+        .unwrap();
+    let input = reranker.seen.lock().unwrap()[0].clone();
+    (outcome, input)
+}
+
+/// 权重 0（审阅 P2-8）：只有一路语义召回时，原融合结果的顺序与分数都不能因为多了 exact 一路而被 RRF 改写
+/// （否则 0.62 会被归一成 1.0）；只在末尾追加去重后的 exact 候选（分数 0）。重排关闭 / 降级时按
+/// `confidence_floor` 过滤后的最终结果与没有 exact 时逐字段相同。
+#[tokio::test]
+async fn zero_weight_keeps_semantic_scores_and_filtered_result() {
+    let settings = RetrievalSettings {
+        exact_large_scope_weight: 0.0,
+        confidence_floor: 0.6,
+        ..limited_settings()
+    };
+    let (zero, zero_input) = run_unscored(settings.clone(), Some(q03_symbols())).await;
+    let (none, none_input) = run_unscored(settings, None).await;
+    // 送重排名单：前面与没有 exact 时逐字段相同（含分数），末尾只多 1 条只由 exact 召回的候选。
+    assert_eq!(none_input.len(), 30);
+    assert_eq!(zero_input.len(), none_input.len() + 1);
+    assert_eq!(zero_input[..none_input.len()], none_input[..]);
+    let appended = zero_input.last().unwrap();
+    assert_eq!(label(appended), format!("{SESSION}:390"));
+    assert_eq!(appended.score, 0.0);
+    // 与语义候选重合的 `let sftp` 片段不重复、分数不变。
+    let overlap: Vec<&SearchHit> = zero_input
+        .iter()
+        .filter(|h| label(h) == format!("{TESTING}:230"))
+        .collect();
+    assert_eq!(overlap.len(), 1);
+    assert!((overlap[0].score - 0.58).abs() < 1e-9, "{:?}", overlap[0]);
+    // 最终结果（未评分 → confidence_floor 过滤）完全相同。
+    assert!(!none.hits.is_empty());
+    assert_eq!(zero.hits, none.hits);
+    let seg = &zero.audit.segments;
+    assert!(seg.exact_limited);
+    assert_eq!(seg.exact_appended, 1);
+}
+
 /// 受限 exact 超时：降级为纯语义名单，观测记为受限模式的超时。
 #[tokio::test]
 async fn limited_mode_timeout_degrades_to_semantic() {
