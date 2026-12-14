@@ -1,8 +1,8 @@
-sha=18b7cfed77da1f52309797afabfc650040e653ea
-run_id=49199450612
-scope=oce-config,oce-providers,oce-app,oce-server
+sha=573f60b0d6e3eb29c6dc40cf6bece65b1640536c
+run_id=49200051896
+scope=oce-config,oce-providers,oce-app
 ok=0
 fmt=1
 clippy=0
 test=0
-finished=2026-12-14T02:37:11Z
+finished=2026-12-14T02:42:09Z
