@@ -713,18 +713,18 @@ mod tests {
     fn vector_reuse_and_content_switches_default_and_parse() {
         let s = Settings::from_vars(&vars(&[])).unwrap();
         assert!(s.embedding.reuse_vectors);
-        assert!(!s.embedding.reuse_across_prefix);
+        assert!(s.embedding.reuse_across_prefix, "跨前缀复用默认开启");
         assert!(s.memory.vector_dedup_content);
         assert!(s.memory.vector_vacuum_after_dedup);
         let s = Settings::from_vars(&vars(&[
             ("EMBED_REUSE_VECTORS", "0"),
-            ("EMBED_REUSE_ACROSS_PREFIX", "1"),
+            ("EMBED_REUSE_ACROSS_PREFIX", "0"),
             ("OCE_VECTOR_DEDUP_CONTENT", "off"),
             ("OCE_VECTOR_VACUUM_AFTER_DEDUP", "false"),
         ]))
         .unwrap();
         assert!(!s.embedding.reuse_vectors);
-        assert!(s.embedding.reuse_across_prefix);
+        assert!(!s.embedding.reuse_across_prefix);
         assert!(!s.memory.vector_dedup_content);
         assert!(!s.memory.vector_vacuum_after_dedup);
         for var in [
