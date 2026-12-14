@@ -1,8 +1,8 @@
-sha=3bedd870d437667592c4e1ead0603ce4a37b686e
-run_id=49199185390
-scope=oce-core,oce-store,oce-config,oce-intent,oce-retrieval
-ok=0
-fmt=1
-clippy=101
+sha=544e95263f50960e1ec1eea66a2ea17573a2741f
+run_id=49199560170
+scope=workspace
+ok=1
+fmt=0
+clippy=0
 test=0
-finished=2026-12-14T02:35:32Z
+finished=2026-12-14T02:41:00Z
