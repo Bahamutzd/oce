@@ -2288,8 +2288,8 @@ async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
 // 检索路径快速失败（查询错误体短上限）
 // ---------------------------------------------------------------------------
 
-/// 每个连接都立刻回 503 头和一小段错误体，然后挂着不结束。
-async fn stalling_error_body_server() -> String {
+/// 每个连接都立刻回 `status`（如 `503 Service Unavailable`）的头和一小段错误体，然后挂着不结束。
+async fn stalling_error_body_server(status: &'static str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2301,11 +2301,9 @@ async fn stalling_error_body_server() -> String {
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let _ = socket.read(&mut buf).await;
-                let _ = socket
-                    .write_all(
-                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100000\r\n\r\npartial",
-                    )
-                    .await;
+                let head =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 100000\r\n\r\npartial");
+                let _ = socket.write_all(head.as_bytes()).await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
             });
         }
@@ -2315,7 +2313,7 @@ async fn stalling_error_body_server() -> String {
 
 #[tokio::test]
 async fn query_path_reads_slow_error_body_briefly_indexing_keeps_one_second() {
-    let base_bad = stalling_error_body_server().await;
+    let base_bad = stalling_error_body_server("503 Service Unavailable").await;
     let good = Mock::tagged(1, 2);
     let base_good = serve(&good).await;
     let channels = || {
@@ -2342,6 +2340,59 @@ async fn query_path_reads_slow_error_body_briefly_indexing_keeps_one_second() {
     pool.embed_documents(&texts(1)).await.unwrap();
     assert!(
         started.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn single_mode_query_reads_slow_error_body_briefly_indexing_unchanged() {
+    // 单条凭据 / 环境变量回退模式（OpenAIEmbedder）：401 不重试，最终失败时读错误体只进错误信息。
+    // 查询路径最多读 100 毫秒（与分组渠道池一致）；建索引路径不变，仍读完整个错误体——这里错误体永不结束，
+    // 只能等到单次请求超时（2 秒）。
+    let base = stalling_error_body_server("401 Unauthorized").await;
+    let embedder = || {
+        OpenAIEmbedder::new(
+            EmbedderConfig {
+                endpoint: format!("{base}/v1/embeddings"),
+                api_key: "key-1".into(),
+                model: "m".into(),
+                dimensions: 4,
+                max_batch_size: 3,
+                max_batch_chars: 1000,
+                max_input_chars: 20,
+                input_overlap_chars: 4,
+                max_concurrency: 4,
+                timeout_seconds: 2.0,
+                proxy: None,
+                query_instruction: String::new(),
+                query_input_type: String::new(),
+                document_input_type: String::new(),
+                credential_id: 0,
+                tpm_limit: 0,
+                tpm_burst_tokens: 0,
+                tpm_optimistic_start: false,
+            },
+            None,
+        )
+        .unwrap()
+    };
+    let started = Instant::now();
+    let error = embedder().embed_query("hello").await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        started.elapsed()
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("HTTP 401") && message.contains("partial"),
+        "{message}"
+    );
+    let started = Instant::now();
+    assert!(embedder().embed_documents(&texts(1)).await.is_err());
+    assert!(
+        started.elapsed() >= Duration::from_millis(1500),
         "{:?}",
         started.elapsed()
     );

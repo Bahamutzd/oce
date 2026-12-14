@@ -542,17 +542,21 @@ pub(crate) async fn send_with_retry(
     policy: RetryPolicy,
     build: impl Fn() -> RequestBuilder,
 ) -> OceResult<Vec<u8>> {
-    send_with_retry_gated(what, policy, None, build)
+    send_with_retry_gated(what, policy, None, None, build)
         .await
         .map(|(body, _)| body)
 }
 
 /// 同 [`send_with_retry`]，但可选挂 [`AttemptGate`]：每次尝试前准入，429 回传；
 /// 有 gate 时重试前有界读取并丢弃错误体，退避附加小幅抖动。成功时一并返回该次尝试的 [`Ticket`]。
+///
+/// `error_body_within`：最终失败时读错误体（只进错误信息）的时间上限，同时限制读取字节数（检索路径用
+/// [`QUERY_ERROR_BODY_TIMEOUT`]）；`None` = 读完整个错误体（建索引路径，原行为）。
 pub(crate) async fn send_with_retry_gated(
     what: &str,
     policy: RetryPolicy,
     gate: Option<&dyn AttemptGate>,
+    error_body_within: Option<Duration>,
     build: impl Fn() -> RequestBuilder,
 ) -> OceResult<(Vec<u8>, Ticket)> {
     let mut attempt = 0;
@@ -610,7 +614,10 @@ pub(crate) async fn send_with_retry_gated(
                     attempt += 1;
                     continue;
                 }
-                let body = response.text().await.unwrap_or_default();
+                let body = match error_body_within {
+                    Some(limit) => read_error_body_within(response, limit).await,
+                    None => response.text().await.unwrap_or_default(),
+                };
                 return Err(OceError::infra(format!(
                     "{what} failed: HTTP {} {}",
                     status.as_u16(),
@@ -756,7 +763,7 @@ mod tests {
         };
         let gate = TestGate { polite: true };
         let started = std::time::Instant::now();
-        let (body, _) = send_with_retry_gated("t", policy, Some(&gate), || {
+        let (body, _) = send_with_retry_gated("t", policy, Some(&gate), None, || {
             client.get(&url).timeout(Duration::from_secs(20))
         })
         .await
@@ -782,7 +789,7 @@ mod tests {
         };
         let gate = TestGate { polite: false };
         let started = std::time::Instant::now();
-        send_with_retry_gated("t", policy, Some(&gate), || {
+        send_with_retry_gated("t", policy, Some(&gate), None, || {
             client.get(&url).timeout(Duration::from_secs(20))
         })
         .await

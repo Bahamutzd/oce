@@ -194,7 +194,7 @@ docker compose up -d --build
   收到 429 时按 `Retry-After`（没有则 60 s 起指数退避，上限 30 min）暂停对该来源的预热；日志只记来源（`scheme://host:port`）与渠道 ID。
 - `OCE_HTTP_POOL_IDLE_SECS`（90）、`OCE_HTTP_TCP_KEEPALIVE_SECS`（15）、`OCE_HTTP_CONNECT_TIMEOUT_SECONDS`（10）：
   模型 HTTP 连接参数（协议只用 HTTP/1.1）；建连上限只截住异常建连，正常建连在百毫秒级。
-- 查询路径（查询嵌入）读错误响应体最多 100 ms（建索引仍为 1 s），错误分类只看状态码与 `Retry-After`，只影响错误信息完整度。
+- 查询路径（查询嵌入，分组渠道池与单条凭据 / 环境变量回退模式）读错误响应体最多 100 ms、8 KiB（建索引不变），错误分类只看状态码与 `Retry-After`，只影响错误信息完整度。
 - `EMBED_CHUNK_BATCH_SIZE`（默认 64）/ `EMBED_SYNC_GROUP_CONCURRENCY`（默认 2）：建索引的逻辑嵌入批大小与同步上传同时在途的
   blob 组数（滚动补位）。渠道实际单请求条数、字符上限、并发在模型分组的渠道上设置（`max_batch_size` / `max_batch_chars` /
   `max_concurrency`）；moark 每个密钥的吞吐基本固定，并发调高只会拉长单请求耗时，见方案 §9.15。

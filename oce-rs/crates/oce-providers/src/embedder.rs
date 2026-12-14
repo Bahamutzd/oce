@@ -19,7 +19,10 @@ use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
 use crate::embed_throttle::{BatchGate, EmbedThrottle, ThrottleConfig};
-use crate::http::{AttemptGate, RetryPolicy, WarmTarget, client_for_proxy, send_with_retry_gated};
+use crate::http::{
+    AttemptGate, QUERY_ERROR_BODY_TIMEOUT, RetryPolicy, WarmTarget, client_for_proxy,
+    send_with_retry_gated,
+};
 use crate::usage::UsageReporter;
 
 #[derive(Debug, Clone)]
@@ -616,10 +619,14 @@ impl OpenAIEmbedder {
             raw_estimate,
             wait: use_document_permits,
         });
+        // 查询路径（不占建索引许可）的最终错误体最多读 100 毫秒与 8 KiB：错误分类只看状态码，
+        // 慢速错误体不拖住检索；建索引路径保持读完整个错误体。
+        let error_body_within = (!use_document_permits).then_some(QUERY_ERROR_BODY_TIMEOUT);
         let (raw, ticket) = send_with_retry_gated(
             "embedding request",
             retry,
             gate.as_ref().map(|g| g as &dyn AttemptGate),
+            error_body_within,
             || {
                 self.client
                     .post(&self.config.endpoint)
