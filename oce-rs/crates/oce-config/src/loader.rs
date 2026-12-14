@@ -310,6 +310,10 @@ group!(MemorySettings, "OCE_", {
     sqlite_idle_release_secs: int(0, None),
 });
 
+group!(NetworkSettings, "OCE_", {
+    http2: boolean,
+});
+
 /// 把环境变量逐字段灌进一个配置组。
 fn fill_group<G: Group>(group: &mut G, vars: &HashMap<String, String>) -> Result<(), ConfigError> {
     for field in G::FIELDS {
@@ -455,6 +459,7 @@ impl Settings {
         fill_group(&mut s.log, vars)?;
         fill_group(&mut s.monitoring, vars)?;
         fill_group(&mut s.memory, vars)?;
+        fill_group(&mut s.network, vars)?;
         s.validate()?;
         Ok(s)
     }
@@ -676,6 +681,16 @@ mod tests {
             let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={raw}: {err}");
         }
+    }
+
+    #[test]
+    fn network_switches_default_and_parse() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert!(!s.network.http2, "默认只协商 HTTP/1.1");
+        let s = Settings::from_vars(&vars(&[("OCE_HTTP2", "on")])).unwrap();
+        assert!(s.network.http2);
+        let err = Settings::from_vars(&vars(&[("OCE_HTTP2", "maybe")])).unwrap_err();
+        assert!(err.to_string().contains("OCE_HTTP2"), "{err}");
     }
 
     #[test]

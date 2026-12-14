@@ -1,24 +1,78 @@
 //! 共享 HTTP client 与重试退避。
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use oce_config::settings::NetworkSettings;
 use oce_core::{OceError, OceResult};
-use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode};
 
-static SHARED: OnceLock<Client> = OnceLock::new();
+/// 模型 client 的连接参数（`oce_config::NetworkSettings` 的有效值）。进程级：装配层在构造任何模型 client 之前
+/// 用 [`configure_http`] 设定；之后新建的 client 按它构造，已建好的 client（在途委托持有）不受影响。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpOptions {
+    /// 在 TLS ALPN 里提供 h2（服务端选择）；关闭时只提供 http/1.1，与开启 reqwest http2 特性之前逐位一致。
+    pub http2: bool,
+}
+
+impl HttpOptions {
+    /// 默认值 = 此前的行为（只协商 HTTP/1.1）。
+    pub const DEFAULT: Self = Self { http2: false };
+
+    pub fn from_settings(settings: &NetworkSettings) -> Self {
+        Self {
+            http2: settings.http2,
+        }
+    }
+
+    /// 按选项配置一个 builder（代理由调用方另加）。
+    fn builder(&self) -> ClientBuilder {
+        let builder = Client::builder();
+        if self.http2 {
+            builder
+        } else {
+            // 编译进 http2 特性后 reqwest 默认在 ALPN 里同时提供 h2：关闭时显式只用 HTTP/1.1。
+            builder.http1_only()
+        }
+    }
+}
+
+impl Default for HttpOptions {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static OPTIONS: Mutex<HttpOptions> = Mutex::new(HttpOptions::DEFAULT);
+/// 共享 client 与构造它时的选项：选项变了（同一进程里重新装配）就按新选项重建。
+static SHARED: Mutex<Option<(HttpOptions, Client)>> = Mutex::new(None);
+
+/// 设定之后新建的模型 client 的连接参数（进程级）。必须在构造模型 client 之前调用。
+pub fn configure_http(options: HttpOptions) {
+    *OPTIONS.lock().unwrap_or_else(|p| p.into_inner()) = options;
+}
+
+fn current_options() -> HttpOptions {
+    *OPTIONS.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 /// 进程内共享的 client（连接复用）。超时由各请求自行设置，client 本身不设总超时。
 pub fn shared_client() -> OceResult<Client> {
-    if let Some(client) = SHARED.get() {
-        return Ok(client.clone());
+    let options = current_options();
+    let mut shared = SHARED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((built, client)) = shared.as_ref() {
+        if *built == options {
+            return Ok(client.clone());
+        }
     }
-    let client = Client::builder()
+    let client = options
+        .builder()
         .build()
         .map_err(|e| OceError::infra(format!("failed to build HTTP client: {e}")))?;
-    Ok(SHARED.get_or_init(|| client).clone())
+    *shared = Some((options, client.clone()));
+    Ok(client)
 }
 
 /// 配了代理时单独建 client，否则复用共享 client。TLS 证书始终校验。
@@ -28,7 +82,8 @@ pub fn client_for_proxy(proxy: Option<&str>) -> OceResult<Client> {
         Some(proxy) => {
             let proxy = reqwest::Proxy::all(proxy)
                 .map_err(|e| OceError::infra(format!("invalid proxy: {e}")))?;
-            Client::builder()
+            current_options()
+                .builder()
                 .proxy(proxy)
                 .build()
                 .map_err(|e| OceError::infra(format!("failed to build proxy HTTP client: {e}")))
@@ -535,6 +590,20 @@ mod tests {
         assert_eq!(body, b"{}");
         assert_eq!(count.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn http2_switch_controls_alpn_preference() {
+        // 关闭（默认）：显式只用 HTTP/1.1，ALPN 与开启 http2 特性之前一致。
+        let off = format!("{:?}", HttpOptions::DEFAULT.builder());
+        assert!(off.contains("http1_only: true"), "{off}");
+        // 打开：不限制版本，由 TLS ALPN 协商（h2 优先、http/1.1 回落），不是 prior knowledge。
+        let on = format!("{:?}", HttpOptions { http2: true }.builder());
+        assert!(!on.contains("http1_only"), "{on}");
+        assert!(!on.contains("http2_prior_knowledge"), "{on}");
+        let settings = NetworkSettings { http2: true };
+        assert!(HttpOptions::from_settings(&settings).http2);
+        assert_eq!(HttpOptions::default(), HttpOptions::DEFAULT);
     }
 
     #[test]

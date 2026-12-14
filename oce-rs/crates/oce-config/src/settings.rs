@@ -449,6 +449,16 @@ impl MemorySettings {
     }
 }
 
+/// 模型调用的网络层开关（环境变量前缀 `OCE_`）。装配层在构造任何模型 client 之前把有效值显式交给
+/// `oce_providers::configure_http`，不经进程环境，所以写在个人模式 `.env` / `--env-file` 里同样生效。
+/// 只作用于模型 client（嵌入、重排、LLM、意图判定）；Milvus REST client 不受影响。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NetworkSettings {
+    /// 模型 client 是否在 TLS ALPN 里提供 HTTP/2（`OCE_HTTP2`，默认关闭 = 只协商 HTTP/1.1，与此前一致）。
+    /// 打开后由服务端选择：支持 h2 的端点走 HTTP/2（同一来源的并发请求复用一条连接），不支持的仍是 HTTP/1.1。
+    pub http2: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Settings {
     /// 数据面 Bearer key（无前缀 `API_KEY`）。
@@ -471,6 +481,7 @@ pub struct Settings {
     pub log: LogSettings,
     pub monitoring: MonitoringSettings,
     pub memory: MemorySettings,
+    pub network: NetworkSettings,
 }
 
 impl Settings {
