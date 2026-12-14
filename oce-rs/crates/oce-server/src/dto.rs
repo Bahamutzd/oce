@@ -122,6 +122,10 @@ impl Validate for BlobsRequest {
 #[derive(Debug, Serialize)]
 pub struct CheckpointBlobsResponse {
     pub new_checkpoint_id: String,
+    /// 链里登记了、服务端却没有的 blob（查缺之后、checkpoint 之前被清理掉）：客户端补传即可。
+    /// 为空时不输出，响应与原来逐字相同（旧客户端忽略这个字段）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_blob_names: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]

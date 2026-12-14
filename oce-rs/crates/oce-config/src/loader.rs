@@ -330,6 +330,7 @@ group!(GcSettings, "GC_", {
     ttl_days: int(0, Some(36500)),
     auto_initial_delay_seconds: int(0, Some(86400)),
     batch_size: int(1, Some(5000)),
+    recent_grace_hours: int(0, Some(720)),
 });
 
 group!(MaintenanceSettings, "OCE_", {
@@ -807,14 +808,17 @@ mod tests {
         assert_eq!(s.gc.ttl_days, 30);
         assert_eq!(s.gc.auto_initial_delay_seconds, 600);
         assert_eq!(s.gc.batch_size, 500);
+        assert_eq!(s.gc.recent_grace_hours, 6);
         assert!(s.gc.auto_enabled(), "自动清理默认开启");
         let s = Settings::from_vars(&vars(&[
             ("GC_AUTO_INTERVAL_HOURS", "6"),
             ("GC_TTL_DAYS", "90"),
             ("GC_AUTO_INITIAL_DELAY_SECONDS", "0"),
             ("GC_BATCH_SIZE", "200"),
+            ("GC_RECENT_GRACE_HOURS", "0"),
         ]))
         .unwrap();
+        assert_eq!(s.gc.recent_grace_hours, 0);
         assert_eq!(
             (
                 s.gc.auto_interval_hours,
@@ -833,6 +837,7 @@ mod tests {
             ("GC_TTL_DAYS", "x"),
             ("GC_BATCH_SIZE", "0"),
             ("GC_AUTO_INITIAL_DELAY_SECONDS", "86401"),
+            ("GC_RECENT_GRACE_HOURS", "721"),
         ] {
             let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={raw}: {err}");

@@ -287,4 +287,57 @@ impl ChainRepository for SqlChainRepository {
         }
         Ok(deleted)
     }
+
+    /// 先锁链行（PostgreSQL `FOR UPDATE`；SQLite 写事务本就独占），再读成员、删成员与链。加锁顺序与 checkpoint 相同
+    /// （先链行、后成员），不会交错死锁；并发推进要么整个排在前面（读到的是新名单），要么排在后面（链已不存在）。
+    async fn delete_returning_members(&self, chain_id: &str) -> OceResult<Option<Vec<String>>> {
+        acquire!(self.shared, conn);
+        let pg = matches!(conn, Conn::Pg(_));
+        let found = on!(&mut conn, |c, Db| {
+            let mut qb = QueryBuilder::<Db>::new("SELECT chain_id FROM chains WHERE chain_id = ");
+            qb.push_bind(chain_id);
+            if pg {
+                qb.push(" FOR UPDATE");
+            }
+            Ok::<_, sqlx::Error>(qb.build().fetch_optional(&mut *c).await?.is_some())
+        })?;
+        if !found {
+            return Ok(None);
+        }
+        let members: Vec<String> = load_members(&mut conn, chain_id)
+            .await?
+            .into_iter()
+            .collect();
+        on!(&mut conn, |c, Db| {
+            qb!(Db; "DELETE FROM chain_members WHERE chain_id = {}"; chain_id)
+                .build()
+                .execute(&mut *c)
+                .await?;
+            qb!(Db; "DELETE FROM chains WHERE chain_id = {}"; chain_id)
+                .build()
+                .execute(&mut *c)
+                .await?;
+            Ok::<_, sqlx::Error>(())
+        })?;
+        Ok(Some(members))
+    }
+
+    /// 走 `chain_members` 主键（chain_id 前缀）与 `blobs` 主键逐行探测，只读；4.5 万成员的链约几十毫秒，
+    /// 远小于同一事务里 `touch_members` 的整链 UPDATE。
+    async fn missing_members(&self, chain_id: &str, limit: i64) -> OceResult<Vec<String>> {
+        acquire!(self.shared, conn);
+        on!(&mut conn, |c, Db| {
+            let rows = qb!(Db; "SELECT cm.blob_name FROM chain_members cm WHERE cm.chain_id = {} \
+                                AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.blob_name = cm.blob_name) \
+                                ORDER BY cm.blob_name LIMIT {}"; chain_id, limit)
+            .build()
+            .fetch_all(&mut *c)
+            .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                out.push(r.try_get::<String, _>(0)?);
+            }
+            Ok::<_, sqlx::Error>(out)
+        })
+    }
 }

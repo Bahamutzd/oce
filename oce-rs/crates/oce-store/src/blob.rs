@@ -13,8 +13,8 @@ use oce_core::{OceError, OceResult};
 use sqlx::{QueryBuilder, Row};
 
 use crate::conn::{
-    Conn, IN_BATCH, Shared, acquire, batches, dedup_names, on, push_in_list, qb, rows_per_batch,
-    to_u32,
+    Conn, IN_BATCH, Shared, acquire, batches, dedup_names, on, pg_lock_rows, push_in_list, qb,
+    rows_per_batch, to_u32,
 };
 
 pub struct SqlBlobRepository {
@@ -365,7 +365,13 @@ impl BlobRepository for SqlBlobRepository {
             }
         }
         // 只清理不再被任何 blob 引用的孤儿 chunk（chunk 内容寻址，跨文件共享）。
+        // PostgreSQL：先按顺序锁住候选 chunk 行（与并发索引插入 blob_chunks 时外键检查取的 KEY SHARE 锁冲突，
+        // 等它提交），再用新语句复核引用。否则 `DELETE ... NOT EXISTS` 按旧快照判为无引用、等到锁后照删，
+        // `ON DELETE CASCADE` 会连带删掉别的 blob 刚提交的关联与符号。锁住之后才来的插入会因外键失败而重试。
         let hashes: Vec<String> = hashes.into_iter().collect();
+        for group in batches(&hashes, IN_BATCH) {
+            pg_lock_rows(&mut conn, "chunks", "content_hash", group).await?;
+        }
         for group in batches(&hashes, IN_BATCH) {
             on!(&mut conn, |c, Db| {
                 let mut qb = QueryBuilder::<Db>::new("DELETE FROM chunks WHERE content_hash IN ");
@@ -647,6 +653,11 @@ impl BlobRepository for SqlBlobRepository {
         }
         let unique: Vec<&ChunkedBlobWrite> = latest.into_values().collect();
         let names: Vec<String> = unique.iter().map(|w| w.blob_name.clone()).collect();
+        // PostgreSQL：先按名字顺序锁住 blob 父行，与符号回填（同样先锁父行、再核对 chunk 列表）串行，
+        // 回填不会在核对之后、重写之前被这里的重新索引插队而写回旧快照。SQLite 无操作。
+        for group in batches(&names, IN_BATCH) {
+            pg_lock_rows(&mut conn, "blobs", "blob_name", group).await?;
+        }
         for table in ["blob_chunks", "symbol_occurrences"] {
             for group in batches(&names, IN_BATCH) {
                 on!(&mut conn, |c, Db| {
@@ -718,6 +729,7 @@ impl BlobRepository for SqlBlobRepository {
     async fn find_unreferenced_expired(
         &self,
         cutoff: DateTime<Utc>,
+        seen_before: DateTime<Utc>,
         after: Option<&str>,
         limit: i64,
     ) -> OceResult<Vec<String>> {
@@ -725,7 +737,7 @@ impl BlobRepository for SqlBlobRepository {
         on!(&mut conn, |c, Db| {
             let mut qb =
                 QueryBuilder::<Db>::new("SELECT b.blob_name FROM blobs b WHERE b.last_seen < ");
-            qb.push_bind(cutoff);
+            qb.push_bind(seen_before);
             if let Some(after) = after {
                 qb.push(" AND b.blob_name > ").push_bind(after);
             }
@@ -751,7 +763,7 @@ impl BlobRepository for SqlBlobRepository {
         &self,
         blob_names: &[String],
         exclude_chains: &[String],
-    ) -> OceResult<Vec<String>> {
+    ) -> OceResult<Vec<(String, DateTime<Utc>)>> {
         if blob_names.is_empty() {
             return Ok(Vec::new());
         }
@@ -759,9 +771,9 @@ impl BlobRepository for SqlBlobRepository {
         let names = dedup_names(blob_names);
         let mut out = Vec::new();
         for group in batches(&names, IN_BATCH.saturating_sub(exclude_chains.len()).max(1)) {
-            let found: Vec<String> = on!(&mut conn, |c, Db| {
+            let found: Vec<(String, DateTime<Utc>)> = on!(&mut conn, |c, Db| {
                 let mut qb = QueryBuilder::<Db>::new(
-                    "SELECT b.blob_name FROM blobs b WHERE b.blob_name IN ",
+                    "SELECT b.blob_name, b.last_seen FROM blobs b WHERE b.blob_name IN ",
                 );
                 push_in_list(&mut qb, group);
                 qb.push(" AND NOT EXISTS (SELECT 1 FROM chain_members cm WHERE cm.blob_name = b.blob_name");
@@ -769,11 +781,14 @@ impl BlobRepository for SqlBlobRepository {
                     qb.push(" AND cm.chain_id NOT IN ");
                     push_in_list(&mut qb, exclude_chains);
                 }
-                qb.push(")");
+                qb.push(") ORDER BY b.blob_name");
                 let rows = qb.build().fetch_all(&mut *c).await?;
                 let mut names = Vec::with_capacity(rows.len());
                 for r in rows {
-                    names.push(r.try_get::<String, _>(0)?);
+                    names.push((
+                        r.try_get::<String, _>(0)?,
+                        r.try_get::<DateTime<Utc>, _>(1)?,
+                    ));
                 }
                 Ok::<_, sqlx::Error>(names)
             })?;
@@ -801,8 +816,12 @@ impl BlobRepository for SqlBlobRepository {
         Ok(total)
     }
 
-    /// 复核用的 SELECT 与删除在同一写事务里：SQLite 的写事务以 `BEGIN IMMEDIATE` 开启，期间没有其它写者；
-    /// PostgreSQL 加 `FOR UPDATE`：并发 checkpoint 的 `touch_members` 已改了 `last_seen` 时，行锁释放后按新值复核而被排除。
+    /// 复核用的 SELECT 与删除在同一写事务里：SQLite 的写事务以 `BEGIN IMMEDIATE` 开启，期间没有其它写者。
+    /// PostgreSQL（读已提交）：先按名字顺序 `FOR UPDATE` 锁住候选行（等并发 checkpoint 的 `touch_members` 等持锁者提交），
+    /// 再用**新语句**复核——新语句的快照看得到锁释放前提交的 `chain_members` 与 `last_seen`；单条
+    /// `NOT EXISTS ... FOR UPDATE` 等到行锁后只会按新行版本重算本表条件，关联表仍是旧快照。
+    /// 锁住之后才开始的 checkpoint 会在 `touch_members` 处等本事务提交，提交后它看到 blob 已删，
+    /// 由 checkpoint 的 `missing_blob_names` 让客户端补传。
     async fn delete_unreferenced(
         &self,
         blob_names: &[String],
@@ -815,7 +834,9 @@ impl BlobRepository for SqlBlobRepository {
         let mut keep: Vec<String> = Vec::new();
         {
             acquire!(self.shared, conn);
-            let pg = matches!(conn, Conn::Pg(_));
+            for group in batches(&names, IN_BATCH) {
+                pg_lock_rows(&mut conn, "blobs", "blob_name", group).await?;
+            }
             for group in batches(&names, IN_BATCH) {
                 let found: Vec<String> = on!(&mut conn, |c, Db| {
                     let mut qb = QueryBuilder::<Db>::new(
@@ -828,9 +849,6 @@ impl BlobRepository for SqlBlobRepository {
                     qb.push(
                         " AND NOT EXISTS (SELECT 1 FROM chain_members cm WHERE cm.blob_name = b.blob_name)",
                     );
-                    if pg {
-                        qb.push(" FOR UPDATE");
-                    }
                     let rows = qb.build().fetch_all(&mut *c).await?;
                     let mut out = Vec::with_capacity(rows.len());
                     for r in rows {

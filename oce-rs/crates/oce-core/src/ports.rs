@@ -147,25 +147,27 @@ pub trait BlobRepository: Send + Sync {
     // ---- 以下为安全 GC 新增（Python 无对应方法）。默认实现报错而不是退化成不查引用的删除，
     // ---- 避免某个实现忘了覆盖时误删仍被存活链引用的 blob。
 
-    /// GC 候选：`last_seen < cutoff`，且不被任何**存活链**引用的 blob 名，按名字升序分页
+    /// GC 候选：`last_seen < seen_before`，且不被任何**存活链**引用的 blob 名，按名字升序分页
     /// （`after` 为上一页最后一个名字）。存活链 = `max(updated_at, last_used_at) >= cutoff` 的链，
     /// 与 [`ChainRepository::find_expired`] 的判定互补，所以 dry_run 时过期链尚未删除也能得到与实删一致的结果。
+    /// `seen_before` 是 `cutoff` 与「本轮开始 − 宽限」中较早者：最近被上传、同步或查缺命中刷新过的 blob 不算候选。
     async fn find_unreferenced_expired(
         &self,
         _cutoff: DateTime<Utc>,
+        _seen_before: DateTime<Utc>,
         _after: Option<&str>,
         _limit: i64,
     ) -> OceResult<Vec<String>> {
         gc_unsupported()
     }
 
-    /// `blob_names` 里已登记、且除 `exclude_chains` 之外不被任何链引用的名字（按链删除的 dry_run 用：
-    /// 把将要删除的链当作已删除）。`exclude_chains` 不超过 100 个。
+    /// `blob_names` 里已登记、且除 `exclude_chains` 之外不被任何链引用的名字及其 `last_seen`（按链删除用；
+    /// dry_run 时把将要删除的链当作已删除）。`exclude_chains` 不超过 100 个。
     async fn find_unreferenced(
         &self,
         _blob_names: &[String],
         _exclude_chains: &[String],
-    ) -> OceResult<Vec<String>> {
+    ) -> OceResult<Vec<(String, DateTime<Utc>)>> {
         gc_unsupported()
     }
 
@@ -177,6 +179,7 @@ pub trait BlobRepository: Send + Sync {
     /// 在当前写事务里复核并删除：只删仍不被任何链引用（不论链是否过期）、且（给了 `last_seen_before` 时）
     /// `last_seen` 仍早于它的 blob，连带 blob_chunks / 符号 / staging / 孤儿 chunk（同 `delete_many`）。
     /// 复核与删除在同一事务里，并发的 checkpoint 刚把它加进链、或同步刚刷新了 `last_seen` 时不会被删。
+    /// PostgreSQL 先按名字顺序锁住候选行，再用新语句复核（读已提交下新语句看得到锁释放前提交的链成员）。
     /// 向量由调用方按返回的名字删除。
     async fn delete_unreferenced(
         &self,
@@ -221,6 +224,19 @@ pub trait ChainRepository: Send + Sync {
     /// 复核与删除在同一事务里：找出过期链之后、删除之前刚被同步或检索用过的链不会被删。
     async fn delete_if_expired(&self, _chain_id: &str, _cutoff: DateTime<Utc>) -> OceResult<bool> {
         gc_unsupported()
+    }
+
+    /// 按链删除：在当前写事务里先锁住链行、读出成员、再删除链与成员，返回删除时的成员（链不存在返回 `None`）。
+    /// 读成员与删链在同一事务里，并发 checkpoint 推进出的新版本要么整个排在删除之前（成员是新名单），要么之后（链已不存在）。
+    async fn delete_returning_members(&self, _chain_id: &str) -> OceResult<Option<Vec<String>>> {
+        gc_unsupported()
+    }
+
+    /// 链里已登记的成员中，在 blobs 表里不存在的名字（按名字升序，最多 `limit` 个）。checkpoint 提交时用：
+    /// 查缺之后、checkpoint 之前被清理掉的 blob 会作为 `missing_blob_names` 返回给客户端补传。
+    /// 默认不检查（返回空）。
+    async fn missing_members(&self, _chain_id: &str, _limit: i64) -> OceResult<Vec<String>> {
+        Ok(Vec::new())
     }
 }
 
@@ -267,6 +283,15 @@ pub trait ChunkLookup: Send + Sync {
     /// 检索/查询路径用它代替工作单元：SQLite 的工作单元以 `BEGIN IMMEDIATE` 开启，会和后台索引抢写锁。
     async fn blob_statuses(&self, blob_names: &[String])
     -> OceResult<BTreeMap<String, BlobStatus>>;
+    /// `blob_names` 中已就绪（ready）且 `last_seen < before` 的名字（只读）。查缺命中刷新 `last_seen` 前先用它筛出
+    /// 真正需要写的行，多数请求因此不必开写事务。默认返回空（不刷新）。
+    async fn ready_seen_before(
+        &self,
+        _blob_names: &[String],
+        _before: DateTime<Utc>,
+    ) -> OceResult<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 /// 工作单元：一个事务内的三个仓储。`commit` 之前的写入对其它连接不可见；

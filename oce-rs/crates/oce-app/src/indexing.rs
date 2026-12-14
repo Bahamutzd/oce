@@ -989,6 +989,53 @@ impl IndexingService {
         self.delete_vectors(blob_names).await
     }
 
+    /// GC 删向量：元数据库已提交删除这些 blob 之后调用。按 blob 占用进程内的嵌入闸（与 `embed_pending`
+    /// 写向量互斥：正在嵌入的 blob 等它写完），占住之后复核元数据库里确实已没有这个 blob，才删它的 chunk 向量
+    /// 与路径向量。期间被重新上传（重新登记进元数据库）的 blob 跳过：它的新一代向量要么已经写好、要么要等
+    /// 本次占用结束才写，迟到的删除不会清掉它们。返回实际删了向量的名字。
+    ///
+    /// 只覆盖本进程内的嵌入（个人模式与单实例服务模式）；多实例共享向量库时，别的进程的嵌入不经这个闸。
+    pub async fn delete_vectors_if_gone(
+        &self,
+        blob_names: &[String],
+    ) -> OceResult<Vec<String>> {
+        let mut remaining: Vec<String> = blob_names.to_vec();
+        let mut deleted: Vec<String> = Vec::new();
+        while !remaining.is_empty() {
+            let notified = self.in_flight.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let (guard, others) = self.in_flight.claim(&remaining);
+            if !guard.names.is_empty() {
+                let present = {
+                    let uow = self.uow_factory.begin_read().await?;
+                    let present = uow.blobs().exists_many(&guard.names).await?;
+                    uow.rollback().await?;
+                    present
+                };
+                let gone: Vec<String> = guard
+                    .names
+                    .iter()
+                    .filter(|name| !present.get(*name).copied().unwrap_or(false))
+                    .cloned()
+                    .collect();
+                if !gone.is_empty() {
+                    self.delete_vectors(&gone).await?;
+                    deleted.extend(gone);
+                }
+            }
+            drop(guard);
+            if others.is_empty() {
+                break;
+            }
+            if self.in_flight.any_in_flight(&others) {
+                notified.await;
+            }
+            remaining = others;
+        }
+        Ok(deleted)
+    }
+
     /// 删除 blob 的 chunk 向量与路径向量（GC 与过滤规则升级共用，两处删的范围必须一致）。
     /// 路径向量不论路径索引此刻是否启用都删（见 [`Self::with_path_cleanup`]）。
     pub(crate) async fn delete_vectors(&self, blob_names: &[String]) -> OceResult<()> {

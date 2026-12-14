@@ -91,6 +91,7 @@ impl RetrievalApi for StubRetrieval {
         ))?;
         Ok(CheckpointResult {
             new_checkpoint_id: "cp-new".into(),
+            ..Default::default()
         })
     }
     async fn blob_status(

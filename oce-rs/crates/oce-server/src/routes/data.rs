@@ -97,6 +97,7 @@ async fn checkpoint_blobs(
         .await?;
     Ok(Json(CheckpointBlobsResponse {
         new_checkpoint_id: result.new_checkpoint_id,
+        missing_blob_names: result.missing_blob_names,
     }))
 }
 

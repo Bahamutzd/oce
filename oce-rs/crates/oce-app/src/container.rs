@@ -40,7 +40,7 @@ use tracing::{info, warn};
 
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
 use crate::api::{AdminApi, RetrievalApi};
-use crate::gc::{AutoGc, IndexGc};
+use crate::gc::{AutoGc, ChainUsageRecorder, IndexGc};
 use crate::ident_warmup::IdentWarmup;
 use crate::indexing::IndexingService;
 use crate::model_groups::EmbedDefaults;
@@ -66,6 +66,8 @@ pub struct BuildOptions {
 
 /// 向量库 VACUUM 等启动时符号回填这一轮跑完的上限：超过就不再等（两者写的是不同的库文件，只是错开 IO）。
 const VACUUM_GATE_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
+/// 停机时等检索的链使用记录写完的上限。
+const CHAIN_USAGE_DRAIN_WAIT: Duration = Duration::from_secs(3);
 
 /// 需要随进程启停的后台部件（私有：HTTP 层只通过 `start/shutdown` 管理）。
 struct Lifecycle {
@@ -83,6 +85,8 @@ struct Lifecycle {
     auto_symbol_backfill: bool,
     /// 嵌入式向量库（正文去重的后台迁移与 VACUUM 由 `start` / `shutdown` 拉起与收尾）；Milvus 时为 `None`。
     vectors: Option<Arc<EmbeddedVectorStore>>,
+    /// 检索的链使用记录：停机时在连接池关闭之前排空在途写入。
+    chain_usage: Arc<ChainUsageRecorder>,
 }
 
 /// 进程级容器：HTTP 层从这里取门面与监控 sink。
@@ -292,7 +296,14 @@ impl Container {
         });
 
         // 手动 GC、按链删除与自动清理共用一个实例：会删数据的清理同一时刻只有一个。
-        let gc = Arc::new(IndexGc::new(indexing.clone(), queue.clone(), &settings.gc));
+        // 检索的链使用记录与清理共用：还没写进库的使用，清理同样当作在用。
+        let chain_usage = Arc::new(ChainUsageRecorder::new(uow_factory.clone()));
+        let gc = Arc::new(IndexGc::new(
+            indexing.clone(),
+            queue.clone(),
+            &settings.gc,
+            Some(chain_usage.clone()),
+        ));
         let auto_gc = AutoGc::new(gc.clone(), &settings.gc);
 
         // 预热任务只拿检索运行时的弱引用：容器释放后不会被它留在内存里。
@@ -314,6 +325,7 @@ impl Container {
                 || (monitoring.enabled && monitoring.retrieval_audit_enabled),
             store_query_text: monitoring.store_query_text,
             sync_group_concurrency: settings.embedding.sync_group_concurrency,
+            chain_usage: chain_usage.clone(),
         });
         let vector_file =
             (!settings.milvus.is_remote()).then(|| PathBuf::from(&settings.milvus.endpoint));
@@ -366,6 +378,7 @@ impl Container {
                 symbol_backfill,
                 auto_symbol_backfill,
                 vectors: backend.embedded.clone(),
+                chain_usage,
             }),
         })
     }
@@ -422,11 +435,31 @@ impl Container {
         Ok(())
     }
 
-    /// 优雅关闭：停 worker、最后 flush 监控、关闭连接池。
+    /// 收到停机信号时立即调用（不等待、可重复调用）：通知后台维护任务停下——向量库正文迁移与 VACUUM 被中断、
+    /// 自动清理与符号回填在当前一批之后退出、标识符跟随停止。之后 HTTP 层再排空在途请求：VACUUM 持写闸期间
+    /// 等着写向量的上传请求，不必等整个 VACUUM 做完才能结束。真正的收尾在 [`Self::shutdown`]。
+    pub fn begin_shutdown(&self) {
+        let Some(life) = &self.lifecycle else {
+            return;
+        };
+        if let Some(vectors) = &life.vectors {
+            vectors.request_stop_content_migration();
+        }
+        if let Some(auto_gc) = &life.auto_gc {
+            auto_gc.request_stop();
+        }
+        life.symbol_backfill.request_stop();
+        if let Some(ident) = &life.ident_warmup {
+            ident.request_stop();
+        }
+    }
+
+    /// 优雅关闭：停维护任务与 worker、排空链使用记录、最后 flush 监控、关闭连接池。
     pub async fn shutdown(&self) {
         let Some(life) = &self.lifecycle else {
             return;
         };
+        self.begin_shutdown();
         if let Some(warmup) = &life.warmup {
             warmup.shutdown().await;
         }
@@ -452,6 +485,8 @@ impl Container {
         if let Some(cleaner) = &life.cleaner {
             cleaner.shutdown().await;
         }
+        // 检索刚记下的链使用时间（后台写库）在连接池关闭之前写完。
+        life.chain_usage.drain(CHAIN_USAGE_DRAIN_WAIT).await;
         if let Some(sink) = &life.sink {
             sink.shutdown().await;
         }

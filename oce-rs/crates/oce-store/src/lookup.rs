@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use oce_core::chunk::LocatedChunk;
 use oce_core::ports::ChunkLookup;
 use oce_core::{BlobStatus, OceResult};
@@ -196,6 +197,37 @@ impl ChunkLookup for SqlChunkLookup {
                         BlobStatus::parse(&status).unwrap_or(BlobStatus::Pending),
                     );
                 }
+            }
+        });
+        Ok(out)
+    }
+
+    async fn ready_seen_before(
+        &self,
+        blob_names: &[String],
+        before: DateTime<Utc>,
+    ) -> OceResult<Vec<String>> {
+        let mut out = Vec::new();
+        if blob_names.is_empty() {
+            return Ok(out);
+        }
+        let names = dedup_names(blob_names);
+        with_pool_conn!(&self.pool, conn, {
+            for group in batches(&names, IN_BATCH) {
+                let rows: Vec<String> = on!(&mut conn, |c, Db| {
+                    let mut qb = QueryBuilder::<Db>::new(
+                        "SELECT blob_name FROM blobs WHERE status = 'ready' AND last_seen < ",
+                    );
+                    qb.push_bind(before).push(" AND blob_name IN ");
+                    push_in_list(&mut qb, group);
+                    let rows = qb.build().fetch_all(&mut *c).await?;
+                    let mut parsed = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        parsed.push(r.try_get::<String, _>(0)?);
+                    }
+                    Ok::<_, sqlx::Error>(parsed)
+                })?;
+                out.extend(rows);
             }
         });
         Ok(out)

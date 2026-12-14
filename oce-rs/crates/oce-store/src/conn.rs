@@ -56,6 +56,42 @@ macro_rules! on {
 }
 pub(crate) use on;
 
+/// PostgreSQL：在当前事务里按主键顺序 `FOR UPDATE` 锁住 `table` 里 `key IN keys` 的行（不存在的键忽略）；
+/// SQLite 无操作（写事务以 `BEGIN IMMEDIATE` 开启，整库只有一个写者）。
+///
+/// 用于「先锁候选行、再用新语句复核」：读已提交下，单条 `... NOT EXISTS (...) FOR UPDATE` 等到行锁后只按新行版本
+/// 重算本表的条件，关联表仍用语句开始时的旧快照；先单独加锁、再开新语句复核，就能看到锁释放前提交的关联行。
+/// 各写入方按同一顺序（主键升序）加锁，避免交错死锁。`keys` 必须已去重、不超过 [`IN_BATCH`]。
+pub(crate) async fn pg_lock_rows(
+    conn: &mut Conn<'_>,
+    table: &str,
+    key: &str,
+    keys: &[String],
+) -> Result<(), OceError> {
+    let Conn::Pg(c) = conn else {
+        return Ok(());
+    };
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut sorted: Vec<&String> = keys.iter().collect();
+    sorted.sort_unstable();
+    let mut qb = sqlx::QueryBuilder::<Postgres>::new(format!(
+        "SELECT {key} FROM {table} WHERE {key} IN ("
+    ));
+    let mut list = qb.separated(", ");
+    for k in &sorted {
+        list.push_bind(k.as_str());
+    }
+    qb.push(format!(") ORDER BY {key} FOR UPDATE"));
+    qb.build()
+        .persistent(false)
+        .fetch_all(&mut **c)
+        .await
+        .map_err(db_err)?;
+    Ok(())
+}
+
 /// SQLite：让这条连接把页缓存还给分配器（`PRAGMA shrink_memory`）；其它方言无操作。
 /// 每条池连接默认带约 2 MB 页缓存，大范围读（标识符签名、整库同步）之后不释放就是常驻内存。
 pub(crate) async fn shrink(conn: &mut Conn<'_>) {

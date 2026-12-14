@@ -62,6 +62,9 @@ pub struct RetrieveResult {
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointResult {
     pub new_checkpoint_id: String,
+    /// 链里登记了、服务端却没有的 blob（例如查缺之后、checkpoint 之前被清理掉），按名字升序、有上限。
+    /// 客户端应补传这些文件（名字已在链里，上传后即可检索）；通常为空，HTTP 响应里为空时不出现。
+    pub missing_blob_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,6 +189,9 @@ pub struct DeleteChainsResult {
     /// 这些 blob 的片段向量条数（按 blob_chunks 关联行计）。
     pub deletable_vectors: i64,
     pub skipped_inflight: i64,
+    /// 只属于这些链、但最近（`GC_RECENT_GRACE_HOURS` 内）被上传、同步或查缺命中刷新过而保留的 blob：
+    /// 可能正被别的工作区引用到一半（查缺之后、checkpoint 之前），留给之后的自动清理。
+    pub skipped_recent: i64,
     pub deleted_chains: i64,
     pub deleted_blobs: i64,
     pub deleted_vectors: i64,

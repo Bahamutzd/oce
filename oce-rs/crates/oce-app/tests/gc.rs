@@ -277,7 +277,9 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
         ),
         (0, 0, 0)
     );
-    // limit 只限制本次检查的 blob 数；TTL 0 时全部链与 blob 都过期。
+    // limit 只限制本次检查的 blob 数；TTL 0 时全部链与 blob 都过期。上面的查缺命中刷新了 A 的成员的
+    // last_seen（宽限内不删），这里重新把它们改旧。
+    env.age_blobs(40).await;
     let limited = env.admin().run_gc(0, true, 1).await.unwrap();
     assert_eq!((limited.expired_chains, limited.expired_blobs), (1, 1));
 }
@@ -292,6 +294,8 @@ async fn delete_chains_keeps_blobs_of_other_chains() {
     let token_a = env.checkpoint(&concat(&shared, &only_a)).await;
     let token_b = env.checkpoint(&concat(&shared, &only_b)).await;
     let (a, b) = (chain_id(&token_a), chain_id(&token_b));
+    // 刚上传、刚同步的 blob 在宽限内不删（见下一个测试）；这里模拟一天前同步的工作区。
+    env.age_blobs(1).await;
 
     let dry = env
         .admin()
@@ -406,4 +410,90 @@ async fn auto_gc_can_be_disabled() {
     let chains = env.admin().list_chains().await.unwrap();
     assert_eq!(chains.auto_gc_ttl_days, None);
     assert_eq!(chains.chains[0].expires_at, None);
+}
+
+/// 按链删除也有宽限：刚同步过的链被删掉时，它独有的 blob 最近刷新过 last_seen（可能正被别的工作区查缺命中、
+/// 等着提交 checkpoint），不删、计入 `skipped_recent`，留给之后的自动清理；dry_run 同样报告。
+#[tokio::test]
+async fn delete_chains_skips_recently_seen_blobs() {
+    let env = Env::new(|_| {}).await;
+    let only_a = env.upload(files("alpha", 2)).await;
+    let token_a = env.checkpoint(&only_a).await;
+    let a = chain_id(&token_a);
+
+    let dry = env
+        .admin()
+        .delete_chains(vec![a.clone()], true)
+        .await
+        .unwrap();
+    assert_eq!((dry.deletable_blobs, dry.skipped_recent), (0, 2));
+    let real = env
+        .admin()
+        .delete_chains(vec![a.clone()], false)
+        .await
+        .unwrap();
+    assert_eq!(real.deleted_chains, 1);
+    assert_eq!((real.deleted_blobs, real.skipped_recent), (0, 2));
+    assert_eq!(env.blob_total().await, 2, "宽限内的 blob 保留");
+
+    // 宽限关闭时照删（与改动前的行为相同）。
+    let env = Env::new(|s| s.gc.recent_grace_hours = 0).await;
+    let only_a = env.upload(files("alpha", 2)).await;
+    let a = chain_id(&env.checkpoint(&only_a).await);
+    let real = env.admin().delete_chains(vec![a], false).await.unwrap();
+    assert_eq!((real.deleted_blobs, real.skipped_recent), (2, 0));
+    assert_eq!(env.blob_total().await, 0);
+}
+
+/// 查缺与 checkpoint 之间的误删窗口（审阅 P1-2）：工作区 B 查缺发现 X 已就绪就不上传，等别的文件嵌入完才提交
+/// checkpoint。查缺命中刷新了 X 的 last_seen，期间的清理（哪怕 TTL 为 0）因宽限不删它；
+/// 万一仍被删掉（这里用改旧 last_seen 模拟窗口超过宽限），checkpoint 响应列出缺失的 X，补传后照常检索。
+#[tokio::test]
+async fn find_missing_hit_protects_blob_until_checkpoint() {
+    let env = Env::new(|_| {}).await;
+    let x = env.upload(files("shared", 1)).await;
+    env.age_blobs(40).await;
+
+    // B 查缺：X 已存在。
+    assert_eq!(env.unknown(&x).await, 0);
+    // A 链从没建过，X 不被任何链引用；TTL 0 的清理也因宽限不删它。
+    for ttl in [30, 0] {
+        let gc = env.admin().run_gc(ttl, false, 1000).await.unwrap();
+        assert_eq!(gc.deleted_blobs, 0, "ttl={ttl}");
+    }
+    let done = env
+        .api()
+        .checkpoint(None, x.clone(), vec![])
+        .await
+        .unwrap();
+    assert!(done.missing_blob_names.is_empty());
+
+    // 窗口超过宽限：X 被清掉之后 B 才提交 checkpoint。
+    let y = env.upload(files("lonely", 1)).await;
+    env.age_blobs(40).await;
+    assert_eq!(env.unknown(&y).await, 0);
+    env.age_blobs(40).await;
+    let gc = env.admin().run_gc(30, false, 1000).await.unwrap();
+    assert_eq!(gc.deleted_blobs, 1, "只删不被任何链引用的 y");
+    let late = env
+        .api()
+        .checkpoint(None, y.clone(), vec![])
+        .await
+        .unwrap();
+    assert_eq!(late.missing_blob_names, y, "checkpoint 告诉客户端补传");
+    // 客户端补传后，同一条链照常检索，下一次推进不再报缺失。
+    env.upload(files("lonely", 1)).await;
+    let token = late.new_checkpoint_id;
+    let hit = env
+        .api()
+        .retrieve("lonely handler request", Some(token.clone()), vec![], vec![])
+        .await
+        .unwrap();
+    assert!(hit.formatted_retrieval.contains("lonely/mod_0.py"));
+    let next = env
+        .api()
+        .checkpoint(Some(token), vec![], vec![])
+        .await
+        .unwrap();
+    assert!(next.missing_blob_names.is_empty());
 }

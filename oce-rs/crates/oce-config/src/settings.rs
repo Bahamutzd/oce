@@ -533,6 +533,10 @@ pub struct GcSettings {
     pub auto_initial_delay_seconds: u64,
     /// 每批（一个写事务）最多删除的 blob 数（`GC_BATCH_SIZE`，默认 500）；批间暂停让出写锁。
     pub batch_size: usize,
+    /// 宽限小时数（`GC_RECENT_GRACE_HOURS`，默认 6；0 = 不设宽限）：手动 GC、自动清理与按链删除都不删
+    /// `last_seen` 晚于「本轮开始 − 宽限」的 blob（最近被上传、随链同步或查缺命中刷新过的）。客户端查缺发现
+    /// blob 已存在就不上传、等其它文件嵌入完才提交 checkpoint，这段窗口里它不会被清掉。
+    pub recent_grace_hours: u64,
 }
 
 impl Default for GcSettings {
@@ -542,6 +546,7 @@ impl Default for GcSettings {
             ttl_days: 30,
             auto_initial_delay_seconds: 600,
             batch_size: 500,
+            recent_grace_hours: 6,
         }
     }
 }

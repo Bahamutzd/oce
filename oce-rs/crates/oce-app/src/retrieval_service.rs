@@ -16,6 +16,7 @@ use oce_core::usage::collect_usage;
 use oce_core::{OceError, OceResult};
 use oce_retrieval::format_retrieval_with_notice;
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
 use crate::api::{
     BatchUploadResult, BlobStatusResult, BlobUpload, CheckpointResult, FindMissingResult,
@@ -27,6 +28,12 @@ use crate::runtime::RetrievalRuntime;
 
 /// 同步嵌入时每组 blob 数（对应 Python `EmbedPendingCommandHandler(blob_batch_size=32)`）。
 const SYNC_EMBED_BLOB_BATCH: usize = 32;
+/// 查缺命中（返回「已存在」）的 ready blob，`last_seen` 早于这么久才刷新：GC 对最近刷新过的 blob 有
+/// `GC_RECENT_GRACE_HOURS`（默认 6 小时）的宽限，查缺到 checkpoint 之间的窗口因此受保护；
+/// 一小时内刷新过的不再写，绝大多数查缺请求只多一条只读查询、不开写事务。
+const SEEN_REFRESH_AFTER_SECS: i64 = 3600;
+/// checkpoint 响应里最多列出多少个缺失成员（客户端补传后，下一次 checkpoint 会列出其余的）。
+const MISSING_MEMBERS_LIMIT: i64 = 5000;
 
 /// 与 ACE 客户端一致的内容地址：`sha256(path + content)` 小写 hex。
 pub fn compute_blob_name(path: &str, content: &str) -> String {
@@ -110,7 +117,8 @@ pub struct RetrievalService {
     sync_group_concurrency: usize,
     added_cache: AddedScopeCache,
     /// 检索按 checkpoint 使用链时刷新 `last_used_at`（GC 据此不把只检索、不同步的链判为过期）。
-    chain_usage: ChainUsageRecorder,
+    /// 与 GC 共用：还没写进库的使用记录 GC 同样当作在用。
+    chain_usage: Arc<ChainUsageRecorder>,
 }
 
 /// `RetrievalService` 的装配依赖。
@@ -124,6 +132,7 @@ pub(crate) struct RetrievalServiceDeps {
     pub audit_enabled: bool,
     pub store_query_text: bool,
     pub sync_group_concurrency: usize,
+    pub chain_usage: Arc<ChainUsageRecorder>,
 }
 
 impl RetrievalService {
@@ -138,9 +147,10 @@ impl RetrievalService {
             audit_enabled,
             store_query_text,
             sync_group_concurrency,
+            chain_usage,
         } = deps;
         Self {
-            chain_usage: ChainUsageRecorder::new(uow_factory.clone()),
+            chain_usage,
             uow_factory,
             lookup,
             indexing,
@@ -184,13 +194,15 @@ impl RetrievalService {
         }
     }
 
-    /// 推进或新建 checkpoint 链，返回新 token。
+    /// 推进或新建 checkpoint 链，返回新 token 与链里登记了、blobs 表里却没有的成员（见
+    /// [`CheckpointResult::missing_blob_names`]）。缺失成员在同一事务里、`touch_members` 之后查：
+    /// 查缺之后被清理掉的 blob 在这里现形，客户端据此补传，链本身照常推进（成员允许先声明后上传）。
     async fn apply_checkpoint(
         &self,
         checkpoint_id: Option<&str>,
         added: &[String],
         deleted: &[String],
-    ) -> OceResult<String> {
+    ) -> OceResult<(String, Vec<String>)> {
         let uow = self.uow_factory.begin().await?;
         let (chain_id, version) = match checkpoint_id.filter(|c| !c.is_empty()) {
             None => {
@@ -221,8 +233,49 @@ impl RetrievalService {
             }
         };
         uow.chains().touch_members(&chain_id).await?;
+        let missing = uow
+            .chains()
+            .missing_members(&chain_id, MISSING_MEMBERS_LIMIT)
+            .await?;
         uow.commit().await?;
-        Ok(format!("{chain_id}:{version}"))
+        Ok((format!("{chain_id}:{version}"), missing))
+    }
+
+    /// 查缺命中（返回「已存在」）的 ready blob 刷新 `last_seen`：客户端据此不再上传它们，接着要等别的文件
+    /// 嵌入完才提交 checkpoint，这段时间里 GC 的宽限（只删 `last_seen` 早于本轮开始减宽限的 blob）保护它们。
+    /// 先用只读查询筛出一小时内没刷新过的，没有就不开写事务；刷新失败只记日志（checkpoint 的缺失成员是第二道保护）。
+    async fn refresh_found(&self, blob_names: &[String], missing: &FindMissingResult) {
+        if blob_names.is_empty() {
+            return;
+        }
+        let absent: HashSet<&str> = missing
+            .unknown
+            .iter()
+            .chain(&missing.nonindexed)
+            .map(String::as_str)
+            .collect();
+        let found: Vec<String> = blob_names
+            .iter()
+            .filter(|n| !absent.contains(n.as_str()))
+            .cloned()
+            .collect();
+        if found.is_empty() {
+            return;
+        }
+        let before = chrono::Utc::now() - chrono::Duration::seconds(SEEN_REFRESH_AFTER_SECS);
+        let result = async {
+            let stale = self.lookup.ready_seen_before(&found, before).await?;
+            if stale.is_empty() {
+                return OceResult::Ok(());
+            }
+            let uow = self.uow_factory.begin().await?;
+            uow.blobs().touch_last_seen(&stale).await?;
+            uow.commit().await
+        }
+        .await;
+        if let Err(error) = result {
+            warn!(%error, "查缺命中后刷新 blob last_seen 失败（不影响查缺结果）");
+        }
     }
 
     /// `(checkpoint 成员 ∪ added) − deleted`，返回已排序去重的工作集。全库检索已禁用：必须声明
@@ -384,7 +437,9 @@ struct RetrieveResultInner {
 #[async_trait]
 impl RetrievalApi for RetrievalService {
     async fn find_missing(&self, mem_object_names: Vec<String>) -> OceResult<FindMissingResult> {
-        self.classify(&mem_object_names).await
+        let result = self.classify(&mem_object_names).await?;
+        self.refresh_found(&mem_object_names, &result).await;
+        Ok(result)
     }
 
     async fn batch_upload(
@@ -448,10 +503,13 @@ impl RetrievalApi for RetrievalService {
         added_blobs: Vec<String>,
         deleted_blobs: Vec<String>,
     ) -> OceResult<CheckpointResult> {
-        let new_checkpoint_id = self
+        let (new_checkpoint_id, missing_blob_names) = self
             .apply_checkpoint(checkpoint_id.as_deref(), &added_blobs, &deleted_blobs)
             .await?;
-        Ok(CheckpointResult { new_checkpoint_id })
+        Ok(CheckpointResult {
+            new_checkpoint_id,
+            missing_blob_names,
+        })
     }
 
     async fn blob_status(

@@ -164,7 +164,7 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
     let uow = factory.begin_read().await.unwrap();
     let all = uow
         .blobs()
-        .find_unreferenced_expired(cutoff, None, 100)
+        .find_unreferenced_expired(cutoff, cutoff, None, 100)
         .await
         .unwrap();
     let mut expected = vec![bname(3), bname(4)];
@@ -175,19 +175,19 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
     );
     let first = uow
         .blobs()
-        .find_unreferenced_expired(cutoff, None, 1)
+        .find_unreferenced_expired(cutoff, cutoff, None, 1)
         .await
         .unwrap();
     assert_eq!(first, expected[..1]);
     let second = uow
         .blobs()
-        .find_unreferenced_expired(cutoff, Some(&first[0]), 1)
+        .find_unreferenced_expired(cutoff, cutoff, Some(&first[0]), 1)
         .await
         .unwrap();
     assert_eq!(second, expected[1..]);
     assert!(
         uow.blobs()
-            .find_unreferenced_expired(cutoff, Some(&second[0]), 1)
+            .find_unreferenced_expired(cutoff, cutoff, Some(&second[0]), 1)
             .await
             .unwrap()
             .is_empty()
@@ -257,20 +257,28 @@ async fn unreferenced_after_chain_delete_keeps_shared_blobs() {
         .unwrap()
         .into_iter()
         .collect();
-    assert_eq!(
-        uow.blobs()
-            .find_unreferenced(&members, std::slice::from_ref(&a.chain_id))
-            .await
-            .unwrap(),
-        vec![bname(1)]
+    let names = |found: Vec<(String, DateTime<Utc>)>| -> Vec<String> {
+        found.into_iter().map(|(name, _)| name).collect()
+    };
+    let only_a = uow
+        .blobs()
+        .find_unreferenced(&members, std::slice::from_ref(&a.chain_id))
+        .await
+        .unwrap();
+    assert_eq!(only_a.len(), 1);
+    assert!(
+        (only_a[0].1 - now).num_seconds().abs() < 5,
+        "同时返回 last_seen（按链删除据此跳过新近 blob）"
     );
+    assert_eq!(names(only_a), vec![bname(1)]);
     // 两条链都要删时，共享的 2 也只属于它们。
     assert_eq!(
-        set(&uow
-            .blobs()
-            .find_unreferenced(&members, &[a.chain_id.clone(), c.chain_id.clone()])
-            .await
-            .unwrap()),
+        set(&names(
+            uow.blobs()
+                .find_unreferenced(&members, &[a.chain_id.clone(), c.chain_id.clone()])
+                .await
+                .unwrap()
+        )),
         set(&[bname(1), bname(2)])
     );
     assert!(
@@ -293,6 +301,122 @@ async fn unreferenced_after_chain_delete_keeps_shared_blobs() {
     assert_eq!(
         uow.chains().get_members(&c.chain_id).await.unwrap(),
         BTreeSet::from([bname(2), bname(3)])
+    );
+    uow.commit().await.unwrap();
+}
+
+/// 宽限：`seen_before` 早于 `cutoff` 时，最近被上传 / 同步 / 查缺命中刷新过的 blob 不算候选（TTL 再短也一样）。
+#[tokio::test]
+async fn gc_candidates_respect_recent_grace() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    save_blobs(
+        &*uow,
+        &[
+            (1, days_ago(40)),
+            (2, Utc::now() - ChronoDuration::hours(1)),
+        ],
+    )
+    .await;
+    uow.commit().await.unwrap();
+    // TTL 0：cutoff = 现在；宽限 6 小时：seen_before = 6 小时前。
+    let cutoff = Utc::now();
+    let seen_before = cutoff - ChronoDuration::hours(6);
+    let uow = factory.begin_read().await.unwrap();
+    assert_eq!(
+        uow.blobs()
+            .find_unreferenced_expired(cutoff, seen_before, None, 100)
+            .await
+            .unwrap(),
+        vec![bname(1)]
+    );
+    assert_eq!(
+        set(&uow
+            .blobs()
+            .find_unreferenced_expired(cutoff, cutoff, None, 100)
+            .await
+            .unwrap()),
+        set(&[bname(1), bname(2)])
+    );
+    drop(uow);
+    let uow = factory.begin().await.unwrap();
+    let deleted = uow
+        .blobs()
+        .delete_unreferenced(&[bname(1), bname(2)], Some(seen_before))
+        .await
+        .unwrap();
+    assert_eq!(deleted.blob_names, vec![bname(1)], "宽限内的 blob 复核时同样保留");
+    uow.commit().await.unwrap();
+}
+
+/// 按链删除在一个写事务里锁链、取成员、删链：返回的是删除那一刻的成员；链不存在返回 None。
+#[tokio::test]
+async fn delete_returning_members_reads_members_of_deleted_version() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    let a = uow.chains().create(&[bname(1), bname(2)]).await.unwrap();
+    // 推进到新版本：删 1、加 3。
+    uow.chains()
+        .apply_checkpoint(&a.chain_id, &[bname(3)], &[bname(1)])
+        .await
+        .unwrap();
+    uow.commit().await.unwrap();
+    let uow = factory.begin().await.unwrap();
+    assert_eq!(
+        uow.chains()
+            .delete_returning_members(&a.chain_id)
+            .await
+            .unwrap(),
+        Some(vec![bname(2), bname(3)])
+    );
+    assert!(!uow.chains().exists(&a.chain_id).await.unwrap());
+    assert!(
+        uow.chains()
+            .get_members(&a.chain_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        uow.chains()
+            .delete_returning_members(&a.chain_id)
+            .await
+            .unwrap(),
+        None
+    );
+    uow.commit().await.unwrap();
+}
+
+/// checkpoint 引用了 blobs 表里没有的名字时，`missing_members` 按名字升序列出（有上限）。
+#[tokio::test]
+async fn missing_members_lists_unregistered_names() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    save_blobs(&*uow, &[(1, Utc::now())]).await;
+    let a = uow
+        .chains()
+        .create(&[bname(1), bname(7), bname(8)])
+        .await
+        .unwrap();
+    let mut want = vec![bname(7), bname(8)];
+    want.sort();
+    assert_eq!(
+        uow.chains().missing_members(&a.chain_id, 100).await.unwrap(),
+        want
+    );
+    assert_eq!(
+        uow.chains().missing_members(&a.chain_id, 1).await.unwrap(),
+        want[..1]
+    );
+    assert!(
+        uow.chains()
+            .missing_members("no-such-chain", 100)
+            .await
+            .unwrap()
+            .is_empty()
     );
     uow.commit().await.unwrap();
 }
