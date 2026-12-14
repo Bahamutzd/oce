@@ -733,16 +733,18 @@ fn write_meta_blobs(path: &Path, names: &[String]) {
     }
 }
 
-/// 模拟 sqlx 迁移表（元数据库身份 = 1 号迁移的安装时间）。
-fn write_meta_identity(path: &Path, installed_on: &str) {
+/// 模拟 OCE 元数据库的身份：sqlx 迁移表（有它才算 oce 的库）+ `oce_meta` 里的稳定实例标识。
+fn write_meta_identity(path: &Path, id: &str) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY, installed_on TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY, installed_on TEXT NOT NULL);\
+         INSERT OR IGNORE INTO _sqlx_migrations (version, installed_on) VALUES (1, 'x');\
+         CREATE TABLE IF NOT EXISTS oce_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO _sqlx_migrations (version, installed_on) VALUES (1, ?1)",
-        [installed_on],
+        "INSERT OR REPLACE INTO oce_meta (key, value) VALUES ('instance_id', ?1)",
+        [id],
     )
     .unwrap();
 }
@@ -769,6 +771,7 @@ async fn refill_with_missing_content_stays_refilling_until_complete() {
     let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 3), dim)).collect();
     write_meta(&meta, &items);
     write_meta_blobs(&meta, &[blob(1), blob(2), blob(3)]);
+    write_meta_identity(&meta, "id-a");
     {
         let s = open_content(&db, dim, false, dedup(&meta, false))
             .await
@@ -987,4 +990,161 @@ async fn stop_request_prevents_next_migration_batch() {
     settle(&s).await;
     assert_eq!(s.content_stat().state, "meta");
     assert_eq!(s.content_stat().migrated_rows, rows as i64);
+}
+
+/// 向量库里没有记录元数据库身份（旧版本建的库）、正文已在元数据库：能打开，但不做任何破坏性清理——
+/// 孤儿向量不删，补回时它们按缺正文处理、保持 `refilling`。
+#[tokio::test]
+async fn unconfirmed_identity_never_deletes_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 3), dim)).collect();
+    write_meta(&meta, &items);
+    write_meta_blobs(&meta, &[blob(1), blob(2), blob(3)]);
+    write_meta_identity(&meta, "id-a");
+    {
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        drop(s);
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        settle(&s).await;
+        assert_eq!(s.content_stat().state, "meta");
+    }
+    {
+        // 从 schema 0 升级时先记录了稳定标识。
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(
+            kv_get(&conn, META_DB_IDENTITY).unwrap().as_deref(),
+            Some("id-a")
+        );
+        // 抹掉记录，模拟「内容状态已是 meta、没有身份记录」的向量库；元数据库删掉 blob 3（像是错库）。
+        conn.execute("DELETE FROM oce_meta WHERE key = ?1", [META_DB_IDENTITY])
+            .unwrap();
+        let conn = rusqlite::Connection::open(&meta).unwrap();
+        conn.execute("DELETE FROM blobs WHERE blob_name = ?1", [blob(3)])
+            .unwrap();
+        for it in items.iter().filter(|it| it.blob_name == blob(3)) {
+            conn.execute("DELETE FROM chunks WHERE content_hash = ?1", [&it.content_hash])
+                .unwrap();
+        }
+    }
+    let off = ContentOptions {
+        meta_db: Some(meta.clone()),
+        dedup: false,
+        vacuum: false,
+        ..Default::default()
+    };
+    let s = open_content(&db, dim, false, off).await.unwrap();
+    task_done(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "refilling", "{stat:?}");
+    assert_eq!(stat.orphan_rows_deleted, 0);
+    assert_eq!(stat.missing_rows, 10);
+    assert_eq!(stored(&db).len(), 30, "没有删任何行");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(kv_get(&conn, META_DB_IDENTITY).unwrap(), None, "不自动绑定");
+}
+
+/// 身份完全匹配时元数据库 chunks 为空也能启动（GC 清空后崩溃留下的合法空库）；启动后按 blob 存在性
+/// 清掉孤儿向量，并同步更新内存向量表（检索不再命中、统计行数归零）。
+#[tokio::test]
+async fn matched_identity_allows_empty_meta_and_sweeps_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 3), dim)).collect();
+    write_meta(&meta, &items);
+    write_meta_blobs(&meta, &[blob(1), blob(2), blob(3)]);
+    write_meta_identity(&meta, "id-b");
+    {
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        PathSearchStore::insert(
+            &s,
+            &[PathDoc {
+                path_id: "p1".into(),
+                blob_name: blob(1),
+                path: "a.rs".into(),
+                path_document: "a.rs".into(),
+                path_vector: vecf(99, dim),
+                embed_key: None,
+            }],
+        )
+        .await
+        .unwrap();
+        drop(s);
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        settle(&s).await;
+    }
+    // GC 删光全部元数据后崩溃：向量库还留着所有行。
+    {
+        let conn = rusqlite::Connection::open(&meta).unwrap();
+        conn.execute_batch("DELETE FROM chunks; DELETE FROM blobs").unwrap();
+    }
+    let s = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .expect("身份匹配的合法空库应能启动");
+    for _ in 0..1000 {
+        if s.content_task_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stats = s.stats().await.unwrap();
+    assert!(
+        stats.collections.iter().all(|c| c.rows == 0),
+        "内存表与磁盘都已清空: {stats:?}"
+    );
+    assert!(stored(&db).is_empty());
+    assert_eq!(s.content_stat().orphan_rows_deleted, 30, "路径向量一并清理");
+    let hits = s
+        .search("", &vecf(1, dim), None, 5, -2.0)
+        .await
+        .unwrap();
+    assert!(hits.is_empty());
+}
+
+/// 同样是空 chunks，但向量库没有身份记录（像是 DB_URL 指错）：仍然拒绝，不删任何东西。
+#[tokio::test]
+async fn unknown_identity_with_empty_meta_still_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..10).map(|i| item(i, &blob(1), dim)).collect();
+    write_meta(&meta, &items);
+    write_meta_identity(&meta, "id-c");
+    {
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        drop(s);
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        settle(&s).await;
+    }
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM oce_meta WHERE key = ?1", [META_DB_IDENTITY])
+        .unwrap();
+    rusqlite::Connection::open(&meta)
+        .unwrap()
+        .execute_batch("DELETE FROM chunks")
+        .unwrap();
+    let err = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .err()
+        .expect("应拒绝");
+    assert!(err.to_string().contains("空的"), "{err}");
+    assert_eq!(stored(&db).len(), 10);
 }
