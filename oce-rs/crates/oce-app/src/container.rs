@@ -393,6 +393,7 @@ impl Container {
         if let Some(auto_gc) = &life.auto_gc {
             auto_gc.shutdown().await;
         }
+        // 符号回填（写事务）与标识符预热 / 跟随同样在连接池关闭之前收尾。
         life.symbol_backfill.shutdown().await;
         if let Some(ident) = &life.ident_warmup {
             ident.shutdown().await;

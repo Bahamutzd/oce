@@ -255,6 +255,37 @@ docker compose up -d --build
 
 会删数据的清理（手动 GC、按链删除、自动清理）同一时刻只有一个，冲突时手动接口返回 409、自动清理跳过本轮；dry_run 不受限。
 
+### 符号回填与标识符数据预热
+
+符号表（`symbol_occurrences`，精确召回 exact 用）按文件语言提取：`let/const/var` 只在 JS/TS（含 Vue/Svelte）里且只记顶格或
+`export` 的声明，其它语言的局部变量不记；Java/C# 认注解类型（`@interface`）、无修饰符的接口方法与带空格的泛型返回类型。
+规则有版本号（`oce_chunk::SYMBOL_RULES_VERSION`），**升级后服务启动时自动按新规则回填存量符号**：从已存的切块正文重新提取，
+不重新切块、不重新嵌入；按文件名顺序分批，每批一个短写事务（期间被重新索引或删除的文件跳过，符号没变的文件不写），
+游标与该批一起提交，停机后下次启动从游标续跑；批间停顿不短于该批耗时。进度表 `symbol_backfill_meta` 不进迁移，回退旧二进制无影响。
+
+重启后的第一个带代码线索的问题原来要为标识符通道的冷读多付约 2 s（签名列、候选出现位置与正文都是随机读，
+重启加载向量库后操作系统页缓存多半已被挤出）。现在开始监听后在后台追平签名水位并按顺序预读这些表与索引的页（只读、不改结果）；
+之后定期跟随新写入，在查询到来之前补齐签名。每个进程的第一次标识符召回、以及超过 500 ms 的召回会记 info 日志
+「标识符召回分阶段耗时」（等水位 / 读签名列 / 定位 / 读正文 / 验证），慢在哪一段一眼可见。
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `OCE_SYMBOL_BACKFILL` | 1 | 启动时规则版本有变化就自动回填；0 = 只能手动触发 |
+| `OCE_SYMBOL_BACKFILL_BATCH` | 200 | 回填每批文件数（每批一个写事务） |
+| `OCE_SYMBOL_BACKFILL_PAUSE_MS` | 100 | 回填批间最短停顿毫秒（同时不短于该批耗时） |
+| `OCE_IDENT_WARMUP` | 1 | 标识符数据启动预热（追平签名 + 预读数据库页） |
+| `OCE_IDENT_FOLLOW_SECS` | 5 | 签名跟随周期秒数（新写入静默一个周期、最长 60 秒后补齐）；0 = 关 |
+
+运维接口（运维 key）：
+
+- `GET /admin/symbols/backfill`：回填状态（`rules_version` 当前规则版本、`done_version` 库里已完成的版本、`state`
+  `idle` / `up_to_date` / `running` / `done` / `failed` / `stopped` / `busy`、`total_blobs`、`processed_blobs`、
+  `rewritten_blobs` / `unchanged_blobs` / `skipped_blobs`、删除与插入的行数、`started_at` / `finished_at`、`last_error`）。
+- `POST /admin/symbols/backfill?force=true`：立即返回当前状态，回填在后台进行；已在跑时不重复启动，
+  版本已是最新且不带 `force` 时不做事，`force=true` 从头重跑（例如恢复了旧备份）。
+- `GET /admin/reports/storage` 新增 `symbol_backfill`（同上）与 `ident_warmup`（预热状态、完成时间、耗时、追平的签名数、
+  预读的表 / 行 / 正文字节数、跟随同步次数与最近一次时间）。预热完成、回填开始与完成各有一行 info 日志。
+
 与 Python 版行为不同之处：
 
 - **个人模式向量库**：用嵌入式向量文件 `oce_vectors.db` 替代 Milvus Lite（Python 版同进程累积占用大量内存）。
