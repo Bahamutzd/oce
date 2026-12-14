@@ -20,7 +20,9 @@ use oce_chunk::{SYMBOL_RULES_VERSION, extract_symbols_for_path};
 use oce_core::symbols::SymbolOccurrence;
 use oce_core::{OceError, OceResult};
 use oce_db::DbPool;
-use oce_store::{BackfillBlob, BackfillProgress, SqlIdentSearchStore, SymbolBackfillStore};
+use oce_store::{
+    BackfillBlob, BackfillProgress, SqlIdentSearchStore, SymbolBackfillStore, is_lease_lost,
+};
 use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -28,8 +30,13 @@ use tracing::{info, warn};
 
 use crate::ident_warmup::IdentWarmup;
 
-/// 库里回填锁的租约：每批续一次。
+/// 库里回填锁的租约：每批续一次；每批的重写与完成在同一事务里校验令牌。
 const LEASE: Duration = Duration::from_secs(60);
+/// 抢锁失败（别的进程持有，或上次异常退出的进程留下的租约还没到期）后的重试：等到租约到期再加一点余量，
+/// 退避上限 [`LOCK_RETRY_MAX`]，最多 [`LOCK_RETRIES`] 次（约一小时），每次重试前重新检查是否已有人做完。
+const LOCK_RETRY_SLACK: Duration = Duration::from_secs(2);
+const LOCK_RETRY_MAX: Duration = Duration::from_secs(600);
+const LOCK_RETRIES: u32 = 12;
 /// 单批（读快照或重写）出错的重试次数与退避基数。
 const BATCH_RETRIES: u32 = 3;
 const RETRY_BACKOFF: Duration = Duration::from_secs(2);
@@ -102,14 +109,14 @@ pub struct SymbolBackfill {
     task: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
-/// 单批操作带退避重试（锁冲突、短暂的 SQLITE_BUSY 等）。
+/// 单批操作带退避重试（短暂的 SQLITE_BUSY 等）；失去回填锁（租约被接管）不重试。
 macro_rules! with_retry {
     ($what:expr, $call:expr) => {{
         let mut attempt = 0u32;
         loop {
             match $call.await {
                 Ok(value) => break Ok(value),
-                Err(error) if attempt < BATCH_RETRIES => {
+                Err(error) if attempt < BATCH_RETRIES && !is_lease_lost(&error) => {
                     attempt += 1;
                     warn!(attempt, "符号回填{}失败，稍后重试: {error}", $what);
                     tokio::time::sleep(RETRY_BACKOFF * attempt).await;
@@ -269,14 +276,67 @@ impl SymbolBackfill {
             });
             return Ok(());
         }
-        if !self.store.try_lock(LEASE).await? {
-            info!("另一个进程正在回填符号，本进程跳过");
-            self.update(|s| s.status.state = "busy".to_owned());
+        if !self.acquire_lock(force).await? {
             return Ok(());
         }
-        let result = self.run_locked(trigger, force).await;
+        let result = match self.run_locked(trigger, force).await {
+            Err(error) if is_lease_lost(&error) => {
+                warn!("符号回填锁已被其它进程接管，本进程停止本轮: {error}");
+                self.lease_lost();
+                Ok(())
+            }
+            other => other,
+        };
         self.store.unlock().await;
         result
+    }
+
+    fn lease_lost(&self) {
+        self.update(|s| {
+            s.status.state = "busy".to_owned();
+            s.status.last_error = Some("回填锁已被其它进程接管".to_owned());
+        });
+    }
+
+    /// 取回填锁。别的进程持有（或异常退出的进程留下的租约还没到期）时，等到租约到期后带退避重试；
+    /// 每次重试前重新读进度，别人已经做完（且不是强制重跑）就不再抢。返回是否拿到锁（停机或放弃时为 `false`）。
+    async fn acquire_lock(&self, force: bool) -> OceResult<bool> {
+        let mut backoff = LOCK_RETRY_SLACK;
+        for attempt in 0..=LOCK_RETRIES {
+            if self.stop.load(Ordering::Acquire) {
+                self.update(|s| s.status.state = "stopped".to_owned());
+                return Ok(false);
+            }
+            if attempt > 0 && !force {
+                let progress = self.store.progress().await?;
+                if progress.done_version == Some(SYMBOL_RULES_VERSION) {
+                    self.update(|s| {
+                        s.status.absorb(&progress);
+                        s.status.state = "up_to_date".to_owned();
+                    });
+                    return Ok(false);
+                }
+            }
+            if self.store.try_lock(LEASE).await? {
+                return Ok(true);
+            }
+            if attempt == LOCK_RETRIES {
+                break;
+            }
+            let expires = self.store.lock_expires_in().await?.unwrap_or_default();
+            let wait = (expires + backoff).min(LOCK_RETRY_MAX);
+            info!(
+                attempt = attempt + 1,
+                wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+                "符号回填锁被占用（别的进程在回填，或上次异常退出留下的租约未到期），到期后重试"
+            );
+            self.update(|s| s.status.state = "busy".to_owned());
+            self.pause_for(wait).await;
+            backoff = (backoff * 2).min(LOCK_RETRY_MAX);
+        }
+        info!("符号回填锁一直被占用，本进程放弃本轮（下次启动或手动触发时再试）");
+        self.update(|s| s.status.state = "busy".to_owned());
+        Ok(false)
     }
 
     async fn run_locked(&self, trigger: &str, force: bool) -> OceResult<()> {
@@ -309,10 +369,7 @@ impl SymbolBackfill {
             }
             let batch_started = Instant::now();
             if !self.store.refresh_lock(LEASE).await? {
-                self.update(|s| {
-                    s.status.state = "busy".to_owned();
-                    s.status.last_error = Some("回填锁已被其它进程接管".to_owned());
-                });
+                self.lease_lost();
                 return Ok(());
             }
             let blobs: Vec<BackfillBlob> = with_retry!(
@@ -393,10 +450,15 @@ impl SymbolBackfill {
         }
     }
 
-    /// 停机：当前批收尾后退出（最多等 [`SHUTDOWN_WAIT`]，超时中止，未提交的事务回滚）。
-    pub async fn shutdown(&self) {
+    /// 通知停下（不等待）：当前批收尾后退出，批间停顿与等锁立即返回。
+    pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
         self.stop_notify.notify_waiters();
+    }
+
+    /// 停机：当前批收尾后退出（最多等 [`SHUTDOWN_WAIT`]，超时中止，未提交的事务回滚）。
+    pub async fn shutdown(&self) {
+        self.request_stop();
         let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(mut handle) = handle {
             if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle)

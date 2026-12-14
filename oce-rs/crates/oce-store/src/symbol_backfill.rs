@@ -17,15 +17,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
-use oce_core::OceResult;
 use oce_core::symbols::SymbolOccurrence;
+use oce_core::{OceError, OceResult};
 use oce_db::DbPool;
 use sqlx::{QueryBuilder, Row};
 use tokio::sync::OnceCell;
 
 use crate::conn::{
-    self, IN_BATCH, Tx, WalCheckpointer, batches, on, push_in_list, rows_per_batch, shrink, to_u32,
-    with_pool_conn,
+    self, Conn, IN_BATCH, Tx, WalCheckpointer, batches, on, pg_lock_rows, push_in_list,
+    rows_per_batch, shrink, to_u32, with_pool_conn,
 };
 
 const META: &str = "symbol_backfill_meta";
@@ -121,13 +121,31 @@ pub struct BatchOutcome {
     pub inserted_rows: u64,
 }
 
+/// 本进程与回填锁的关系。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lease {
+    /// 没有用锁（从未 `try_lock`，或已 `unlock`）：重写与完成不校验（单进程直接调用存储层的场景）。
+    Unused,
+    /// 持有令牌（`lock` 行的 `n`）：每次重写与完成都在同一事务里校验令牌仍是自己的。
+    Held(i64),
+    /// 续租时发现已被别的进程接管：之后的重写与完成一律拒绝。
+    Lost,
+}
+
+/// 租约失效（被别的进程接管）时重写与完成返回的错误，上层据此停止本轮而不是重试。
+pub fn is_lease_lost(error: &OceError) -> bool {
+    matches!(error, OceError::Conflict(msg) if msg.starts_with(LEASE_LOST))
+}
+
+const LEASE_LOST: &str = "symbol backfill lease lost";
+
 /// 符号回填的存储操作。构造无副作用；进度表在第一次使用时创建。
 pub struct SymbolBackfillStore {
     pool: DbPool,
     table_ready: OnceCell<()>,
     checkpointer: WalCheckpointer,
-    /// 本进程持有的回填锁令牌（`lock` 行的 `n`）。
-    lease: std::sync::Mutex<Option<i64>>,
+    /// 本进程与回填锁的关系（见 [`Lease`]）。
+    lease: std::sync::Mutex<Lease>,
 }
 
 fn now_secs() -> i64 {
@@ -148,7 +166,7 @@ impl SymbolBackfillStore {
             pool,
             table_ready: OnceCell::new(),
             checkpointer: WalCheckpointer::default(),
-            lease: std::sync::Mutex::new(None),
+            lease: std::sync::Mutex::new(Lease::Unused),
         }
     }
 
@@ -237,26 +255,88 @@ impl SymbolBackfillStore {
     }
 
     /// 一轮全部完成：记下已完成的规则版本与完成时间，删除游标（计数保留，作为最近一轮的记录）。
+    /// 与租约校验在同一写事务里：失去回填锁的旧任务写不下完成标记。
     pub async fn finish(&self, target: i64) -> OceResult<()> {
         self.ensure_table().await?;
         let finished = Utc::now().to_rfc3339();
-        with_pool_conn!(&self.pool, conn, {
-            on!(&mut conn, |c, Db| {
-                let mut qb =
-                    QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
-                qb.push("('done_version', NULL, ")
-                    .push_bind(target)
-                    .push("), ('finished_at', ")
-                    .push_bind(finished.as_str())
-                    .push(", 0) ON CONFLICT (k) DO UPDATE SET v = excluded.v, n = excluded.n");
-                qb.build().execute(&mut *c).await?;
-                sqlx::query(&format!("DELETE FROM {META} WHERE k = 'cursor'"))
-                    .execute(&mut *c)
-                    .await?;
-                Ok::<_, sqlx::Error>(())
-            })?;
-        });
+        let mut tx = conn::begin(&self.pool).await?;
+        let result = self.finish_in(&mut tx, target, &finished).await;
+        self.end_tx(tx, result).await
+    }
+
+    async fn finish_in(&self, tx: &mut Tx, target: i64, finished: &str) -> OceResult<()> {
+        let mut conn = tx.conn();
+        self.check_lease(&mut conn).await?;
+        on!(&mut conn, |c, Db| {
+            let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
+            qb.push("('done_version', NULL, ")
+                .push_bind(target)
+                .push("), ('finished_at', ")
+                .push_bind(finished)
+                .push(", 0) ON CONFLICT (k) DO UPDATE SET v = excluded.v, n = excluded.n");
+            qb.build().execute(&mut *c).await?;
+            sqlx::query(&format!("DELETE FROM {META} WHERE k = 'cursor'"))
+                .execute(&mut *c)
+                .await?;
+            Ok::<_, sqlx::Error>(())
+        })?;
         Ok(())
+    }
+
+    /// 结果成功就提交（SQLite 提交后排一次后台 WAL 检查点），失败就回滚并返回原错误。
+    async fn end_tx<T>(&self, tx: Tx, result: OceResult<T>) -> OceResult<T> {
+        match (result, tx) {
+            (Ok(value), Tx::Sqlite(t)) => {
+                t.commit().await.map_err(conn::db_err)?;
+                self.checkpointer.after_commit(&self.pool);
+                Ok(value)
+            }
+            (Ok(value), Tx::Pg(t)) => {
+                t.commit().await.map_err(conn::db_err)?;
+                Ok(value)
+            }
+            (Err(error), Tx::Sqlite(t)) => {
+                let _ = t.rollback().await;
+                Err(error)
+            }
+            (Err(error), Tx::Pg(t)) => {
+                let _ = t.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
+    fn lease(&self) -> Lease {
+        *self.lease.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn set_lease(&self, lease: Lease) {
+        *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = lease;
+    }
+
+    /// 在写事务里确认回填锁仍归本进程（持有令牌时）：`UPDATE ... SET n = n WHERE n = 令牌` 同时锁住锁行
+    /// （PostgreSQL 行锁；SQLite 写事务本就独占），到提交为止别的进程接管不了。令牌已变（租约过期被接管）、
+    /// 或续租时已发现失去所有权，返回 [`is_lease_lost`] 认得的错误，调用方回滚并停止本轮。
+    async fn check_lease(&self, conn: &mut Conn<'_>) -> OceResult<()> {
+        let token = match self.lease() {
+            Lease::Unused => return Ok(()),
+            Lease::Lost => return Err(OceError::Conflict(LEASE_LOST.to_owned())),
+            Lease::Held(token) => token,
+        };
+        let affected = on!(conn, |c, Db| {
+            let mut qb = QueryBuilder::<Db>::new(format!(
+                "UPDATE {META} SET n = n WHERE k = 'lock' AND n = "
+            ));
+            qb.push_bind(token);
+            Ok::<_, sqlx::Error>(qb.build().execute(&mut *c).await?.rows_affected())
+        })?;
+        if affected == 1 {
+            return Ok(());
+        }
+        self.set_lease(Lease::Lost);
+        Err(OceError::Conflict(format!(
+            "{LEASE_LOST}: taken over by another process"
+        )))
     }
 
     /// blob 总数（进度展示用）。
@@ -401,25 +481,7 @@ impl SymbolBackfillStore {
         let names: Vec<String> = batch.iter().map(|(b, _)| b.blob_name.clone()).collect();
         let mut tx = conn::begin(&self.pool).await?;
         let result = self.rewrite_in(&mut tx, &planned, &names, cursor).await;
-        match (result, tx) {
-            (Ok(outcome), Tx::Sqlite(t)) => {
-                t.commit().await.map_err(conn::db_err)?;
-                self.checkpointer.after_commit(&self.pool);
-                Ok(outcome)
-            }
-            (Ok(outcome), Tx::Pg(t)) => {
-                t.commit().await.map_err(conn::db_err)?;
-                Ok(outcome)
-            }
-            (Err(error), Tx::Sqlite(t)) => {
-                let _ = t.rollback().await;
-                Err(error)
-            }
-            (Err(error), Tx::Pg(t)) => {
-                let _ = t.rollback().await;
-                Err(error)
-            }
-        }
+        self.end_tx(tx, result).await
     }
 
     async fn rewrite_in(
@@ -430,6 +492,13 @@ impl SymbolBackfillStore {
         cursor: &str,
     ) -> OceResult<BatchOutcome> {
         let mut conn = tx.conn();
+        // 0. 回填锁仍归本进程：租约过期被别的进程接管后，旧任务的重写与游标一律回滚。
+        self.check_lease(&mut conn).await?;
+        // PostgreSQL：先按名字顺序锁住这批 blob 的父行（建索引写关联 `save_chunk_links` 同样先锁父行），
+        // 下面的核对是新语句、看得到锁释放前提交的重新索引，核对之后到提交为止也不会被插队。SQLite 无操作。
+        for group in batches(names, IN_BATCH) {
+            pg_lock_rows(&mut conn, "blobs", "blob_name", group).await?;
+        }
         // 1. 核对 chunk 列表：快照之后被重新索引或删除的 blob 跳过。
         let mut current: HashMap<String, Vec<(String, u32, u32)>> = HashMap::new();
         for group in batches(names, IN_BATCH) {
@@ -602,15 +671,32 @@ impl SymbolBackfillStore {
             })?
         });
         if affected == 1 {
-            *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = Some(token);
+            self.set_lease(Lease::Held(token));
             return Ok(true);
         }
         Ok(false)
     }
 
+    /// 回填锁当前租约还剩多久到期（没有锁行返回 `None`，已过期返回 0）：抢锁失败后据此安排重试。
+    pub async fn lock_expires_in(&self) -> OceResult<Option<Duration>> {
+        self.ensure_table().await?;
+        let n: Option<i64> = with_pool_conn!(&self.pool, conn, {
+            on!(&mut conn, |c, Db| {
+                let row = sqlx::query(&format!("SELECT n FROM {META} WHERE k = 'lock'"))
+                    .fetch_optional(&mut *c)
+                    .await?;
+                row.map(|r| r.try_get::<i64, _>(0)).transpose()
+            })?
+        });
+        Ok(n.map(|n| {
+            let left = n.div_euclid(1_000_000) - now_secs();
+            Duration::from_secs(u64::try_from(left.max(0)).unwrap_or(0))
+        }))
+    }
+
     /// 续租；租约已被别的进程接管时返回 `false`（调用方应停止本轮）。
     pub async fn refresh_lock(&self, lease: Duration) -> OceResult<bool> {
-        let Some(token) = *self.lease.lock().unwrap_or_else(|p| p.into_inner()) else {
+        let Lease::Held(token) = self.lease() else {
             return Ok(false);
         };
         let lease_secs = i64::try_from(lease.as_secs().max(1)).unwrap_or(i64::MAX / 2_000_000);
@@ -625,17 +711,20 @@ impl SymbolBackfillStore {
             })?
         });
         if affected == 1 {
-            *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_token);
+            self.set_lease(Lease::Held(new_token));
             return Ok(true);
         }
-        *self.lease.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.set_lease(Lease::Lost);
         Ok(false)
     }
 
     /// 释放本进程持有的回填锁（没有持有时无操作；失败只影响别的进程最多等一个租约）。
     pub async fn unlock(&self) {
-        let token = self.lease.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let Some(token) = token else { return };
+        let held = std::mem::replace(
+            &mut *self.lease.lock().unwrap_or_else(|p| p.into_inner()),
+            Lease::Unused,
+        );
+        let Lease::Held(token) = held else { return };
         let result: OceResult<()> = async {
             with_pool_conn!(&self.pool, conn, {
                 on!(&mut conn, |c, Db| {
@@ -1018,5 +1107,59 @@ mod tests {
         assert!(!b.refresh_lock(lease).await.unwrap());
         b.unlock().await;
         assert!(a.refresh_lock(lease).await.unwrap());
+    }
+
+    /// 租约在一批进行中过期并被别的进程接管：旧持有者的重写与完成在事务里校验令牌失败，整批回滚
+    /// （符号、游标、计数都不变），且之后一律拒绝；新持有者照常写入。
+    #[tokio::test]
+    async fn lost_lease_rolls_back_rewrite_and_finish() {
+        let pool = file_pool().await;
+        seed(&pool, 4).await;
+        let before = symbol_rows(&pool).await;
+        let old = SymbolBackfillStore::new(pool.clone());
+        let new = SymbolBackfillStore::new(pool.clone());
+        let lease = Duration::from_secs(30);
+        assert!(old.try_lock(lease).await.unwrap());
+        old.begin(2, false).await.unwrap();
+        let blobs = old.next_batch(None, 100).await.unwrap();
+        let last = blobs.last().unwrap().blob_name.clone();
+        let work: Vec<_> = blobs
+            .into_iter()
+            .map(|b| {
+                let s = extract(&b);
+                (b, s)
+            })
+            .collect();
+        // 让旧租约过期，新进程接管。
+        let DbPool::Sqlite(p) = &pool else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE symbol_backfill_meta SET n = 1 WHERE k = 'lock'")
+            .execute(p)
+            .await
+            .unwrap();
+        assert!(new.try_lock(lease).await.unwrap());
+        assert!(new.lock_expires_in().await.unwrap().unwrap() > Duration::from_secs(20));
+
+        let err = old.rewrite_batch(&work, &last).await.unwrap_err();
+        assert!(is_lease_lost(&err), "{err}");
+        assert_eq!(symbol_rows(&pool).await, before, "整批回滚");
+        let progress = old.progress().await.unwrap();
+        assert_eq!(progress.cursor, None);
+        assert_eq!(progress.processed_blobs, 0);
+        let err = old.finish(2).await.unwrap_err();
+        assert!(is_lease_lost(&err), "{err}");
+        assert_eq!(old.progress().await.unwrap().done_version, None);
+        // 失去所有权后续租同样失败，之后的写入一律拒绝。
+        assert!(!old.refresh_lock(lease).await.unwrap());
+        assert!(is_lease_lost(&old.rewrite_batch(&work, &last).await.unwrap_err()));
+
+        // 新持有者正常写入与完成。
+        new.rewrite_batch(&work, &last).await.unwrap();
+        new.finish(2).await.unwrap();
+        assert_eq!(new.progress().await.unwrap().done_version, Some(2));
+        assert_eq!(symbol_rows(&pool).await, expected(4));
+        new.unlock().await;
+        assert_eq!(new.lock_expires_in().await.unwrap(), None);
     }
 }

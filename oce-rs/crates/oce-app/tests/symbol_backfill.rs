@@ -264,6 +264,38 @@ async fn interrupted_backfill_resumes_on_next_boot() {
     assert_eq!(rows(&pool, &names).await, fresh);
 }
 
+/// 上一个进程异常退出、库里留着还没到期的回填租约：启动任务抢锁失败后不直接放弃，等租约到期后重试并跑完。
+#[tokio::test]
+async fn boot_backfill_retries_after_stale_lease_expires() {
+    let (_dir, pool, names) = indexed("stale-lease").await;
+    let fresh = rows(&pool, &names).await;
+    make_stale(&pool, &names).await;
+    // 建进度表，再写一条 2 秒后到期的锁（令牌格式：到期秒 × 10^6 + 微秒）。
+    SymbolBackfillStore::new(pool.clone()).progress().await.unwrap();
+    let DbPool::Sqlite(sp) = &pool else {
+        unreachable!()
+    };
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 2;
+    sqlx::query("INSERT INTO symbol_backfill_meta (k, v, n) VALUES ('lock', NULL, ?)")
+        .bind(i64::try_from(expires).unwrap() * 1_000_000 + 7)
+        .execute(sp)
+        .await
+        .unwrap();
+
+    let boot = SymbolBackfill::new(pool.clone(), None, 3, Duration::ZERO);
+    boot.start_on_boot(None);
+    wait_until("抢锁失败进入等待", || boot.status().state == "busy").await;
+    boot.wait().await;
+    let status = boot.status();
+    assert_eq!(status.state, "done", "{status:?}");
+    assert_eq!(status.done_version, Some(SYMBOL_RULES_VERSION));
+    assert_eq!(rows(&pool, &names).await, fresh);
+}
+
 /// 标识符预热：`start` 只拉起后台任务（立即返回）；完成后状态里有耗时与预读量。
 /// 跟随：新写入的 chunk 在查询到来之前被补进签名。
 #[tokio::test]
@@ -324,4 +356,21 @@ async fn ident_warmup_runs_in_background_and_follows_new_writes() {
     assert!(off.wait_finished(Duration::from_secs(5)).await);
     assert_eq!(off.status().state, "disabled");
     off.shutdown().await;
+}
+
+/// 没有经 `shutdown` 就释放预热对象（嵌入使用、容器被直接丢弃）：跟随任务在等待期间不持有它，
+/// 对象随最后一个句柄释放，任务随之停止并放开它持有的存储（不再每隔几秒访问数据库）。
+#[tokio::test]
+async fn ident_follow_task_does_not_keep_warmup_alive() {
+    let (_dir, pool, _) = indexed("warm-drop").await;
+    let store = Arc::new(SqlIdentSearchStore::new(pool.clone()));
+    let warmup = IdentWarmup::new(store.clone(), true, 1);
+    warmup.start();
+    assert!(warmup.wait_finished(Duration::from_secs(30)).await);
+    let weak = Arc::downgrade(&warmup);
+    drop(warmup);
+    wait_until("预热对象随最后一个句柄释放", || {
+        weak.strong_count() == 0 && Arc::strong_count(&store) == 1
+    })
+    .await;
 }

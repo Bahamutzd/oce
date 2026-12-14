@@ -24,6 +24,7 @@ pub use lookup::SqlChunkLookup;
 pub use symbol::SymbolSearchStore;
 pub use symbol_backfill::{
     BackfillBlob, BackfillChunk, BackfillProgress, BatchOutcome, SymbolBackfillStore, SymbolRow,
+    is_lease_lost,
 };
 pub use uow::{SqlUnitOfWork, SqlUnitOfWorkFactory};
 
