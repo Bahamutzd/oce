@@ -805,14 +805,15 @@ mod tests {
     /// `const` 捕获成定义；缩进、`export default` 等同行写法照常提取。
     #[test]
     fn 脚本语言声明关键字不跨行() {
-        let src = "const type = 1\nconst value =\n  type\nconst next = 2\nlet interface_ = 3\nconst x =\n  class\nconst y = 1\nexport default function\nconst z = 1\n";
+        let src = "const type = 1\nconst value =\n  type\nconst next = 2\nlet interface_ = 3\nconst x =\n  class\nconst yy = 1\nexport default function\nconst zz = 1\n";
         for path in ["a.js", "a.ts", "a.vue"] {
             let defs = defs_of(path, src);
-            assert_has(&defs, &["type", "value", "next", "y", "z"]);
+            assert_has(&defs, &["type", "value", "next", "yy", "zz"]);
             assert_lacks(&defs, &["const", "let", "export"]);
         }
         // 同行写法仍然提取。
-        let ok = "  export   default\tclass   Widget {}\ntype Alias = string\n  interface Props {}\n";
+        let ok =
+            "  export   default\tclass   Widget {}\ntype Alias = string\n  interface Props {}\n";
         assert_has(&defs_of("w.ts", ok), &["Widget", "Alias", "Props"]);
     }
 

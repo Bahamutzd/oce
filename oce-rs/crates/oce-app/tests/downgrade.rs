@@ -265,7 +265,12 @@ async fn downgrade_inspects_vector_file_for_real() {
     let moved = root.join("moved.db");
     std::fs::rename(&file, &moved).unwrap();
     let plan = downgrade(&s, false).await.unwrap();
-    assert!(plan.blocker.as_deref().unwrap().contains("找不到向量库文件"));
+    assert!(
+        plan.blocker
+            .as_deref()
+            .unwrap()
+            .contains("找不到向量库文件")
+    );
     assert!(!file.exists(), "预演不创建文件");
     let err = downgrade(&s, true).await.unwrap_err();
     assert!(err.to_string().contains("找不到向量库文件"), "{err}");

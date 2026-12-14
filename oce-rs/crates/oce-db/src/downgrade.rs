@@ -179,9 +179,11 @@ async fn probe_pg(pool: &PgPool) -> Result<Option<Probe>, sqlx::Error> {
             > 0,
         has_backfill_table: table("symbol_backfill_meta").await?,
         has_chunks: table("chunks").await?
-            && sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM (SELECT 1 FROM chunks LIMIT 1) t")
-                .fetch_one(pool)
-                .await?
+            && sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM chunks LIMIT 1) t",
+            )
+            .fetch_one(pool)
+            .await?
                 > 0,
     }))
 }

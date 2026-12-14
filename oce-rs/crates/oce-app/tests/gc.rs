@@ -500,7 +500,11 @@ async fn find_missing_hit_protects_blob_until_checkpoint() {
 async fn checkpoint_reports_has_more_beyond_limit() {
     let env = Env::new(|_| {}).await;
     let names: Vec<String> = (0..5001).map(|i| format!("{i:064x}")).collect();
-    let done = env.api().checkpoint(None, names.clone(), vec![]).await.unwrap();
+    let done = env
+        .api()
+        .checkpoint(None, names.clone(), vec![])
+        .await
+        .unwrap();
     assert_eq!(done.missing_blob_names.len(), 5000);
     assert!(done.missing_has_more);
     assert_eq!(done.missing_blob_names[0], names[0]);

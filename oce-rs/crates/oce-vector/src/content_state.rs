@@ -65,9 +65,9 @@ pub fn inspect_for_downgrade(path: &Path) -> OceResult<Option<VectorDowngradeChe
             empty_content_rows,
         })
     };
-    read().map(Some).map_err(|e| {
-        OceError::Infrastructure(format!("检查向量库失败 {}: {e}", path.display()))
-    })
+    read()
+        .map(Some)
+        .map_err(|e| OceError::Infrastructure(format!("检查向量库失败 {}: {e}", path.display())))
 }
 
 /// 向量库文件记录的正文存放状态（见 [`inspect_for_downgrade`]）；文件不存在时返回 `None`。
@@ -89,7 +89,7 @@ mod tests {
 
         // 本版本之前建的库：没有 oce_meta 表。
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY)")
+        conn.execute_batch("CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT 'x')")
             .unwrap();
         drop(conn);
         assert_eq!(read_content_state(&path).unwrap(), None);

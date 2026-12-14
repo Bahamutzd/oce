@@ -32,6 +32,11 @@ fn days_ago(days: i64) -> DateTime<Utc> {
 
 /// 每个 blob 带一个独有 chunk（`chunk_links` 计数用），`last_seen` 为给定时间。
 async fn save_blobs(uow: &dyn UnitOfWork, items: &[(usize, DateTime<Utc>)]) {
+    save_blobs_with(uow, items, false).await;
+}
+
+/// `ready = true` 时把 blob 标成已就绪（默认是 pending）。
+async fn save_blobs_with(uow: &dyn UnitOfWork, items: &[(usize, DateTime<Utc>)], ready: bool) {
     let mut chunks = Vec::new();
     let mut blobs = Vec::new();
     for (i, seen) in items {
@@ -39,6 +44,9 @@ async fn save_blobs(uow: &dyn UnitOfWork, items: &[(usize, DateTime<Utc>)]) {
         let mut b = Blob::new(bname(*i), format!("f{i}.py")).unwrap();
         b.add_chunk(ChunkRef::new(c.content_hash.clone(), 1, 1).unwrap());
         b.last_seen = *seen;
+        if ready {
+            b.mark_ready();
+        }
         chunks.push(c);
         blobs.push(b);
     }
@@ -399,7 +407,7 @@ async fn missing_members_lists_unregistered_names() {
     let pool = sqlite_pool().await;
     let factory = SqlUnitOfWorkFactory::new(pool.clone());
     let uow = factory.begin().await.unwrap();
-    save_blobs(&*uow, &[(1, Utc::now())]).await;
+    save_blobs_with(&*uow, &[(1, Utc::now())], true).await;
     let a = uow
         .chains()
         .create(&[bname(1), bname(7), bname(8)])
@@ -434,7 +442,12 @@ async fn missing_members_include_non_ready_blobs() {
     let pool = sqlite_pool().await;
     let factory = SqlUnitOfWorkFactory::new(pool.clone());
     let uow = factory.begin().await.unwrap();
-    save_blobs(&*uow, &[(1, Utc::now()), (2, Utc::now()), (3, Utc::now())]).await;
+    save_blobs_with(
+        &*uow,
+        &[(1, Utc::now()), (2, Utc::now()), (3, Utc::now())],
+        true,
+    )
+    .await;
     let a = uow
         .chains()
         .create(&[bname(1), bname(2), bname(3)])

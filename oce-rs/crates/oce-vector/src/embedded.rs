@@ -1409,7 +1409,12 @@ fn sweep_batch(
         } else {
             st.paths.remove_blobs(&orphans);
         }
-        tracing::info!(table, blobs = orphans.len(), rows = deleted, "已清理向量库孤儿行");
+        tracing::info!(
+            table,
+            blobs = orphans.len(),
+            rows = deleted,
+            "已清理向量库孤儿行"
+        );
     }
     let more = rows.len() as i64 >= MIGRATE_BATCH_ROWS;
     Ok((more.then_some(next), deleted))
@@ -1565,8 +1570,11 @@ impl MigrationJob {
                     return Ok(false);
                 };
                 let gate = self.gate.clone().lock_owned().await;
-                let (mut c, meta, mem) =
-                    (conn.take().expect("清理连接"), meta.clone(), self.mem.clone());
+                let (mut c, meta, mem) = (
+                    conn.take().expect("清理连接"),
+                    meta.clone(),
+                    self.mem.clone(),
+                );
                 let (c, result) = tokio::task::spawn_blocking(move || {
                     let result = sweep_batch(&mut c, &meta, &mem, table, after);
                     drop(gate);
@@ -2042,8 +2050,8 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
                 .map_err(db)
         };
         if stored != ContentState::Local {
-            confirmed = check_meta_db(pool, meta, stored, recorded.as_deref(), current.as_deref())
-                .await?;
+            confirmed =
+                check_meta_db(pool, meta, stored, recorded.as_deref(), current.as_deref()).await?;
         } else if let Some(current) = current {
             // 正文还都在向量库（local）：先记录（或更新）身份、再开始去掉正文——之后才可能依赖元数据库。
             if recorded.as_deref() != Some(current.as_str()) {

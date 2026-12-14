@@ -1029,8 +1029,11 @@ async fn unconfirmed_identity_never_deletes_orphans() {
         conn.execute("DELETE FROM blobs WHERE blob_name = ?1", [blob(3)])
             .unwrap();
         for it in items.iter().filter(|it| it.blob_name == blob(3)) {
-            conn.execute("DELETE FROM chunks WHERE content_hash = ?1", [&it.content_hash])
-                .unwrap();
+            conn.execute(
+                "DELETE FROM chunks WHERE content_hash = ?1",
+                [&it.content_hash],
+            )
+            .unwrap();
         }
     }
     let off = ContentOptions {
@@ -1088,7 +1091,8 @@ async fn matched_identity_allows_empty_meta_and_sweeps_orphans() {
     // GC 删光全部元数据后崩溃：向量库还留着所有行。
     {
         let conn = rusqlite::Connection::open(&meta).unwrap();
-        conn.execute_batch("DELETE FROM chunks; DELETE FROM blobs").unwrap();
+        conn.execute_batch("DELETE FROM chunks; DELETE FROM blobs")
+            .unwrap();
     }
     let s = open_content(&db, dim, false, dedup(&meta, false))
         .await
@@ -1106,10 +1110,7 @@ async fn matched_identity_allows_empty_meta_and_sweeps_orphans() {
     );
     assert!(stored(&db).is_empty());
     assert_eq!(s.content_stat().orphan_rows_deleted, 30, "路径向量一并清理");
-    let hits = s
-        .search("", &vecf(1, dim), None, 5, -2.0)
-        .await
-        .unwrap();
+    let hits = s.search("", &vecf(1, dim), None, 5, -2.0).await.unwrap();
     assert!(hits.is_empty());
 }
 
@@ -1184,8 +1185,16 @@ async fn refill_final_check_catches_rows_behind_stale_cursor() {
     };
     let s = open_content(&db, dim, false, off.clone()).await.unwrap();
     task_done(&s).await;
-    assert_eq!(s.content_stat().state, "refilling", "{:?}", s.content_stat());
-    assert!(stored(&db).iter().all(|(_, c)| c.is_empty()), "游标之前的行没被补");
+    assert_eq!(
+        s.content_stat().state,
+        "refilling",
+        "{:?}",
+        s.content_stat()
+    );
+    assert!(
+        stored(&db).iter().all(|(_, c)| c.is_empty()),
+        "游标之前的行没被补"
+    );
     drop(s);
     // 游标已归零：下一次启动完整补一遍。
     let s = open_content(&db, dim, false, off).await.unwrap();

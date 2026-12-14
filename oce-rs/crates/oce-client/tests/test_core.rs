@@ -972,7 +972,11 @@ fn rescan_signal_works_when_gitignore_is_symlink_outside_workspace() {
 fn checkpoint_missing_members_are_paged_until_all_ready() {
     let dir = tempfile::tempdir().unwrap();
     for i in 0..6 {
-        fs::write(dir.path().join(format!("f{i}.py")), format!("content-{i}-{i}")).unwrap();
+        fs::write(
+            dir.path().join(format!("f{i}.py")),
+            format!("content-{i}-{i}"),
+        )
+        .unwrap();
     }
     let api = FakeApi::default();
     let mut context = open(dir.path(), &api, options());
@@ -1045,5 +1049,8 @@ fn failed_repair_after_advance_invalidates_local_checkpoint() {
     assert!(rebuild.0.is_none(), "按全量名单新建链: {rebuild:?}");
     let current = current_blob_names(&context);
     assert!(state.checkpoint_members.is_superset(&current));
-    assert!(state.known.is_superset(&current), "缺失的 blob 在重建时重新上传");
+    assert!(
+        state.known.is_superset(&current),
+        "缺失的 blob 在重建时重新上传"
+    );
 }

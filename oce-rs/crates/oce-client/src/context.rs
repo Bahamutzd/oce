@@ -1325,11 +1325,7 @@ impl Core {
                         Err(error) if error.status_code() == Some(404) => {
                             return Ok(Pushed::ChainLost { uploaded });
                         }
-                        Err(error) => {
-                            // 提交结果不确定（超时、连接断开、5xx：服务端可能已经推进、只是响应丢了），同样让本地失效。
-                            let _ = self.state.set_meta("checkpoint_id", None);
-                            return Err(error);
-                        }
+                        Err(error) => return Err(error),
                     }
                 }
                 Some(id) => CheckpointResult {
