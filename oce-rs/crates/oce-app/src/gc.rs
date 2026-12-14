@@ -1,4 +1,4 @@
-//! 索引清理（GC）：记录链的最后使用时间、安全 GC 与自动清理。
+//! 索引清理（GC）：记录链的最后使用时间、安全 GC、按链删除与自动清理。
 //!
 //! 过期判定（同一轮用同一个 `cutoff = now - ttl_days`）：
 //! - 链：`max(updated_at, last_used_at) < cutoff`——这段时间既没同步推进、也没被检索使用；
@@ -8,7 +8,7 @@
 //! 删除分批进行，每批一个短写事务，删前在同一事务里复核（`BlobRepository::delete_unreferenced`：
 //! 期间被并发 checkpoint 加进链或刚刷新过 `last_seen` 的 blob 不删），批间暂停让出写锁；
 //! 队列在飞的 blob 跳过；向量在元数据提交后按实际删除的名字删除。
-//! 会删数据的操作（手动 GC、自动清理）同一时刻只有一个；dry_run 不占用。
+//! 会删数据的操作（手动 GC、按链删除、自动清理）同一时刻只有一个；dry_run 不占用。
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,13 +17,16 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use oce_config::GcSettings;
+use oce_core::chain::Chain;
 use oce_core::ports::{DeletedBlobs, Queue, UnitOfWorkFactory};
 use oce_core::{OceError, OceResult};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use crate::api::{GcResult, GcRunRecord, GcStatus};
+use crate::api::{
+    ChainListItem, ChainListResult, DeleteChainsResult, GcResult, GcRunRecord, GcStatus,
+};
 use crate::indexing::IndexingService;
 
 /// 同一条链两次记录使用时间的最短间隔：频繁检索时每条链约 10 分钟最多一次写事务；过期以天计，这点粒度无关紧要。
@@ -32,6 +35,8 @@ const CHAIN_USAGE_WRITE_INTERVAL: Duration = Duration::from_secs(600);
 const CHAIN_USAGE_MAX_ENTRIES: usize = 4096;
 /// 两批删除之间的暂停：让同步 / 建索引的写事务有机会拿到写锁（SQLite 的写锁不排队）。
 const GC_BATCH_PAUSE: Duration = Duration::from_millis(50);
+/// 一次按链删除最多多少条链（`find_unreferenced` 的排除列表与成员批共用一条语句的绑定参数预算）。
+pub(crate) const MAX_DELETE_CHAINS: usize = 100;
 /// TTL 取值范围（天）：手动接口接受任意整数，换算时间前先夹住，避免溢出。
 const MAX_TTL_DAYS: i64 = 36_500;
 /// 关闭时等待进行中的自动清理收尾的上限：批间会检查停止标记，正常一批之内就退出。
@@ -279,6 +284,109 @@ impl IndexGc {
         Ok(result)
     }
 
+    /// 删除指定链，再删只属于这些链的 blob。逐条链处理：先删链（一个短事务），再按批删它的成员里已不被任何链引用的 blob；
+    /// 多条要删的链共享的 blob 在处理到最后一条时才变成无引用而被删。dry_run 按同样的顺序模拟
+    /// （把已处理过的链当作已删除），结果与实删一致。
+    pub(crate) async fn delete_chains(
+        &self,
+        chain_ids: &[String],
+        dry_run: bool,
+    ) -> OceResult<DeleteChainsResult> {
+        let started = Instant::now();
+        let ids = normalize_chain_ids(chain_ids)?;
+        let _guard = if dry_run { None } else { Some(self.lock()?) };
+        let inflight = self.inflight().await?;
+        let mut result = DeleteChainsResult {
+            dry_run,
+            requested_chains: count(ids.len()),
+            ..Default::default()
+        };
+        let mut handled: Vec<String> = Vec::new();
+        for chain_id in &ids {
+            let members: Option<Vec<String>> = {
+                let uow = self.uow_factory().begin_read().await?;
+                if uow.chains().exists(chain_id).await? {
+                    Some(
+                        uow.chains()
+                            .get_members(chain_id)
+                            .await?
+                            .into_iter()
+                            .collect(),
+                    )
+                } else {
+                    None
+                }
+            };
+            let Some(members) = members else {
+                result.missing_chain_ids.push(chain_id.clone());
+                continue;
+            };
+            result.found_chains += 1;
+            result.member_blobs += count(members.len());
+            handled.push(chain_id.clone());
+            if !dry_run {
+                let uow = self.uow_factory().begin().await?;
+                uow.chains().delete(chain_id).await?;
+                uow.commit().await?;
+                result.deleted_chains += 1;
+            }
+            // 实删时链已删除，判定引用不必排除任何链；dry_run 时把已处理的链当作已删除。
+            let exclude: &[String] = if dry_run { &handled } else { &[] };
+            for batch in members.chunks(self.batch_size) {
+                let (deletable, vectors, skipped) = {
+                    let uow = self.uow_factory().begin_read().await?;
+                    let unreferenced = uow.blobs().find_unreferenced(batch, exclude).await?;
+                    let total = unreferenced.len();
+                    let deletable: Vec<String> = unreferenced
+                        .into_iter()
+                        .filter(|n| !inflight.contains(n))
+                        .collect();
+                    let vectors = uow.blobs().count_chunk_links(&deletable).await?;
+                    let skipped = count(total - deletable.len());
+                    (deletable, vectors, skipped)
+                };
+                result.deletable_blobs += count(deletable.len());
+                result.deletable_vectors += vectors;
+                result.skipped_inflight += skipped;
+                if dry_run || deletable.is_empty() {
+                    continue;
+                }
+                let deleted = self.delete_blob_batch(&deletable, None).await?;
+                result.deleted_blobs += count(deleted.blob_names.len());
+                result.deleted_vectors += deleted.chunk_links;
+                tokio::time::sleep(self.pause).await;
+            }
+        }
+        result.elapsed_ms = millis(started.elapsed());
+        Ok(result)
+    }
+
+    pub(crate) async fn list_chains(&self) -> OceResult<ChainListResult> {
+        let summaries = {
+            let uow = self.uow_factory().begin_read().await?;
+            uow.chains().list_summaries().await?
+        };
+        let ttl = self.auto_enabled.then_some(self.auto_ttl_days);
+        let chains: Vec<ChainListItem> = summaries
+            .into_iter()
+            .map(|summary| {
+                let last_active_at = summary.last_active_at();
+                ChainListItem {
+                    expires_at: ttl.and_then(|days| {
+                        last_active_at.checked_add_signed(chrono::Duration::days(days))
+                    }),
+                    last_active_at,
+                    summary,
+                }
+            })
+            .collect();
+        Ok(ChainListResult {
+            total: count(chains.len()),
+            auto_gc_ttl_days: ttl,
+            chains,
+        })
+    }
+
     pub(crate) fn status(&self) -> GcStatus {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         GcStatus {
@@ -350,6 +458,32 @@ impl IndexGc {
             .unwrap_or_else(|p| p.into_inner())
             .last_auto = Some(record);
     }
+}
+
+/// 去空白、去重（保序）；允许直接贴 checkpoint 令牌 `{chain_id}:{version}`。
+fn normalize_chain_ids(raw: &[String]) -> OceResult<Vec<String>> {
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for item in raw {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let id = Chain::parse_checkpoint_token(item)
+            .map(|(chain_id, _)| chain_id)
+            .unwrap_or_else(|| item.to_owned());
+        if seen.insert(id.clone()) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() || ids.len() > MAX_DELETE_CHAINS {
+        return Err(OceError::Validation {
+            message: format!("chain_ids must contain 1 to {MAX_DELETE_CHAINS} chain ids"),
+            code: "INVALID_CHAIN_IDS".to_owned(),
+            details: Default::default(),
+        });
+    }
+    Ok(ids)
 }
 
 // ---------------------------------------------------------------- 自动清理
@@ -484,5 +618,31 @@ mod tests {
         assert!(recorder.recent.lock().unwrap().len() <= CHAIN_USAGE_MAX_ENTRIES);
         // 没有 tokio 运行时时 note 只占位、不写库也不 panic。
         recorder.note("z");
+    }
+
+    #[test]
+    fn normalize_chain_ids_dedups_tokens_and_bounds() {
+        let id = "0123456789abcdef0123456789abcdef".to_owned();
+        let ids = normalize_chain_ids(&[
+            format!(" {id}:7 "),
+            id.clone(),
+            String::new(),
+            "other".into(),
+        ])
+        .unwrap();
+        assert_eq!(ids, vec![id, "other".to_owned()]);
+        assert!(normalize_chain_ids(&[]).is_err());
+        assert!(normalize_chain_ids(&["  ".into()]).is_err());
+        let many: Vec<String> = (0..=MAX_DELETE_CHAINS).map(|i| format!("c{i}")).collect();
+        assert!(matches!(
+            normalize_chain_ids(&many),
+            Err(OceError::Validation { .. })
+        ));
+        assert_eq!(
+            normalize_chain_ids(&many[..MAX_DELETE_CHAINS])
+                .unwrap()
+                .len(),
+            100
+        );
     }
 }

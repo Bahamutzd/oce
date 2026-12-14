@@ -20,8 +20,9 @@ use oce_core::{OceError, OceResult};
 use serde_json::{Map, Value};
 
 use crate::api::{
-    AdminApi, ChannelRuntimeReport, GcResult, GcStatus, QueueStatus, ReloadResult,
-    RequeueStaleResult, ResetMode, ResetQueueResult, RetrievalConfigResult,
+    AdminApi, ChainListResult, ChannelRuntimeReport, DeleteChainsResult, GcResult, GcStatus,
+    QueueStatus, ReloadResult, RequeueStaleResult, ResetMode, ResetQueueResult,
+    RetrievalConfigResult,
 };
 use crate::gc::IndexGc;
 use crate::indexing::IndexingService;
@@ -320,6 +321,18 @@ impl AdminApi for AdminService {
     /// 且 `last_seen` 过期时才删，队列在飞项跳过；分批短事务删除并连带向量 / 路径索引。`dry_run` 只统计。
     async fn run_gc(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult> {
         self.gc.run(ttl_days, dry_run, limit).await
+    }
+
+    async fn delete_chains(
+        &self,
+        chain_ids: Vec<String>,
+        dry_run: bool,
+    ) -> OceResult<DeleteChainsResult> {
+        self.gc.delete_chains(&chain_ids, dry_run).await
+    }
+
+    async fn list_chains(&self) -> OceResult<ChainListResult> {
+        self.gc.list_chains().await
     }
 
     async fn gc_status(&self) -> OceResult<GcStatus> {

@@ -598,6 +598,49 @@ impl Validate for GcRequest {
     fn validate(&self, _: &mut Vec<FieldError>) {}
 }
 
+/// `POST /admin/chains/delete`。`dry_run` 默认 true（与 `/admin/gc` 一致，先看再删）。
+#[derive(Debug, Deserialize)]
+pub struct ChainDeleteRequest {
+    #[serde(default, deserialize_with = "null_to_default")]
+    pub chain_ids: Vec<String>,
+    #[serde(default = "default_true", deserialize_with = "crate::lenient::boolean")]
+    pub dry_run: bool,
+}
+
+/// 一次最多删多少条链（与应用层 `MAX_DELETE_CHAINS` 一致）。
+pub const MAX_DELETE_CHAINS: usize = 100;
+
+impl Validate for ChainDeleteRequest {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        let loc = || vec![Value::from("body"), Value::from("chain_ids")];
+        if self.chain_ids.is_empty() {
+            errors.push(FieldError::new(
+                "too_short",
+                loc(),
+                "List should have at least 1 item after validation, not 0",
+                Value::Array(Vec::new()),
+            ));
+        } else if self.chain_ids.len() > MAX_DELETE_CHAINS {
+            errors.push(FieldError::new(
+                "too_long",
+                loc(),
+                format!(
+                    "List should have at most {MAX_DELETE_CHAINS} items after validation, not {}",
+                    self.chain_ids.len()
+                ),
+                Value::from(self.chain_ids.len()),
+            ));
+        }
+        for (index, id) in self.chain_ids.iter().enumerate() {
+            if id.trim().is_empty() {
+                let mut at = loc();
+                at.push(index.into());
+                errors.push(too_short(at, id));
+            }
+        }
+    }
+}
+
 /// `/admin/reports/index-inventory`：原有报表字段原样平铺，另加 `gc`（自动清理配置、下次运行时间与最近一次结果）。
 #[derive(Debug, Serialize)]
 pub struct IndexInventoryResponse {

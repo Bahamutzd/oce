@@ -5,8 +5,8 @@ use axum::http::{StatusCode, Uri};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use oce_app::api::{
-    GcResult, QueueStatus, ReloadResult, RequeueStaleResult, ResetMode, ResetQueueResult,
-    RetrievalConfigResult,
+    ChainListResult, DeleteChainsResult, GcResult, QueueStatus, ReloadResult, RequeueStaleResult,
+    ResetMode, ResetQueueResult, RetrievalConfigResult,
 };
 use oce_core::credentials::{CredentialRecord, ModelGroupRecord};
 use oce_core::reports::{
@@ -19,11 +19,12 @@ use serde_json::Value;
 use super::QueryParams;
 use crate::AppState;
 use crate::dto::{
-    CredentialCreateRequest, CredentialDuplicateRequest, CredentialListResponse,
-    CredentialPatchRequest, GcRequest, IndexInventoryResponse, ModelGroupCreateRequest,
-    ModelGroupListResponse, ModelGroupPatchRequest, ModelGroupRuntimeResponse, QueueResetMode,
-    QueueResetRequest, RequeueStaleRequest, RetrievalConfigPatchRequest, RetrievalConfigResponse,
-    RetrievalQueryListResponse, RetrievalReportResponse, normalize_effective,
+    ChainDeleteRequest, CredentialCreateRequest, CredentialDuplicateRequest,
+    CredentialListResponse, CredentialPatchRequest, GcRequest, IndexInventoryResponse,
+    ModelGroupCreateRequest, ModelGroupListResponse, ModelGroupPatchRequest,
+    ModelGroupRuntimeResponse, QueueResetMode, QueueResetRequest, RequeueStaleRequest,
+    RetrievalConfigPatchRequest, RetrievalConfigResponse, RetrievalQueryListResponse,
+    RetrievalReportResponse, normalize_effective,
 };
 use crate::errors::{ApiError, ApiJson, ApiResult, FieldError};
 
@@ -64,6 +65,8 @@ pub fn router() -> Router<AppState> {
         .route("/admin/queue/reset", post(reset_queue))
         .route("/admin/queue/requeue-stale", post(requeue_stale))
         .route("/admin/gc", post(run_gc))
+        .route("/admin/chains", get(list_chains))
+        .route("/admin/chains/delete", post(delete_chains))
         .route("/admin/stats", get(admin_stats))
         .route("/admin/reports/api-calls", get(report_api_calls))
         .route("/admin/reports/retrieval", get(report_retrieval))
@@ -279,6 +282,25 @@ async fn run_gc(
         state
             .admin
             .run_gc(request.ttl_days, request.dry_run, request.limit)
+            .await?,
+    ))
+}
+
+/// 列出全部 checkpoint 链（不含成员）：成员数、创建 / 同步 / 最后检索使用时间与自动清理的过期时间。
+async fn list_chains(State(state): State<AppState>) -> ApiResult<Json<ChainListResult>> {
+    Ok(Json(state.admin.list_chains().await?))
+}
+
+/// 按链 ID 删除，并清理只属于这些链的 blob（仍被其它链引用的不删）；`dry_run`（默认 true）只统计。
+async fn delete_chains(
+    State(state): State<AppState>,
+    ApiJson(request): ApiJson<ChainDeleteRequest>,
+) -> ApiResult<Json<DeleteChainsResult>> {
+    let _trim = oce_alloc::TrimOnDrop::new();
+    Ok(Json(
+        state
+            .admin
+            .delete_chains(request.chain_ids, request.dry_run)
             .await?,
     ))
 }

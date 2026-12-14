@@ -12,6 +12,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use oce_core::OceResult;
+use oce_core::chain::ChainSummary;
 use oce_core::credentials::{
     CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate, ModelGroupPatch,
     ModelGroupRecord,
@@ -165,6 +166,49 @@ pub struct GcResult {
     pub elapsed_ms: i64,
 }
 
+/// `POST /admin/chains/delete` 的结果：删除指定链，再删只属于这些链的 blob（仍被其它链引用的不删）。
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DeleteChainsResult {
+    pub dry_run: bool,
+    /// 去重后的请求链数（checkpoint 令牌 `{chain_id}:{version}` 按链 ID 计）。
+    pub requested_chains: i64,
+    /// 其中存在的链。
+    pub found_chains: i64,
+    /// 不存在的链 ID（已被删除或写错）。
+    pub missing_chain_ids: Vec<String>,
+    /// 这些链的成员数之和（同一 blob 在多条链里按链各计一次）。
+    pub member_blobs: i64,
+    /// 只被这些链引用、将被（dry_run）或已被选中删除的 blob（去掉队列在飞项）。
+    pub deletable_blobs: i64,
+    /// 这些 blob 的片段向量条数（按 blob_chunks 关联行计）。
+    pub deletable_vectors: i64,
+    pub skipped_inflight: i64,
+    pub deleted_chains: i64,
+    pub deleted_blobs: i64,
+    pub deleted_vectors: i64,
+    pub elapsed_ms: i64,
+}
+
+/// `GET /admin/chains` 的一项：链摘要 + 由它算出的过期时间。
+#[derive(Debug, Clone, Serialize)]
+pub struct ChainListItem {
+    #[serde(flatten)]
+    pub summary: ChainSummary,
+    /// `max(updated_at, last_used_at)`：GC 判定过期用的时间。
+    pub last_active_at: DateTime<Utc>,
+    /// 自动清理开启时，这条链在不再使用的情况下将被清理的时间；关闭时为 null。
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ChainListResult {
+    pub total: i64,
+    /// 自动清理的 TTL 天数；自动清理关闭时为 null。
+    pub auto_gc_ttl_days: Option<i64>,
+    /// 按创建时间升序。
+    pub chains: Vec<ChainListItem>,
+}
+
 /// 一次自动清理的记录。
 #[derive(Debug, Clone, Serialize)]
 pub struct GcRunRecord {
@@ -240,6 +284,13 @@ pub trait AdminApi: Send + Sync {
     async fn requeue_stale(&self, stale_hours: i64, limit: i64) -> OceResult<RequeueStaleResult>;
     /// 有会删数据的清理正在运行时（非 dry_run）返回 `OceError::Conflict`。
     async fn run_gc(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult>;
+    /// 删除指定链及只属于它们的 blob；`chain_ids` 为空或超过 100 个 → `OceError::Validation`。
+    async fn delete_chains(
+        &self,
+        chain_ids: Vec<String>,
+        dry_run: bool,
+    ) -> OceResult<DeleteChainsResult>;
+    async fn list_chains(&self) -> OceResult<ChainListResult>;
     async fn gc_status(&self) -> OceResult<GcStatus>;
 
     async fn monitoring_stats(&self, window_hours: i64) -> OceResult<MonitoringStats>;

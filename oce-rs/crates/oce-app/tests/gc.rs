@@ -198,16 +198,24 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
         )
         .await
         .unwrap();
-    // 记录写完后，30 天 TTL 下只剩 B 过期。
-    let mut recorded = false;
+    let mut used = None;
     for _ in 0..250 {
-        if env.admin().run_gc(30, true, 1000).await.unwrap().expired_chains == 1 {
-            recorded = true;
+        let chains = env.admin().list_chains().await.unwrap();
+        let item = chains
+            .chains
+            .iter()
+            .find(|c| c.summary.chain_id == a)
+            .unwrap();
+        if item.summary.last_used_at > Utc::now() - chrono::Duration::minutes(5) {
+            used = Some(item.clone());
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(recorded, "检索后应记录链 A 的最后使用时间");
+    let used = used.expect("检索后应记录链 A 的最后使用时间");
+    assert!(used.summary.updated_at < Utc::now() - chrono::Duration::days(39));
+    assert_eq!(used.last_active_at, used.summary.last_used_at);
+    assert!(used.expires_at.unwrap() > Utc::now() + chrono::Duration::days(29));
 
     let dry = env.admin().run_gc(30, true, 1000).await.unwrap();
     assert!(dry.dry_run);
@@ -223,12 +231,11 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
         (0, 0, 0)
     );
     assert_eq!(env.blob_total().await, 6, "dry_run 不删 blob");
-    let status = env
-        .api()
-        .blob_status(vec![], Some(token_b.clone()))
-        .await
-        .unwrap();
-    assert!(!status.checkpoint_not_found, "dry_run 不删链");
+    assert_eq!(
+        env.admin().list_chains().await.unwrap().total,
+        2,
+        "dry_run 不删链"
+    );
 
     let real = env.admin().run_gc(30, false, 1000).await.unwrap();
     assert_eq!((real.expired_chains, real.deleted_chains), (1, 1));
@@ -273,6 +280,69 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
     // limit 只限制本次检查的 blob 数；TTL 0 时全部链与 blob 都过期。
     let limited = env.admin().run_gc(0, true, 1).await.unwrap();
     assert_eq!((limited.expired_chains, limited.expired_blobs), (1, 1));
+}
+
+/// 按链删除：只删只属于这些链的 blob；共享 blob 与另一条链完好；dry_run 与实删一致且不改数据。
+#[tokio::test]
+async fn delete_chains_keeps_blobs_of_other_chains() {
+    let env = Env::new(|_| {}).await;
+    let shared = env.upload(files("shared", 2)).await;
+    let only_a = env.upload(files("alpha", 2)).await;
+    let only_b = env.upload(files("beta", 3)).await;
+    let token_a = env.checkpoint(&concat(&shared, &only_a)).await;
+    let token_b = env.checkpoint(&concat(&shared, &only_b)).await;
+    let (a, b) = (chain_id(&token_a), chain_id(&token_b));
+
+    let dry = env
+        .admin()
+        .delete_chains(vec![token_a.clone(), "missing-chain".into()], true)
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!((dry.requested_chains, dry.found_chains), (2, 1));
+    assert_eq!(dry.missing_chain_ids, vec!["missing-chain".to_owned()]);
+    assert_eq!((dry.member_blobs, dry.deletable_blobs), (4, 2));
+    assert!(dry.deletable_vectors >= 2);
+    assert_eq!((dry.deleted_chains, dry.deleted_blobs), (0, 0));
+    // 两条都删时共享 blob 只计一次。
+    let both = env
+        .admin()
+        .delete_chains(vec![a.clone(), b.clone()], true)
+        .await
+        .unwrap();
+    assert_eq!((both.member_blobs, both.deletable_blobs), (9, 7));
+    assert_eq!(env.blob_total().await, 7, "dry_run 不删 blob");
+    assert_eq!(env.admin().list_chains().await.unwrap().total, 2);
+
+    let real = env
+        .admin()
+        .delete_chains(vec![a.clone()], false)
+        .await
+        .unwrap();
+    assert_eq!((real.found_chains, real.deleted_chains), (1, 1));
+    assert_eq!((real.deletable_blobs, real.deleted_blobs), (2, 2));
+    assert_eq!(real.deleted_vectors, dry.deletable_vectors);
+    assert_eq!(env.unknown(&only_a).await, 2);
+    assert_eq!(
+        env.unknown(&concat(&shared, &only_b)).await,
+        0,
+        "B 的成员全部保留"
+    );
+    let chains = env.admin().list_chains().await.unwrap();
+    assert_eq!(chains.total, 1);
+    assert_eq!(chains.chains[0].summary.chain_id, b);
+    assert_eq!(chains.chains[0].summary.total_blobs, 5);
+    env.api()
+        .retrieve("shared handler", Some(token_b), vec![], vec![])
+        .await
+        .unwrap();
+    let status = env.api().blob_status(vec![], Some(token_a)).await.unwrap();
+    assert!(status.checkpoint_not_found);
+
+    // 再删一次：链已不存在，什么都不删。
+    let again = env.admin().delete_chains(vec![a], false).await.unwrap();
+    assert_eq!((again.found_chains, again.deleted_blobs), (0, 0));
+    assert!(env.admin().delete_chains(vec![], true).await.is_err());
 }
 
 /// 自动清理：启动后按初始延迟跑第一轮，结果记在清理状态里（库存报表的 `gc` 字段）；关闭时任务停止。
@@ -324,11 +394,16 @@ async fn auto_gc_runs_after_start_and_reports_last_result() {
     env.container.shutdown().await;
 }
 
-/// 自动清理关闭（任一开关为 0）：不装配任务，状态如实反映。
+/// 自动清理关闭（任一开关为 0）：不装配任务，状态与链列表如实反映。
 #[tokio::test]
 async fn auto_gc_can_be_disabled() {
     let env = Env::new(|s| s.gc.auto_interval_hours = 0).await;
     let status = env.admin().gc_status().await.unwrap();
     assert!(!status.auto_enabled);
     assert!(status.next_auto_at.is_none());
+    let names = env.upload(files("solo", 1)).await;
+    env.checkpoint(&names).await;
+    let chains = env.admin().list_chains().await.unwrap();
+    assert_eq!(chains.auto_gc_ttl_days, None);
+    assert_eq!(chains.chains[0].expires_at, None);
 }

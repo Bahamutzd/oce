@@ -11,6 +11,7 @@ use chrono::{TimeZone, Utc};
 use http_body_util::BodyExt;
 use oce_app::api::*;
 use oce_config::Settings;
+use oce_core::chain::ChainSummary;
 use oce_core::credentials::{
     ChannelRuntimeStats, CredentialCreate, CredentialPatch, CredentialRecord, ModelGroupCreate,
     ModelGroupPatch, ModelGroupRecord,
@@ -285,6 +286,35 @@ impl AdminApi for StubAdmin {
             dry_run: dry,
             ttl_days: ttl,
             ..Default::default()
+        })
+    }
+    async fn delete_chains(&self, ids: Vec<String>, dry: bool) -> OceResult<DeleteChainsResult> {
+        self.record(format!("delete_chains {} {dry}", ids.join(",")))?;
+        Ok(DeleteChainsResult {
+            dry_run: dry,
+            requested_chains: i64::try_from(ids.len()).unwrap(),
+            ..Default::default()
+        })
+    }
+    async fn list_chains(&self) -> OceResult<ChainListResult> {
+        self.record("list_chains".into())?;
+        let at = Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap();
+        let used = Utc.with_ymd_and_hms(2024, 1, 3, 0, 0, 0).unwrap();
+        Ok(ChainListResult {
+            total: 1,
+            auto_gc_ttl_days: Some(30),
+            chains: vec![ChainListItem {
+                summary: ChainSummary {
+                    chain_id: "c1".into(),
+                    version: 4,
+                    total_blobs: 12,
+                    created_at: at,
+                    updated_at: at,
+                    last_used_at: used,
+                },
+                last_active_at: used,
+                expires_at: Some(Utc.with_ymd_and_hms(2024, 2, 2, 0, 0, 0).unwrap()),
+            }],
         })
     }
     /// 不记调用：库存报表一次请求同时取库存与清理状态，`last()` 仍指向库存。
@@ -1450,10 +1480,76 @@ async fn reports_clamp_and_validate() {
     }
 }
 
-/// 库存报表只新增 `gc` 字段（自动清理配置、下次运行时间与最近一次结果），原有字段原样平铺。
+/// 链管理：列出链（摘要平铺 + 过期时间）、按链删除（dry_run 默认 true、校验链 ID 列表），库存报表只新增 `gc` 字段。
 #[tokio::test]
-async fn inventory_report_adds_gc_status() {
+async fn chain_admin_routes_and_inventory_gc_status() {
     let h = harness();
+    let (s, v) = admin_get(&h, "/admin/chains").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "list_chains");
+    assert_eq!(
+        (v["total"].clone(), v["auto_gc_ttl_days"].clone()),
+        (json!(1), json!(30))
+    );
+    let chain = &v["chains"][0];
+    assert_eq!(chain["chain_id"], "c1");
+    assert_eq!(chain["total_blobs"], 12);
+    assert_eq!(chain["updated_at"], "2024-01-02T00:00:00Z");
+    assert_eq!(chain["last_used_at"], "2024-01-03T00:00:00Z");
+    assert_eq!(chain["last_active_at"], "2024-01-03T00:00:00Z");
+    assert_eq!(chain["expires_at"], "2024-02-02T00:00:00Z");
+
+    let (s, v) = admin_post(&h, "/admin/chains/delete", json!({"chain_ids": ["a", "b"]})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        h.admin.last(),
+        "delete_chains a,b true",
+        "dry_run 默认 true"
+    );
+    assert_eq!(
+        (v["dry_run"].clone(), v["requested_chains"].clone()),
+        (json!(true), json!(2))
+    );
+    for key in [
+        "deleted_chains",
+        "deleted_blobs",
+        "deleted_vectors",
+        "deletable_blobs",
+    ] {
+        assert_eq!(v[key], 0, "{key}");
+    }
+    let (s, v) = admin_post(
+        &h,
+        "/admin/chains/delete",
+        json!({"chain_ids": ["a"], "dry_run": "false"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "delete_chains a false");
+    assert_eq!(v["dry_run"], false);
+
+    let calls = h.admin.calls.lock().unwrap().len();
+    let (s, v) = admin_post(&h, "/admin/chains/delete", json!({"chain_ids": null})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["detail"][0]["loc"], json!(["body", "chain_ids"]));
+    assert_eq!(v["detail"][0]["type"], "too_short");
+    let (s, v) = admin_post(&h, "/admin/chains/delete", json!({"chain_ids": ["a", " "]})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["detail"][0]["loc"], json!(["body", "chain_ids", 1]));
+    let many: Vec<String> = (0..101).map(|i| format!("c{i}")).collect();
+    let (s, v) = admin_post(&h, "/admin/chains/delete", json!({ "chain_ids": many })).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["detail"][0]["type"], "too_long");
+    assert_eq!(
+        h.admin.calls.lock().unwrap().len(),
+        calls,
+        "校验失败不调用应用层"
+    );
+
+    // 数据面 key 不能调用运维面。
+    let (s, _, _) = send(&h, Method::GET, "/admin/chains", Some(KEY), None).await;
+    assert_ne!(s, StatusCode::OK);
+
     let (s, v) = admin_get(&h, "/admin/reports/index-inventory").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(h.admin.last(), "inventory");

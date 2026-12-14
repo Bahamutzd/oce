@@ -1,4 +1,4 @@
-//! 安全 GC 的仓储测试：链最后使用时间、存活链保护、复核删除（SQLite 临时文件库）。
+//! 安全 GC 的仓储测试：链最后使用时间、存活链保护、复核删除、按链删除的引用判定（SQLite 临时文件库）。
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -230,6 +230,69 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
     assert_eq!(
         uow.chains().get_members(&a.chain_id).await.unwrap(),
         BTreeSet::from([bname(1), bname(2)])
+    );
+    uow.commit().await.unwrap();
+}
+
+/// 按链删除：把要删的链当作已删除来判定引用；共享 blob 只要还被另一条链引用就不删。
+#[tokio::test]
+async fn unreferenced_after_chain_delete_keeps_shared_blobs() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    let now = Utc::now();
+    save_blobs(&*uow, &[(1, now), (2, now), (3, now)]).await;
+    let a = uow.chains().create(&[bname(1), bname(2)]).await.unwrap();
+    let c = uow.chains().create(&[bname(2), bname(3)]).await.unwrap();
+    // 成员里有一个从未上传的名字：不出现在结果里。
+    uow.chains()
+        .apply_checkpoint(&a.chain_id, &[bname(9)], &[])
+        .await
+        .unwrap();
+
+    let members: Vec<String> = uow
+        .chains()
+        .get_members(&a.chain_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        uow.blobs()
+            .find_unreferenced(&members, std::slice::from_ref(&a.chain_id))
+            .await
+            .unwrap(),
+        vec![bname(1)]
+    );
+    // 两条链都要删时，共享的 2 也只属于它们。
+    assert_eq!(
+        set(&uow
+            .blobs()
+            .find_unreferenced(&members, &[a.chain_id.clone(), c.chain_id.clone()])
+            .await
+            .unwrap()),
+        set(&[bname(1), bname(2)])
+    );
+    assert!(
+        uow.blobs()
+            .find_unreferenced(&members, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(uow.blobs().count_chunk_links(&members).await.unwrap(), 2);
+
+    uow.chains().delete(&a.chain_id).await.unwrap();
+    let deleted = uow
+        .blobs()
+        .delete_unreferenced(&members, None)
+        .await
+        .unwrap();
+    assert_eq!(deleted.blob_names, vec![bname(1)]);
+    assert!(uow.blobs().exists(&bname(2)).await.unwrap());
+    assert_eq!(
+        uow.chains().get_members(&c.chain_id).await.unwrap(),
+        BTreeSet::from([bname(2), bname(3)])
     );
     uow.commit().await.unwrap();
 }
