@@ -561,8 +561,8 @@ pub fn default_ondemand_state_dir() -> Option<PathBuf> {
     Some(resolve_path(&expand_user(Path::new("~/.oce/client-state"))))
 }
 
-/// 同一工作区同时进入 `spawn_blocking` 的工具调用上限。检索本身在运行时锁上串行，
-/// 多开线程只会白白等锁；少量并发足以让「等就绪」与「检索」重叠。
+/// 同一工作区同时进入 `spawn_blocking` 的工具调用上限，也就是同一工作区同时在途的远程检索上限：
+/// 检索只在取快照时短暂持有运行时锁，远程请求可以并发（见 [`WorkspaceIndexer::retrieve_until`]）。
 pub const MAX_CONCURRENT_CALLS_PER_WORKSPACE: usize = 4;
 
 /// MCP server：持有所有工作区的索引器；`Clone` 只复制句柄。
