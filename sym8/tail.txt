@@ -1,400 +1,400 @@
-+static GO_FUNC: Pattern =
-+    Lazy::new(|| compile(r"(?m)^func\s+(?:\([^)\n]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]"));
- /// Go 类型声明：任何 `type X …`（struct、interface、函数类型、别名）。
--static GO_TYPE: Pattern =
--    Lazy::new(|| compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
-+static GO_TYPE: Pattern = Lazy::new(|| compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
- /// Go 包级 `const/var`（gofmt 保证函数体内有缩进，顶格即包级）。
- static GO_TOP_VALUE: Pattern =
-     Lazy::new(|| compile(r"(?m)^(?:const|var)[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
-Diff in /home/runner/work/oce/oce/oce-rs/crates/oce-chunk/src/symbols.rs:537:
-             assert_lacks(
-                 &defs,
-                 &[
--                    "todo", "count", "tmp", "local", "hidden", "enum", "extends", "createTodo",
-+                    "todo",
-+                    "count",
-+                    "tmp",
-+                    "local",
-+                    "hidden",
-+                    "enum",
-+                    "extends",
-+                    "createTodo",
-                 ],
-             );
-         }
-Diff in /home/runner/work/oce/oce/oce-rs/crates/oce-chunk/src/symbols.rs:592:
-             ],
-         );
-         // return/if 之类不是方法名。
--        let none = extract_symbols_for_path("A.java", "    if (x) {\n    return foo(1);\n    }\n", 1, 3);
-+        let none =
-+            extract_symbols_for_path("A.java", "    if (x) {\n    return foo(1);\n    }\n", 1, 3);
-         assert!(none.is_empty(), "{none:?}");
-     }
- 
-Diff in /home/runner/work/oce/oce/oce-rs/crates/oce-chunk/src/symbols.rs:604:
-         let defs = defs_of("common/CestcIgnore.java", annotation);
-         assert_has(&defs, &["CestcIgnore", "value"]);
-         assert_has(
--            &defs_of("x/EncryptDecryptData.java", "@Inherited\n@interface EncryptDecryptData {\n    boolean encrypt() default true;\n}\n"),
-+            &defs_of(
-+                "x/EncryptDecryptData.java",
-+                "@Inherited\n@interface EncryptDecryptData {\n    boolean encrypt() default true;\n}\n",
-+            ),
-             &["EncryptDecryptData", "encrypt"],
-         );
-         let feign = "@FeignClient(name = \"user-service\", fallback = UserFallback.class)\npublic interface UserClient extends BaseClient<User> {\n    @GetMapping(\"/user/{id}\")\n    Result<User> getUser(@PathVariable(\"id\") Long id);\n\n    List<Map<String, Object>> selectList(@Param(\"ew\") Wrapper<User> w);\n    default String name() { return \"u\"; }\n    void ping();\n}\n";
-Diff in /home/runner/work/oce/oce/oce-rs/crates/oce-chunk/src/symbols.rs:631:
-         let defs = defs_of("app/User.kt", kt);
-         assert_has(
-             &defs,
--            &["User", "Registry", "loadUser", "shout", "Dto", "Handler", "main"],
-+            &[
-+                "User", "Registry", "loadUser", "shout", "Dto", "Handler", "main",
-+            ],
-         );
-         assert_lacks(&defs, &["ssh", "todo"]);
-         let go = "package srv\n\nvar ErrNotFound = errors.New(\"nf\")\nconst MaxConn = 10\ntype Server struct {\n}\nfunc (s *Server) Handle(w http.ResponseWriter) {\n\tvar local = 1\n\tconst inner = 2\n}\nfunc main() {}\ntype Reader interface {\n}\ntype HandlerFunc func(int)\n";
-Diff in /home/runner/work/oce/oce/oce-rs/crates/oce-chunk/src/symbols.rs:685:
-         let java = "@Controller(\"/hello\")\npublic class HelloController {\n    @Get(\"/\")\n    public String index() { return \"\"; }\n}\n";
-         let s = extract_symbols_for_path("HelloController.java", java, 1, 5);
-         assert!(ids(&s, SymbolKind::Endpoint).is_empty(), "{s:?}");
--        assert_eq!(ids(&s, SymbolKind::Definition), vec!["HelloController", "index"]);
-+        assert_eq!(
-+            ids(&s, SymbolKind::Definition),
-+            vec!["HelloController", "index"]
-+        );
-     }
- 
-     #[test]
-===== [fmt] exit=1 (1s)
-===== [clippy] cargo clippy -p oce-chunk --all-targets --locked -- -D warnings
-    Updating crates.io index
- Downloading crates ...
-  Downloaded autocfg v1.5.1
-  Downloaded block-buffer v0.10.4
-  Downloaded aho-corasick v1.1.5
-  Downloaded async-trait v0.1.92
-  Downloaded bytes v1.12.2
-  Downloaded crossbeam-deque v0.8.8
-  Downloaded either v1.19.0
-  Downloaded equivalent v1.0.3
-  Downloaded itoa v1.0.19
-  Downloaded cpufeatures v0.2.17
-  Downloaded iana-time-zone v0.1.65
-  Downloaded crypto-common v0.1.7
-  Downloaded errno v0.3.15
-  Downloaded cfg-if v1.0.5
-  Downloaded tokio-macros v2.7.2
-  Downloaded dotenvy v0.15.7
-  Downloaded tree-sitter-language v0.1.7
-  Downloaded generic-array v0.14.7
-  Downloaded version_check v0.9.5
-  Downloaded hex v0.4.3
-  Downloaded streaming-iterator v0.1.9
-  Downloaded thiserror-impl v2.0.21
-  Downloaded signal-hook-registry v1.4.9
-  Downloaded thiserror v2.0.21
-  Downloaded foldhash v0.2.0
-  Downloaded shlex v2.0.1
-  Downloaded digest v0.10.7
-  Downloaded quote v1.0.47
-  Downloaded once_cell v1.21.4
-  Downloaded zmij v1.0.23
-  Downloaded find-msvc-tools v0.1.17
-  Downloaded crossbeam-utils v0.8.23
-  Downloaded sha2 v0.10.9
-  Downloaded tree-sitter-lua v0.5.0
-  Downloaded pin-project-lite v0.2.19
-  Downloaded tree-sitter-html v0.23.2
-  Downloaded crossbeam-epoch v0.9.21
-  Downloaded proc-macro2 v1.0.107
-  Downloaded tracing-attributes v0.1.31
-  Downloaded getrandom v0.4.4
-  Downloaded serde_core v1.0.229
-  Downloaded unicode-ident v1.0.27
-  Downloaded num-traits v0.2.19
-  Downloaded rayon-core v1.13.0
-  Downloaded serde_derive v1.0.229
-  Downloaded socket2 v0.6.5
-  Downloaded tracing-core v0.1.36
-  Downloaded uuid v1.26.1
-  Downloaded serde v1.0.229
-  Downloaded mio v1.2.5
-  Downloaded memchr v2.8.4
-  Downloaded tree-sitter-go v0.25.0
-  Downloaded indexmap v2.14.2
-  Downloaded typenum v1.20.1
-  Downloaded tree-sitter-javascript v0.25.0
-  Downloaded cc v1.13.0
-  Downloaded hashbrown v0.17.2
-  Downloaded regex v1.13.2
-  Downloaded serde_json v1.0.157
-  Downloaded tree-sitter-java v0.23.5
-  Downloaded tree-sitter v0.25.10
-  Downloaded tree-sitter-python v0.25.0
-  Downloaded rayon v1.12.0
-  Downloaded chrono v0.4.45
-  Downloaded tree-sitter-c v0.24.2
-  Downloaded syn v3.0.10
-  Downloaded syn v2.0.119
-  Downloaded tree-sitter-rust v0.24.2
-  Downloaded regex-syntax v0.8.12
-  Downloaded tracing v0.1.44
-  Downloaded tree-sitter-bash v0.25.1
-  Downloaded tree-sitter-ruby v0.23.1
-  Downloaded regex-automata v0.4.19
-  Downloaded tree-sitter-php v0.25.2
-  Downloaded libc v0.2.191
-  Downloaded tree-sitter-typescript v0.23.2
-  Downloaded tokio v1.54.1
-  Downloaded tree-sitter-cpp v0.23.4
-  Downloaded tree-sitter-kotlin-ng v1.1.0
-  Downloaded tree-sitter-swift v0.7.4
-  Downloaded tree-sitter-scala v0.26.14
-  Downloaded tree-sitter-c-sharp v0.24.0
-   Compiling shlex v2.0.1
-   Compiling find-msvc-tools v0.1.17
-   Compiling tree-sitter-language v0.1.7
-   Compiling proc-macro2 v1.0.107
-   Compiling cc v1.13.0
-   Compiling unicode-ident v1.0.27
-   Compiling quote v1.0.47
-   Compiling libc v0.2.191
-   Compiling zmij v1.0.23
-   Compiling version_check v0.9.5
-   Compiling generic-array v0.14.7
-    Checking typenum v1.20.1
-   Compiling syn v3.0.10
-   Compiling serde_core v1.0.229
-    Checking memchr v2.8.4
    Compiling autocfg v1.5.1
-   Compiling crossbeam-utils v0.8.23
    Compiling num-traits v0.2.19
-   Compiling serde v1.0.229
-   Compiling crossbeam-epoch v0.9.21
-    Checking cfg-if v1.0.5
-   Compiling serde_json v1.0.157
-   Compiling getrandom v0.4.4
-   Compiling hashbrown v0.17.2
-   Compiling equivalent v1.0.3
-    Checking block-buffer v0.10.4
-    Checking crypto-common v0.1.7
-   Compiling indexmap v2.14.2
-    Checking errno v0.3.15
-   Compiling thiserror v2.0.21
-   Compiling foldhash v0.2.0
-    Checking pin-project-lite v0.2.19
-   Compiling crossbeam-deque v0.8.8
-   Compiling itoa v1.0.19
-    Checking signal-hook-registry v1.4.9
-    Checking digest v0.10.7
-   Compiling serde_derive v1.0.229
-   Compiling tokio-macros v2.7.2
-   Compiling thiserror-impl v2.0.21
-    Checking aho-corasick v1.1.5
-    Checking mio v1.2.5
-    Checking socket2 v0.6.5
-    Checking cpufeatures v0.2.17
-    Checking bytes v1.12.2
-    Checking regex-syntax v0.8.12
-   Compiling rayon-core v1.13.0
-    Checking iana-time-zone v0.1.65
-    Checking tokio v1.54.1
-    Checking sha2 v0.10.9
-   Compiling tree-sitter v0.25.10
-    Checking uuid v1.26.1
-    Checking regex-automata v0.4.19
-   Compiling async-trait v0.1.92
-    Checking chrono v0.4.45
-   Compiling tree-sitter-go v0.25.0
-   Compiling tree-sitter-lua v0.5.0
-   Compiling tree-sitter-php v0.25.2
-   Compiling tree-sitter-bash v0.25.1
-   Compiling tree-sitter-python v0.25.0
-   Compiling tree-sitter-ruby v0.23.1
-   Compiling tree-sitter-rust v0.24.2
-   Compiling tree-sitter-scala v0.26.14
-   Compiling tree-sitter-cpp v0.23.4
-   Compiling tree-sitter-swift v0.7.4
-   Compiling tree-sitter-typescript v0.23.2
-   Compiling tree-sitter-html v0.23.2
-   Compiling tree-sitter-c v0.24.2
-   Compiling tree-sitter-java v0.23.5
-   Compiling tree-sitter-c-sharp v0.24.0
-   Compiling tree-sitter-javascript v0.25.0
-   Compiling tree-sitter-kotlin-ng v1.1.0
-   Compiling syn v2.0.119
-    Checking hex v0.4.3
-    Checking once_cell v1.21.4
-    Checking tracing-core v0.1.36
-    Checking oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
-   Compiling tracing-attributes v0.1.31
-    Checking regex v1.13.2
-    Checking dotenvy v0.15.7
-    Checking either v1.19.0
-    Checking streaming-iterator v0.1.9
-    Checking oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
-    Checking rayon v1.12.0
-    Checking tracing v0.1.44
-    Checking oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 30.68s
-===== [clippy] exit=0 (30s)
-===== [test] cargo test -p oce-chunk --locked --no-fail-fast
-   Compiling tree-sitter-language v0.1.7
-   Compiling memchr v2.8.4
-   Compiling libc v0.2.191
+   Compiling ring v0.17.14
+   Compiling parking_lot_core v0.9.12
    Compiling zmij v1.0.23
-   Compiling typenum v1.20.1
-   Compiling itoa v1.0.19
-   Compiling serde_core v1.0.229
-   Compiling generic-array v0.14.7
-   Compiling cfg-if v1.0.5
+   Compiling zerocopy v0.8.66
    Compiling crossbeam-utils v0.8.23
-   Compiling errno v0.3.15
-   Compiling pin-project-lite v0.2.19
-   Compiling serde_json v1.0.157
-   Compiling block-buffer v0.10.4
-   Compiling crypto-common v0.1.7
-   Compiling digest v0.10.7
-   Compiling signal-hook-registry v1.4.9
-   Compiling crossbeam-epoch v0.9.21
-   Compiling mio v1.2.5
-   Compiling getrandom v0.4.4
-   Compiling socket2 v0.6.5
-   Compiling num-traits v0.2.19
-   Compiling aho-corasick v1.1.5
-   Compiling cpufeatures v0.2.17
-   Compiling bytes v1.12.2
-   Compiling serde v1.0.229
-   Compiling iana-time-zone v0.1.65
-   Compiling regex-syntax v0.8.12
-   Compiling tokio v1.54.1
-   Compiling chrono v0.4.45
-   Compiling regex-automata v0.4.19
-   Compiling sha2 v0.10.9
+   Compiling typenum v1.20.1
+   Compiling syn v2.0.119
+   Compiling synstructure v0.14.0
    Compiling thiserror v2.0.21
-   Compiling tree-sitter v0.25.10
-   Compiling uuid v1.26.1
-   Compiling crossbeam-deque v0.8.8
-   Compiling hex v0.4.3
+   Compiling serde_json v1.0.157
+   Compiling litemap v0.8.3
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling serde_derive v1.0.229
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.4
+   Compiling zerovec v0.11.9
+   Compiling tinystr v0.8.5
+   Compiling writeable v0.6.4
+   Compiling potential_utf v0.1.6
+   Compiling icu_locale_core v2.1.1
+   Compiling zerotrie v0.2.5
+   Compiling tracing-attributes v0.1.31
+   Compiling smallvec v1.16.6
+   Compiling thiserror-impl v2.0.21
+   Compiling getrandom v0.2.17
+   Compiling pin-project-lite v0.2.19
+   Compiling vcpkg v0.2.15
+   Compiling rustls v0.23.48
+   Compiling subtle v2.6.1
+   Compiling pkg-config v0.3.34
+   Compiling futures-core v0.3.34
+   Compiling icu_provider v2.1.1
+   Compiling icu_collections v2.1.1
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling scopeguard v1.2.0
+   Compiling zeroize v1.9.2
+   Compiling lock_api v0.4.14
+   Compiling rustls-pki-types v1.16.0
+   Compiling digest v0.10.7
+   Compiling futures-sink v0.3.34
+   Compiling icu_normalizer v2.1.1
+   Compiling icu_properties v2.1.2
+    Checking errno v0.3.15
+   Compiling utf_types v1.0.0
+   Compiling untrusted v0.9.0
+   Compiling memchr v2.8.4
+   Compiling percent-encoding v2.3.2
+   Compiling equivalent v1.0.3
    Compiling once_cell v1.21.4
-   Compiling rayon-core v1.13.0
-   Compiling regex v1.13.2
+   Compiling idna_adapter v1.2.1
+   Compiling form_urlencoded v1.2.3
+   Compiling utf8_iter v1.1.0
+    Checking signal-hook-registry v1.4.9
+   Compiling tokio-macros v2.7.2
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling foldhash v0.1.5
+   Compiling futures-io v0.3.34
+   Compiling itoa v1.0.19
+   Compiling slab v0.4.12
+   Compiling futures-task v0.3.34
+   Compiling allocator-api2 v0.2.22
+   Compiling bytes v1.12.2
+   Compiling hashbrown v0.15.5
+    Checking tokio v1.54.1
+   Compiling rustls-webpki v0.103.17
+   Compiling futures-util v0.3.34
+   Compiling parking_lot v0.12.5
+   Compiling idna v1.1.0
    Compiling tracing-core v0.1.36
-   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
-   Compiling either v1.19.0
-   Compiling dotenvy v0.15.7
-   Compiling streaming-iterator v0.1.9
-   Compiling rayon v1.12.0
-   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
+   Compiling webpki-roots v1.0.12
+   Compiling iana-time-zone v0.1.65
+   Compiling cpufeatures v0.2.17
+   Compiling crc-catalog v2.5.0
+   Compiling parking v2.2.1
+   Compiling hashbrown v0.17.2
+   Compiling log v0.4.35
    Compiling tracing v0.1.44
-   Compiling tree-sitter-lua v0.5.0
-   Compiling tree-sitter-php v0.25.2
-   Compiling tree-sitter-bash v0.25.1
-   Compiling tree-sitter-python v0.25.0
-   Compiling tree-sitter-ruby v0.23.1
-   Compiling tree-sitter-rust v0.24.2
-   Compiling tree-sitter-scala v0.26.14
-   Compiling tree-sitter-swift v0.7.4
-   Compiling tree-sitter-c-sharp v0.24.0
-   Compiling tree-sitter-cpp v0.23.4
-   Compiling tree-sitter-typescript v0.23.2
-   Compiling tree-sitter-html v0.23.2
-   Compiling tree-sitter-java v0.23.5
-   Compiling tree-sitter-javascript v0.25.0
-   Compiling tree-sitter-kotlin-ng v1.1.0
-   Compiling tree-sitter-c v0.24.2
-   Compiling tree-sitter-go v0.25.0
-   Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.67s
-     Running unittests src/lib.rs (target/debug/build/oce-chunk/7bb23733881a05ca/out/oce_chunk-7bb23733881a05ca)
+   Compiling indexmap v2.14.2
+   Compiling event-listener v5.4.2
+   Compiling crc v3.4.0
+   Compiling chrono v0.4.45
+   Compiling sha2 v0.10.9
+   Compiling tokio-stream v0.1.19
+   Compiling crossbeam-queue v0.3.14
+   Compiling webpki-roots v0.26.11
+   Compiling url v2.5.9
+   Compiling futures-intrusive v0.5.0
+   Compiling ppv-lite86 v0.2.21
+   Compiling hashlink v0.10.0
+   Compiling libsqlite3-sys v0.30.1
+   Compiling rand_core v0.6.4
+   Compiling either v1.19.0
+   Compiling tinyvec v1.13.3
+   Compiling base64 v0.22.1
+   Compiling unicode-normalization v0.1.26
+   Compiling rand_chacha v0.3.1
+   Compiling sqlx-core v0.8.6
+   Compiling atoi v2.0.0
+   Compiling futures-channel v0.3.34
+   Compiling hmac v0.12.1
+   Compiling spin v0.9.9
+   Compiling ryu v1.0.23
+   Compiling unicode-properties v0.1.5
+   Compiling unicode-bidi v0.3.18
+   Compiling stringprep v0.1.5
+   Compiling serde_urlencoded v0.7.1
+   Compiling flume v0.11.1
+   Compiling hkdf v0.12.4
+   Compiling rand v0.8.8
+   Compiling futures-executor v0.3.34
+   Compiling md-5 v0.10.6
+   Compiling dotenvy v0.15.7
+   Compiling byteorder v1.5.1
+   Compiling getrandom v0.4.4
+   Compiling home v0.5.11
+   Compiling bitflags v2.13.2
+   Compiling whoami v1.6.1
+   Compiling hex v0.4.3
+   Compiling sqlx-sqlite v0.8.6
+   Compiling sqlx-postgres v0.8.6
+   Compiling heck v0.5.0
+   Compiling sqlx-macros-core v0.8.6
+    Checking uuid v1.26.1
+   Compiling async-trait v0.1.92
+   Compiling sqlx-macros v0.8.6
+    Checking oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
+    Checking oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+    Checking sqlx v0.8.6
+    Checking oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
+    Checking oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 54.90s
+===== [clippy] exit=0 (55s)
+===== [test] cargo test -p oce-store --locked --no-fail-fast
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling serde_core v1.0.229
+   Compiling zerofrom v0.1.8
+   Compiling stable_deref_trait v1.2.1
+   Compiling pin-project-lite v0.2.19
+   Compiling yoke v0.8.4
+   Compiling typenum v1.20.1
+   Compiling zerovec v0.11.9
+   Compiling tinystr v0.8.5
+   Compiling generic-array v0.14.7
+   Compiling subtle v2.6.1
+   Compiling litemap v0.8.3
+   Compiling writeable v0.6.4
+   Compiling futures-core v0.3.34
+   Compiling icu_locale_core v2.1.1
+   Compiling mio v1.2.5
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling getrandom v0.2.17
+   Compiling socket2 v0.6.5
+   Compiling potential_utf v0.1.6
+   Compiling zerotrie v0.2.5
+   Compiling bytes v1.12.2
+   Compiling icu_provider v2.1.1
+   Compiling serde v1.0.229
+   Compiling icu_collections v2.1.1
+   Compiling digest v0.10.7
+   Compiling scopeguard v1.2.0
+   Compiling zeroize v1.9.2
+   Compiling rustls-pki-types v1.16.0
+   Compiling lock_api v0.4.14
+   Compiling num-traits v0.2.19
+   Compiling smallvec v1.16.6
+   Compiling icu_normalizer_data v2.1.1
+   Compiling icu_properties_data v2.1.2
+   Compiling once_cell v1.21.4
+   Compiling memchr v2.8.4
+   Compiling futures-sink v0.3.34
+   Compiling icu_properties v2.1.2
+   Compiling icu_normalizer v2.1.1
+   Compiling untrusted v0.9.0
+   Compiling equivalent v1.0.3
+   Compiling iana-time-zone v0.1.65
+   Compiling percent-encoding v2.3.2
+   Compiling itoa v1.0.19
+   Compiling utf_types v1.0.0
+   Compiling form_urlencoded v1.2.3
+   Compiling ring v0.17.14
+   Compiling parking_lot_core v0.9.12
+   Compiling utf8_iter v1.1.0
+   Compiling zmij v1.0.23
+   Compiling tracing-core v0.1.36
+   Compiling idna_adapter v1.2.1
+   Compiling futures-io v0.3.34
+   Compiling log v0.4.35
+   Compiling futures-task v0.3.34
+   Compiling slab v0.4.12
+   Compiling foldhash v0.1.5
+   Compiling allocator-api2 v0.2.22
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling futures-util v0.3.34
+   Compiling hashbrown v0.15.5
+   Compiling tracing v0.1.44
+   Compiling rustls-webpki v0.103.17
+   Compiling thiserror v2.0.21
+   Compiling idna v1.1.0
+   Compiling serde_json v1.0.157
+   Compiling parking_lot v0.12.5
+   Compiling crossbeam-utils v0.8.23
+   Compiling webpki-roots v1.0.12
+   Compiling crc-catalog v2.5.0
+   Compiling parking v2.2.1
+   Compiling hashbrown v0.17.2
+   Compiling event-listener v5.4.2
+   Compiling crc v3.4.0
+   Compiling webpki-roots v0.26.11
+   Compiling crossbeam-queue v0.3.14
+   Compiling futures-intrusive v0.5.0
+   Compiling indexmap v2.14.2
+   Compiling url v2.5.9
+   Compiling rustls v0.23.48
+   Compiling hashlink v0.10.0
+   Compiling either v1.19.0
+   Compiling errno v0.3.15
+   Compiling base64 v0.22.1
+   Compiling signal-hook-registry v1.4.9
+   Compiling zerocopy v0.8.66
+   Compiling tokio v1.54.1
+   Compiling atoi v2.0.0
+   Compiling futures-channel v0.3.34
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_core v0.6.4
+   Compiling tinyvec v1.13.3
+   Compiling unicode-normalization v0.1.26
+   Compiling rand_chacha v0.3.1
+   Compiling tokio-stream v0.1.19
+   Compiling chrono v0.4.45
+   Compiling spin v0.9.9
+   Compiling hmac v0.12.1
+   Compiling hex v0.4.3
+   Compiling unicode-bidi v0.3.18
+   Compiling unicode-properties v0.1.5
+   Compiling ryu v1.0.23
+   Compiling serde_urlencoded v0.7.1
+   Compiling stringprep v0.1.5
+   Compiling hkdf v0.12.4
+   Compiling sqlx-core v0.8.6
+   Compiling flume v0.11.1
+   Compiling rand v0.8.8
+   Compiling futures-executor v0.3.34
+   Compiling md-5 v0.10.6
+   Compiling bitflags v2.13.2
+   Compiling byteorder v1.5.1
+   Compiling home v0.5.11
+   Compiling whoami v1.6.1
+   Compiling dotenvy v0.15.7
+   Compiling libsqlite3-sys v0.30.1
+   Compiling getrandom v0.4.4
+   Compiling uuid v1.26.1
+   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
+   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+   Compiling sqlx-sqlite v0.8.6
+   Compiling sqlx-postgres v0.8.6
+   Compiling sqlx-macros-core v0.8.6
+   Compiling sqlx-macros v0.8.6
+   Compiling sqlx v0.8.6
+   Compiling oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
+   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 36.51s
+     Running unittests src/lib.rs (target/debug/build/oce-store/d605d5d819ebf0c0/out/oce_store-d605d5d819ebf0c0)
 
-running 64 tests
-test cast::tests::python_函数各自成块 ... ok
-test cast::tests::react_组件独立成块 ... ok
-test cast::tests::rust_go_java_ts ... ok
-test cast::tests::不支持语言与空文件 ... ok
-test cast::tests::合并过小区间 ... ok
-test batch::tests::empty_and_single_inputs ... ok
-test cast::tests::定义整体保留 ... ok
-test cast::tests::所有声明的语言grammar可用 ... ok
-test cast::tests::块带作用域链 ... ok
-test cast::tests::超长单行被丢弃 ... ok
-test jsp::tests::body_顶层元素独立成块 ... ok
-test jsp::tests::jspx_xml_语法的代码被遮蔽 ... ok
-test batch::tests::parallel_matches_serial ... ok
-test jsp::tests::无模板结构回落 ... ok
-test jsp::tests::空白为空 ... ok
-test lang::tests::扩展名映射 ... ok
-test lang::tests::文件名映射大小写不敏感 ... ok
-test markdown::tests::块带标题路径 ... ok
-test markdown::tests::小节合并 ... ok
-test markdown::tests::按标题分节且围栏内不切 ... ok
-test markdown::tests::无标题仍切块 ... ok
-test cast::tests::关闭作用域与开启后清空等价 ... ok
-test markdown::tests::空白文档无块与预算 ... ok
-test path_document::tests::反斜杠归一化且去重 ... ok
-test path_document::tests::可索引判断 ... ok
-test path_document::tests::路径文档包含各部分 ... ok
-test recursive::tests::crlf_不带回车 ... ok
-test recursive::tests::参数校验 ... ok
-test recursive::tests::大文件切分且覆盖不重叠 ... ok
-test recursive::tests::小文件单块 ... ok
-test recursive::tests::空与纯空白 ... ok
-test recursive::tests::语言分隔符按函数边界切 ... ok
-test recursive::tests::超长行被丢弃 ... ok
-test router::tests::scope_default_off_and_opt_in ... ok
-test router::tests::关闭scope与开启后清空逐字段一致 ... ok
-test source_filter::tests::二进制检测 ... ok
-test source_filter::tests::忽略规则 ... ok
-test spans::tests::cap_span_丢弃超长行并断开相邻区间 ... ok
-test spans::tests::cap_span_全部超长返回空 ... ok
-test spans::tests::cap_span_按预算切分 ... ok
-test spans::tests::slice_与_trim ... ok
-test spans::tests::行切分处理crlf与末尾换行 ... ok
-test symbols::tests::java_注解类型_接口方法与反例 ... ok
-test symbols::tests::java_类型与方法 ... ok
-test symbols::tests::kotlin_go_csharp ... ok
-test symbols::tests::python_fastapi ... ok
-test symbols::tests::rust_局部变量不再记为定义 ... ok
-test symbols::tests::tauri_endpoint_不重复记为定义 ... ok
-test symbols::tests::ts_定义与_const ... ok
-test symbols::tests::vue_与_svelte_的脚本按_js_规则 ... ok
-test symbols::tests::含非_ascii_内容照常提取 ... ok
-test symbols::tests::所有模式都能编译 ... ok
-test symbols::tests::现有语言的输出不受新增模式影响 ... ok
-test symbols::tests::端点按语言启用 ... ok
-test symbols::tests::脚本语言只记顶层或导出的变量 ... ok
-test symbols::tests::通用规则覆盖文档与其它语言但不记变量 ... ok
-test vue::tests::svelte_markup ... ok
-test vue::tests::template_script_合并_style_独立 ... ok
-test markdown::tests::顺序标题栈与旧实现一致 ... ok
-test vue::tests::嵌套template与大小写 ... ok
-test vue::tests::未闭合回落递归 ... ok
-test vue::tests::超大段按预算切 ... ok
-test cast::tests::深层嵌套不栈溢出且满足不变量 ... ok
-test jsp::tests::数万层嵌套不栈溢出且满足不变量 ... ok
+running 80 tests
+test ident::union_tests::aux_groups_share_a_total_budget ... ok
+test ident::union_tests::aux_candidates_never_push_base_past_the_verify_cap ... ok
+test ident_rank::tests::annotation_is_data_driven_when_defined_in_scope ... ok
+test ident_rank::tests::annotation_noise_only_dropped_when_handlers_exist ... ok
+test ident_rank::tests::csharp_and_ts_handler_usage_outscores_plain_attribute ... ok
+test ident_rank::tests::csharp_attribute_class_is_an_annotation_definition ... ok
+test ident_rank::tests::data_driven_needs_application_for_csharp_and_ts ... ok
+test ident::union_tests::union_interleaves_so_a_global_cap_keeps_every_identifier ... ok
+test ident_rank::tests::distinct_identifiers_beat_repeats_and_filenames_win ... ok
+test ident_rank::tests::handler_usage_outscores_plain_annotation ... ok
+test ident_rank::tests::language_rules_only_apply_with_definition_in_scope ... ok
+test ident_rank::tests::parse_needles_filters_and_dedups ... ok
+test ident_rank::tests::path_prior_demotes_docs_and_tests ... ok
+test ident_rank::tests::select_reserves_best_hit_per_identifier_and_caps_per_path ... ok
+test ident_rank::tests::selectivity_discounts_common_words ... ok
+test ident_rank::tests::signature_never_misses_a_substring ... ok
+test ident_rank::tests::ts_decorator_definition_needs_decorator_traits ... ok
+test conn::tests::release_idle_restores_read_budget_and_keeps_data ... ok
+test ident_tests::annotation_definition_of_longer_name_does_not_mark_prefix_as_annotation ... ok
+test ident_tests::bench_existing_db ... ignored
+test ident_rank::tests::definition_check_stays_linear_on_long_lines ... ok
+test ident_tests::annotation_detected_from_definition_without_at_sign ... ok
+test ident_tests::csharp_entity_and_plain_ts_function_are_not_annotations ... ok
+test ident_tests::deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries ... ok
+test ident_tests::csharp_and_ts_annotations_detected_from_definition ... ok
+test ident_tests::lookalike_definitions_without_application_keep_references ... ok
+test ident_tests::matches_brute_force_grep ... ok
+test ident_tests::multiple_selective_identifiers_are_reserved_and_common_words_are_not ... ok
+test ident_tests::no_annotation_definition_means_no_filtering ... ok
+test ident_tests::not_ready_is_reported_not_silently_empty ... ok
+test ident_tests::out_of_scope_matches_do_not_exhaust_candidate_quota ... ok
+test ident_tests::postgres_annotation_handlers_first_when_configured ... ok
+test ident_tests::postgres_concurrent_syncs_end_consistent_when_configured ... ok
+test ident_tests::postgres_late_commit_below_watermark_is_repaired_when_configured ... ok
+test ident_tests::postgres_substring_scope_and_incremental_when_configured ... ok
+test ident_tests::handler_chunk_deep_in_candidates_is_still_verified ... ok
+test ident_tests::reserve_only_from_handler_usage_when_identifier_is_everywhere ... ok
+test ident_tests::reserve_prefers_filename_match_and_never_plain_annotation_usage ... ok
+test ident_tests::single_strong_identifier_gets_reserved_handler_chunks ... ok
+test ident_tests::sqlite_annotation_handlers_first ... ok
+test conn::tests::idle_release_waits_for_write_quiet ... ok
+test ident_tests::sqlite_late_commit_below_watermark_is_repaired ... ok
+test ident_tests::sqlite_substring_scope_and_incremental ... ok
+test ident_tests::stripped_annotation_hits_do_not_keep_their_score ... ok
+test ident_tests::short_identifier_matches_brute_force_in_all_forms ... ok
+test ident_tests::table_creation_failure_is_retried ... ok
+test lookup::tests::begin_read_does_not_wait_for_writer_and_keeps_snapshot ... ok
+test lookup::tests::chain_members_shared_cache_follows_version ... ok
+test lookup::tests::pending_among_matches_blob_statuses ... ok
+test lookup::tests::postgres_begin_read_and_pending_when_configured ... ok
+test ident_tests::sqlite_concurrent_syncs_end_consistent ... ok
+test ident_tests::sync_is_serialized_by_a_database_lock ... ok
+test symbol::tests::selective_exact_drops_low_selectivity_identifiers ... ok
+test symbol_backfill::tests::batches_rewrite_only_changed_blobs ... ok
+test symbol_backfill::tests::blobs_changed_after_snapshot_are_skipped ... ok
+test symbol_backfill::tests::expected_hash_matches_chunk_new ... ok
+test symbol_backfill::tests::lock_is_exclusive_and_expires ... ok
+test symbol_backfill::tests::resume_from_cursor_matches_uninterrupted_run ... ok
+test ident_tests::incremental_append_crosses_segment_boundary ... ok
+test tests::background_wal_checkpoint_keeps_data_and_advances ... ok
+test tests::blob_upsert_overwrites_fields_and_chunks ... ok
+test tests::chain_lifecycle ... ok
+test tests::chunk_lookup_first_chunks_and_chain_members ... ok
+test tests::chunk_scope_follows_occurrence ... ok
+test symbol::tests::large_scope_matches_direct_scope_query ... ok
+test tests::concurrent_checkpoints_do_not_lose_updates ... ok
+test tests::delete_cascades_and_cleans_only_orphan_chunks ... ok
+test tests::expiry_and_touch ... ok
+test tests::find_pending_for_blobs_orders_and_limits ... ok
+test tests::mark_status_if_only_updates_matching_status ... ok
+test tests::postgres_batch_write_paths_when_configured ... ok
+test tests::postgres_roundtrip_when_configured ... ok
+test tests::pending_and_staging_flow ... ok
+test tests::sqlite_batch_write_paths ... ok
+test tests::sqlite_content_sizes_match_get_many ... ok
+test tests::sqlite_roundtrip ... ok
+test tests::symbol_search_scoring_scope_and_limits ... ok
+test tests::symbol_search_timeout_can_be_left_to_the_caller ... ok
+test tests::large_lists_are_batched ... ok
+[exact 规模参考] 30000 blobs / 240000 符号行，建库 3.622232228s
+  scope=   400 ids=Svc15000                     hits= 1 best=1.968674ms (scope 建 HashSet 384.105µs)
+  scope=   400 ids=mid7                         hits= 0 best=1.715132ms (scope 建 HashSet 384.105µs)
+  scope=   400 ids=common3                      hits= 0 best=2.2301ms (scope 建 HashSet 384.105µs)
+  scope=   400 ids=hot                          hits=30 best=20.821922ms (scope 建 HashSet 384.105µs)
+  scope=   400 ids=Svc15000,mid7,common3        hits= 1 best=4.428391ms (scope 建 HashSet 384.105µs)
+  scope=  2000 ids=Svc15000                     hits= 1 best=2.716987ms (scope 建 HashSet 1.93455ms)
+  scope=  2000 ids=mid7                         hits= 0 best=2.542352ms (scope 建 HashSet 1.93455ms)
+  scope=  2000 ids=common3                      hits= 0 best=51.182295ms (scope 建 HashSet 1.93455ms)
+  scope=  2000 ids=hot                          hits=30 best=407.881063ms (scope 建 HashSet 1.93455ms)
+  scope=  2000 ids=Svc15000,mid7,common3        hits= 1 best=44.201587ms (scope 建 HashSet 1.93455ms)
+  scope=  5000 ids=Svc15000                     hits= 1 best=4.968918ms (scope 建 HashSet 4.187604ms)
+  scope=  5000 ids=mid7                         hits= 0 best=4.718141ms (scope 建 HashSet 4.187604ms)
+  scope=  5000 ids=common3                      hits= 0 best=39.847893ms (scope 建 HashSet 4.187604ms)
+  scope=  5000 ids=hot                          hits=30 best=448.084017ms (scope 建 HashSet 4.187604ms)
+  scope=  5000 ids=Svc15000,mid7,common3        hits= 1 best=50.193408ms (scope 建 HashSet 4.187604ms)
+  scope= 20000 ids=Svc10000                     hits= 1 best=10.772015ms (scope 建 HashSet 14.174411ms)
+  scope= 20000 ids=mid7                         hits=20 best=11.474326ms (scope 建 HashSet 14.174411ms)
+  scope= 20000 ids=common3                      hits=30 best=74.778645ms (scope 建 HashSet 14.174411ms)
+  scope= 20000 ids=hot                          hits=30 best=330.114196ms (scope 建 HashSet 14.174411ms)
+  scope= 20000 ids=Svc10000,mid7,common3        hits=30 best=54.001335ms (scope 建 HashSet 14.174411ms)
+  scope= 30000 ids=Svc15000                     hits= 1 best=14.960113ms (scope 建 HashSet 15.165245ms)
+  scope= 30000 ids=mid7                         hits=30 best=16.191936ms (scope 建 HashSet 15.165245ms)
+  scope= 30000 ids=common3                      hits=30 best=57.801488ms (scope 建 HashSet 15.165245ms)
+  scope= 30000 ids=hot                          hits=30 best=311.999312ms (scope 建 HashSet 15.165245ms)
+  scope= 30000 ids=Svc15000,mid7,common3        hits=30 best=60.508466ms (scope 建 HashSet 15.165245ms)
+  拆分 scope=20000 id=mid7     全库行=   30 只计数=519.497µs 取回全部=407.949µs narrow_scope=10.365942ms（留 20 个 blob） 整个查询=11.054063ms
+  拆分 scope=20000 id=common3  全库行= 3000 只计数=9.856605ms 取回全部=19.052079ms narrow_scope=37.420293ms（留 600 个 blob） 整个查询=51.499168ms
+  拆分 scope=20000 id=hot      全库行=30000 只计数=87.556778ms 取回全部=179.291461ms narrow_scope=286.92797ms（留 600 个 blob） 整个查询=284.745356ms
+test symbol::tests::large_scope_query_cost_reference ... ok
 
-test result: ok. 64 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+test result: ok. 79 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.25s
 
-     Running tests/router_invariants.rs (target/debug/build/oce-chunk/b8b990210e7c2db4/out/router_invariants-b8b990210e7c2db4)
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-store/047007fe94e84157/out/sqlite_idle_release-047007fe94e84157)
 
-running 6 tests
-test 空文件与纯空白 ... ok
-test chunk_type_与_hash ... ok
-test 超长行不破坏不变量 ... ok
-test 多语言样例满足不变量 ... ok
-test crlf_与_lf_产出一致行区间 ... ok
-test 随机输入不变量 ... ok
+running 1 test
+test metadata_db_releases_page_cache_after_write_quiet ... ok
 
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.76s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.26s
 
-   Doc-tests oce_chunk
+   Doc-tests oce_store
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-===== [test] exit=0 (15s)
+===== [test] exit=0 (56s)
