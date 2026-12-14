@@ -1605,28 +1605,10 @@ impl RetrievalPipeline {
     /// dense 各路 + 词面一路 + 标识符出现位置一路统一进加权 RRF；后两路都没有命中时与原行为完全一致。
     fn fuse_channels(
         &self,
-        dense_lists: Vec<Vec<SearchHit>>,
-        lexical_hits: Vec<SearchHit>,
-        ident: IdentRecall,
-    ) -> Vec<SearchHit> {
-        let (lists, tail_weights) = self.channel_lists(dense_lists, lexical_hits, ident);
-        if tail_weights.is_empty() {
-            return if lists.is_empty() {
-                Vec::new()
-            } else {
-                self.fuse(lists)
-            };
-        }
-        self.fuse_weighted(lists, &tail_weights)
-    }
-
-    /// 参与融合的各路与词面/标识符两路的权重（没有命中的通道不参与）。
-    fn channel_lists(
-        &self,
         mut dense_lists: Vec<Vec<SearchHit>>,
         lexical_hits: Vec<SearchHit>,
         ident: IdentRecall,
-    ) -> (Vec<Vec<SearchHit>>, Vec<f64>) {
+    ) -> Vec<SearchHit> {
         let mut tail_weights: Vec<f64> = Vec::new();
         if !lexical_hits.is_empty() {
             dense_lists.push(lexical_hits);
@@ -1637,20 +1619,23 @@ impl RetrievalPipeline {
             // 常见词（命中文件占比高）按选择性降权。
             tail_weights.push(self.settings.ident_weight * ident.weight_scale.clamp(0.0, 1.0));
         }
-        (dense_lists, tail_weights)
+        if tail_weights.is_empty() {
+            return if dense_lists.is_empty() {
+                Vec::new()
+            } else {
+                self.fuse(dense_lists)
+            };
+        }
+        self.fuse_weighted(dense_lists, &tail_weights)
     }
 
-    /// 大检索范围的受限 exact 参与融合：exact 作为一路按 `exact_large_scope_weight` 参与加权 RRF，只决定顺序；
-    /// 送重排的名单 = 不含 exact 时的融合结果（`fuse_channels` 原样的 top_k，语义候选一个不少）加上
-    /// 只由 exact 召回、不在其中的候选（至多 `exact_large_scope_max_hits` 条，占用 top_k 之外的追加名额）。
-    /// exact 候选已在名单里时只按 RRF 提前，不重复计数。返回 `(名单, 追加条数)`。
-    ///
-    /// 权重为 0 时 exact 不参与排序：原语义融合结果的顺序与分数原样保留（只有一路时就是原始分数，
-    /// 不能因为多了一路而被 RRF 改写，否则重排关闭或降级时 `confidence_floor` 的过滤结果会变），
-    /// 只在末尾追加去重后的 exact 候选，分数为 0（它们在加权 RRF 里的得分）。
+    /// 大检索范围的受限 exact：送重排的名单 = 不含 exact 时的融合结果（`fuse_channels` 原样的 top_k，
+    /// 顺序与分数逐字段不变，语义候选一个不少）+ 末尾追加只由 exact 召回、去重后的候选（至多
+    /// `exact_large_scope_max_hits` 条，占用 top_k 之外的追加名额，分数为 0）。与语义候选重合的 exact 命中不提前、
+    /// 不改分数，所以重排关闭或降级时 `confidence_floor` 的过滤结果与没有 exact 时相同。返回 `(名单, 追加条数)`。
     ///
     /// 不用固定高分（endpoint 1.0 / definition 0.95）与语义候选比较：那样几十个低价值定义会整体排在前面，
-    /// 把正确文件挤出 top_k（第六轮 openidea Q03、Q24）。
+    /// 把正确文件挤出 top_k（第六轮 openidea Q03、Q24）；也不进加权 RRF：多一路会改写原语义候选的归一化分数。
     fn fuse_with_limited_exact(
         &self,
         dense_lists: Vec<Vec<SearchHit>>,
@@ -1658,43 +1643,14 @@ impl RetrievalPipeline {
         ident: IdentRecall,
         exact_hits: Vec<SearchHit>,
     ) -> (Vec<SearchHit>, usize) {
-        if exact_hits.is_empty() {
-            return (self.fuse_channels(dense_lists, lexical_hits, ident), 0);
-        }
-        let weight = self.settings.exact_large_scope_weight;
-        if weight <= 0.0 {
-            let mut merged = self.fuse_channels(dense_lists, lexical_hits, ident);
-            let mut seen: HashSet<HitKey> = merged.iter().map(search_hit_key).collect();
-            let before = merged.len();
-            merged.extend(exact_hits.into_iter().filter_map(|hit| {
-                seen.insert(search_hit_key(&hit))
-                    .then_some(SearchHit { score: 0.0, ..hit })
-            }));
-            let appended = merged.len() - before;
-            return (merged, appended);
-        }
-        let semantic = self.fuse_channels(dense_lists.clone(), lexical_hits.clone(), ident.clone());
-        let protected: HashSet<HitKey> = semantic.iter().map(search_hit_key).collect();
-        let exact_keys: HashSet<HitKey> = exact_hits.iter().map(search_hit_key).collect();
-        let (mut lists, mut tail_weights) = self.channel_lists(dense_lists, lexical_hits, ident);
-        lists.push(exact_hits);
-        tail_weights.push(weight);
-        let mut appended = 0;
-        let merged: Vec<SearchHit> = self
-            .fuse_weighted_limit(lists, &tail_weights, usize::MAX)
-            .into_iter()
-            .filter(|h| {
-                let key = search_hit_key(h);
-                if protected.contains(&key) {
-                    true
-                } else if exact_keys.contains(&key) {
-                    appended += 1;
-                    true
-                } else {
-                    false
-                }
-            })
-            .collect();
+        let mut merged = self.fuse_channels(dense_lists, lexical_hits, ident);
+        let mut seen: HashSet<HitKey> = merged.iter().map(search_hit_key).collect();
+        let before = merged.len();
+        merged.extend(exact_hits.into_iter().filter_map(|hit| {
+            seen.insert(search_hit_key(&hit))
+                .then_some(SearchHit { score: 0.0, ..hit })
+        }));
+        let appended = merged.len() - before;
         (merged, appended)
     }
 
@@ -1706,18 +1662,8 @@ impl RetrievalPipeline {
     /// `tail_weights` 非空时，最后 `tail_weights.len()` 路是词面/标识符召回，依次用这些权重；其余路按原规则。
     fn fuse_weighted(
         &self,
-        result_lists: Vec<Vec<SearchHit>>,
-        tail_weights: &[f64],
-    ) -> Vec<SearchHit> {
-        self.fuse_weighted_limit(result_lists, tail_weights, self.settings.default_top_k)
-    }
-
-    /// 同 `fuse_weighted`，融合后截取前 `limit` 条（只有一路时原样返回）。
-    fn fuse_weighted_limit(
-        &self,
         mut result_lists: Vec<Vec<SearchHit>>,
         tail_weights: &[f64],
-        limit: usize,
     ) -> Vec<SearchHit> {
         if result_lists.len() == 1 {
             return result_lists.swap_remove(0);
@@ -1756,7 +1702,7 @@ impl RetrievalPipeline {
             })
             .collect();
         sort_by_score_desc(&mut fused);
-        fused.truncate(limit);
+        fused.truncate(self.settings.default_top_k);
         fused
     }
 

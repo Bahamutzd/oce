@@ -249,16 +249,14 @@ pub struct RetrievalSettings {
     pub exact_timeout_seconds: f64,
     /// 大检索范围下的「受限 exact」上限：scope 大于 `exact_max_scope_blobs`、不超过本值时仍做 exact，但只用
     /// scope 内定义数不超过 `exact_large_scope_max_definitions` 的高选择性标识符，候选至多
-    /// `exact_large_scope_max_hits` 条，作为一路按 `exact_large_scope_weight` 参与加权 RRF，并且只追加在
-    /// 语义融合结果之后（语义候选一个都不会被挤出送重排的名单）。0（默认）= 关闭，与此前行为逐位一致；
+    /// `exact_large_scope_max_hits` 条，去重后只追加在语义融合结果之后（语义候选的顺序与分数原样保留，
+    /// 一个都不会被挤出送重排的名单；追加的候选分数为 0）。0（默认）= 关闭，与此前行为逐位一致；
     /// 不大于 `exact_max_scope_blobs` 或 `exact_max_scope_blobs = 0` 时同样不生效。
     pub exact_large_scope_blobs: usize,
     /// 受限 exact 的候选数硬上限（也是在送重排名单之外最多追加的条数）。
     pub exact_large_scope_max_hits: usize,
     /// 受限 exact 的选择性阈值：标识符（连同小写变体）在 scope 内的定义/端点片段数超过它就不参与。
     pub exact_large_scope_max_definitions: usize,
-    /// 受限 exact 一路在加权 RRF 里的权重（只影响顺序；0 = 只追加、不提升已有候选）。
-    pub exact_large_scope_weight: f64,
     pub query_decomposition_enabled: bool,
     pub query_max_queries: usize,
     pub query_min_facet_chars: usize,
@@ -316,7 +314,6 @@ impl Default for RetrievalSettings {
             exact_large_scope_blobs: 0,
             exact_large_scope_max_hits: 5,
             exact_large_scope_max_definitions: 8,
-            exact_large_scope_weight: 1.0,
             query_decomposition_enabled: true,
             query_max_queries: 4,
             query_min_facet_chars: 8,

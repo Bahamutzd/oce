@@ -176,11 +176,11 @@ docker compose up -d --build
   无线索、单目标、只有弱线索（`Feign`）、超过 4 个目标、线索过多、写法无法安全拆开（调用链箭头、连续调用、泛型等）、
   开启 LLM 重排、翻译模式都不拆分，与关闭时一致；任一子问题调用失败或降级时回退到整句重排。
 - `RETRIEVAL_EXACT_LARGE_SCOPE_BLOBS`（默认 0 = 关闭）/ `RETRIEVAL_EXACT_LARGE_SCOPE_MAX_HITS`（默认 5）/
-  `RETRIEVAL_EXACT_LARGE_SCOPE_MAX_DEFINITIONS`（默认 8）/ `RETRIEVAL_EXACT_LARGE_SCOPE_WEIGHT`（默认 1.0）：大检索范围的受限精确召回。
+  `RETRIEVAL_EXACT_LARGE_SCOPE_MAX_DEFINITIONS`（默认 8）：大检索范围的受限精确召回。
   检索范围超过 `RETRIEVAL_EXACT_MAX_SCOPE_BLOBS`（默认 2000）、不超过本上限时仍查符号表，但只用范围内定义/端点片段数不超过
   `MAX_DEFINITIONS` 的标识符（连同小写变体计数；`SSH`、`TODO` 这类缩写会命中几十处 `let ssh = …`、`const todo = …`，被跳过），
-  候选至多 `MAX_HITS` 条，作为一路按 `WEIGHT` 参与加权 RRF 定顺序，并且只追加在语义融合结果之后：
-  语义候选一个都不会被挤出送重排的名单（名单最多多出 `MAX_HITS` 条）。范围不超过 2000 时的完整模式不变。
+  候选至多 `MAX_HITS` 条，去重后只追加在语义融合结果末尾（分数 0）：语义候选的顺序与分数原样保留、一个都不会被挤出
+  送重排的名单（名单最多多出 `MAX_HITS` 条），重排关闭或降级时的置信度过滤结果与关闭时相同。范围不超过 2000 时的完整模式不变。
   `/admin/reports/retrieval` 的 `recent_segments.exact.full` / `.limited` 分别给出两种模式的执行次数与命中数。
 - `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10，0 关闭）：Linux glibc 下，建索引之后按此间隔调用一次 `malloc_trim(0)`，
   把分配器留住的空闲堆内存还给系统（大仓库建完索引可少占约 200 MB）；其它平台无效。

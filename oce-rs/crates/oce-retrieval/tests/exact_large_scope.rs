@@ -319,10 +319,10 @@ async fn limited_mode_keeps_every_semantic_candidate_in_rerank() {
             "语义候选 {label} 不在送重排名单里：{input:?}"
         );
     }
+    // 语义候选的顺序原样保留（与语义重合的 `let sftp` 片段不提前），只在末尾追加 1 条只由 exact 召回的片段。
+    assert_eq!(input[..semantic.len()], semantic[..]);
     assert_eq!(input.len(), semantic.len() + 1);
-    assert!(input.contains(&format!("{SESSION}:390")));
-    // exact 一路按 RRF 参与排序：与语义重合的 `let sftp` 片段两路相加排到最前。
-    assert_eq!(input[0], format!("{TESTING}:230"));
+    assert_eq!(input.last(), Some(&format!("{SESSION}:390")));
     assert!(final_paths(&limited).contains(&TARGET));
 
     let seg = &limited.outcome.audit.segments;
@@ -404,7 +404,6 @@ async fn full_mode_is_unchanged_when_limited_mode_is_enabled() {
             exact_large_scope_blobs: 20_000,
             exact_large_scope_max_hits: 3,
             exact_large_scope_max_definitions: 1,
-            exact_large_scope_weight: 4.0,
             ..full
         },
         Some(q03_symbols()),
@@ -481,26 +480,6 @@ async fn many_selective_identifiers_in_scope_append_at_most_max_hits() {
     }
 }
 
-/// 权重只决定顺序：权重 0 时只追加在最后、不提前已有候选；名单里的成员与默认权重相同。
-#[tokio::test]
-async fn weight_only_changes_the_order() {
-    let zero = run(
-        RetrievalSettings {
-            exact_large_scope_weight: 0.0,
-            ..limited_settings()
-        },
-        Some(q03_symbols()),
-    )
-    .await;
-    let default = run(limited_settings(), Some(q03_symbols())).await;
-    let zero_input = &zero.rerank_inputs[0];
-    assert_eq!(zero_input.last(), Some(&format!("{SESSION}:390")));
-    assert_eq!(zero_input[..30], semantic_labels()[..]);
-    let as_set = |v: &Vec<String>| v.iter().cloned().collect::<HashSet<_>>();
-    assert_eq!(as_set(zero_input), as_set(&default.rerank_inputs[0]));
-    assert_ne!(zero_input, &default.rerank_inputs[0]);
-}
-
 /// 原样返回候选、报告「未评分」的重排器（重排关闭 / 降级）：记下每次收到的完整候选。
 struct PassThroughReranker {
     seen: Mutex<Vec<Vec<SearchHit>>>,
@@ -549,13 +528,12 @@ async fn run_unscored(
     (outcome, input)
 }
 
-/// 权重 0（审阅 P2-8）：只有一路语义召回时，原融合结果的顺序与分数都不能因为多了 exact 一路而被 RRF 改写
-/// （否则 0.62 会被归一成 1.0）；只在末尾追加去重后的 exact 候选（分数 0）。重排关闭 / 降级时按
-/// `confidence_floor` 过滤后的最终结果与没有 exact 时逐字段相同。
+/// 受限 exact 不进加权 RRF（复审 P2-3、上轮 P2-8）：只有一路语义召回时，原融合结果的顺序与分数都不能因为多了
+/// exact 一路而被改写（否则 0.62 会被归一成 0.5 或 1.0）；只在末尾追加去重后的 exact 候选（分数 0）。重排关闭 /
+/// 降级时按 `confidence_floor` 过滤后的最终结果与没有 exact 时逐字段相同。
 #[tokio::test]
-async fn zero_weight_keeps_semantic_scores_and_filtered_result() {
+async fn limited_exact_keeps_semantic_scores_and_filtered_result() {
     let settings = RetrievalSettings {
-        exact_large_scope_weight: 0.0,
         confidence_floor: 0.6,
         ..limited_settings()
     };
