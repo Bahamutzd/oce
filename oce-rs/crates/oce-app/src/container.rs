@@ -182,6 +182,7 @@ impl Container {
                 settings.maintenance.ident_follow_secs,
             )
         });
+        let auto_symbol_backfill = settings.maintenance.symbol_backfill;
         let symbol_backfill = SymbolBackfill::new(
             pool.clone(),
             settings
@@ -340,7 +341,7 @@ impl Container {
                 auto_gc,
                 ident_warmup,
                 symbol_backfill,
-                auto_symbol_backfill: settings.maintenance.symbol_backfill,
+                auto_symbol_backfill,
             }),
         })
     }

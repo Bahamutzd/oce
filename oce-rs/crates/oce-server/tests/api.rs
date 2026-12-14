@@ -1615,7 +1615,13 @@ async fn symbol_backfill_routes_and_storage_fields() {
 
     let (s, v) = admin_get(&h, "/admin/reports/storage").await;
     assert_eq!(s, StatusCode::OK);
-    for key in ["dialect", "total_table_bytes", "tables", "data_files", "vector"] {
+    for key in [
+        "dialect",
+        "total_table_bytes",
+        "tables",
+        "data_files",
+        "vector",
+    ] {
         assert!(v.get(key).is_some(), "缺少原有字段 {key}");
     }
     assert_eq!(h.admin.last(), "storage");

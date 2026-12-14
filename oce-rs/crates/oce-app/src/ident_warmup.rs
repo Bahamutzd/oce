@@ -105,7 +105,10 @@ impl IdentWarmup {
     }
 
     pub fn status(&self) -> IdentWarmupStatus {
-        self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn update(&self, f: impl FnOnce(&mut IdentWarmupStatus)) {
@@ -191,7 +194,10 @@ impl IdentWarmup {
                 skipped = ?status.pages_skipped,
                 "标识符数据启动预热完成"
             ),
-            Some(error) => warn!(elapsed_ms = elapsed, "标识符数据启动预热未完成（不影响查询）: {error}"),
+            Some(error) => warn!(
+                elapsed_ms = elapsed,
+                "标识符数据启动预热未完成（不影响查询）: {error}"
+            ),
         }
     }
 
@@ -215,7 +221,11 @@ impl IdentWarmup {
                     let t = Instant::now();
                     match self.store.sync_now().await {
                         Ok(added) => {
-                            debug!(added, elapsed_ms = ms(t.elapsed()), "签名跟随：已补齐新写入");
+                            debug!(
+                                added,
+                                elapsed_ms = ms(t.elapsed()),
+                                "签名跟随：已补齐新写入"
+                            );
                             self.update(|s| {
                                 s.follow_syncs += 1;
                                 s.follow_signatures_added +=
@@ -252,13 +262,12 @@ impl IdentWarmup {
     pub async fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         self.stop_notify.notify_waiters();
-        let handle = self
-            .task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(mut handle) = handle {
-            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle).await.is_err() {
+            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle)
+                .await
+                .is_err()
+            {
                 handle.abort();
             }
         }

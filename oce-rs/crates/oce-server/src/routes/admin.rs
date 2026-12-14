@@ -449,9 +449,8 @@ async fn report_storage(State(state): State<AppState>) -> ApiResult<Json<Value>>
     fill_memory_ledger(&mut report);
     let backfill = state.admin.symbol_backfill_status().await.ok();
     let warmup = state.admin.ident_warmup_status();
-    let mut value = serde_json::to_value(&report).map_err(|e| {
-        ApiError::from(oce_core::OceError::infra(format!("storage report: {e}")))
-    })?;
+    let mut value = serde_json::to_value(&report)
+        .map_err(|e| ApiError::from(oce_core::OceError::infra(format!("storage report: {e}"))))?;
     if let Value::Object(map) = &mut value {
         map.insert(
             "symbol_backfill".to_owned(),

@@ -454,18 +454,21 @@ impl SqlIdentSearchStore {
                 lo = hi;
                 tokio::time::sleep(pause).await;
             }
-            let indexes: Vec<String> = sqlx::query_scalar(
-                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?",
-            )
-            .bind(table)
-            .fetch_all(pool)
-            .await
-            .map_err(infra)?;
+            // 部分索引（如 `ix_blobs_not_done`）不能无条件 INDEXED BY（没有满足其 WHERE 的查询计划），跳过；
+            // 它们只含少数行，查询路径也不用。
+            let indexes: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pragma_index_list(?) WHERE \"partial\" = 0")
+                    .bind(table)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(infra)?;
             for index in indexes {
-                // INDEXED BY 让计数走这个索引的 b-tree，读到它的每一页。
+                // INDEXED BY 让计数走这个索引的 b-tree，读到它的每一页。预热只是锦上添花：单个索引失败不中断。
                 let sql = format!("SELECT COUNT(*) FROM \"{table}\" INDEXED BY \"{index}\"");
-                sqlx::query(&sql).fetch_one(pool).await.map_err(infra)?;
-                report.statements += 1;
+                match sqlx::query(&sql).fetch_one(pool).await {
+                    Ok(_) => report.statements += 1,
+                    Err(error) => debug!(table = %table, index = %index, "跳过索引页预热: {error}"),
+                }
                 tokio::time::sleep(pause).await;
             }
             report.tables += 1;
@@ -1765,7 +1768,13 @@ impl IdentSearchStore for SqlIdentSearchStore {
         let mut phases = Phases::default();
         let result = self
             .inner
-            .search(&needles, allowed_blob_names, top_k, max_per_path, &mut phases)
+            .search(
+                &needles,
+                allowed_blob_names,
+                top_k,
+                max_per_path,
+                &mut phases,
+            )
             .await;
         log_phases(&self.inner, started.elapsed(), fresh, &phases);
         match result {

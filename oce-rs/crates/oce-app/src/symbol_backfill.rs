@@ -244,9 +244,9 @@ impl SymbolBackfill {
                 this.update(|s| {
                     s.status.state = "failed".to_owned();
                     s.status.last_error = Some(error.to_string());
-                    s.frozen_ms = s.started.map(|t| {
-                        i64::try_from(t.elapsed().as_millis()).unwrap_or(i64::MAX)
-                    });
+                    s.frozen_ms = s
+                        .started
+                        .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(i64::MAX));
                 });
             }
             this.running.store(false, Ordering::Release);
@@ -335,7 +335,8 @@ impl SymbolBackfill {
                 st.batches += 1;
             });
             // 占空比 ≤ 50%：停顿不短于这批的耗时，也不短于配置的最短停顿。
-            self.pause_for(self.pause.max(batch_started.elapsed())).await;
+            self.pause_for(self.pause.max(batch_started.elapsed()))
+                .await;
         }
         self.store.finish(SYMBOL_RULES_VERSION).await?;
         let done = self.store.progress().await?;
@@ -381,11 +382,7 @@ impl SymbolBackfill {
 
     /// 等当前一轮结束（测试用；没有在跑时立即返回）。
     pub async fn wait(&self) {
-        let handle = self
-            .task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(handle) = handle {
             let _ = handle.await;
         }
@@ -395,13 +392,12 @@ impl SymbolBackfill {
     pub async fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
         self.stop_notify.notify_waiters();
-        let handle = self
-            .task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(mut handle) = handle {
-            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle).await.is_err() {
+            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle)
+                .await
+                .is_err()
+            {
                 handle.abort();
             }
         }

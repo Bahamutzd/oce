@@ -223,7 +223,10 @@ async fn backfill_matches_fresh_indexing() {
     boot.start_on_boot(None);
     boot.wait().await;
     assert_eq!(boot.status().state, "up_to_date");
-    assert_eq!(boot.refresh_status().await.done_version, Some(SYMBOL_RULES_VERSION));
+    assert_eq!(
+        boot.refresh_status().await.done_version,
+        Some(SYMBOL_RULES_VERSION)
+    );
 }
 
 /// 强制重跑的第一批之后停机：游标停在第一批；下次启动从游标续跑，结果与一次跑完相同，计数不重复。
@@ -240,7 +243,10 @@ async fn interrupted_backfill_resumes_on_next_boot() {
     wait_until("第一批完成", || first.status().batches >= 1).await;
     let stopped_at = Instant::now();
     first.shutdown().await;
-    assert!(stopped_at.elapsed() < Duration::from_secs(5), "停机应打断批间停顿");
+    assert!(
+        stopped_at.elapsed() < Duration::from_secs(5),
+        "停机应打断批间停顿"
+    );
     let status = first.status();
     assert_eq!(status.state, "stopped", "{status:?}");
     assert_eq!(status.processed_blobs, 2);
@@ -268,7 +274,10 @@ async fn ident_warmup_runs_in_background_and_follows_new_writes() {
     assert_eq!(warmup.status().state, "pending");
     let t = Instant::now();
     warmup.start();
-    assert!(t.elapsed() < Duration::from_millis(200), "start 不应等待预热");
+    assert!(
+        t.elapsed() < Duration::from_millis(200),
+        "start 不应等待预热"
+    );
     assert!(warmup.wait_finished(Duration::from_secs(30)).await);
     let status = warmup.status();
     assert_eq!(status.state, "done", "{status:?}");
