@@ -129,9 +129,12 @@ pub struct BlobStatusResult {
     pub checkpoint_not_found: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CheckpointResult {
     pub new_checkpoint_id: String,
+    /// 服务端（Rust 版）在链里登记了、却已不存在的 blob（例如查缺之后、checkpoint 之前被清理掉）。
+    /// 客户端补传这些文件即可；旧服务端与 Python 版不返回这个字段（为空）。
+    pub missing_blob_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

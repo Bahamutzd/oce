@@ -28,7 +28,7 @@ use crate::filesystem::{LocalFileSource, ScannedFile};
 use crate::identity::Sha256BlobIdentity;
 use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::{
-    BlobDelta, BlobUpload, FileRecord, FileStatus, RetrievalResult, SourceKind, SyncResult,
+    BlobDelta, BlobUpload, CheckpointResult, FileRecord, FileStatus, RetrievalResult, SourceKind, SyncResult,
     UploadPlan, WorkspaceSnapshot,
 };
 use crate::ports::BlobApi;
@@ -1288,14 +1288,78 @@ impl Core {
             to_upload.extend(missing.nonindexed_blob_names);
         }
 
-        // 按 Python 的规则切批（≤max_upload_blobs 个、≤max_upload_bytes 字节），
-        // 体积用状态库里的 size（文本字节数）估算，切批阶段不读文件。
-        let mut entries = self.state.present_blob_entries(&to_upload)?;
+        let batches = self.plan_upload_batches(&to_upload, true)?;
+        let mut uploaded: Vec<String> = self.upload_batches(&batches)?.into_iter().collect();
+        let to_upload_sorted: Vec<String> = to_upload.iter().cloned().collect();
+        self.wait_ready(&to_upload_sorted, None)?;
+
+        let committed = if rebuild {
+            self.api.checkpoint(None, &current_names, &[])?
+        } else {
+            match plan.delta.checkpoint_id.as_deref() {
+                Some(id)
+                    if !plan.delta.added_blobs.is_empty()
+                        || !plan.delta.deleted_blobs.is_empty() =>
+                {
+                    // 推进已有链：等在途检索租约结束，推进期间新的租约排队（见 `ChainGate`）。
+                    let _writer = self.chain_gate.write();
+                    match self.api.checkpoint(
+                        Some(id),
+                        &plan.delta.added_blobs,
+                        &plan.delta.deleted_blobs,
+                    ) {
+                        Ok(result) => result,
+                        Err(error) if error.status_code() == Some(404) => {
+                            return Ok(Pushed::ChainLost { uploaded });
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Some(id) => CheckpointResult {
+                    new_checkpoint_id: id.to_string(),
+                    ..CheckpointResult::default()
+                },
+                None => {
+                    let names = self.state.present_blob_names(true)?;
+                    self.api.checkpoint(None, &names, &[])?
+                }
+            }
+        };
+        // 链里登记了、服务端却已没有的 blob（查缺之后、checkpoint 之前被服务端清理掉）：名字已在链里，
+        // 补传本地还有的这些文件并等就绪即可，不必再推进链。本地已没有记录的名字跳过（下一次同步会按删除处理）。
+        if !committed.missing_blob_names.is_empty() {
+            let missing: BTreeSet<String> = committed.missing_blob_names.iter().cloned().collect();
+            let batches = self.plan_upload_batches(&missing, false)?;
+            let repaired = self.upload_batches(&batches)?;
+            let repaired_sorted: Vec<String> = repaired.iter().cloned().collect();
+            self.wait_ready(&repaired_sorted, None)?;
+            uploaded.extend(repaired_sorted);
+            uploaded.sort_unstable();
+            uploaded.dedup();
+        }
+        Ok(Pushed::Done {
+            uploaded,
+            checkpoint_id: committed.new_checkpoint_id,
+        })
+    }
+
+    /// 按 Python 的规则把要上传的 blob 切批（≤max_upload_blobs 个、≤max_upload_bytes 字节），
+    /// 体积用状态库里的 size（文本字节数）估算，切批阶段不读文件。`strict` 时本地没有记录的名字报错，
+    /// 否则跳过。
+    fn plan_upload_batches(
+        &self,
+        names: &BTreeSet<String>,
+        strict: bool,
+    ) -> ClientResult<Vec<Vec<UploadItem>>> {
+        let mut entries = self.state.present_blob_entries(names)?;
         let mut batches: Vec<Vec<UploadItem>> = Vec::new();
         let mut batch: Vec<UploadItem> = Vec::new();
         let mut batch_bytes = 0usize;
-        for name in &to_upload {
+        for name in names {
             let Some((path, size)) = entries.remove(name.as_str()) else {
+                if !strict {
+                    continue;
+                }
                 return Err(ClientError::BlobCompatibility(format!(
                     "missing local record for blob {name}"
                 )));
@@ -1317,46 +1381,7 @@ impl Core {
         if !batch.is_empty() {
             batches.push(batch);
         }
-
-        let uploaded: Vec<String> = self.upload_batches(&batches)?.into_iter().collect();
-        let to_upload_sorted: Vec<String> = to_upload.iter().cloned().collect();
-        self.wait_ready(&to_upload_sorted, None)?;
-
-        let checkpoint_id = if rebuild {
-            self.api
-                .checkpoint(None, &current_names, &[])?
-                .new_checkpoint_id
-        } else {
-            match plan.delta.checkpoint_id.as_deref() {
-                Some(id)
-                    if !plan.delta.added_blobs.is_empty()
-                        || !plan.delta.deleted_blobs.is_empty() =>
-                {
-                    // 推进已有链：等在途检索租约结束，推进期间新的租约排队（见 `ChainGate`）。
-                    let _writer = self.chain_gate.write();
-                    match self.api.checkpoint(
-                        Some(id),
-                        &plan.delta.added_blobs,
-                        &plan.delta.deleted_blobs,
-                    ) {
-                        Ok(result) => result.new_checkpoint_id,
-                        Err(error) if error.status_code() == Some(404) => {
-                            return Ok(Pushed::ChainLost { uploaded });
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
-                Some(id) => id.to_string(),
-                None => {
-                    let names = self.state.present_blob_names(true)?;
-                    self.api.checkpoint(None, &names, &[])?.new_checkpoint_id
-                }
-            }
-        };
-        Ok(Pushed::Done {
-            uploaded,
-            checkpoint_id,
-        })
+        Ok(batches)
     }
 
     /// 依次/并发上传各批次，返回服务端确认的 blob 名集合。

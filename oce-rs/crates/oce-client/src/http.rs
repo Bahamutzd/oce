@@ -272,7 +272,10 @@ impl BlobApi for OceHttpClient {
             },
         )?;
         match take_text(&mut data, "new_checkpoint_id") {
-            Some(new_checkpoint_id) => Ok(CheckpointResult { new_checkpoint_id }),
+            Some(new_checkpoint_id) => Ok(CheckpointResult {
+                new_checkpoint_id,
+                missing_blob_names: string_list(&mut data, "missing_blob_names"),
+            }),
             None => Err(ClientError::Value(
                 "'new_checkpoint_id' missing from checkpoint-blobs response".to_string(),
             )),

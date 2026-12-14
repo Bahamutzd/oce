@@ -156,6 +156,8 @@ pub struct FakeState {
     /// 服务端被重置的次数（`FakeApi::wipe`）；非 0 时 checkpoint 令牌带上纪元，新旧令牌互不相同。
     pub epoch: usize,
     pub retrieve_calls: Vec<Option<String>>,
+    /// 像 Rust 服务端那样在 checkpoint 响应里列出链里有、服务端却没有的 blob（`missing_blob_names`）。
+    pub report_missing: bool,
 }
 
 #[derive(Default, Clone)]
@@ -280,8 +282,19 @@ impl BlobApi for FakeApi {
             format!("{prefix}:2")
         };
         state.checkpoint_id = Some(next.clone());
+        let missing_blob_names = if state.report_missing {
+            state
+                .checkpoint_members
+                .iter()
+                .filter(|n| !state.known.contains(*n))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(CheckpointResult {
             new_checkpoint_id: next,
+            missing_blob_names,
         })
     }
 

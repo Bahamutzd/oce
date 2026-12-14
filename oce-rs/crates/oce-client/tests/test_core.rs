@@ -718,6 +718,37 @@ fn changed_sync_after_server_reset_reuploads_all_blobs() {
     assert_eq!(result.uploaded_blob_names.len(), 3);
 }
 
+/// 查缺之后、checkpoint 之前服务端清理掉了一个已存在的 blob：checkpoint 响应列出它（`missing_blob_names`），
+/// 客户端补传本地文件、等就绪，链不必重建；补传的名字计入本次上传。
+#[test]
+fn checkpoint_missing_blobs_are_reuploaded() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_files(dir.path());
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    let first = context.sync().unwrap();
+    let names = current_blob_names(&context);
+    let lost = names.iter().next().unwrap().clone();
+    {
+        let mut state = api.state.lock().unwrap();
+        // 服务端清理掉了它（链里仍登记着）。
+        state.known.remove(&lost);
+        state.report_missing = true;
+    }
+    fs::write(dir.path().join("c.py"), "ccc-ccc-ccc").unwrap();
+    let uploads_before = api.state.lock().unwrap().upload_calls.len();
+    let result = context.sync().unwrap();
+    assert_eq!(result.checkpoint_id.as_deref(), Some("chain:2"), "推进原链，不重建");
+    assert_ne!(result.checkpoint_id, first.checkpoint_id);
+    assert!(result.uploaded_blob_names.contains(&lost), "缺失的 blob 被补传");
+    assert_eq!(result.uploaded_blob_names.len(), 2, "新文件 + 补传");
+    let state = api.state.lock().unwrap();
+    assert_eq!(state.upload_calls.len(), uploads_before + 2);
+    let all = current_blob_names(&context);
+    assert_eq!(state.known, all, "服务端重新拥有全部 blob");
+    assert_eq!(state.checkpoint_members, all);
+}
+
 #[test]
 fn unchanged_sync_detects_lost_checkpoint_and_rebuilds() {
     let dir = tempfile::tempdir().unwrap();

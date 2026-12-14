@@ -175,6 +175,7 @@ impl BlobApi for SeqApi {
         state.version = Some(version);
         Ok(CheckpointResult {
             new_checkpoint_id: Self::token(version),
+            ..CheckpointResult::default()
         })
     }
 
