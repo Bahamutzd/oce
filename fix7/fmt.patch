@@ -1,0 +1,42 @@
+diff --git a/oce-rs/crates/oce-providers/src/http.rs b/oce-rs/crates/oce-providers/src/http.rs
+index d2b54e9..25a76bc 100644
+--- a/oce-rs/crates/oce-providers/src/http.rs
++++ b/oce-rs/crates/oce-providers/src/http.rs
+@@ -944,7 +944,10 @@ mod tests {
+             url("http://127.0.0.1:8994/v1/embeddings").as_deref(),
+             Some("http://127.0.0.1:8994/")
+         );
+-        assert_eq!(url("https://h.example").as_deref(), Some("https://h.example/"));
++        assert_eq!(
++            url("https://h.example").as_deref(),
++            Some("https://h.example/")
++        );
+         // 不带任何路径（路径里可能是租户令牌）、查询、fragment 与 userinfo。
+         assert_eq!(
+             url("https://user:s3cret@gw.example:8443/t0ken-123/v1/embeddings?api_key=q#f")
+@@ -1101,7 +1104,11 @@ mod tests {
+             response.bytes().await.unwrap();
+         }
+         assert_eq!(requests.load(Ordering::SeqCst), 3);
+-        assert_eq!(accepts.load(Ordering::SeqCst), 1, "探针之后的请求重新建了连接");
++        assert_eq!(
++            accepts.load(Ordering::SeqCst),
++            1,
++            "探针之后的请求重新建了连接"
++        );
+     }
+ 
+     #[tokio::test]
+@@ -1207,7 +1214,11 @@ mod tests {
+         assert_eq!(heads.lock().unwrap().len(), 1);
+         assert_eq!(outcomes.len(), 1);
+         assert_eq!(
+-            (outcomes[0].channel, outcomes[0].status, outcomes[0].paused_for),
++            (
++                outcomes[0].channel,
++                outcomes[0].status,
++                outcomes[0].paused_for
++            ),
+             (2, Some(429), Some(Duration::from_secs(300)))
+         );
+         assert_eq!(prober.paused[&format!("http://{addr}")].strikes, 1);
