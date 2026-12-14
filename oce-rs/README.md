@@ -234,8 +234,7 @@ docker compose up -d --build
   启动顺序：迁移在 `start()` 时与标识符预热、符号回填并行开始（只写向量库、元数据库只读，没有写锁冲突）；VACUUM 排在
   符号回填这一轮之后、再等向量写入静默 60 秒；停机时迁移在当前一批后退出、进行中的 VACUUM 被中断回滚（下次启动续做），
   都在连接池关闭之前收尾。
-  关闭开关会把正文补回向量库：**退回本版本之前的二进制前必须先关闭开关、等 `vector.content.state` 回到 `local`**，
-  否则旧版本会读到空正文。
+  关闭开关会把正文补回向量库（之后才能退回不认识去重的旧二进制，完整步骤见下文「回退到旧版本」）。
 - 观测：`/admin/model-groups/runtime` 的每个渠道给出生效的并发与装批上限、成功请求耗时 p50/p95、每请求条数分布与装批结束原因、
   平均在途数与繁忙占比、按流量类型（建索引正文 / 建索引路径 / 查询）的请求数与 token；`/admin/reports/retrieval` 的
   `recent_segments` 给出最近 512 次检索送重排的候选数与输入量、拆分子问题数与最慢一路、查询嵌入、exact 执行情况的 p50/p95；
@@ -316,6 +315,36 @@ docker compose up -d --build
   符号只在切块后提取一次、`MONITORING_FLUSH_MAX_BUFFER` 按文档语义实现。
 - **GC 不再误删在用的索引**：Python 版链只按最后同步时间过期、blob 只看 `last_seen`，只检索不同步满 30 天的工作区会被整个删掉；
   这里链按同步与检索使用中较晚者过期，blob 必须不被任何存活链引用才删（迁移 0008 新增 `chains.last_used_at`）。
+
+### 回退到旧版本（v0.3.1）
+
+本版本对数据目录有三处旧二进制（v0.3.1，`3e2e8da`）不认识的改动：元数据库迁移 0008（`chains.last_used_at` 列），
+派生表 `symbol_backfill_meta`，以及向量库正文去重（各行 `content` 为空、正文在元数据库）。直接换回旧二进制会因 sqlx
+`VersionMissing(8)` 启动失败；只删迁移记录、留着新列又会让之后再次升级时重复加列失败；正文没补回时旧版本检索读到空正文。
+经过验证的回退步骤（端到端测试 `crates/oce-app/tests/downgrade.rs` 按同样顺序走一遍，并用 0001–0007 的迁移器模拟旧二进制启动）：
+
+1. 停服，在 `.env`（或 `--env-file`）里设 `OCE_VECTOR_DEDUP_CONTENT=0`，用**本版本**重新启动；
+2. 等 `GET /admin/reports/storage` 的 `vector.content.state` 变成 `local`（后台分批把正文补回向量库，`cursor` / `cursor_end`
+   是进度；`last_error` 非空说明有正文没补回，先按去重说明排查，不要继续）；
+3. 停服，备份整个数据目录（`oce.db*`、`oce_vectors.db*`）；
+4. `oce downgrade [--data-dir …] [--env-file …]`：预演，检查向量库正文状态并打印将执行的语句；确认无误后加 `--apply` 执行。
+   它在一个事务里 `ALTER TABLE chains DROP COLUMN last_used_at`、`DROP TABLE symbol_backfill_meta`、
+   `DELETE FROM _sqlx_migrations WHERE version = 8`；不跑迁移、不创建数据目录或空库，已降级过的库什么都不做；
+   向量库正文不在本地（状态不是 `local`）、库里有比 0008 更新或失败未清理的迁移时拒绝（退出码 1，不改库）；
+5. 换回旧二进制启动。
+
+降级后元数据库的表、列、外键与索引与只跑 0001–0007 建出的库一致；向量库多出的 `embed_key` 列、`oce_meta` 表与部分索引
+旧版本不读（按列名读写），无需处理。之后再升级到本版本：迁移 0008 重新应用（已有链的 `last_used_at` 回填为迁移时间），
+符号按新规则重新回填一轮，去重开关打开时正文再次在线去掉。
+
+服务模式（PostgreSQL + Milvus，没有正文去重）同样可用 `oce downgrade --env-file <服务模式 .env> --apply`，
+等价于在一个事务里执行（**PG 未实跑，只做了静态核对**）：
+
+```sql
+ALTER TABLE chains DROP COLUMN IF EXISTS last_used_at;
+DROP TABLE IF EXISTS symbol_backfill_meta;
+DELETE FROM _sqlx_migrations WHERE version = 8;
+```
 
 ## 测试
 
