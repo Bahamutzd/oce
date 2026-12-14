@@ -1061,7 +1061,10 @@ async fn rerank_evidence_mode_trims_before_splitting() {
     assert_eq!(got, expected);
     // 返回的是完整正文。
     for h in &got {
-        let original = candidates.iter().find(|c| c.blob_name == h.blob_name).unwrap();
+        let original = candidates
+            .iter()
+            .find(|c| c.blob_name == h.blob_name)
+            .unwrap();
         assert_eq!(h.content, original.content);
     }
     let docs = |m: &Mock| -> Vec<String> {
@@ -1084,7 +1087,10 @@ async fn rerank_evidence_mode_trims_before_splitting() {
         assert!(estimate_tokens(doc) <= 112, "{doc}");
         assert!(doc.starts_with(&format!("File: file{i:02}.rs\nLines: 1-3\n\n")));
         if i % 3 == 0 {
-            assert!(doc.contains("fn verify_token(token: &str) -> bool {"), "{doc}");
+            assert!(
+                doc.contains("fn verify_token(token: &str) -> bool {"),
+                "{doc}"
+            );
         }
     }
     let total: u64 = single_docs.iter().map(|d| estimate_tokens(d)).sum();
