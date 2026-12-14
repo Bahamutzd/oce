@@ -714,7 +714,8 @@ impl WorkspaceIndexer {
     }
 
     /// 子目录复用祖先索引：在本工作区（祖先）的索引里只检索 `prefix/` 之下的文件，返回的载荷与
-    /// [`WorkspaceIndexer::retrieve_until`] 同形（`workspace_folder` 是本工作区根，结果里的路径相对它）。
+    /// [`WorkspaceIndexer::retrieve_until`] 同形（`workspace_folder` 是本工作区根，结果里的路径相对它；
+    /// MCP 层再换成子目录自己的形式，见 [`crate::mcp_server::strip_subset_paths`]）。
     /// 就绪等待、错误态重试与 [`WorkspaceIndexer::retrieve_until`] 相同；检索全程持有运行时锁（串行）。
     pub fn retrieve_subset_until(
         &self,

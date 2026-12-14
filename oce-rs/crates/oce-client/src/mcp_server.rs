@@ -11,6 +11,7 @@
 //!
 //! 子目录复用祖先索引（`OCE_MCP_REUSE_ANCESTOR`，默认开，只在按需索引时生效）：传入的目录 X 位于本客户端已建索引的
 //! 工作区根 R 之下时，不为 X 新建索引，而在 R 的索引里只检索 `rel(X)/` 之下的文件（服务端一条只含这些 blob 的子集链）。
+//! 返回给调用方的结果换成「单独为 X 建索引」时的形式：`workspace_folder` 是 X，结果里的路径去掉 `rel(X)/` 前缀。
 //! 服务端按「相对路径 + 内容」识别文件，同一份代码在 R 与 X 下的 blob 名不同，所以只能子目录复用祖先，不能反过来。
 
 use std::collections::HashMap;
@@ -592,8 +593,16 @@ struct Target {
     guard: Option<InflightGuard>,
     /// 因超出活动上限被移出表、等待停止的按需索引器。
     evicted: Vec<Victim>,
-    /// 复用祖先索引时只检索这个子目录（相对 `indexer` 根的 posix 前缀）；`None` 为整个工作区。
-    subset: Option<String>,
+    /// 复用祖先索引时只检索的子目录；`None` 为整个工作区。
+    subset: Option<SubsetTarget>,
+}
+
+/// 复用祖先索引时一次调用的子目录视图。
+struct SubsetTarget {
+    /// 请求的目录相对祖先根（`indexer` 的根）的 posix 前缀。
+    prefix: String,
+    /// 调用方请求的目录 X（已解析）：返回的 `workspace_folder` 用它，与单独为 X 建索引时相同。
+    folder: PathBuf,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -622,6 +631,76 @@ pub fn is_within_root(path: &str, root: &str, windows: bool) -> bool {
     let root_parts = path_components(root, windows);
     let path_parts = path_components(path, windows);
     path_parts.len() >= root_parts.len() && path_parts[..root_parts.len()] == root_parts[..]
+}
+
+/// 复用祖先索引时，把祖先形式的载荷换成「单独为 X 建索引」时的形式：`workspace_folder` 是 X，
+/// `formatted_retrieval` 里的文件路径去掉 `rel(X)/` 前缀。`subset` 为 `None`（整个工作区）时原样返回。
+fn localize_payload(mut payload: RetrievalPayload, subset: Option<&SubsetTarget>) -> RetrievalPayload {
+    let Some(subset) = subset else {
+        return payload;
+    };
+    payload.workspace_folder = subset.folder.display().to_string();
+    if let Some(text) = payload.formatted_retrieval.take() {
+        payload.formatted_retrieval = Some(strip_subset_paths(&text, &subset.prefix, cfg!(windows)));
+    }
+    payload
+}
+
+/// 检索结果文本里各片段的路径去掉子目录前缀 `prefix/`（复用祖先索引时子集只含该目录下的文件，前缀必然一致）。
+///
+/// 只改路径行：服务端（Rust 与 Python 版相同）的格式是标题行之后若干片段，每段以 `Path: <路径>` 开头、紧跟
+/// `Lines: <起>-<止>`，正文每行都以右对齐的行号加制表符开头——所以「以 `Path: ` 开头且下一行以 `Lines: ` 开头」
+/// 的行只能是路径行，正文里出现的同样文字不会被改。路径按组件匹配前缀（`windows` 时不分大小写、`\` 也算分隔符），
+/// 不匹配的路径原样保留。其余字节（含换行）原样保留。
+pub fn strip_subset_paths(text: &str, prefix: &str, windows: bool) -> String {
+    const PATH_LINE: &str = "Path: ";
+    const LINES_LINE: &str = "Lines: ";
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let stripped = line
+            .strip_prefix(PATH_LINE)
+            .filter(|_| {
+                lines
+                    .get(index + 1)
+                    .is_some_and(|next| next.starts_with(LINES_LINE))
+            })
+            .and_then(|path| strip_path_prefix(path, prefix, windows));
+        match stripped {
+            Some(rest) => {
+                out.push_str(PATH_LINE);
+                out.push_str(rest);
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// `path` 以前缀 `prefix` 的各级目录开头时返回其余部分（非空）；否则 `None`。
+fn strip_path_prefix<'a>(path: &'a str, prefix: &str, windows: bool) -> Option<&'a str> {
+    let mut rest = path;
+    for part in prefix.split('/').filter(|part| !part.is_empty()) {
+        let head = rest.get(..part.len())?;
+        let same = if windows {
+            head.to_lowercase() == part.to_lowercase()
+        } else {
+            head == part
+        };
+        if !same {
+            return None;
+        }
+        let after = &rest[part.len()..];
+        rest = match after.strip_prefix('/') {
+            Some(next) => next,
+            None if windows => after.strip_prefix('\\')?,
+            None => return None,
+        };
+    }
+    (!rest.is_empty() && rest.len() < path.len()).then_some(rest)
 }
 
 /// `path` 位于祖先 `root` 之下时，返回它相对 `root` 的 posix 前缀（`dtp_web/src`）；等于 `root` 或不在其下时为 `None`。
@@ -1335,9 +1414,7 @@ impl OceMcpServer {
                     })));
                 }
             }
-            if let Some(resolved) =
-                self.bind_ancestor(kind, ancestor, key, prefix, &requested_key)?
-            {
+            if let Some(resolved) = self.bind_ancestor(kind, ancestor, key, prefix, requested)? {
                 return Ok(Some(resolved));
             }
         }
@@ -1382,9 +1459,10 @@ impl OceMcpServer {
         ancestor: &Path,
         key: String,
         prefix: String,
-        requested_key: &str,
+        requested: &Path,
     ) -> Result<Option<Resolved>, String> {
         let core = &self.core;
+        let requested_key = path_key(&requested.to_string_lossy(), cfg!(windows));
         let resolved = match kind {
             AncestorKind::Static(root) => self.static_target(&root)?,
             AncestorKind::Active | AncestorKind::Stored(_) => {
@@ -1404,18 +1482,28 @@ impl OceMcpServer {
                 }
             }
         };
-        let Resolved::Ready(mut target) = resolved else {
-            // 祖先的旧实例还在退出：等它结束后重新解析（届时再绑定）。
-            return Ok(Some(resolved));
+        let mut target = match resolved {
+            Resolved::Ready(target) => target,
+            // 祖先的旧实例还在退出：等它结束后重新解析（届时再绑定）；超时返回的 indexing 载荷报 X 自己的目录。
+            Resolved::Stopping { signal, .. } => {
+                return Ok(Some(Resolved::Stopping {
+                    signal,
+                    root: requested.to_path_buf(),
+                }));
+            }
+            other @ Resolved::Probe(_) => return Ok(Some(other)),
         };
-        target.subset = Some(prefix);
+        target.subset = Some(SubsetTarget {
+            prefix,
+            folder: requested.to_path_buf(),
+        });
         let mut table = lock(&core.ondemand);
         let idle = !table.closed
             && table
                 .entries
-                .get(requested_key)
+                .get(&requested_key)
                 .is_some_and(|entry| entry.inflight.load(Ordering::SeqCst) == 0);
-        if idle && let Some(victim) = retire_entry(&mut table, requested_key) {
+        if idle && let Some(victim) = retire_entry(&mut table, &requested_key) {
             tracing::info!(
                 "{} 改用祖先 {} 的索引，停止它单独的按需索引（状态库保留）",
                 victim.indexer.root().display(),
@@ -1524,12 +1612,11 @@ impl OceMcpServer {
         // 与异步入口一样在后台完成淘汰：旧实例的整个同步可能要很久，不能让无关工作区的请求陪着等。
         // `stopping` 记录会阻止被淘汰的工作区在旧实例退出前被重复创建。
         self.core.dispatch_evictions(target.evicted);
-        let result = match target.subset.as_deref() {
-            Some(prefix) => {
-                target
-                    .indexer
-                    .retrieve_subset_until(information_request, prefix, deadline)
-            }
+        let result = match target.subset.as_ref() {
+            Some(subset) => target
+                .indexer
+                .retrieve_subset_until(information_request, &subset.prefix, deadline)
+                .map(|payload| localize_payload(payload, Some(subset))),
             None => target.indexer.retrieve_until(information_request, deadline),
         }
         .map_err(|err| err.to_string());
@@ -1715,7 +1802,8 @@ impl ServerHandler for OceMcpServer {
                     // 预算耗尽仍未拿到名额：索引未就绪就按 indexing 返回；已就绪则只是名额被
                     // 其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
                     if !indexer.is_ready() {
-                        early_payload = Some(indexer.unready_payload(indexer.unready_status()));
+                        let payload = indexer.unready_payload(indexer.unready_status());
+                        early_payload = Some(localize_payload(payload, subset.as_ref()));
                         None
                     } else {
                         gate.acquire_owned().await.ok()
@@ -1732,19 +1820,21 @@ impl ServerHandler for OceMcpServer {
                 let _permit = permit;
                 let _guard = guard;
                 // 已持有本工作区名额：读读并发开启时按快照在锁外检索（同时在途不超过名额数）。
-                let outcome = match (subset.as_deref(), parallel) {
-                    (Some(prefix), true) => indexer.retrieve_subset_snapshot_until(
+                let outcome = match (subset.as_ref(), parallel) {
+                    (Some(subset), true) => indexer.retrieve_subset_snapshot_until(
                         &information_request,
-                        prefix,
+                        &subset.prefix,
                         deadline,
                     ),
-                    (Some(prefix), false) => {
-                        indexer.retrieve_subset_until(&information_request, prefix, deadline)
+                    (Some(subset), false) => {
+                        indexer.retrieve_subset_until(&information_request, &subset.prefix, deadline)
                     }
                     (None, true) => indexer.retrieve_snapshot_until(&information_request, deadline),
                     (None, false) => indexer.retrieve_until(&information_request, deadline),
                 };
-                outcome.map_err(|err| err.to_string())
+                outcome
+                    .map(|payload| localize_payload(payload, subset.as_ref()))
+                    .map_err(|err| err.to_string())
             })
             .await;
             match outcome {
