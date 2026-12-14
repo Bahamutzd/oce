@@ -1148,3 +1148,48 @@ async fn unknown_identity_with_empty_meta_still_refuses() {
     assert!(err.to_string().contains("空的"), "{err}");
     assert_eq!(stored(&db).len(), 10);
 }
+
+/// 补回正文宣布完成之前做全表核验：游标已在末尾（例如旧版本跳过缺失正文后留下的非零游标）、
+/// 前面却还有空正文行时，不回到 local，游标归零、保持 refilling 重补一遍。
+#[tokio::test]
+async fn refill_final_check_catches_rows_behind_stale_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 3), dim)).collect();
+    write_meta(&meta, &items);
+    write_meta_blobs(&meta, &[blob(1), blob(2), blob(3)]);
+    write_meta_identity(&meta, "id-d");
+    {
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        drop(s);
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        settle(&s).await;
+    }
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        kv_set(&conn, META_STATE, Some("refilling")).unwrap();
+        kv_set(&conn, META_CURSOR, Some("1000000")).unwrap();
+    }
+    let off = ContentOptions {
+        meta_db: Some(meta.clone()),
+        dedup: false,
+        vacuum: false,
+        ..Default::default()
+    };
+    let s = open_content(&db, dim, false, off.clone()).await.unwrap();
+    task_done(&s).await;
+    assert_eq!(s.content_stat().state, "refilling", "{:?}", s.content_stat());
+    assert!(stored(&db).iter().all(|(_, c)| c.is_empty()), "游标之前的行没被补");
+    drop(s);
+    // 游标已归零：下一次启动完整补一遍。
+    let s = open_content(&db, dim, false, off).await.unwrap();
+    settle(&s).await;
+    assert_eq!(s.content_stat().state, "local");
+    assert!(stored(&db).iter().all(|(_, c)| !c.is_empty()));
+}

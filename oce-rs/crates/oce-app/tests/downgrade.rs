@@ -239,3 +239,52 @@ async fn rollback_procedure_end_to_end() {
         .unwrap();
     c.shutdown().await;
 }
+
+/// 降级前实际检查向量库：有有效索引的元数据库找不到向量文件、或向量库里有空正文行（即使记录的状态是 local）都拒绝。
+#[tokio::test]
+async fn downgrade_inspects_vector_file_for_real() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let c = build(root, false).await;
+    let names = c
+        .retrieval
+        .batch_upload(files(), None)
+        .await
+        .unwrap()
+        .blob_names;
+    c.retrieval.checkpoint(None, names, vec![]).await.unwrap();
+    c.shutdown().await;
+    drop(c);
+    let s = settings(root, false);
+    let ok = downgrade(&s, false).await.unwrap();
+    assert!(ok.blocker.is_none(), "{:?}", ok.blocker);
+    assert!(ok.db.has_chunks);
+
+    // 向量库文件找不到（MILVUS_ENDPOINT 指错 / 文件丢失）：不能当成 local。
+    let file = vectors_db(root);
+    let moved = root.join("moved.db");
+    std::fs::rename(&file, &moved).unwrap();
+    let plan = downgrade(&s, false).await.unwrap();
+    assert!(plan.blocker.as_deref().unwrap().contains("找不到向量库文件"));
+    assert!(!file.exists(), "预演不创建文件");
+    let err = downgrade(&s, true).await.unwrap_err();
+    assert!(err.to_string().contains("找不到向量库文件"), "{err}");
+    std::fs::rename(&moved, &file).unwrap();
+
+    // 记录的状态是 local，但有空正文行（历史错误状态）：同样拒绝，且不改元数据库。
+    let url = format!("sqlite+aiosqlite:///{}", file.display());
+    let pool = oce_db::connect(&url, 1, 0).await.unwrap();
+    let DbPool::Sqlite(sqlite) = &pool else {
+        panic!()
+    };
+    sqlx::query("UPDATE chunks SET content = '' WHERE rowid = (SELECT MIN(rowid) FROM chunks)")
+        .execute(sqlite)
+        .await
+        .unwrap();
+    pool.close().await;
+    let plan = downgrade(&s, false).await.unwrap();
+    assert!(plan.blocker.as_deref().unwrap().contains("正文为空"));
+    let err = downgrade(&s, true).await.unwrap_err();
+    assert!(err.to_string().contains("正文为空"), "{err}");
+    assert_eq!(downgrade(&s, false).await.unwrap().db.from_version, Some(8));
+}

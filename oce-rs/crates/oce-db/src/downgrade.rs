@@ -243,6 +243,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use sqlx::migrate::Migrator;
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 
     use super::*;
     use crate::{connect_and_migrate, migrate};
@@ -510,5 +511,106 @@ mod tests {
             .await
             .unwrap();
         assert!(downgrade_to_v7(&empty, false).await.is_err());
+    }
+
+    fn file_url(path: &Path) -> String {
+        format!("sqlite+aiosqlite:///{}", path.display())
+    }
+
+    /// 配错到别的使用 SQLx 的项目（恰好也有 0008、有同名表列）：版本集合或 checksum 对不上就拒绝，一个字节都不改。
+    #[tokio::test]
+    async fn downgrade_refuses_foreign_sqlx_database() {
+        let dir = temp_dir("foreign");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("other.db");
+        {
+            let pool = SqlitePool::connect(&format!("sqlite://{}?mode=rwc", path.display()))
+                .await
+                .unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, \
+                 installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, success BOOLEAN NOT NULL, \
+                 checksum BLOB NOT NULL, execution_time BIGINT NOT NULL);\
+                 CREATE TABLE chains (chain_id TEXT, last_used_at TEXT);",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            for v in 1..=8 {
+                sqlx::query(
+                    "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \
+                     VALUES (?, 'x', 1, x'0102', 0)",
+                )
+                .bind(v)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            pool.close().await;
+        }
+        let before = std::fs::read(&path).unwrap();
+        let url = file_url(&path);
+        for apply in [false, true] {
+            let pool = crate::connect_for_downgrade(&url, apply).await.unwrap();
+            let err = downgrade_to_v7(&pool, apply).await.unwrap_err();
+            assert!(err.to_string().contains("checksum"), "{err}");
+            pool.close().await;
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before, "拒绝时不改库");
+
+        // 版本集合对不上（缺 0003）同样拒绝，哪怕 checksum 都对得上。
+        let (mem, a) = memory_db().await;
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 3")
+            .execute(&a)
+            .await
+            .unwrap();
+        let err = downgrade_to_v7(&mem, true).await.unwrap_err();
+        assert!(err.to_string().contains("版本集合"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 预演：只读连接，不创建文件、不改日志模式（回滚日志模式的库不会被切成 WAL）、库字节不变；
+    /// 文件不存在时报错且不创建；`apply` 才写，并且仍不切日志模式。
+    #[tokio::test]
+    async fn downgrade_preview_is_read_only_and_keeps_journal_mode() {
+        let dir = temp_dir("readonly");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oce.db");
+        let url = file_url(&path);
+        assert!(crate::connect_for_downgrade(&url, false).await.is_err());
+        assert!(!path.exists(), "不创建文件");
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Delete);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            migrate(&DbPool::Sqlite(pool.clone())).await.unwrap();
+            pool.close().await;
+        }
+        let header = |p: &Path| std::fs::read(p).unwrap()[18];
+        assert_eq!(header(&path), 1, "回滚日志模式");
+        let before = std::fs::read(&path).unwrap();
+        let pool = crate::connect_for_downgrade(&url, false).await.unwrap();
+        let plan = downgrade_to_v7(&pool, true).await;
+        // 只读连接上即便误传 apply 也写不进去。
+        assert!(plan.is_err(), "只读连接不能写");
+        let plan = downgrade_to_v7(&pool, false).await.unwrap();
+        assert_eq!(plan.statements.len(), 2, "{plan:?}");
+        assert!(!plan.has_chunks);
+        pool.close().await;
+        assert_eq!(std::fs::read(&path).unwrap(), before, "预演不改库");
+        assert!(!dir.join("oce.db-wal").exists());
+
+        let pool = crate::connect_for_downgrade(&url, true).await.unwrap();
+        let done = downgrade_to_v7(&pool, true).await.unwrap();
+        assert!(done.applied);
+        pool.close().await;
+        assert_eq!(header(&path), 1, "apply 也不切日志模式");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
