@@ -27,6 +27,7 @@ use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig
 use crate::embedder::{EmbedderConfig, OpenAIEmbedder};
 use crate::http::warm_up;
 use crate::rate_limiter::estimate_tokens;
+use crate::rerank_input::{RerankInputConfig, RerankInputMode};
 use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
 use crate::reranker::{OpenAIReranker, RerankerConfig};
 use crate::test_util::spawn;
@@ -974,6 +975,7 @@ fn rerank_config(channels: Vec<RerankChannelConfig>, top_n: usize) -> RerankPool
         min_score: 0.0,
         instruct: None,
         char_budget: 32_000,
+        input: RerankInputConfig::default(),
         score_precision: 3,
         cache_size: 0,
         cache_ttl_seconds: 600.0,
@@ -1012,6 +1014,85 @@ async fn rerank_split_matches_unsplit_result() {
     // 不拆分的单渠道池也一致。
     let unsplit = rerank_pool(vec![rerank_channel(2, 1, &base2, "m")], 5);
     assert_eq!(unsplit.rerank("query", candidates).await.unwrap(), expected);
+}
+
+/// evidence 输入模式：渠道池先整体裁剪再拆批，发送的文本与单条凭据重排器相同、结果一致；
+/// 返回给调用方的仍是完整正文；`input_cost` 与实际发送的文本一致。
+#[tokio::test]
+async fn rerank_evidence_mode_trims_before_splitting() {
+    let (m1, m2) = (Mock::new(1), Mock::new(1));
+    let (base1, base2) = (serve(&m1).await, serve(&m2).await);
+    let candidates: Vec<SearchHit> = (0..9)
+        .map(|i| {
+            let filler = "    let unrelated_value = compute_something_else(input);\n".repeat(40);
+            let target = if i % 3 == 0 {
+                "fn verify_token(token: &str) -> bool {\n    token_cache.contains(token)\n}\n"
+            } else {
+                "fn other() {}\n"
+            };
+            SearchHit {
+                content: format!("{filler}{target}{filler}"),
+                ..hit(&format!("file{i:02}"))
+            }
+        })
+        .collect();
+    let input = RerankInputConfig {
+        mode: RerankInputMode::Evidence,
+        token_budget: 1_000,
+        ..RerankInputConfig::default()
+    };
+    let query = "verify_token 在哪里校验";
+    let mut cfg = RerankerConfig::new(format!("{base1}/v1/rerank"), "k".into(), "m".into());
+    cfg.top_n = 5;
+    cfg.min_score = 0.0;
+    cfg.cache_size = 0;
+    cfg.input = input.clone();
+    let single = OpenAIReranker::new(cfg, None).unwrap();
+    let expected = single.rerank(query, candidates.clone()).await.unwrap();
+
+    let mut channel = rerank_channel(1, 1, &base2, "m");
+    channel.max_batch_size = Some(4);
+    let mut config = rerank_config(vec![channel], 5);
+    config.input = input;
+    let pool = ChannelPoolReranker::new(config, None)
+        .unwrap()
+        .with_policy(fast_policy());
+    let got = pool.rerank(query, candidates.clone()).await.unwrap();
+    assert_eq!(got, expected);
+    // 返回的是完整正文。
+    for h in &got {
+        let original = candidates.iter().find(|c| c.blob_name == h.blob_name).unwrap();
+        assert_eq!(h.content, original.content);
+    }
+    let docs = |m: &Mock| -> Vec<String> {
+        m.bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b["documents"].as_array().unwrap().clone())
+            .map(|d| d.as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (single_docs, mut pool_docs) = (docs(&m1), docs(&m2));
+    assert_eq!(m2.calls(), 3, "9 篇、每批 4 篇");
+    pool_docs.sort();
+    let mut sorted = single_docs.clone();
+    sorted.sort();
+    assert_eq!(pool_docs, sorted, "拆批不改变发送文本");
+    // 9 篇共 1000 token：每篇约 111 token，含命中的候选保留了命中处。
+    for (i, doc) in single_docs.iter().enumerate() {
+        assert!(estimate_tokens(doc) <= 112, "{doc}");
+        assert!(doc.starts_with(&format!("File: file{i:02}.rs\nLines: 1-3\n\n")));
+        if i % 3 == 0 {
+            assert!(doc.contains("fn verify_token(token: &str) -> bool {"), "{doc}");
+        }
+    }
+    let total: u64 = single_docs.iter().map(|d| estimate_tokens(d)).sum();
+    assert!(total <= 1_000, "{total}");
+    let sent_chars: usize = single_docs.iter().map(|d| d.chars().count()).sum();
+    let cost = (sent_chars, usize::try_from(total).unwrap());
+    assert_eq!(single.input_cost(query, &candidates).await, Some(cost));
+    assert_eq!(pool.input_cost(query, &candidates).await, Some(cost));
 }
 
 #[tokio::test]

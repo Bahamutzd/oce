@@ -27,9 +27,8 @@ use crate::channel_pool::{
 use crate::http::{Ticket, client_for_proxy};
 use crate::rate_limiter::estimate_tokens;
 use crate::rerank_cache::{RerankCache, cache_key, round_score};
-use crate::reranker::{
-    hits_from_cache, meta_tokens, parse_scores_strict, post_rerank, select_top, slim_hits,
-};
+use crate::rerank_input::{RerankInputConfig, documents_cost, rerank_documents};
+use crate::reranker::{hits_from_cache, meta_tokens, parse_scores_strict, post_rerank, select_top};
 use crate::usage::UsageReporter;
 
 /// 重排渠道的调用参数。
@@ -62,8 +61,10 @@ pub struct RerankPoolConfig {
     pub min_score: f64,
     /// 已按「环境变量 → 分组 model 默认值」解析好的指令。
     pub instruct: Option<String>,
-    /// 发送文档的总字符预算。
+    /// 发送文档的总字符预算（`chars` 输入模式用）。
     pub char_budget: usize,
+    /// 送给重排模型的文档怎么裁剪（`RERANK_INPUT_*`，整组一致）。
+    pub input: RerankInputConfig,
     pub score_precision: usize,
     pub cache_size: usize,
     pub cache_ttl_seconds: f64,
@@ -84,6 +85,8 @@ pub struct ChannelPoolReranker {
     set: ChannelSet,
     clients: Vec<RerankChannelClient>,
     cache: Option<RerankCache>,
+    /// 缓存键里的输入裁剪标识（模式与参数），构造时算好。
+    input_tag: String,
 }
 
 impl ChannelPoolReranker {
@@ -127,11 +130,13 @@ impl ChannelPoolReranker {
             });
         }
         let cache = RerankCache::new(config.cache_size, config.cache_ttl_seconds);
+        let input_tag = config.input.cache_tag(config.char_budget);
         Ok(Self {
             config,
             set: ChannelSet::new(specs, PoolPolicy::default()),
             clients,
             cache,
+            input_tag,
         })
     }
 
@@ -155,6 +160,11 @@ impl ChannelPoolReranker {
     /// 各渠道的运行时统计 + 观测字段（重排请求都记为查询流量）。
     pub fn channel_runtime(&self) -> Vec<ChannelRuntimeReport> {
         self.set.runtime()
+    }
+
+    /// 按输入裁剪配置生成发送文本，返回 (文档文本, 对应的原始下标)；拆批之前整体裁剪，拆分不改变文本。
+    fn slim_documents(&self, query: &str, hits: &[SearchHit]) -> (Vec<String>, Vec<usize>) {
+        rerank_documents(query, hits, self.config.char_budget, &self.config.input)
     }
 }
 
@@ -245,6 +255,11 @@ impl Reranker for ChannelPoolReranker {
     async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
         self.run(query, hits).await
     }
+
+    /// 按本组的输入裁剪规则算一遍发送文本的量（与 `run` 发送的文档相同，各子请求合计）。
+    async fn input_cost(&self, query: &str, hits: &[SearchHit]) -> Option<(usize, usize)> {
+        Some(documents_cost(&self.slim_documents(query, hits).0))
+    }
 }
 
 impl ChannelPoolReranker {
@@ -259,10 +274,15 @@ impl ChannelPoolReranker {
         }
         let config = &self.config;
         let top_n = config.top_n;
-        let key = self
-            .cache
-            .as_ref()
-            .map(|_| cache_key(query, &config.model, config.instruct.as_deref(), &hits));
+        let key = self.cache.as_ref().map(|_| {
+            cache_key(
+                query,
+                &config.model,
+                config.instruct.as_deref(),
+                &self.input_tag,
+                &hits,
+            )
+        });
         if let (Some(cache), Some(key)) = (&self.cache, &key) {
             if let Some(cached) = cache.get(key) {
                 return Ok(RerankOutcome {
@@ -271,7 +291,7 @@ impl ChannelPoolReranker {
                 });
             }
         }
-        let (documents, keep) = slim_hits(&hits, config.char_budget);
+        let (documents, keep) = self.slim_documents(query, &hits);
         if documents.is_empty() {
             return Ok(passthrough(hits.into_iter().take(top_n).collect()));
         }

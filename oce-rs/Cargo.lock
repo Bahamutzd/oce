@@ -1902,6 +1902,7 @@ dependencies = [
  "hex",
  "oce-config",
  "oce-core",
+ "oce-intent",
  "reqwest",
  "serde",
  "serde_json",

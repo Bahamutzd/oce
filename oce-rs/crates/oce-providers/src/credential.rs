@@ -32,6 +32,7 @@ use crate::embedder::{
 use crate::http::{WarmTarget, client_for_proxy, note_query_activity};
 use crate::intent::{OpenAIIntentProvider, TypeSafeIntentConfig, TypeSafeIntentProvider};
 use crate::llm_client::{LLMClientConfig, OpenAICompatibleLLMClient};
+use crate::rerank_input::RerankInputConfig;
 use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
 use crate::reranker::{OpenAIReranker, RerankerConfig, default_rerank_instruction};
 
@@ -464,6 +465,12 @@ fn apply_determinism(config: &mut RerankerConfig, fb: &RerankSettings) {
     }
 }
 
+/// 重排输入的裁剪方式与预算（`RERANK_INPUT_*`），单条凭据与分组两条路径一致。
+fn apply_input(config: &mut RerankerConfig, fb: &RerankSettings) {
+    config.char_budget = fb.input_char_budget;
+    config.input = RerankInputConfig::from_settings(fb);
+}
+
 pub struct CredentialConfiguredReranker {
     resolver: Arc<dyn CredentialResolver>,
     fallback: RerankSettings,
@@ -566,14 +573,14 @@ impl CredentialConfiguredReranker {
         let instruct = non_empty(&fb.instruct)
             .map(str::to_owned)
             .or_else(|| default_rerank_instruction(&group.model).map(str::to_owned));
-        let defaults = RerankerConfig::new(String::new(), String::new(), group.model.clone());
         let mut pool = ChannelPoolReranker::new(
             RerankPoolConfig {
                 model: group.model.clone(),
                 top_n: positive_usize(group.top_n, fb.top_n),
                 min_score: group.min_score.unwrap_or(fb.min_score),
                 instruct,
-                char_budget: defaults.char_budget,
+                char_budget: fb.input_char_budget,
+                input: RerankInputConfig::from_settings(fb),
                 score_precision: fb.score_precision,
                 cache_size: fb.cache_size,
                 cache_ttl_seconds: fb.cache_ttl_seconds,
@@ -617,6 +624,7 @@ impl CredentialConfiguredReranker {
             config.credential_id = c.id;
             config.instruct = fb.instruct.clone().filter(|i| !i.is_empty());
             apply_determinism(&mut config, fb);
+            apply_input(&mut config, fb);
             config
         } else {
             let key = non_empty(&fb.api_key).or_else(|| non_empty(&self.fallback_embedding_key));
@@ -630,6 +638,7 @@ impl CredentialConfiguredReranker {
             config.timeout_seconds = fb.timeout_seconds;
             config.instruct = fb.instruct.clone().filter(|i| !i.is_empty());
             apply_determinism(&mut config, fb);
+            apply_input(&mut config, fb);
             config
         };
         let warm = rerank_warm_target(&config.endpoint, &config.api_key)?;
@@ -672,6 +681,12 @@ impl Reranker for CredentialConfiguredReranker {
         let delegate = self.delegate.get_or_init(|| self.build()).await?;
         delegate.note_activity();
         delegate.reranker.rerank_checked(query, hits).await
+    }
+
+    /// 转发给当前委托（Noop 不提供）；凭据解析失败时不提供，由随后的 `rerank_checked` 报错。
+    async fn input_cost(&self, query: &str, hits: &[SearchHit]) -> Option<(usize, usize)> {
+        let delegate = self.delegate.get_or_init(|| self.build()).await.ok()?;
+        delegate.reranker.input_cost(query, hits).await
     }
 }
 
@@ -1327,6 +1342,47 @@ mod tests {
             r.rerank("q", vec![hit("a"), hit("b")]).await.unwrap().len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn reranker_input_settings_reach_the_delegate() {
+        let (_hits, base) = start().await;
+        let resolver = Arc::new(MemResolver::default());
+        let long = SearchHit {
+            content: "x = 1\n".repeat(2_000),
+            ..hit("a")
+        };
+        let one = std::slice::from_ref(&long);
+        let settings = RerankSettings {
+            endpoint: format!("{base}/v1/rerank"),
+            api_key: Some("k".into()),
+            ..RerankSettings::default()
+        };
+        // 默认 chars 模式：32000 字符预算，1.2 万字符的候选原样发送。
+        let chars = CredentialConfiguredReranker::new(resolver.clone(), settings.clone(), None, None);
+        let full = crate::reranker::document_text(&long).chars().count();
+        assert_eq!(chars.input_cost("q", one).await.map(|c| c.0), Some(full));
+        let small = RerankSettings {
+            input_char_budget: 1_000,
+            ..settings.clone()
+        };
+        let small = CredentialConfiguredReranker::new(resolver.clone(), small, None, None);
+        assert_eq!(small.input_cost("q", one).await.map(|c| c.0), Some(1_000));
+        let evidence = RerankSettings {
+            input_mode: "evidence".into(),
+            input_max_doc_tokens: 100,
+            ..settings.clone()
+        };
+        let evidence = CredentialConfiguredReranker::new(resolver.clone(), evidence, None, None);
+        let (_, tokens) = evidence.input_cost("q", one).await.unwrap();
+        assert!(tokens <= 100, "{tokens}");
+        // 未启用（Noop）不提供输入量。
+        let disabled = RerankSettings {
+            enabled: false,
+            ..settings
+        };
+        let disabled = CredentialConfiguredReranker::new(resolver, disabled, None, None);
+        assert_eq!(disabled.input_cost("q", one).await, None);
     }
 
     fn llm_settings(base: &str, key: &str) -> LLMSettings {

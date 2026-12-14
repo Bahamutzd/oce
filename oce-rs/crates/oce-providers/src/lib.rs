@@ -14,6 +14,7 @@ mod intent;
 mod llm_client;
 mod rate_limiter;
 mod rerank_cache;
+mod rerank_input;
 mod rerank_pool;
 mod reranker;
 mod usage;
@@ -47,6 +48,7 @@ pub use intent::{
 };
 pub use llm_client::{LLMClientConfig, OpenAICompatibleLLMClient};
 pub use rate_limiter::{TokenRateLimiter, estimate_tokens};
+pub use rerank_input::{EvidenceFallback, RerankInputConfig, RerankInputMode};
 pub use rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
 pub use reranker::{OpenAIReranker, RerankerConfig};
 pub use usage::UsageReporter;
