@@ -21,6 +21,7 @@ use crate::api::{
     BatchUploadResult, BlobStatusResult, BlobUpload, CheckpointResult, FindMissingResult,
     RetrievalApi, RetrieveResult,
 };
+use crate::gc::ChainUsageRecorder;
 use crate::indexing::{IndexingService, IngestItem};
 use crate::runtime::RetrievalRuntime;
 
@@ -108,6 +109,8 @@ pub struct RetrievalService {
     /// 同步嵌入同时在途的 blob 组数（`embedding.sync_group_concurrency`）。
     sync_group_concurrency: usize,
     added_cache: AddedScopeCache,
+    /// 检索按 checkpoint 使用链时刷新 `last_used_at`（GC 据此不把只检索、不同步的链判为过期）。
+    chain_usage: ChainUsageRecorder,
 }
 
 /// `RetrievalService` 的装配依赖。
@@ -137,6 +140,7 @@ impl RetrievalService {
             sync_group_concurrency,
         } = deps;
         Self {
+            chain_usage: ChainUsageRecorder::new(uow_factory.clone()),
             uow_factory,
             lookup,
             indexing,
@@ -234,7 +238,9 @@ impl RetrievalService {
             Some(token) => {
                 let (chain_id, _) = Chain::parse_checkpoint_token(token)
                     .ok_or_else(|| OceError::InvalidCheckpointToken(token.to_owned()))?;
-                Some(self.chain_members_or_reset(&chain_id).await?)
+                let members = self.chain_members_or_reset(&chain_id).await?;
+                self.chain_usage.note(&chain_id);
+                Some(members)
             }
             None if added.is_empty() => {
                 return Err(OceError::ScopeRequired(
