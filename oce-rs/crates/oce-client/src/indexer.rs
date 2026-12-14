@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::context::{RetrievalLease, RetrievalScope};
+use crate::context::{CommittedCheckpoint, RetrievalLease, RetrievalScope};
 use crate::error::{ClientError, ClientResult};
 use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::RetrievalResult;
@@ -50,6 +50,11 @@ pub trait IndexerRuntime: Send {
     ) -> ClientResult<RetrievalResult> {
         let _ = lost_checkpoint_id;
         self.retrieve(query)
+    }
+    /// 快速重开：状态库里已提交、服务端确认仍存在的 checkpoint（见
+    /// [`crate::context::WorkspaceContext::committed_checkpoint`]）；默认 `None`（照常等首次同步）。
+    fn committed_checkpoint(&mut self) -> ClientResult<Option<CommittedCheckpoint>> {
+        Ok(None)
     }
 }
 
@@ -93,6 +98,10 @@ impl IndexerRuntime for ClientRuntime {
     ) -> ClientResult<RetrievalResult> {
         self.context()?
             .retrieve_after_lost(query, RetrievalScope::Workspace, lost_checkpoint_id)
+    }
+
+    fn committed_checkpoint(&mut self) -> ClientResult<Option<CommittedCheckpoint>> {
+        self.context()?.committed_checkpoint()
     }
 }
 
@@ -219,6 +228,10 @@ pub struct RetrievalPayload {
     pub message: Option<String>,
 }
 
+/// 快速重开时用上次提交的 checkpoint 检索（首次全量对账尚未完成）的结果附带的提示，沿用 indexing 提示的写法。
+pub const REOPEN_SYNCING_MESSAGE: &str =
+    "Workspace indexing is still in progress; results may not include the latest changes.";
+
 impl RetrievalPayload {
     /// 工作区暂时无法服务（例如旧实例仍在退出）时的 indexing 载荷，与未就绪时 `retrieve` 的载荷一致。
     pub fn indexing(workspace_folder: String) -> Self {
@@ -272,11 +285,17 @@ struct State {
     runtime_closed: bool,
     /// 首次 `wait_stopped` 的时刻（监听线程宽限期的起点）。
     stop_wait_started: Option<Instant>,
+    /// 快速重开：首次全量同步成功之前可直接检索的已提交 checkpoint（只在开关打开时由同步线程发布）。
+    reopen: Option<Arc<CommittedCheckpoint>>,
+    /// 已探测过可否快速重开（每个实例只在首次全量同步前探测一次）。
+    reopen_probed: bool,
 }
 
 impl State {
     fn new() -> Self {
         Self {
+            reopen: None,
+            reopen_probed: false,
             stop: false,
             started: false,
             initialized: false,
@@ -312,6 +331,22 @@ impl State {
             && !self.has_pending()
             && self.synced_generation >= self.requested_generation
     }
+
+    /// 未就绪但可以按快速重开检索：首次全量同步尚未成功、已发布了已提交的 checkpoint。
+    fn reopened(&self) -> Option<Arc<CommittedCheckpoint>> {
+        if self.initialized || self.stop {
+            return None;
+        }
+        self.reopen.clone()
+    }
+}
+
+/// 检索前的等待结果。
+enum Readiness {
+    Ready,
+    /// 快速重开：按上次提交的 checkpoint 检索。
+    Reopen(Arc<CommittedCheckpoint>),
+    Unready(WaitStatus),
 }
 
 struct Shared {
@@ -327,6 +362,8 @@ struct Shared {
     /// 远程请求在锁外进行（不支持租约的运行时仍在锁内检索）。
     /// 加锁顺序：先 runtime 后 state；持有 state 时绝不去拿 runtime，避免死锁；持有检索租约时不去拿 runtime。
     runtime: Mutex<Box<dyn IndexerRuntime>>,
+    /// 快速重开（`OCE_MCP_FAST_REOPEN`）：首次全量同步完成前，用状态库里已提交且服务端仍有的 checkpoint 先检索。
+    fast_reopen: bool,
     /// 缓存的忽略规则：构造要遍历目录树收集 .gitignore，watcher 每条事件都重建会在
     /// 十万级目录的仓库上造成明显卡顿。
     matcher: Mutex<Option<Arc<dyn IgnoreMatcher>>>,
@@ -356,6 +393,17 @@ pub struct WorkspaceIndexer {
 
 impl WorkspaceIndexer {
     pub fn new(settings: ClientSettings, backend: IndexerBackend, debounce_ms: u64) -> Self {
+        Self::with_fast_reopen(settings, backend, debounce_ms, false)
+    }
+
+    /// 同 [`WorkspaceIndexer::new`]；`fast_reopen` 为真时，首次全量同步完成前若状态库里有已提交、服务端确认仍存在的
+    /// checkpoint，检索直接用它（结果带 [`REOPEN_SYNCING_MESSAGE`]），不再等全量对账；否则与关闭时完全相同。
+    pub fn with_fast_reopen(
+        settings: ClientSettings,
+        backend: IndexerBackend,
+        debounce_ms: u64,
+        fast_reopen: bool,
+    ) -> Self {
         let root = resolve_path(&settings.root);
         let state_files = settings
             .state_path
@@ -371,6 +419,7 @@ impl WorkspaceIndexer {
                 state: Mutex::new(State::new()),
                 cond: Condvar::new(),
                 runtime: Mutex::new(backend.runtime),
+                fast_reopen,
                 matcher: Mutex::new(None),
                 matcher_factory: backend.matcher_factory,
                 watch_factory: backend.watch_factory,
@@ -500,6 +549,8 @@ impl WorkspaceIndexer {
                 }
                 let mut st = lock(&shared.state);
                 st.watch = None;
+                // 快照持有上下文的引用：随实例停止一起放掉（在途检索自己的租约不受影响）。
+                st.reopen = None;
                 if !st.runtime_closed {
                     st.runtime_closed = true;
                     drop(st);
@@ -538,6 +589,12 @@ impl WorkspaceIndexer {
     /// 索引已完成当前全部变更（就绪屏障已达成）。
     pub fn is_ready(&self) -> bool {
         lock(&self.shared.state).ready()
+    }
+
+    /// 现在就能检索：已就绪，或可以按快速重开检索（开关关闭时与 [`WorkspaceIndexer::is_ready`] 相同）。
+    pub fn can_retrieve(&self) -> bool {
+        let st = lock(&self.shared.state);
+        st.ready() || st.reopened().is_some()
     }
 
     /// 未就绪时 `retrieve` 返回的载荷：错误态带 `error`，其余为 `indexing` + 提示信息。
@@ -593,9 +650,31 @@ impl WorkspaceIndexer {
         let started = Instant::now();
         loop {
             let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-            let status = shared.wait_until_ready(remaining)?;
-            if status != WaitStatus::Ready {
-                return Ok(self.unready_payload(status));
+            let committed = match shared.wait_for_retrieval(remaining)? {
+                Readiness::Unready(status) => return Ok(self.unready_payload(status)),
+                Readiness::Ready => None,
+                Readiness::Reopen(committed) => Some(committed),
+            };
+            if let Some(committed) = committed {
+                // 快速重开：不拿运行时锁（后台全量同步可能正占着它），直接按已提交的 checkpoint 检索。
+                let lease = committed.lease();
+                let waited = started.elapsed();
+                match lease.retrieve(query) {
+                    Err(err) if err.status_code() == Some(404) => {
+                        // 服务端已没有这条链（被回收或同步已重建）：放弃快速重开，照常等同步完成。
+                        drop(lease);
+                        shared.drop_reopen(&committed);
+                        continue;
+                    }
+                    outcome => {
+                        log_timing(&root, waited, &outcome, true);
+                        let mut payload = retrieval_payload(root, outcome);
+                        if payload.status == "ready" {
+                            payload.message = Some(REOPEN_SYNCING_MESSAGE.to_string());
+                        }
+                        return Ok(payload);
+                    }
+                }
             }
 
             let mut runtime = lock(&shared.runtime);
@@ -631,7 +710,7 @@ impl WorkspaceIndexer {
                 }
                 outcome => outcome,
             };
-            log_timing(&root, waited, &outcome);
+            log_timing(&root, waited, &outcome, false);
             return Ok(retrieval_payload(root, outcome));
         }
     }
@@ -746,8 +825,58 @@ impl Shared {
         Some((full, rules_changed, paths, generation))
     }
 
+    /// 快速重开：首次全量同步之前探测一次状态库里已提交的 checkpoint 能否直接用于检索，能用就发布给检索线程。
+    /// 探测只是打开状态库加一次空名单 blob-status，检索线程最多等它 ready_timeout；探测失败（含网络错误）
+    /// 只是不发布，照常同步。
+    fn probe_reopen(&self) {
+        if !self.fast_reopen {
+            return;
+        }
+        {
+            let mut st = lock(&self.state);
+            if st.initialized || st.stop || std::mem::replace(&mut st.reopen_probed, true) {
+                return;
+            }
+        }
+        let probed = {
+            let mut runtime = lock(&self.runtime);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                runtime.committed_checkpoint()
+            }))
+            .unwrap_or_else(|_| Err(ClientError::State("checkpoint probe panicked".to_string())))
+        };
+        match probed {
+            Ok(Some(committed)) => {
+                let mut st = lock(&self.state);
+                if !st.initialized && !st.stop {
+                    st.reopen = Some(Arc::new(committed));
+                    self.cond.notify_all();
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::debug!(workspace = %self.root.display(), "快速重开探测失败，照常等同步: {err}");
+            }
+        }
+    }
+
+    /// 放弃已发布的快速重开 checkpoint（服务端已没有这条链）；已被换掉时不动。
+    fn drop_reopen(&self, committed: &Arc<CommittedCheckpoint>) {
+        let mut st = lock(&self.state);
+        if st
+            .reopen
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, committed))
+        {
+            st.reopen = None;
+        }
+    }
+
     fn run(&self) {
         while let Some((full, rules_changed, paths, generation)) = self.next_batch() {
+            if full {
+                self.probe_reopen();
+            }
             let outcome = {
                 let mut runtime = lock(&self.runtime);
                 if rules_changed {
@@ -779,6 +908,8 @@ impl Shared {
                 }
                 Ok(()) => {
                     st.initialized = true;
+                    // 首次全量同步已成功：之后的检索照常等就绪，不再用重开时的旧 checkpoint。
+                    st.reopen = None;
                     st.recovery_required = false;
                     st.synced_generation = st.synced_generation.max(generation);
                     st.last_error = None;
@@ -794,6 +925,19 @@ impl Shared {
     }
 
     fn wait_until_ready(&self, timeout: Option<Duration>) -> ClientResult<WaitStatus> {
+        Ok(match self.wait_until(timeout, false)? {
+            Readiness::Unready(status) => status,
+            Readiness::Ready | Readiness::Reopen(_) => WaitStatus::Ready,
+        })
+    }
+
+    /// 检索前的等待：与 `wait_until_ready` 相同，另外在首次全量同步完成前若已发布快速重开的 checkpoint，
+    /// 立即返回它（开关关闭时从不发布，结果与 `wait_until_ready` 相同）。
+    fn wait_for_retrieval(&self, timeout: Option<Duration>) -> ClientResult<Readiness> {
+        self.wait_until(timeout, true)
+    }
+
+    fn wait_until(&self, timeout: Option<Duration>, allow_reopen: bool) -> ClientResult<Readiness> {
         let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut st = lock(&self.state);
         if !st.started {
@@ -809,8 +953,12 @@ impl Shared {
             self.cond.notify_all();
         }
         while !st.ready() {
+            // 快速重开优先于错误态：首次全量同步失败时仍可用旧 checkpoint 检索（调用方已重新请求全量同步）。
+            if allow_reopen && let Some(committed) = st.reopened() {
+                return Ok(Readiness::Reopen(committed));
+            }
             if st.state == IndexState::Error && !st.has_pending() {
-                return Ok(WaitStatus::Error);
+                return Ok(Readiness::Unready(WaitStatus::Error));
             }
             match deadline {
                 None => {
@@ -819,7 +967,7 @@ impl Shared {
                 Some(deadline) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        return Ok(WaitStatus::Indexing);
+                        return Ok(Readiness::Unready(WaitStatus::Indexing));
                     }
                     st = self
                         .cond
@@ -829,7 +977,7 @@ impl Shared {
                 }
             }
         }
-        Ok(WaitStatus::Ready)
+        Ok(Readiness::Ready)
     }
 }
 
@@ -851,12 +999,18 @@ fn retrieval_payload(root: String, outcome: ClientResult<RetrievalResult>) -> Re
 }
 
 /// 诊断日志：载荷里的 `elapsed_ms` 只算远程请求本身，这里另记从进入检索到发出请求的等待（就绪等待与取快照）。
-fn log_timing(root: &str, waited: Duration, outcome: &ClientResult<RetrievalResult>) {
+fn log_timing(
+    root: &str,
+    waited: Duration,
+    outcome: &ClientResult<RetrievalResult>,
+    reopened: bool,
+) {
     if let Ok(result) = outcome {
         tracing::debug!(
             workspace = root,
             wait_ms = waited.as_millis() as u64,
             request_ms = result.elapsed_ms,
+            reopened,
             "检索完成"
         );
     }
