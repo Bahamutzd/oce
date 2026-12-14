@@ -351,10 +351,16 @@ mod tests {
         assert_eq!("ⱥ".len(), 3);
         assert_eq!(strip_path_prefix("ⱥ/src/a.rs", "Ⱥ", true), Some("src/a.rs"));
         assert_eq!(strip_path_prefix("Ⱥ/src/a.rs", "ⱥ", true), Some("src/a.rs"));
-        assert_eq!(strip_path_prefix("ⱥ\\src\\a.rs", "Ⱥ/src", true), Some("a.rs"));
+        assert_eq!(
+            strip_path_prefix("ⱥ\\src\\a.rs", "Ⱥ/src", true),
+            Some("a.rs")
+        );
         // 区分大小写时不匹配。
         assert_eq!(strip_path_prefix("ⱥ/src/a.rs", "Ⱥ", false), None);
-        assert_eq!(strip_path_prefix("DTP_Web/src/a.js", "dtp_web", false), None);
+        assert_eq!(
+            strip_path_prefix("DTP_Web/src/a.js", "dtp_web", false),
+            None
+        );
         // 多级前缀、首尾 `/`、`\` 分隔（只在 windows 规则下算分隔符）。
         assert_eq!(
             strip_path_prefix("dtp_web/src/a.js", "dtp_web/src", false),
@@ -368,10 +374,16 @@ mod tests {
             strip_path_prefix("DTP_Web\\Src/a.js", "dtp_web/src", true),
             Some("a.js")
         );
-        assert_eq!(strip_path_prefix("dtp_web\\src\\a.js", "dtp_web", false), None);
+        assert_eq!(
+            strip_path_prefix("dtp_web\\src\\a.js", "dtp_web", false),
+            None
+        );
         // 前缀等于整条路径、名字前缀相同的兄弟目录、不在前缀下、空前缀：都是 `None`。
         assert_eq!(strip_path_prefix("dtp_web/src", "dtp_web/src", false), None);
-        assert_eq!(strip_path_prefix("dtp_web/src/", "dtp_web/src", false), None);
+        assert_eq!(
+            strip_path_prefix("dtp_web/src/", "dtp_web/src", false),
+            None
+        );
         assert_eq!(strip_path_prefix("dtp_webx/a.js", "dtp_web", true), None);
         assert_eq!(strip_path_prefix("dtp_web0/a.js", "dtp_web", false), None);
         assert_eq!(strip_path_prefix("other/a.js", "dtp_web", true), None);
