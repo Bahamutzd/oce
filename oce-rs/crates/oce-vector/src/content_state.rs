@@ -89,8 +89,10 @@ mod tests {
 
         // 本版本之前建的库：没有 oce_meta 表。
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT 'x')")
-            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, content TEXT NOT NULL DEFAULT 'x')",
+        )
+        .unwrap();
         drop(conn);
         assert_eq!(read_content_state(&path).unwrap(), None);
         std::fs::remove_file(&path).unwrap();
