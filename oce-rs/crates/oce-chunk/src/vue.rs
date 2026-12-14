@@ -7,10 +7,14 @@ use oce_core::Chunk;
 use once_cell::sync::Lazy;
 use regex::Regex;
 
+use crate::cast::CastChunker;
 use crate::recursive::{RecursiveChunker, is_meaningful, line_of, line_offsets};
 use crate::spans::{cap_span, split_lines, trim_trailing_blank_lines};
 
 pub const DEFAULT_MAX_CHUNK_CHARS: usize = 6_000;
+
+static SCRIPT_LANG: Lazy<Option<Regex>> =
+    Lazy::new(|| Regex::new(r#"(?i)\blang\s*=\s*["']?([a-z]+)"#).ok());
 
 static SECTION_TAG: Lazy<Option<Regex>> =
     Lazy::new(|| Regex::new(r"(?i)<\s*(/)?\s*(template|script|style)\b[^>]*>").ok());
@@ -21,6 +25,8 @@ type Section = (String, u32, u32);
 pub struct VueChunker {
     fallback: Arc<RecursiveChunker>,
     max_chunk_chars: usize,
+    /// 实验开关 `CHUNK_VUE_SCRIPT_SPLIT`：有值表示 template 与 script 分开成片段，script 用该 AST 切块器按声明切。
+    script_splitter: Option<CastChunker>,
 }
 
 impl VueChunker {
@@ -28,7 +34,14 @@ impl VueChunker {
         Self {
             fallback,
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
+            script_splitter: None,
         }
+    }
+
+    /// 打开 script 切分（仅 `.vue`，svelte 不受影响）；`splitter` 决定窗口大小（取 `ast_max_size`）。
+    pub fn with_script_split(mut self, splitter: CastChunker) -> Self {
+        self.script_splitter = Some(splitter);
+        self
     }
 
     pub fn with_max_chunk_chars(
@@ -41,6 +54,7 @@ impl VueChunker {
         Ok(Self {
             fallback,
             max_chunk_chars,
+            script_splitter: None,
         })
     }
 
@@ -83,8 +97,15 @@ impl VueChunker {
         groups.extend(styles.iter().map(|s| (s.1, s.2, "style".to_string())));
         groups.sort_by_key(|g| g.0);
 
-        let mut chunks = Vec::new();
+        let mut expanded: Vec<(u32, u32, String)> = Vec::with_capacity(groups.len());
         for (start, end, section_type) in groups {
+            match self.split_script(start, end, &section_type, lines, language) {
+                Some(parts) => expanded.extend(parts),
+                None => expanded.push((start, end, section_type)),
+            }
+        }
+        let mut chunks = Vec::new();
+        for (start, end, section_type) in expanded {
             let trimmed = trim_trailing_blank_lines(lines, start, end);
             for (s, e, text) in cap_span(lines, start, trimmed, self.max_chunk_chars) {
                 if text.trim().is_empty() {
@@ -100,6 +121,54 @@ impl VueChunker {
         chunks
     }
 
+    /// 开关打开时把独立的 `<script>` 段按顶层声明切开；开头标签并入首段、`</script>` 并入末段
+    /// （标签与内容不分离）。写法不规整（标签与代码同行、无内文、grammar 不可用）返回 `None`，沿用整段。
+    fn split_script(
+        &self,
+        start: u32,
+        end: u32,
+        section_type: &str,
+        lines: &[&str],
+        language: &str,
+    ) -> Option<Vec<(u32, u32, String)>> {
+        let splitter = self.script_splitter.as_ref()?;
+        if language != "vue" || section_type != "script" || end < start + 2 {
+            return None;
+        }
+        let open = lines.get(start as usize - 1)?.trim();
+        let close = lines.get(end as usize - 1)?.trim();
+        if !open.to_ascii_lowercase().starts_with("<script")
+            || !open.ends_with('>')
+            || !close.eq_ignore_ascii_case("</script>")
+        {
+            return None;
+        }
+        let lang = SCRIPT_LANG
+            .as_ref()
+            .and_then(|re| re.captures(open))
+            .map(|c| c[1].to_ascii_lowercase());
+        let grammar = match lang.as_deref() {
+            Some("ts") => "typescript",
+            Some("tsx") => "tsx",
+            Some("jsx") => "jsx",
+            _ => "javascript",
+        };
+        let inner = lines[start as usize..end as usize - 1].join("\n");
+        let ranges = splitter.script_ranges(&inner, grammar)?;
+        let last = ranges.len() - 1;
+        Some(
+            ranges
+                .into_iter()
+                .enumerate()
+                .map(|(i, (a, b))| {
+                    let s = if i == 0 { start } else { a + start };
+                    let e = if i == last { end } else { b + start };
+                    (s, e, "script".to_string())
+                })
+                .collect(),
+        )
+    }
+
     fn primary_groups(
         &self,
         primary: &[&Section],
@@ -113,6 +182,10 @@ impl VueChunker {
         ) else {
             return Vec::new();
         };
+        if self.script_splitter.is_some() && language == "vue" {
+            // 开关打开：template 与 script 各自成段，互不稀释。
+            return primary.iter().map(|s| (s.1, s.2, s.0.clone())).collect();
+        }
         let crosses_style = styles.iter().any(|s| s.1 <= end && s.2 >= start);
         let mut tags: Vec<&str> = primary.iter().map(|s| s.0.as_str()).collect();
         tags.sort_unstable();

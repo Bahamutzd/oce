@@ -231,6 +231,12 @@ pub struct ChunkingSettings {
     /// 为 chunk 记录结构上下文（作用域链 / 标题路径）并写进嵌入文本。默认关闭：真实模型评测里
     /// 两份基准都没有收益（见 tools/realmodel/quality-experiments.md 第五节）。改动后需重建索引。
     pub scope_enabled: bool,
+    /// Java 类体超过 `ast_max_size` 时按成员（方法、构造器、内部类、字段组）切分，并把所属类的签名写进 chunk 的 scope。
+    /// 默认关闭（切块结果与不设时逐位相同）；改动后需重建索引。
+    pub java_method_split: bool,
+    /// Vue 的 template 与 script 分开成片段，script 按顶层声明/函数/options API 的方法切分。
+    /// 默认关闭（切块结果与不设时逐位相同）；改动后需重建索引。
+    pub vue_script_split: bool,
 }
 
 impl Default for ChunkingSettings {
@@ -241,6 +247,8 @@ impl Default for ChunkingSettings {
             ast_max_size: 1_500,
             ast_overlap: 0,
             scope_enabled: false,
+            java_method_split: false,
+            vue_script_split: false,
         }
     }
 }

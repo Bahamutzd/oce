@@ -31,12 +31,19 @@ impl LanguageChunkerRouter {
         let fallback = Arc::new(RecursiveChunker::new(size, overlap).unwrap_or_default());
         // ast_max_size 已钳到 >= 1，构造不会失败；万一失败退化为默认窗口大小的同款构造。
         let cast = CastChunker::new(settings.ast_max_size.max(1), fallback.clone())
-            .unwrap_or_else(|_| CastChunker::default_with(fallback.clone()));
+            .unwrap_or_else(|_| CastChunker::default_with(fallback.clone()))
+            .with_java_method_split(settings.java_method_split);
+        let mut vue = VueChunker::new(fallback.clone());
+        if settings.vue_script_split {
+            let splitter = CastChunker::new(settings.ast_max_size.max(1), fallback.clone())
+                .unwrap_or_else(|_| CastChunker::default_with(fallback.clone()));
+            vue = vue.with_script_split(splitter);
+        }
         Self {
             cast,
             markdown: MarkdownChunker::new(fallback.clone()),
             jsp: JspChunker::new(fallback.clone()),
-            vue: VueChunker::new(fallback.clone()),
+            vue,
             fallback,
             scope_enabled: settings.scope_enabled,
         }

@@ -39,12 +39,19 @@ pub struct CastChunker {
     fallback: Arc<RecursiveChunker>,
     max_chunk_chars: usize,
     min_chunk_chars: usize,
+    /// 实验开关：Java 类体超过窗口时按成员切分（`CHUNK_JAVA_METHOD_SPLIT`），默认关闭。
+    java_method_split: bool,
 }
 
 struct Ctx<'a> {
     nws: &'a [u32],
     max: usize,
     intact: usize,
+    /// Java 成员级切分：超窗口的类型声明（类/接口/枚举/record/注解类型）不再整体保留，
+    /// 展开成「头部 + 各成员」装箱；成员前的注释（javadoc）与成员绑在一起。
+    member_split: bool,
+    /// Vue script 切分：`export default {…}`、`methods: {…}` 之类的容器超窗口时必须拆开，不能当作「带 body 的定义」整体保留。
+    vue_script: bool,
 }
 
 impl Ctx<'_> {
@@ -77,7 +84,14 @@ impl CastChunker {
             fallback,
             max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
             min_chunk_chars: DEFAULT_MIN_CHUNK_CHARS,
+            java_method_split: false,
         }
+    }
+
+    /// 打开/关闭 Java 成员级切分（默认关闭，关闭时与旧行为逐位相同）。
+    pub fn with_java_method_split(mut self, enabled: bool) -> Self {
+        self.java_method_split = enabled;
+        self
     }
 
     pub fn with_limits(
@@ -100,6 +114,7 @@ impl CastChunker {
             fallback,
             max_chunk_chars,
             min_chunk_chars,
+            java_method_split: false,
         })
     }
 
@@ -135,10 +150,13 @@ impl CastChunker {
         };
 
         let nws = nws_prefix(content);
+        let java_split = self.java_method_split && language == "java";
         let ctx = Ctx {
             nws: &nws,
             max: self.max_chunk_size,
             intact: self.intact_node_size(),
+            member_split: java_split,
+            vue_script: false,
         };
         let root = tree.root_node();
         let mut windows: Vec<(usize, usize)> = Vec::new();
@@ -160,8 +178,8 @@ impl CastChunker {
                     continue;
                 }
                 if let Ok(c) = Chunk::new(path, text, s, e, Some("ast".into())) {
-                    chunks.push(if with_scope {
-                        c.with_scope(scope_chain(root, content, &offsets, s))
+                    chunks.push(if with_scope || java_split {
+                        c.with_scope(scope_chain(root, content, &offsets, s, java_split))
                     } else {
                         c
                     });
@@ -176,6 +194,36 @@ impl CastChunker {
             return Vec::new();
         }
         self.fallback.chunk(content, path)
+    }
+
+    /// Vue `<script>` 内文的切块区间（相对内文的 1 基行号闭区间，升序、不重叠）。
+    /// `language` 取 javascript / typescript / jsx / tsx；解析失败或没有窗口返回 `None`（调用方沿用整段）。
+    /// 与普通 AST 切块的区别：超窗口的 `export default {…}` / `methods: {…}` / `defineComponent({…})` 容器不整体保留，
+    /// 逐个方法装箱；其余函数、声明沿用 cAST 规则（≤ intact 且带 body 的整体保留，更长的再递归）。
+    pub(crate) fn script_ranges(&self, inner: &str, language: &str) -> Option<Vec<(u32, u32)>> {
+        if !parsers::is_supported(language) {
+            return None;
+        }
+        let tree = parsers::parse(language, inner)?;
+        let nws = nws_prefix(inner);
+        let ctx = Ctx {
+            nws: &nws,
+            max: self.max_chunk_size,
+            intact: self.intact_node_size(),
+            member_split: false,
+            vue_script: true,
+        };
+        let top = children_of(tree.root_node());
+        let mut windows: Vec<(usize, usize)> = Vec::new();
+        assign(&top, &ctx, &mut windows, 0, false, inner.as_bytes());
+        if windows.is_empty() {
+            return None;
+        }
+        let lines = split_lines(inner);
+        let offsets = line_offsets(inner);
+        let ranges = self.to_line_ranges(&windows, &offsets, &lines);
+        let merged = self.merge_small(ranges, &lines);
+        (!merged.is_empty()).then_some(merged)
     }
 
     /// 字节窗口 → 升序、互不重叠的 1 基行区间。
@@ -276,8 +324,38 @@ fn assign(
     src: &[u8],
 ) {
     let mut cur: Option<Window> = None;
-    for &node in nodes {
-        let size = ctx.size(node);
+    // 成员级切分时：已看到、尚未归入窗口的前导注释（起点字节, 非空白字符数），与紧随其后的成员一起装箱。
+    let mut lead: Option<(usize, usize)> = None;
+    for (i, &node) in nodes.iter().enumerate() {
+        let own_size = ctx.size(node);
+        if ctx.member_split
+            && is_comment(node)
+            && i + 1 < nodes.len()
+            && !(i > 0 && nodes[i - 1].end_position().row == node.start_position().row)
+        {
+            lead = Some(match lead {
+                Some((start, size)) => (start, size + own_size),
+                None => (node.start_byte(), own_size),
+            });
+            continue;
+        }
+        let lead_start = lead.map(|(start, _)| start);
+        let (start, size) = match lead.take() {
+            Some((start, lead_size)) => (start, lead_size + own_size),
+            None => (node.start_byte(), own_size),
+        };
+        // 前导注释单独成窗（成员本身要被拆开时）。
+        let flush_lead = |windows: &mut Vec<(usize, usize)>| {
+            if let Some(ls) = lead_start {
+                windows.push((ls, node.start_byte()));
+            }
+        };
+        if ctx.member_split && own_size > ctx.max && is_java_type(node) {
+            flush(&mut cur, windows);
+            flush_lead(windows);
+            split_type_members(node, ctx, windows, depth, src);
+            continue;
+        }
         if react_top && is_react_component(node, src) {
             flush(&mut cur, windows);
             if size <= ctx.intact {
@@ -289,9 +367,11 @@ fn assign(
         }
         if size > ctx.max {
             flush(&mut cur, windows);
-            if size <= ctx.intact && carries_body(node, 3) {
-                windows.push((node.start_byte(), node.end_byte()));
+            if size <= ctx.intact && carries_body(node, 3) && !(ctx.vue_script && is_container(node))
+            {
+                windows.push((start, node.end_byte()));
             } else {
+                flush_lead(windows);
                 split_oversized(node, ctx, windows, depth, src);
             }
             continue;
@@ -304,14 +384,14 @@ fn assign(
             Some(_) => {
                 flush(&mut cur, windows);
                 cur = Some(Window {
-                    start: node.start_byte(),
+                    start,
                     end: node.end_byte(),
                     size,
                 });
             }
             None => {
                 cur = Some(Window {
-                    start: node.start_byte(),
+                    start,
                     end: node.end_byte(),
                     size,
                 });
@@ -319,6 +399,60 @@ fn assign(
         }
     }
     flush(&mut cur, windows);
+}
+
+fn is_comment(node: Node) -> bool {
+    matches!(node.kind(), "line_comment" | "block_comment")
+}
+
+/// Java 的类型声明：类、接口、枚举、record、注解类型。
+fn is_java_type(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "class_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "record_declaration"
+            | "annotation_type_declaration"
+    )
+}
+
+/// 把类型声明展平成「头部各部件 + 类体内各成员」再装箱：头部（注解、修饰符、`class X extends Y`、`{`）
+/// 与首批成员同窗，成员按窗口上限贪心合并（getter/字段这类小成员合成「字段组」），超窗口的方法照旧
+/// 按 `intact` 整体保留或递归；内部类型超窗口时同样展开。
+fn split_type_members(
+    node: Node,
+    ctx: &Ctx,
+    windows: &mut Vec<(usize, usize)>,
+    depth: usize,
+    src: &[u8],
+) {
+    let mut flat: Vec<Node> = Vec::new();
+    for child in children_of(node) {
+        if child.kind().ends_with("_body") {
+            flat.extend(children_of(child));
+        } else {
+            flat.push(child);
+        }
+    }
+    if flat.is_empty() || depth >= MAX_DEPTH {
+        windows.push((node.start_byte(), node.end_byte()));
+    } else {
+        assign(&flat, ctx, windows, depth + 1, false, src);
+    }
+}
+
+/// Vue script 里的「容器」：超窗口时必须拆开的包装层（`export default {…}`、对象字面量、
+/// `methods: {…}` 这种值是对象的键值对、`defineComponent({…})` 这种直接被 export 的调用）。
+fn is_container(node: Node) -> bool {
+    match node.kind() {
+        "export_statement" | "object" | "arguments" => true,
+        "pair" => node
+            .child_by_field_name("value")
+            .is_some_and(|v| v.kind() == "object"),
+        "call_expression" => node.parent().is_some_and(|p| p.kind() == "export_statement"),
+        _ => false,
+    }
 }
 
 /// 超限节点：有子节点就递归拆，叶子或太深则整体作为一个窗口。
@@ -352,18 +486,34 @@ fn is_scope_node(node: Node) -> bool {
 }
 
 /// 节点首行去掉行尾的 `{` / `:` 后的签名文本。
-fn signature_line(node: Node, content: &str) -> String {
+fn signature_line(node: Node, content: &str, offsets: &[usize], java: bool) -> String {
     let text = content
         .get(node.start_byte()..node.end_byte())
         .unwrap_or("");
-    let line = text.lines().next().unwrap_or("");
+    let mut line = text.lines().next().unwrap_or("");
+    // Java 声明常以独占一行的注解开头（`@Service`）；改取名字所在行（`public class X extends Y {`）。
+    let name_line = java
+        .then(|| node.child_by_field_name("name"))
+        .flatten()
+        .and_then(|n| offsets.get(n.start_position().row).copied())
+        .and_then(|begin| content.get(begin..))
+        .and_then(|rest| rest.split('\n').next());
+    if let Some(l) = name_line {
+        line = l;
+    }
     let line = line.trim().trim_end_matches(['{', ':']).trim_end();
     line.chars().take(MAX_SCOPE_SIGNATURE_CHARS).collect()
 }
 
 /// 以第 `line` 行首个非空白字符为起点向上找「起点早于该行」的作用域祖先，拼成 `外层 > 内层`。
 /// 起点就在该行的定义已在块文本里，不重复列出。
-fn scope_chain(root: Node, content: &str, offsets: &[usize], line: u32) -> Option<String> {
+fn scope_chain(
+    root: Node,
+    content: &str,
+    offsets: &[usize],
+    line: u32,
+    java: bool,
+) -> Option<String> {
     let row_start = *offsets.get(line as usize - 1)?;
     let row = content.get(row_start..)?.split('\n').next()?;
     let position = row_start + (row.len() - row.trim_start().len());
@@ -371,7 +521,7 @@ fn scope_chain(root: Node, content: &str, offsets: &[usize], line: u32) -> Optio
     let mut chain: Vec<String> = Vec::new();
     loop {
         if (node.start_position().row as u32) + 1 < line && is_scope_node(node) {
-            let signature = signature_line(node, content);
+            let signature = signature_line(node, content, offsets, java);
             if !signature.is_empty() {
                 chain.push(signature);
             }

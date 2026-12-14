@@ -448,6 +448,6 @@ cargo fmt --all --check
 服务模式（PostgreSQL + Redis + 真实 Milvus 3.0）已用真实模型跑完整评测，得分与个人模式一致，见
 [`tools/milvus/README.md`](tools/milvus/README.md)。可选开关：`RETRIEVAL_QUERY_REWRITE_MODE=translate`（中文问题先译成英文
 再检索，四组得分不降、约 +1–2 分，每个中文请求多一次 LLM 调用，默认关）、`CHUNK_SCOPE_ENABLED`（嵌入文本加类/函数作用域链，
-本基准下变差，默认关）。
+本基准下变差，默认关）。实验开关 `CHUNK_JAVA_METHOD_SPLIT`（Java 超窗口类按成员切分并带类签名）、`CHUNK_VUE_SCRIPT_SPLIT`（Vue template/script 分片、script 按声明切），默认关、改动后需重建索引。
 完整数据与方法见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9、
 [`crates/oce-perf/BASELINE.md`](crates/oce-perf/BASELINE.md) 与 [`tools/realmodel/quality-experiments.md`](tools/realmodel/quality-experiments.md)。

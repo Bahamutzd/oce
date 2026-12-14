@@ -233,6 +233,8 @@ group!(ChunkingSettings, "CHUNK_", {
     ast_max_size: int(1, None),
     ast_overlap: int(0, None),
     scope_enabled: boolean,
+    java_method_split: boolean,
+    vue_script_split: boolean,
 });
 
 group!(RetrievalSettings, "RETRIEVAL_", {
