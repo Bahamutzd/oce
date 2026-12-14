@@ -1,0 +1,180 @@
+diff --git a/oce-rs/crates/oce-chunk/src/cast.rs b/oce-rs/crates/oce-chunk/src/cast.rs
+index f3a044f..170bd7a 100644
+--- a/oce-rs/crates/oce-chunk/src/cast.rs
++++ b/oce-rs/crates/oce-chunk/src/cast.rs
+@@ -367,7 +367,9 @@ fn assign(
+         }
+         if size > ctx.max {
+             flush(&mut cur, windows);
+-            if size <= ctx.intact && carries_body(node, 3) && !(ctx.vue_script && is_container(node))
++            if size <= ctx.intact
++                && carries_body(node, 3)
++                && !(ctx.vue_script && is_container(node))
+             {
+                 windows.push((start, node.end_byte()));
+             } else {
+@@ -450,7 +452,9 @@ fn is_container(node: Node) -> bool {
+         "pair" => node
+             .child_by_field_name("value")
+             .is_some_and(|v| v.kind() == "object"),
+-        "call_expression" => node.parent().is_some_and(|p| p.kind() == "export_statement"),
++        "call_expression" => node
++            .parent()
++            .is_some_and(|p| p.kind() == "export_statement"),
+         _ => false,
+     }
+ }
+diff --git a/oce-rs/crates/oce-chunk/tests/split_experiments.rs b/oce-rs/crates/oce-chunk/tests/split_experiments.rs
+index 34bbda1..4f4edd3 100644
+--- a/oce-rs/crates/oce-chunk/tests/split_experiments.rs
++++ b/oce-rs/crates/oce-chunk/tests/split_experiments.rs
+@@ -82,7 +82,10 @@ fn java_class(methods: usize) -> String {
+ }
+ 
+ fn chunk_containing<'a>(chunks: &'a [Chunk], needle: &str) -> &'a Chunk {
+-    let hit: Vec<_> = chunks.iter().filter(|c| c.content.contains(needle)).collect();
++    let hit: Vec<_> = chunks
++        .iter()
++        .filter(|c| c.content.contains(needle))
++        .collect();
+     assert_eq!(hit.len(), 1, "{needle} 应恰好出现在一个块里");
+     hit[0]
+ }
+@@ -97,7 +100,11 @@ fn 关闭开关时与默认逐位相同() {
+     let def = default_router();
+     let py = "class A:\n    def m(self):\n        return 1\n\n".repeat(200);
+     let ts = "export function f(a: number) {\n  return a + 1\n}\n\n".repeat(200);
+-    let md = format!("# T\n\n{}\n## U\n\n{}", "text line\n".repeat(80), "more\n".repeat(80));
++    let md = format!(
++        "# T\n\n{}\n## U\n\n{}",
++        "text line\n".repeat(80),
++        "more\n".repeat(80)
++    );
+     let vue = format!(
+         "<template>\n<div>x</div>\n</template>\n<script>\nexport default {{ methods: {{ {} }} }}\n</script>\n<style>\n.a {{ }}\n</style>\n",
+         (0..40)
+@@ -191,7 +198,8 @@ fn java多方法类按成员切分且带类签名() {
+ 
+ #[test]
+ fn java内部类与接口() {
+-    let mut inner = String::from("public class Outer {\n    int x;\n\n    public static class Inner {\n");
++    let mut inner =
++        String::from("public class Outer {\n    int x;\n\n    public static class Inner {\n");
+     for i in 0..5 {
+         inner.push_str(&java_method(i));
+     }
+@@ -224,7 +232,9 @@ fn java内部类与接口() {
+ fn java超长方法仍按预算切开() {
+     let mut src = String::from("public class Big {\n    public void hugeMethod(int a) {\n");
+     for j in 0..400 {
+-        src.push_str(&format!("        int v{j} = compute(a, {j}) + other({j});\n"));
++        src.push_str(&format!(
++            "        int v{j} = compute(a, {j}) + other({j});\n"
++        ));
+     }
+     src.push_str("    }\n\n    public int tail() {\n        return 1;\n    }\n}\n");
+     let on = java_on().chunk(&src, "Big.java");
+@@ -234,14 +244,23 @@ fn java超长方法仍按预算切开() {
+     let scope = mid.scope.as_deref().unwrap_or("");
+     assert!(scope.contains("public class Big"), "{scope}");
+     assert!(scope.contains("hugeMethod"), "{scope}");
+-    assert!(chunk_containing(&on, "public int tail()").content.contains("return 1;"));
++    assert!(
++        chunk_containing(&on, "public int tail()")
++            .content
++            .contains("return 1;")
++    );
+ }
+ 
+ #[test]
+ fn java不改变scope关闭时的其他语言() {
+     // scope 关闭、java 开关打开：只有类内片段带 scope（上面已断言）；普通 py 无 scope。
+     let py = "class A:\n    def m(self):\n        return 1\n\n".repeat(200);
+-    assert!(java_on().chunk(&py, "a.py").iter().all(|c| c.scope.is_none()));
++    assert!(
++        java_on()
++            .chunk(&py, "a.py")
++            .iter()
++            .all(|c| c.scope.is_none())
++    );
+ }
+ 
+ fn vue_options(methods: usize) -> String {
+@@ -276,13 +295,23 @@ fn vue_options_api按方法切分() {
+     let t = types(&on);
+     assert_eq!(t[0], "vue:template");
+     assert_eq!(t.last().map(String::as_str), Some("vue:style"));
+-    assert!(t.iter().filter(|x| *x == "vue:script").count() >= 2, "{t:?}");
++    assert!(
++        t.iter().filter(|x| *x == "vue:script").count() >= 2,
++        "{t:?}"
++    );
+     // 样式段与旧行为一致。
+     assert_eq!(on.last(), off.last());
+     // script 首块含开头标签，末块含结束标签。
+-    let scripts: Vec<_> = on.iter().filter(|c| c.chunk_type.as_deref() == Some("vue:script")).collect();
++    let scripts: Vec<_> = on
++        .iter()
++        .filter(|c| c.chunk_type.as_deref() == Some("vue:script"))
++        .collect();
+     assert!(scripts[0].content.starts_with("<script>"));
+-    assert!(scripts.last().is_some_and(|c| c.content.ends_with("</script>")));
++    assert!(
++        scripts
++            .last()
++            .is_some_and(|c| c.content.ends_with("</script>"))
++    );
+     // 每个方法（声明 + 方法体末行）落在同一块。
+     for i in 0..6 {
+         let c = chunk_containing(&on, &format!("async onAction{i}(row) {{"));
+@@ -296,7 +325,9 @@ fn vue_composition_api与script_setup_ts() {
+         "<template>\n  <form @submit.prevent=\"onSubmit\">\n    <input v-model=\"name\" />\n  </form>\n</template>\n\n<script setup lang=\"ts\">\nimport { ref } from 'vue'\nimport type { Order } from '@/types'\n\ninterface Props {\n  id: number\n}\nconst props = defineProps<Props>()\nconst name = ref<string>('')\n\n",
+     );
+     for i in 0..6 {
+-        src.push_str(&format!("const handler{i} = async (o: Order): Promise<void> => {{\n"));
++        src.push_str(&format!(
++            "const handler{i} = async (o: Order): Promise<void> => {{\n"
++        ));
+         for j in 0..16 {
+             src.push_str(&format!("  const r{j}: number = await load{i}(o, {j})\n"));
+         }
+@@ -328,9 +359,15 @@ fn vue_template很长script很短() {
+     let on = vue_on().chunk(&src, "T.vue");
+     assert_invariants(&on, &src, "长 template");
+     let t = types(&on);
+-    assert!(t.iter().all(|x| x == "vue:template" || x == "vue:script"), "{t:?}");
++    assert!(
++        t.iter().all(|x| x == "vue:template" || x == "vue:script"),
++        "{t:?}"
++    );
+     assert_eq!(t.last().map(String::as_str), Some("vue:script"));
+-    assert_eq!(on.last().map(|c| c.content.as_str()), Some("<script setup>\nconst a = 1\n</script>"));
++    assert_eq!(
++        on.last().map(|c| c.content.as_str()),
++        Some("<script setup>\nconst a = 1\n</script>")
++    );
+ }
+ 
+ #[test]
+@@ -356,7 +393,9 @@ fn vue_script很长template很短且其余形态回落整段() {
+ }
+ 
+ fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+-    let Ok(rd) = std::fs::read_dir(dir) else { return };
++    let Ok(rd) = std::fs::read_dir(dir) else {
++        return;
++    };
+     let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+     entries.sort();
+     for p in entries {
+@@ -377,7 +416,9 @@ pub fn corpus_report(dir: &Path) -> String {
+     let (mut jchars0, mut jchars1) = (0usize, 0usize);
+     for p in files {
+         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+-        let Ok(src) = std::fs::read_to_string(&p) else { continue };
++        let Ok(src) = std::fs::read_to_string(&p) else {
++            continue;
++        };
+         let path = p.to_string_lossy().to_string();
+         match ext {
+             "java" => {
