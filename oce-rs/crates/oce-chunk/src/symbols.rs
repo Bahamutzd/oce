@@ -28,9 +28,10 @@ use crate::lang::detect_language;
 
 /// 提取规则版本。1 = 早先「所有模式对所有语言生效」的规则；2 = 按语言分组（本模块说明）；
 /// 3 = 「不可能是定义名」的排除表按语言限定（Python/Go 等不再误删 `static`、`fn` 之类的合法定义名），
-/// JS/TS 标识符结尾支持 `$`。
+/// JS/TS 标识符结尾支持 `$`；4 = JS/TS 声明模式的关键字与名字之间不再跨行（无分号写法里单独成行的 `type`
+/// 不会把下一行的 `const` 记成定义），排除表只对声明模式生效（非严格模式的 `var implements = 3` 照常提取）。
 /// 只能增大：库里记录的已完成版本与它不同时，服务启动后在后台按新规则重写全部 blob 的符号。
-pub const SYMBOL_RULES_VERSION: i64 = 3;
+pub const SYMBOL_RULES_VERSION: i64 = 4;
 
 /// 词边界一律用 ASCII 版 `(?-u:\b)`：Unicode 版 `\b` 会让 regex 的 DFA 在遇到任何非 ASCII 字节（中文注释、
 /// 字符串里的 emoji）时放弃，整段退回逐位置回溯的慢路径（剖析里占索引 CPU 近 9%）。标识符本身只含 ASCII，
@@ -94,21 +95,24 @@ static PY_TYPE_ALIAS: Pattern =
     Lazy::new(|| compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]\n]*\])?\s*="));
 
 /// JS/TS 声明：`function/class/interface/type/enum/namespace`，可带 `export/default/declare/abstract/async`、
-/// `const enum`、生成器 `function*`。任意缩进都算（嵌套函数也是定义）。
+/// `const enum`、生成器 `function*`。任意缩进都算（嵌套函数也是定义）。关键字与名字之间只允许空格 / 制表符，
+/// 不能跨行：无分号的写法 `const value =\n  type\nconst next = 2` 里单独成行的 `type` 不能把下一行的 `const` 当成名字。
 static SCRIPT_DECL: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|function\*?|class|interface|type|enum|namespace)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+        r"(?m)^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:declare[ \t]+)?(?:abstract[ \t]+)?(?:async[ \t]+)?(?:const[ \t]+enum|function\*?|class|interface|type|enum|namespace)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 /// JS/TS 模块顶层的 `const/let/var`：只认顶格的行。函数体、`describe(() => { … })` 里的局部变量都有缩进；
 /// 切块保留原文缩进，所以按行首判断在 chunk 内同样成立。
 static SCRIPT_TOP_BINDING: Pattern = Lazy::new(|| {
-    compile(r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)")
+    compile(
+        r"(?m)^(?:declare[ \t]+)?(?:const[ \t]+enum[ \t]+|(?:const|let|var)[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)",
+    )
 });
 /// `export const/let/var`：任意缩进（`namespace`/`declare module` 里的导出成员）。
 static SCRIPT_EXPORT_BINDING: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)^[ \t]*export[ \t]+(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
+        r"(?m)^[ \t]*export[ \t]+(?:declare[ \t]+)?(?:const[ \t]+enum[ \t]+|(?:const|let|var)[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 
@@ -280,10 +284,11 @@ const NOT_A_DEFINITION_NAME: &[&str] = &[
     "static",
 ];
 
-/// JS/TS 定义模式确实会误捕的词：匿名类表达式 `class extends Base` / TS `class implements I`（`SCRIPT_DECL`），
-/// `const enum Color`、`declare const enum`（顶层 / 导出 `const` 模式先于 `const enum` 匹配到 `enum`）。
+/// JS/TS 的 `SCRIPT_DECL` 模式确实会误捕的词：匿名类表达式 `class extends Base` / TS `class implements I`。
+/// 只对这一条声明模式生效（`Rules::pattern_reject`）：变量绑定模式里 `var implements = 3` 在非严格模式下合法，
+/// 照常提取；`const enum Color` 由绑定模式自己跳过 `enum`（捕获 `Color`），不再靠排除表。
 /// `async`、`static`、`type` 等在 JS 里是合法的绑定名（`const async = require('async')`），不排除。
-const SCRIPT_REJECT: &[&str] = &["extends", "implements", "enum"];
+const SCRIPT_DECL_REJECT: &[&str] = &["extends", "implements"];
 /// C# 类型声明的关键字：`record struct` / `record class` 的可选部分回退时可能被捕获为名字；C# 标识符不带 `@`
 /// 时不可能是这两个关键字，排除没有误伤。
 const CSHARP_REJECT: &[&str] = &["class", "struct"];
@@ -293,10 +298,12 @@ struct Rules {
     endpoints: &'static [&'static Pattern],
     definitions: &'static [&'static Pattern],
     methods: &'static [&'static Pattern],
-    /// 定义模式捕获到这些词时不记（只列该语言的模式确实会误捕的词）。Python、Go、Rust、Java、Kotlin 的模式
+    /// 定义模式捕获到这些词时不记（只列该语言的模式确实会误捕的词；只限某个模式的见 `pattern_reject`）。Python、Go、Rust、Java、Kotlin 的模式
     /// 都以声明关键字开头、名字位置不可能是本语言的关键字，排除表为空：`def static():`、`def interface():`、
     /// `func fn()` 都是合法定义。端点与方法模式不看这张表（方法另有返回类型 / 方法名的排除表）。
     reject: &'static [&'static str],
+    /// 只对指定的定义模式生效的排除表（按模式的静态地址匹配）：同一语言里有的词只在某个模式的捕获位置不可能是定义名。
+    pattern_reject: &'static [(&'static Pattern, &'static [&'static str])],
 }
 
 static RUST_RULES: Rules = Rules {
@@ -304,42 +311,49 @@ static RUST_RULES: Rules = Rules {
     definitions: &[&RUST_ITEM, &RUST_CONST, &RUST_MACRO],
     methods: &[],
     reject: &[],
+    pattern_reject: &[],
 };
 static PYTHON_RULES: Rules = Rules {
     endpoints: &[&TAURI_ENDPOINT, &PY_ENDPOINT],
     definitions: &[&PY_DEF, &PY_TYPE_ALIAS],
     methods: &[],
     reject: &[],
+    pattern_reject: &[],
 };
 static SCRIPT_RULES: Rules = Rules {
     endpoints: &[&NEST_ENDPOINT],
     definitions: &[&SCRIPT_DECL, &SCRIPT_TOP_BINDING, &SCRIPT_EXPORT_BINDING],
     methods: &[],
-    reject: SCRIPT_REJECT,
+    reject: &[],
+    pattern_reject: &[(&SCRIPT_DECL, SCRIPT_DECL_REJECT)],
 };
 static JAVA_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&JAVA_TYPE, &JAVA_RECORD],
     methods: &[&METHOD_PATTERN, &PLAIN_METHOD],
     reject: &[],
+    pattern_reject: &[],
 };
 static KOTLIN_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&KOTLIN_TYPE, &KOTLIN_FUN, &KOTLIN_TYPEALIAS],
     methods: &[],
     reject: &[],
+    pattern_reject: &[],
 };
 static CSHARP_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&CSHARP_TYPE],
     methods: &[&METHOD_PATTERN, &PLAIN_METHOD],
     reject: CSHARP_REJECT,
+    pattern_reject: &[],
 };
 static GO_RULES: Rules = Rules {
     endpoints: &[],
     definitions: &[&GO_FUNC, &GO_TYPE, &GO_TOP_VALUE],
     methods: &[],
     reject: &[],
+    pattern_reject: &[],
 };
 /// 通用规则（语言未知或没有专门规则）：早先的全部模式，去掉 `let/const/var` 与 Rust 的 `const/static`。
 static GENERIC_RULES: Rules = Rules {
@@ -357,6 +371,7 @@ static GENERIC_RULES: Rules = Rules {
     ],
     methods: &[&METHOD_PATTERN],
     reject: NOT_A_DEFINITION_NAME,
+    pattern_reject: &[],
 };
 
 /// 已编译成功的模式（编译失败的已在 [`compile`] 里丢弃为 `None`）。
@@ -424,13 +439,22 @@ pub fn extract_symbols_for_language(
             }
         }
     }
-    for re in compiled(rules.definitions) {
+    for pattern in rules.definitions {
+        let Some(re) = Option::as_ref(&**pattern) else {
+            continue;
+        };
+        let extra: &[&str] = rules
+            .pattern_reject
+            .iter()
+            .find(|(p, _)| std::ptr::eq(*p, *pattern))
+            .map_or(&[], |(_, words)| *words);
         for caps in re.captures_iter(content) {
             let Some(id) = caps.get(1).map(|m| m.as_str()) else {
                 continue;
             };
             if id.chars().count() >= 2
                 && !rules.reject.contains(&id)
+                && !extra.contains(&id)
                 && !has(&symbols, id, SymbolKind::Endpoint)
                 && !has(&symbols, id, SymbolKind::Definition)
             {
@@ -750,9 +774,9 @@ mod tests {
             &defs,
             &["static", "interface", "function", "var", "enum", "mut"],
         );
-        let go = "package fp\n\nfunc fn() {}\nfunc static(x int) int { return x }\ntype class struct{}\nfunc (c *class) interface() {}\n";
+        let go = "package fp\n\nfunc fn() {}\nfunc static(x int) int { return x }\ntype class struct{}\nfunc (c *class) method() {}\n";
         let defs = defs_of("fp/fn.go", go);
-        assert_has(&defs, &["fn", "static", "class", "interface"]);
+        assert_has(&defs, &["fn", "static", "class", "method"]);
     }
 
     /// JS/TS 仍排除真实存在歧义的词（匿名类的 `extends` / `implements`、`const enum` 的 `enum`），
@@ -775,6 +799,31 @@ mod tests {
         }
         let s = extract_symbols_for_path("a.ts", "@Get('/a')\nasync find$() {}\n", 1, 2);
         assert_eq!(ids(&s, SymbolKind::Endpoint), vec!["find$"]);
+    }
+
+    /// 规则版本 4：声明关键字与名字之间不跨行。无分号的 JS 里单独成行的 `type`（变量名）不会把下一行的
+    /// `const` 捕获成定义；缩进、`export default` 等同行写法照常提取。
+    #[test]
+    fn 脚本语言声明关键字不跨行() {
+        let src = "const type = 1\nconst value =\n  type\nconst next = 2\nlet interface_ = 3\nconst x =\n  class\nconst y = 1\nexport default function\nconst z = 1\n";
+        for path in ["a.js", "a.ts", "a.vue"] {
+            let defs = defs_of(path, src);
+            assert_has(&defs, &["type", "value", "next", "y", "z"]);
+            assert_lacks(&defs, &["const", "let", "export"]);
+        }
+        // 同行写法仍然提取。
+        let ok = "  export   default\tclass   Widget {}\ntype Alias = string\n  interface Props {}\n";
+        assert_has(&defs_of("w.ts", ok), &["Widget", "Alias", "Props"]);
+    }
+
+    /// 非严格模式 JS 的 `var implements = 3`（以及 `let static`）是合法绑定，照常提取；
+    /// 匿名类的 `class extends Base` / `class implements I` 仍排除。
+    #[test]
+    fn 脚本语言排除表按模式限定() {
+        let src = "var implements = 3\nvar extends_ = 1\nexport default class extends Base {}\nexport default class implements Runnable {}\nconst enum Color { Red }\n";
+        let defs = defs_of("legacy.js", src);
+        assert_has(&defs, &["implements", "extends_", "Color"]);
+        assert_lacks(&defs, &["extends", "enum"]);
     }
 
     /// 通用规则（语言没有专门规则）把各语言模式混用，保留完整的排除表：C++ 的 `enum class` / `enum struct`
