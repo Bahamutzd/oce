@@ -289,16 +289,23 @@ impl WarmProber {
         }
         let probed = futures::future::join_all(due.iter().map(probe)).await;
         let now = Instant::now();
+        // 同一来源（走代理的多个 client）本轮只要有一个 429 就暂停，且只计一次连续次数。
+        let limited: HashSet<String> = probed
+            .iter()
+            .filter(|(outcome, _)| outcome.status == Some(429))
+            .map(|(outcome, _)| outcome.origin.clone())
+            .collect();
+        let mut paused_now: HashSet<String> = HashSet::new();
         for (mut outcome, retry_after) in probed {
-            match outcome.status {
-                Some(429) => {
-                    outcome.paused_for = Some(self.pause(&outcome.origin, retry_after, now))
+            if limited.contains(&outcome.origin) {
+                if paused_now.insert(outcome.origin.clone()) {
+                    outcome.paused_for = Some(self.pause(&outcome.origin, retry_after, now));
+                } else {
+                    outcome.paused_for = self.remaining(&outcome.origin, now);
                 }
+            } else if outcome.status.is_some() {
                 // 收到别的状态：该来源恢复正常。传输层失败不改变暂停状态。
-                Some(_) => {
-                    self.paused.remove(&outcome.origin);
-                }
-                None => {}
+                self.paused.remove(&outcome.origin);
             }
             outcomes.push(outcome);
         }
@@ -1078,6 +1085,29 @@ mod tests {
         assert_eq!(bare_heads.lock().unwrap().len(), 1);
         let other = outcomes.iter().find(|o| o.channel == 2).unwrap();
         assert_eq!(other.paused_for, Some(WARM_BACKOFF_BASE));
+    }
+
+    #[tokio::test]
+    async fn warm_probe_pauses_an_origin_once_per_round() {
+        // 两个走代理（各自连接池、不去重）的目标指向同一来源，同一轮都收到无 Retry-After 的 429：
+        // 只暂停一次、只计一次连续次数（60 s 而不是 120 s）。
+        let (addr, heads) = recording_server(TOO_MANY_BARE).await;
+        let endpoint = format!("http://{addr}/v1/rerank");
+        let targets: Vec<WarmTarget> = [1, 2]
+            .into_iter()
+            .filter_map(|channel| WarmTarget::new(Client::new(), &endpoint, channel, true))
+            .collect();
+        let mut prober = WarmProber::new();
+        let outcomes = prober.warm(targets).await;
+        assert_eq!(heads.lock().unwrap().len(), 2);
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| o.status == Some(429) && o.paused_for == Some(WARM_BACKOFF_BASE)),
+            "{outcomes:?}"
+        );
+        assert_eq!(prober.paused[&format!("http://{addr}")].strikes, 1);
     }
 
     #[test]
