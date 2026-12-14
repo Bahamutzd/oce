@@ -231,9 +231,15 @@ docker compose up -d --build
   不再重复保存 chunk 正文，检索命中后按 content_hash 从元数据库 `chunks` 表批量回读（扫描线程内同步、预编译语句，结果逐位不变）。
   存量由后台任务在线分批去掉（每批 1000 行一个短写事务、批间放开写入，游标存在向量库 `oce_meta` 表，可中断、重启接着做），
   完成后做一次 VACUUM 收回磁盘（需约两倍新文件大小的临时磁盘，期间暂停向量写入，检索不受影响）。进度见 `vector.content`。
+  向量库记下去掉正文时元数据库的身份（sqlx 1 号迁移的安装时间）：之后 `DB_URL` 指向别的库、或启动时新建出空库（元数据库
+  `chunks` 为空而向量库有行），拒绝启动并说明原因，而不是检索读出空正文。关闭开关补回正文时，元数据库里找不到正文的行：
+  blob 已不在元数据库的孤儿行直接删掉（`vector.content.orphan_rows_deleted`）；blob 仍在的计入 `missing_rows`，**有这样的行时
+  不会宣布回到 `local`**，保持 `refilling`（检索照常从元数据库回读）、`last_error` 说明原因，下次启动重新补一遍。
   启动顺序：迁移在 `start()` 时与标识符预热、符号回填并行开始（只写向量库、元数据库只读，没有写锁冲突）；VACUUM 排在
   符号回填这一轮之后、再等向量写入静默 60 秒；停机时迁移在当前一批后退出、进行中的 VACUUM 被中断回滚（下次启动续做），
-  都在连接池关闭之前收尾。
+  都在连接池关闭之前收尾。停机顺序：收到 SIGTERM / Ctrl-C 先通知维护任务（正文迁移、VACUUM、自动清理、符号回填、
+  标识符跟随）停下并中断 VACUUM，再排空在途 HTTP 请求（VACUUM 持写闸期间等着写向量的上传不会把停机拖到 VACUUM 做完），
+  最后收尾并关闭连接池；迁移批与 VACUUM 在阻塞线程里持有写闸直到真正结束，停机返回时不会还有迁移在写库。
   关闭开关会把正文补回向量库（之后才能退回不认识去重的旧二进制，完整步骤见下文「回退到旧版本」）。
 - 观测：`/admin/model-groups/runtime` 的每个渠道给出生效的并发与装批上限、成功请求耗时 p50/p95、每请求条数分布与装批结束原因、
   平均在途数与繁忙占比、按流量类型（建索引正文 / 建索引路径 / 查询）的请求数与 token；`/admin/reports/retrieval` 的
@@ -249,6 +255,16 @@ docker compose up -d --build
 - blob（文件的切块、符号与向量）：`last_seen`（最后上传或随所在链同步的时间）早于 TTL，**且不被任何存活链引用**时才删除。
   只检索、长期不同步的工作区，链本身存活，它的文件一个都不会删；多条链共享的文件只要还有一条链存活就保留。
   队列里正在嵌入的 blob 跳过。删除分批（每批一个短写事务，批间暂停让出写锁），删前在同一事务里复核引用与 `last_seen`。
+- **宽限**（`GC_RECENT_GRACE_HOURS`，默认 6 小时）：手动 GC、自动清理与按链删除都不删 `last_seen` 晚于「本轮开始 − 宽限」
+  的 blob，TTL 再短也一样。客户端查缺（find-missing）发现某个文件已存在就不上传，要等别的文件嵌入完才提交 checkpoint；
+  查缺命中的已就绪 blob 会刷新 `last_seen`（一小时内刷新过的不再写，多数查缺请求不开写事务），这段窗口里它不会被清掉。
+- **checkpoint 报告缺失成员**：checkpoint 在同一事务里检查链里登记的 blob 是否都还在，不在的（窗口超过宽限、宽限关闭、
+  PostgreSQL 并发）作为 `missing_blob_names` 返回（为空时响应不带这个字段，与原来逐字相同；旧客户端忽略它）。
+  oce-client 收到后补传本地仍有的这些文件并等就绪，链不必重建。
+- **向量删除复核**：元数据提交删除之后再删向量；删之前按 blob 占用进程内的嵌入闸、复核元数据库里确实已没有这个 blob，
+  期间被重新上传的不删（它的新一代向量不会被迟到的删除清掉）。删除失败或被停机打断的名字留在内存里，下一轮清理开头重试；
+  进程重启后残留的孤儿向量检索看不到（范围按 blob 过滤），关闭去重补回正文时会被清掉。
+- 检索的链使用记录写库失败会重试，仍失败则下一次检索再写；本进程里还没写进库的使用，自动清理把这条链当作在用。
 - 被清理的工作区再次使用时服务端对旧 checkpoint 返回 404，oce-client 会自动重建链、只补传服务端缺失的文件。
 - 升级宽限：迁移 0008 把已有链的 `last_used_at` 回填为迁移时间（迁移前没有检索使用记录），升级后头 `GC_TTL_DAYS`
   天自动清理不会删任何已有链；确定不要的旧链用下面的按链删除立即清理。
@@ -259,6 +275,7 @@ docker compose up -d --build
 | `GC_TTL_DAYS` | 30 | 多少天没被使用算过期；0 = 关闭自动清理 |
 | `GC_AUTO_INITIAL_DELAY_SECONDS` | 600 | 启动后首次自动清理前等待的秒数 |
 | `GC_BATCH_SIZE` | 500 | 每批（一个写事务）最多删除的 blob 数（手动 GC 与按链删除同样适用） |
+| `GC_RECENT_GRACE_HOURS` | 6 | 宽限小时数：最近这么久被上传 / 同步 / 查缺命中过的 blob 不删；0 = 不设宽限 |
 
 运维接口（运维 key）：
 
@@ -268,11 +285,18 @@ docker compose up -d --build
   `last_used_at` 最后检索使用、`last_active_at`、自动清理开启时的 `expires_at`）。
 - `POST /admin/chains/delete` `{"chain_ids":["<chain_id 或 checkpoint 令牌>"],"dry_run":true}`：删除指定链（一次最多 100 条），
   再删只属于这些链的 blob（仍被其它链引用的不删）；返回找到 / 删除的链数、不存在的链 ID、可删 / 已删的 blob 与向量数。
-  `dry_run` 默认 true，先看结果再带 `"dry_run":false` 执行。
+  `dry_run` 默认 true，先看结果再带 `"dry_run":false` 执行。锁链、读成员、删链在同一个写事务里，删掉的就是读到的那个版本。
+  只属于这些链、但在宽限内刷新过的 blob 不删，计入新字段 `skipped_recent`（刚同步过的链被删时它的文件会留到之后的自动清理）。
 - `GET /admin/reports/index-inventory` 新增 `gc` 字段：自动清理是否开启、间隔、TTL、是否正在运行、下次运行时间与最近一次自动清理的结果
   （只在内存里，重启清零）；每轮结果同时写 info 日志「索引自动清理完成」。
 
 会删数据的清理（手动 GC、按链删除、自动清理）同一时刻只有一个，冲突时手动接口返回 409、自动清理跳过本轮；dry_run 不受限。
+
+已知限制（服务模式）：PostgreSQL 下删除 blob、清理共享 chunk、符号回填重写与写切块关联都先按主键顺序锁住候选行 / 父行、
+再用新语句复核（读已提交下单条 `NOT EXISTS ... FOR UPDATE` 只按新行版本重算本表条件），这些并发保护只做了静态核对、
+**PG 未实跑**；被并发清理删掉的 chunk 会让同时写关联的建索引事务因外键失败而重试。向量删除复核与链使用记录只覆盖本进程
+（多实例共享一套库时别的实例的嵌入不经这个闸）。服务模式多实例部署时，请避免在大量建索引写入期间手动执行按链删除或
+TTL 很短的 GC，自动清理保持默认的每天一次、30 天 TTL。
 
 ### 符号回填与标识符数据预热
 
@@ -315,6 +339,7 @@ docker compose up -d --build
   符号只在切块后提取一次、`MONITORING_FLUSH_MAX_BUFFER` 按文档语义实现。
 - **GC 不再误删在用的索引**：Python 版链只按最后同步时间过期、blob 只看 `last_seen`，只检索不同步满 30 天的工作区会被整个删掉；
   这里链按同步与检索使用中较晚者过期，blob 必须不被任何存活链引用才删（迁移 0008 新增 `chains.last_used_at`）。
+  另有宽限窗口（`GC_RECENT_GRACE_HOURS`），find-missing 命中会刷新 `last_seen`，checkpoint 响应可能多出 `missing_blob_names`。
 
 ### 回退到旧版本（v0.3.1）
 
@@ -325,7 +350,8 @@ docker compose up -d --build
 
 1. 停服，在 `.env`（或 `--env-file`）里设 `OCE_VECTOR_DEDUP_CONTENT=0`，用**本版本**重新启动；
 2. 等 `GET /admin/reports/storage` 的 `vector.content.state` 变成 `local`（后台分批把正文补回向量库，`cursor` / `cursor_end`
-   是进度；`last_error` 非空说明有正文没补回，先按去重说明排查，不要继续）；
+   是进度）。停在 `refilling`、`missing_rows` 大于 0、`last_error` 非空说明有仍有效的行在元数据库里找不到正文，
+   补回不会宣布完成：先按去重说明排查（`DB_URL` 是否指向原来的库），重新上传或重建这些文件后重启再等，不要继续；
 3. 停服，备份整个数据目录（`oce.db*`、`oce_vectors.db*`）；
 4. `oce downgrade [--data-dir …] [--env-file …]`：预演，检查向量库正文状态并打印将执行的语句；确认无误后加 `--apply` 执行。
    它在一个事务里 `ALTER TABLE chains DROP COLUMN last_used_at`、`DROP TABLE symbol_backfill_meta`、
