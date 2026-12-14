@@ -1,0 +1,30 @@
+diff --git a/oce-rs/crates/oce-providers/src/rerank_input.rs b/oce-rs/crates/oce-providers/src/rerank_input.rs
+index 51aad5c..a46ed08 100644
+--- a/oce-rs/crates/oce-providers/src/rerank_input.rs
++++ b/oce-rs/crates/oce-providers/src/rerank_input.rs
+@@ -104,7 +104,12 @@ impl RerankInputConfig {
+             window_lines: settings.input_window_lines,
+             fallback: [EvidenceFallback::HeadTail, EvidenceFallback::Prefix]
+                 .into_iter()
+-                .find(|f| settings.input_fallback.trim().eq_ignore_ascii_case(f.as_str()))
++                .find(|f| {
++                    settings
++                        .input_fallback
++                        .trim()
++                        .eq_ignore_ascii_case(f.as_str())
++                })
+                 .unwrap_or_default(),
+         }
+     }
+@@ -1447,7 +1452,10 @@ mod tests {
+             "{body}"
+         );
+         assert!(body.ends_with("\n..."), "{body}");
+-        assert!(!body.contains("import ") && !body.contains("package "), "{body}");
++        assert!(
++            !body.contains("import ") && !body.contains("package "),
++            "{body}"
++        );
+ 
+         // prefix：原样开头（含 package 与 import），即 chars 模式的取法。
+         let prefix = RerankInputConfig {
