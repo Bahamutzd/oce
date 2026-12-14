@@ -635,13 +635,17 @@ pub fn is_within_root(path: &str, root: &str, windows: bool) -> bool {
 
 /// 复用祖先索引时，把祖先形式的载荷换成「单独为 X 建索引」时的形式：`workspace_folder` 是 X，
 /// `formatted_retrieval` 里的文件路径去掉 `rel(X)/` 前缀。`subset` 为 `None`（整个工作区）时原样返回。
-fn localize_payload(mut payload: RetrievalPayload, subset: Option<&SubsetTarget>) -> RetrievalPayload {
+fn localize_payload(
+    mut payload: RetrievalPayload,
+    subset: Option<&SubsetTarget>,
+) -> RetrievalPayload {
     let Some(subset) = subset else {
         return payload;
     };
     payload.workspace_folder = subset.folder.display().to_string();
     if let Some(text) = payload.formatted_retrieval.take() {
-        payload.formatted_retrieval = Some(strip_subset_paths(&text, &subset.prefix, cfg!(windows)));
+        payload.formatted_retrieval =
+            Some(strip_subset_paths(&text, &subset.prefix, cfg!(windows)));
     }
     payload
 }
@@ -1826,9 +1830,11 @@ impl ServerHandler for OceMcpServer {
                         &subset.prefix,
                         deadline,
                     ),
-                    (Some(subset), false) => {
-                        indexer.retrieve_subset_until(&information_request, &subset.prefix, deadline)
-                    }
+                    (Some(subset), false) => indexer.retrieve_subset_until(
+                        &information_request,
+                        &subset.prefix,
+                        deadline,
+                    ),
                     (None, true) => indexer.retrieve_snapshot_until(&information_request, deadline),
                     (None, false) => indexer.retrieve_until(&information_request, deadline),
                 };

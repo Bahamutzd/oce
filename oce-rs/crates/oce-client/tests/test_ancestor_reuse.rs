@@ -504,7 +504,10 @@ fn subdirectory_reuses_active_ancestor_without_uploading() {
     assert!(!state_path(&fx.states, &fx.dtp).exists());
     let deep = ask(&mcp, &fx.dtp.join("src"));
     assert_eq!(paths_of(&deep), ["x.js", "y.js"]);
-    assert_eq!(deep.workspace_folder, fx.dtp.join("src").display().to_string());
+    assert_eq!(
+        deep.workspace_folder,
+        fx.dtp.join("src").display().to_string()
+    );
     assert_eq!(roots(&mcp), vec![fx.web.clone()]);
     let indexer = mcp.ondemand_indexers()[0].clone();
     assert_eq!(indexer.subset_chain_count(), 2);
@@ -555,10 +558,7 @@ fn ancestor_advance_updates_subset_chain_by_difference() {
     notify(&[x.clone(), new.clone(), z.clone()]);
     let mark = server.mark();
     let sub = ask(&mcp, &fx.dtp);
-    assert_eq!(
-        paths_of(&sub),
-        ["src/new.js", "src/x.js", "src/y.js"]
-    );
+    assert_eq!(paths_of(&sub), ["src/new.js", "src/x.js", "src/y.js"]);
     let requests = server.since(mark);
     assert_eq!(
         endpoints(&requests),
@@ -1052,7 +1052,10 @@ fn strip_subset_paths_rewrites_only_path_lines() {
     ]
     .join("\n");
     let expected = text
-        .replace("Path: dtp_web/src/x.js\nLines: 3-4", "Path: src/x.js\nLines: 3-4")
+        .replace(
+            "Path: dtp_web/src/x.js\nLines: 3-4",
+            "Path: src/x.js\nLines: 3-4",
+        )
         .replace("Path: dtp_web/src/empty.js", "Path: src/empty.js")
         .replace("Path: dtp_web/src/z.js", "Path: src/z.js");
     assert!(expected.contains("     3\tPath: dtp_web/src/y.js"));
@@ -1074,7 +1077,8 @@ fn strip_subset_paths_rewrites_only_path_lines() {
         "Path: a\nLines: 1-1\n"
     );
     // 不在前缀下的路径（不应出现）、名字前缀相同的兄弟目录、后面没有 `Lines:` 的行：原样保留。
-    let others = "Path: other/a.js\nLines: 1-1\n\nPath: dtp_webx/a.js\nLines: 1-1\n\nPath: dtp_web/a.js";
+    let others =
+        "Path: other/a.js\nLines: 1-1\n\nPath: dtp_webx/a.js\nLines: 1-1\n\nPath: dtp_web/a.js";
     assert_eq!(strip_subset_paths(others, "dtp_web", false), others);
     // 区分大小写（非 Windows）；Windows 不分大小写，`\` 也算分隔符。
     let mixed = "Path: DTP_Web/Src/a.js\nLines: 1-1\n\nPath: dtp_web\\src\\b.js\nLines: 2-2";
