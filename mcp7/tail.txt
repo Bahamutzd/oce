@@ -1,0 +1,400 @@
+   Compiling libc v0.2.191
+   Compiling once_cell v1.21.4
+   Compiling log v0.4.35
+   Compiling typenum v1.20.1
+   Compiling memchr v2.8.4
+   Compiling pin-project-lite v0.2.19
+   Compiling bitflags v2.13.2
+   Compiling serde_core v1.0.229
+   Compiling itoa v1.0.19
+   Compiling bytes v1.12.2
+   Compiling tracing-core v0.1.36
+   Compiling futures-core v0.3.34
+   Compiling futures-sink v0.3.34
+   Compiling mio v1.2.5
+   Compiling errno v0.3.15
+   Compiling hybrid-array v0.4.15
+   Compiling zeroize v1.9.2
+   Compiling rustls-pki-types v1.16.0
+   Compiling signal-hook-registry v1.4.9
+   Compiling generic-array v0.14.7
+   Compiling zerocopy v0.8.66
+   Compiling futures-channel v0.3.34
+   Compiling serde v1.0.229
+   Compiling zmij v1.0.23
+   Compiling socket2 v0.6.5
+   Compiling getrandom v0.2.17
+   Compiling aho-corasick v1.1.5
+   Compiling slab v0.4.12
+   Compiling futures-task v0.3.34
+   Compiling utf8parse v0.2.2
+   Compiling regex-syntax v0.8.12
+   Compiling untrusted v0.9.0
+   Compiling futures-io v0.3.34
+   Compiling futures-util v0.3.34
+   Compiling regex-automata v0.4.19
+   Compiling ahash v0.8.16
+   Compiling ring v0.17.14
+   Compiling anstyle-parse v1.0.1
+   Compiling tokio v1.54.1
+   Compiling serde_json v1.0.157
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.2
+   Compiling tracing v0.1.44
+   Compiling getrandom v0.4.4
+   Compiling base64 v0.23.1
+   Compiling colorchoice v1.0.6
+   Compiling adler2 v2.0.1
+   Compiling anstyle-query v1.1.6
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle v1.0.15
+   Compiling const-oid v0.10.3
+   Compiling simd-adler32 v0.3.10
+   Compiling miniz_oxide v0.9.1
+   Compiling digest v0.11.3
+   Compiling anstream v1.0.1
+   Compiling ref-cast v1.0.27
+   Compiling libsqlite3-sys v0.30.1
+   Compiling rustls-webpki v0.103.17
+   Compiling crc32fast v1.5.6
+   Compiling inotify-sys v0.1.8
+   Compiling httparse v1.10.1
+   Compiling hashbrown v0.14.5
+   Compiling futures-executor v0.3.34
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling http v1.6.0
+   Compiling dyn-clone v1.0.20
+   Compiling clap_lex v1.1.2
+   Compiling subtle v2.6.1
+   Compiling cpufeatures v0.3.1
+   Compiling tinyvec v1.13.3
+   Compiling same-file v1.0.6
+   Compiling lazy_static v1.5.1
+   Compiling jiff-core v1.1.1
+   Compiling percent-encoding v2.3.2
+   Compiling equivalent v1.0.3
+   Compiling smallvec v1.16.6
+   Compiling strsim v0.11.1
+   Compiling hashbrown v0.17.2
+   Compiling clap_builder v4.6.10
+   Compiling indexmap v2.14.2
+   Compiling jiff v1.1.1
+   Compiling ureq-proto v0.7.2
+   Compiling unicode-normalization v0.1.26
+   Compiling sharded-slab v0.1.7
+   Compiling walkdir v2.5.1
+   Compiling sha2 v0.11.3
+   Compiling rustls v0.23.48
+   Compiling schemars v1.2.3
+   Compiling thiserror v2.0.21
+   Compiling digest v0.10.7
+   Compiling futures v0.3.34
+   Compiling hashlink v0.9.1
+   Compiling tokio-util v0.7.20
+   Compiling nix v0.32.0
+   Compiling inotify v0.11.5
+   Compiling flate2 v1.1.11
+   Compiling unicode-general-category v1.1.0
+   Compiling uuid v1.26.1
+   Compiling matchers v0.2.0
+   Compiling tracing-serde v0.2.0
+   Compiling webpki-roots v1.0.12
+   Compiling tracing-log v0.2.0
+   Compiling notify-types v2.1.0
+   Compiling thread_local v1.1.10
+   Compiling cpufeatures v0.2.17
+   Compiling nu-ansi-term v0.50.3
+   Compiling oce-client v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-client)
+   Compiling fallible-iterator v0.3.0
+   Compiling utf8-zero v0.8.1
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling ureq v3.6.0
+   Compiling tracing-subscriber v0.3.23
+   Compiling rusqlite v0.32.1
+   Compiling rmcp v3.12.1
+   Compiling notify v8.2.1
+   Compiling sha2 v0.10.9
+   Compiling ctrlc v3.5.4
+   Compiling clap v4.6.10
+   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+   Compiling regex v1.13.2
+   Compiling hex v0.4.3
+   Compiling linux-raw-sys v0.12.1
+   Compiling fastrand v2.5.0
+   Compiling rustix v1.1.6
+   Compiling tempfile v3.27.0
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 38.98s
+     Running unittests src/lib.rs (target/debug/build/oce-client/b848566cf2a8ae6f/out/oce_client-b848566cf2a8ae6f)
+
+running 36 tests
+test filesystem::tests::admission_rules ... ok
+test identity::tests::empty_path_is_rejected ... ok
+test identity::tests::hash_matches_oce_contract ... ok
+test ignore::tests::bracket_classes_are_literal_like_python ... ok
+test filesystem::tests::iter_files_skips_fifo_but_keeps_symlink_to_file ... ok
+test filesystem::tests::iter_files_applies_ignore_and_size_limit ... ok
+test ignore::tests::gitignore_negation_overrides_language_defaults ... ok
+test ignore::tests::deeper_gitignore_negation_wins_over_shallower ... ok
+test ignore::tests::invalid_patterns_are_dropped ... ok
+test ignore::tests::ignore_layers_and_negation ... ok
+test ignore::tests::language_defaults_apply_without_gitignore ... ok
+test runtime::tests::default_service_settings ... ok
+test runtime::tests::empty_api_key_is_rejected_only_when_required ... ok
+test runtime::tests::environment_values_are_used ... ok
+test runtime::tests::fast_reopen_switch_parsing ... ok
+test runtime::tests::invalid_numbers_are_configuration_errors ... ok
+test runtime::tests::mcp_configuration_validation ... ok
+test runtime::tests::patterns_split_on_commas_and_newlines ... ok
+test ignore::tests::nested_gitignore_scoped_to_its_directory ... ok
+test filesystem::tests::read_bytes_hint_is_only_a_capacity_hint ... ok
+test ignore::tests::eviction_does_not_change_decisions ... ok
+test state::tests::mark_missing_keeps_explicit_records ... ok
+test util::tests::dump_json_is_python_style ... ok
+test util::tests::repr_helpers ... ok
+test util::tests::resolve_keeps_nonexistent_tail ... ok
+test util::tests::splitlines_matches_python ... ok
+test watcher::tests::distinct_path_storm_overflows_without_growing ... ok
+test state::tests::commit_sync_moves_committed_and_clears_content ... ok
+test state::tests::outbox_lifecycle ... ok
+test watcher::tests::internal_directories_are_not_relevant ... ok
+test state::tests::schema_meta_and_snapshot_round_trip ... ok
+test watcher::tests::duplicate_event_storm_stays_merged ... ok
+test watcher::tests::rescan_flag_forces_overflow ... ok
+test watcher::tests::real_watcher_overflow_delivers_rescan_marker ... ok
+test watcher::tests::reports_batched_changes_and_stops ... ok
+test watcher::tests::excluded_paths_do_not_trigger_callback ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.17s
+
+     Running unittests src/bin/oce-client.rs (target/debug/build/oce-client/922fb449970d4711/out/oce_client-922fb449970d4711)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/oce-client-mcp.rs (target/debug/build/oce-client/eaf245fcac5371a7/out/oce_client_mcp-eaf245fcac5371a7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mcp.rs (target/debug/build/oce-client/c7901fbb0282f8c2/out/mcp-c7901fbb0282f8c2)
+
+running 51 tests
+test cli_arguments_map_ondemand_options ... ok
+test cli_arguments_map_to_overrides ... ok
+test cli_rejects_invalid_choices_like_argparse ... ok
+test error_status_retries_full_sync_on_next_retrieve ... ok
+test golden_description_matches_python_text ... ok
+test allow_any_workspace_is_accepted_but_no_longer_needed ... ok
+test eviction_completes_in_the_background_even_when_idle ... ok
+test initial_sync_blocking_waits_for_every_workspace ... ok
+test initial_sync_off_does_not_start_indexers ... ok
+test initial_sync_background_starts_without_waiting ... ok
+test initial_sync_blocking_failure_is_a_configuration_error ... ok
+test mcp_does_not_queue_ignored_file_changes ... ok
+test mcp_enforces_configured_workspace_allowlist ... ok
+test mcp_exposes_only_codebase_retrieval_and_indexes_in_background ... ok
+test mcp_ignores_changes_outside_workspace ... ok
+test mcp_recovers_with_full_sync_after_incremental_failure ... ok
+test ondemand_configuration_parsing ... ok
+test ondemand_creates_and_reuses_indexers_with_state_dir_names ... ok
+test blocked_watcher_of_one_evicted_workspace_does_not_delay_cleanup_of_another ... ok
+test ondemand_explicit_state_dir_takes_priority ... ok
+test ondemand_allows_exceeding_limit_when_everything_is_in_use ... ok
+test ondemand_rejects_paths_outside_roots_dotdot_and_symlinks ... ok
+test mcp_returns_indexing_when_initial_sync_exceeds_timeout ... ok
+test ondemand_lru_stops_least_recently_used_idle_indexer_and_keeps_state ... ok
+test reaper_spawn_failure_is_a_startup_error ... ok
+test rule_file_change_invalidates_matcher_and_forces_full_resync ... ok
+test ondemand_requires_workspace_folder_but_legacy_behavior_is_unchanged ... ok
+test shutdown_concurrent_with_evictions_leaves_nothing_behind ... ok
+test state_dir_gives_each_workspace_a_hashed_state_file ... ok
+test state_paths_follow_state_dir_then_primary_settings ... ok
+test stdio_indexing_status_is_a_successful_call ... ok
+test stdio_initialize_list_tools_and_call_match_python_golden ... ok
+test stdio_multiple_workspaces_require_workspace_folder ... ok
+test stdio_ondemand_tools_list_and_calls ... ok
+test stdio_zero_config_lists_required_folder_and_indexes_on_demand ... ok
+test ondemand_request_during_stop_waits_instead_of_creating_second_instance ... ok
+test tools_list_schema_requires_workspace_folder_only_when_indexing_on_demand ... ok
+test windows_path_comparison_follows_normcase ... ok
+test workspace_guard_messages_name_the_path_and_reason ... ok
+test workspace_guard_path_rules_follow_normcase ... ok
+test workspace_guard_rejects_windows_unc_and_drive_roots ... ok
+test workspace_must_be_a_directory_and_duplicates_collapse ... ok
+test workspace_root_limits_ondemand_scope_without_extra_rules ... ok
+test zero_config_indexes_any_existing_directory_without_project_files ... ok
+test zero_config_refuses_filesystem_root_home_and_its_parent ... ok
+test zero_config_returns_indexing_until_initial_sync_finishes ... ok
+test zero_config_schema_requires_workspace_folder ... ok
+test zero_config_starts_without_fixed_workspaces_and_requires_workspace_folder ... ok
+test ondemand_lru_never_stops_indexers_with_calls_in_flight ... ok
+test sync_entry_does_not_wait_for_unrelated_evicted_workspace ... ok
+test shutdown_is_bounded_even_with_long_running_syncs ... ok
+
+test result: ok. 51 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.26s
+
+     Running tests/test_blob_names.rs (target/debug/build/oce-client/54385587261a83ba/out/test_blob_names-54385587261a83ba)
+
+running 2 tests
+test identity_matches_python_and_server_vectors ... ok
+test synced_files_use_raw_bytes_including_crlf_and_empty_content ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/test_cli.rs (target/debug/build/oce-client/84bcbdd938d45294/out/test_cli-84bcbdd938d45294)
+
+running 12 tests
+test commit_is_embedded_at_build_time ... ok
+test mcp_is_not_a_cli_subcommand ... ok
+test empty_environment_api_key_is_rejected ... ok
+test missing_workspace_is_reported ... ok
+test new_options_are_accepted_and_validated ... ok
+test api_errors_use_python_error_format ... ok
+test skill_can_be_located_and_installed ... ok
+test observe_reads_stdin_and_file_with_universal_newlines ... ok
+test status_is_local_and_does_not_require_api_key ... ok
+test version_flag_prints_name_version_and_commit ... ok
+test observe_then_status_round_trip ... ok
+test environment_values_are_used ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/test_client_wire.rs (target/debug/build/oce-client/6c1beea3493790b2/out/test_client_wire-6c1beea3493790b2)
+
+running 4 tests
+test batch_upload_body_is_byte_identical_for_borrowed_and_owned_paths ... ok
+test responses_keep_python_style_lenient_parsing ... ok
+test small_request_bodies_are_byte_identical_to_json_macro_encoding ... ok
+test retrieve_with_valid_checkpoint_does_not_read_files_table ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/test_core.rs (target/debug/build/oce-client/2568c126a070d284/out/test_core-2568c126a070d284)
+
+running 31 tests
+test changed_sync_after_server_reset_reuploads_all_blobs ... ok
+test admission_failures_remove_previously_indexed_file ... ok
+test checkpoint_chain_loss_rebuilds_from_scratch ... ok
+test blob_status_is_queried_in_chunks_of_max_find_missing ... ok
+test explicit_overlay_survives_disk_reconcile ... ok
+test every_sync_releases_idle_heap ... ok
+test explicit_content_is_uploaded_instead_of_disk ... ok
+test explicit_remove_survives_reconcile_until_synced ... ok
+test full_sync_against_http_mock ... ok
+test http_adapter_reports_transport_errors ... ok
+test http_adapter_error_texts_match_python ... ok
+test http_adapter_uses_oce_payloads ... ok
+test http_adapter_request_bodies_and_responses ... ok
+test incremental_sync_does_not_reread_unchanged_files ... ok
+test observe_validates_paths_and_content ... ok
+test reconcile_paths_handles_deleted_directory_and_rule_files ... ok
+test rescan_signal_works_when_gitignore_is_symlink_outside_workspace ... ok
+test retrieve_syncs_first_and_uses_checkpoint ... ok
+test retrieve_with_lost_checkpoint_resyncs_and_retries_once ... ok
+test service_hash_mismatch_is_rejected ... ok
+test state_store_is_shared_with_python_layout ... ok
+test state_files_inside_workspace_are_never_scanned ... ok
+test sync_add_modify_delete_and_restore ... ok
+test unchanged_sync_detects_lost_checkpoint_and_rebuilds ... ok
+test upload_failure_does_not_advance_checkpoint ... ok
+test failed_batch_stops_new_batches_and_marks_outbox_failed ... ok
+test upload_batches_respect_count_and_byte_limits ... ok
+test wait_ready_polls_with_backoff_until_indexed ... ok
+test wait_ready_times_out_with_python_message ... ok
+test concurrent_upload_uploads_everything_in_parallel ... ok
+test watcher_does_not_loop_on_state_database_inside_workspace ... ok
+
+test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.08s
+
+     Running tests/test_ignore_fuzz.rs (target/debug/build/oce-client/06c7303e8f9b0b43/out/test_ignore_fuzz-06c7303e8f9b0b43)
+
+running 1 test
+test random_patterns_match_python ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running tests/test_ignore_python_compat.rs (target/debug/build/oce-client/aa7583edab984ae6/out/test_ignore_python_compat-aa7583edab984ae6)
+
+running 1 test
+test decisions_match_python_for_every_path ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/test_ignore_python_compat_extra.rs (target/debug/build/oce-client/95101f2ed8a76934/out/test_ignore_python_compat_extra-95101f2ed8a76934)
+
+running 1 test
+test extra_decisions_match_python_for_every_path ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+
+     Running tests/test_indexer_rules.rs (target/debug/build/oce-client/ff09c4a24a90606c/out/test_indexer_rules-ff09c4a24a90606c)
+
+running 2 tests
+test invalidate_matcher_without_context_is_noop ... ok
+test rule_file_change_applies_new_rules_to_full_sync ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+
+     Running tests/test_mcp_fast_reopen.rs (target/debug/build/oce-client/2d08d1b9c19a3969/out/test_mcp_fast_reopen-2d08d1b9c19a3969)
+
+running 5 tests
+test fast_reopen_without_committed_checkpoint_behaves_like_first_index ... ok
+test fast_reopen_falls_back_when_server_collected_the_checkpoint ... ok
+test fast_reopen_answers_from_committed_checkpoint_while_syncing ... ok
+test fast_reopen_falls_back_when_retrieval_finds_the_chain_lost ... ok
+test switch_off_waits_for_sync_with_unchanged_request_sequence ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.07s
+
+     Running tests/test_mcp_ready_timeout.rs (target/debug/build/oce-client/729f73984b7a3f1d/out/test_mcp_ready_timeout-729f73984b7a3f1d)
+
+running 2 tests
+test unready_index_returns_indexing_within_budget_even_beyond_permit_limit ... ok
+test ready_index_keeps_queueing_for_permits_and_returns_results ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.51s
+
+     Running tests/test_mcp_storm.rs (target/debug/build/oce-client/b70b4991820916fa/out/test_mcp_storm-b70b4991820916fa)
+
+running 1 test
+test concurrent_call_storm_has_bounded_threads_and_correct_results ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests/test_retrieval_concurrency.rs (target/debug/build/oce-client/184b6802beb7000c/out/test_retrieval_concurrency-184b6802beb7000c)
+
+running 4 tests
+test lost_checkpoint_recovery_matches_legacy_sequence_and_rebuilds_once ... ok
+test lease_blocks_chain_advance_but_not_reconcile_or_upload ... ok
+test concurrent_leases_and_syncs_keep_snapshots_consistent ... ok
+test four_concurrent_mcp_retrievals_overlap_instead_of_queueing ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+
+     Running tests/test_state_golden.rs (target/debug/build/oce-client/33c361d9a4a8025f/out/test_state_golden-33c361d9a4a8025f)
+
+running 1 test
+test state_tables_match_golden_after_scenario ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/test_watch_bounds.rs (target/debug/build/oce-client/8adca68bb97d3d15/out/test_watch_bounds-8adca68bb97d3d15)
+
+running 4 tests
+test watcher_rescan_marker_triggers_full_sync_and_rules_invalidation ... ok
+test rescan_marker_survives_gitignore_symlink_outside_root ... ok
+test full_pending_keeps_no_redundant_paths_but_advances_generation ... ok
+test pending_paths_are_bounded_and_overflow_forces_full_resync ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+
+   Doc-tests oce_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+===== [test] exit=0 (57s)
