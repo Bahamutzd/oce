@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::context::RetrievalScope;
+use crate::context::{RetrievalLease, RetrievalScope};
 use crate::error::{ClientError, ClientResult};
 use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::RetrievalResult;
@@ -37,6 +37,20 @@ pub trait IndexerRuntime: Send {
     fn invalidate_matcher(&mut self) {}
     /// Python `runtime.close()`。
     fn close(&mut self);
+    /// 在运行时锁内取检索租约（一致快照），远程检索随后在锁外进行，同一工作区的检索可以并发。
+    /// 默认 `None`：不支持租约（替身运行时），索引器退回在运行时锁内调用 [`IndexerRuntime::retrieve`]。
+    fn retrieval_lease(&mut self) -> ClientResult<Option<RetrievalLease>> {
+        Ok(None)
+    }
+    /// 租约检索得到 404 后的恢复（见 [`crate::context::WorkspaceContext::retrieve_after_lost`]）；默认同 `retrieve`。
+    fn retrieve_after_lost(
+        &mut self,
+        query: &str,
+        lost_checkpoint_id: &str,
+    ) -> ClientResult<RetrievalResult> {
+        let _ = lost_checkpoint_id;
+        self.retrieve(query)
+    }
 }
 
 impl IndexerRuntime for ClientRuntime {
@@ -64,6 +78,21 @@ impl IndexerRuntime for ClientRuntime {
 
     fn close(&mut self) {
         ClientRuntime::close(self);
+    }
+
+    fn retrieval_lease(&mut self) -> ClientResult<Option<RetrievalLease>> {
+        self.context()?
+            .retrieval_lease(RetrievalScope::Workspace)
+            .map(Some)
+    }
+
+    fn retrieve_after_lost(
+        &mut self,
+        query: &str,
+        lost_checkpoint_id: &str,
+    ) -> ClientResult<RetrievalResult> {
+        self.context()?
+            .retrieve_after_lost(query, RetrievalScope::Workspace, lost_checkpoint_id)
     }
 }
 
@@ -294,8 +323,9 @@ struct Shared {
     /// 对应 Python `_condition`（锁 + 条件变量）。
     state: Mutex<State>,
     cond: Condvar,
-    /// 对应 Python `_context_lock` + `_runtime`：同步与检索互斥使用运行时。
-    /// 加锁顺序：先 runtime 后 state；持有 state 时绝不去拿 runtime，避免死锁。
+    /// 对应 Python `_context_lock` + `_runtime`：同步与检索互斥使用运行时。检索只在取租约时短暂持有它，
+    /// 远程请求在锁外进行（不支持租约的运行时仍在锁内检索）。
+    /// 加锁顺序：先 runtime 后 state；持有 state 时绝不去拿 runtime，避免死锁；持有检索租约时不去拿 runtime。
     runtime: Mutex<Box<dyn IndexerRuntime>>,
     /// 缓存的忽略规则：构造要遍历目录树收集 .gitignore，watcher 每条事件都重建会在
     /// 十万级目录的仓库上造成明显卡顿。
@@ -560,6 +590,7 @@ impl WorkspaceIndexer {
             }
         }
         let root = shared.root.display().to_string();
+        let started = Instant::now();
         loop {
             let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
             let status = shared.wait_until_ready(remaining)?;
@@ -572,19 +603,36 @@ impl WorkspaceIndexer {
                 // 拿到运行时锁之前又有新变更：重新等待。
                 continue;
             }
-            return Ok(match runtime.retrieve(query) {
-                Ok(result) => {
-                    let mut payload = RetrievalPayload::base("ready", root);
-                    payload.formatted_retrieval = Some(result.formatted_retrieval);
-                    payload.elapsed_ms = Some(result.elapsed_ms);
-                    payload
+            let lease = match runtime.retrieval_lease() {
+                Ok(Some(lease)) => lease,
+                // 不支持租约的运行时：沿用在运行时锁内检索。
+                Ok(None) => return Ok(retrieval_payload(root, runtime.retrieve(query))),
+                Err(err) => return Ok(retrieval_payload(root, Err(err))),
+            };
+            // 快照已取得：放开运行时锁再发远程请求，同一工作区的其它检索与同步线程不必等这次请求。
+            drop(runtime);
+            let waited = started.elapsed();
+            let outcome = match lease.retrieve(query) {
+                Err(err) if err.status_code() == Some(404) => {
+                    match lease.checkpoint_id().map(str::to_string) {
+                        Some(lost) => {
+                            // 先注销租约：恢复要重建链，持有租约会与同步互相等待。
+                            drop(lease);
+                            let mut runtime = lock(&shared.runtime);
+                            if lock(&shared.state).runtime_closed {
+                                // 请求在途期间实例已停止：不为已停止的实例重新打开上下文去重建。
+                                Err(err)
+                            } else {
+                                runtime.retrieve_after_lost(query, &lost)
+                            }
+                        }
+                        None => Err(err),
+                    }
                 }
-                Err(err) => {
-                    let mut payload = RetrievalPayload::base("error", root);
-                    payload.error = Some(err.to_string());
-                    payload
-                }
-            });
+                outcome => outcome,
+            };
+            log_timing(&root, waited, &outcome);
+            return Ok(retrieval_payload(root, outcome));
         }
     }
 
@@ -782,6 +830,35 @@ impl Shared {
             }
         }
         Ok(WaitStatus::Ready)
+    }
+}
+
+/// 检索结果 → 载荷（与 Python `retrieve` 返回的 dict 相同：成功为 ready，失败为 error）。
+fn retrieval_payload(root: String, outcome: ClientResult<RetrievalResult>) -> RetrievalPayload {
+    match outcome {
+        Ok(result) => {
+            let mut payload = RetrievalPayload::base("ready", root);
+            payload.formatted_retrieval = Some(result.formatted_retrieval);
+            payload.elapsed_ms = Some(result.elapsed_ms);
+            payload
+        }
+        Err(err) => {
+            let mut payload = RetrievalPayload::base("error", root);
+            payload.error = Some(err.to_string());
+            payload
+        }
+    }
+}
+
+/// 诊断日志：载荷里的 `elapsed_ms` 只算远程请求本身，这里另记从进入检索到发出请求的等待（就绪等待与取快照）。
+fn log_timing(root: &str, waited: Duration, outcome: &ClientResult<RetrievalResult>) {
+    if let Ok(result) = outcome {
+        tracing::debug!(
+            workspace = root,
+            wait_ms = waited.as_millis() as u64,
+            request_ms = result.elapsed_ms,
+            "检索完成"
+        );
     }
 }
 

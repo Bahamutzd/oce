@@ -111,6 +111,8 @@ Rust 版新增的选项（CLI 全局参数与 `oce-client-mcp` 参数同名）�
 - `--http-timeout` / `OCE_HTTP_TIMEOUT`（秒，默认 300；Python 版固定 60）：个人模式服务端在 batch-upload 请求内同步完成嵌入，
   大批次遇到模型限流时会超过 60 秒。
 - 上传后等待就绪改为退避轮询（0.25 s 起、上限 2 s，总时长不超过 HTTP 超时；Python 版只等 5 秒，服务模式下大仓库会误判失败）。
+- MCP 同一工作区的检索可以并发（最多 4 个同时在途，超出的排队）：只在取 checkpoint 快照时短暂加锁，远程请求在锁外；
+  后台同步推进 checkpoint 时等在途检索结束，检索不会用到同步到一半的状态。返回的 `elapsed_ms` 仍只算远程请求本身。
 
 修正的 Python 版缺陷：服务端数据被重置或 checkpoint 被回收后会整体补传并重建（Python 版只新建空链、检索缺内容）；
 运行中修改 `.gitignore`/`.oceignore` 立即生效；`remove` 后 `sync` 不会被磁盘扫描覆盖；FIFO 等非普通文件不再导致扫描卡死；

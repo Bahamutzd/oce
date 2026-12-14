@@ -8,11 +8,14 @@
 //! - 上传后等待就绪按退避间隔轮询（0.25 s 起、上限 2 s），总时长上限为 `ready_timeout`（默认等于 HTTP 超时）。
 //!
 //! `WorkspaceContext` 内部是 `Arc` 共享的核心 + 一把操作锁：监听线程与调用线程可以同时持有它，但各操作互斥执行。
+//!
+//! 检索另有租约入口（[`WorkspaceContext::retrieval_lease`]）：只在操作锁内取一致的 checkpoint 快照，
+//! 远程检索在锁外进行，同一工作区的多个检索可以同时在途；同步推进同一条 checkpoint 链时等在途检索结束（见 `ChainGate`）。
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -152,6 +155,108 @@ struct UploadItem {
     path: String,
 }
 
+/// 检索（读）与推进 checkpoint 链（写）之间的读写闸门，写优先。
+///
+/// 服务端解析 checkpoint 只取链 ID、按链的当前成员检索（不按 token 里的版本读历史快照），所以检索请求在途时
+/// 不能推进同一条链，否则检索范围会在请求中途变化；读与读之间互不影响。写方只包住增量 `checkpoint-blobs`
+/// 请求：对账、上传、等就绪都不改变链，可以与在途检索并行；新建链（重建）不影响旧链，也不需要它。
+/// 写优先：有写方在等时新的读者排在它后面，连续的检索不会把同步饿死。
+#[derive(Default)]
+struct ChainGate {
+    state: Mutex<GateState>,
+    cond: Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    readers: usize,
+    writers_waiting: usize,
+    writing: bool,
+}
+
+impl ChainGate {
+    fn lock_state(&self) -> MutexGuard<'_, GateState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn acquire_read(&self) {
+        let mut state = self.lock_state();
+        while state.writing || state.writers_waiting > 0 {
+            state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.readers += 1;
+    }
+
+    fn release_read(&self) {
+        let mut state = self.lock_state();
+        state.readers = state.readers.saturating_sub(1);
+        if state.readers == 0 {
+            self.cond.notify_all();
+        }
+    }
+
+    fn write(&self) -> ChainWriteGuard<'_> {
+        let mut state = self.lock_state();
+        state.writers_waiting += 1;
+        while state.writing || state.readers > 0 {
+            state = self.cond.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.writers_waiting -= 1;
+        state.writing = true;
+        ChainWriteGuard { gate: self }
+    }
+}
+
+struct ChainWriteGuard<'a> {
+    gate: &'a ChainGate,
+}
+
+impl Drop for ChainWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.lock_state().writing = false;
+        self.gate.cond.notify_all();
+    }
+}
+
+/// 一次检索的只读租约：在操作锁内取得的一致快照（已提交的 checkpoint，或没有 checkpoint 时的工作集名单）。
+///
+/// 发出检索请求不再需要任何锁，同一工作区的多个租约可以同时在途；租约存活期间本工作区的同步不会推进
+/// 这条 checkpoint 链（drop 时注销）。快照只在没有同步进行、`synced_generation == generation` 时取得，
+/// 不会用到对账或重建到一半的状态。
+pub struct RetrievalLease {
+    core: Arc<Core>,
+    checkpoint_id: Option<String>,
+    /// 没有 checkpoint 时按名单检索的工作集（与 [`WorkspaceContext::retrieve`] 发出的名单相同）。
+    added_blobs: Vec<String>,
+    generation: i64,
+}
+
+impl RetrievalLease {
+    /// 快照里的 checkpoint；`None` 表示按名单检索。
+    pub fn checkpoint_id(&self) -> Option<&str> {
+        self.checkpoint_id.as_deref()
+    }
+
+    /// 快照对应的已同步 generation。
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    /// 按快照发出检索请求（请求体与 [`WorkspaceContext::retrieve`] 的相同）。服务端已没有这条链时返回 404 错误，
+    /// 由调用方释放租约后经 [`WorkspaceContext::retrieve_after_lost`] 恢复（持有租约去重建会与同步互相等待）。
+    pub fn retrieve(&self, query: &str) -> ClientResult<RetrievalResult> {
+        self.core
+            .api
+            .retrieve(query, self.checkpoint_id.as_deref(), &self.added_blobs, &[])
+    }
+}
+
+impl Drop for RetrievalLease {
+    fn drop(&mut self) {
+        self.core.chain_gate.release_read();
+    }
+}
+
 struct Core {
     root: PathBuf,
     api: Box<dyn BlobApi>,
@@ -165,6 +270,8 @@ struct Core {
     options: ContextOptions,
     /// 序列化所有读写工作区状态的操作（监听线程与调用线程共用同一个上下文）。
     op_lock: Mutex<()>,
+    /// 在途检索租约与推进 checkpoint 链之间的读写闸门（加锁顺序：op_lock 在前）。
+    chain_gate: ChainGate,
 }
 
 /// Python `WorkspaceContext`。
@@ -218,6 +325,7 @@ impl WorkspaceContext {
             state_files,
             options,
             op_lock: Mutex::new(()),
+            chain_gate: ChainGate::default(),
         };
         Ok(Self {
             core: Arc::new(core),
@@ -311,6 +419,27 @@ impl WorkspaceContext {
     ) -> ClientResult<RetrievalResult> {
         let _guard = self.core.lock_ops();
         self.core.retrieve(query, scope)
+    }
+
+    /// 检索租约：前置条件与 [`WorkspaceContext::retrieve`] 相同（未同步时先同步），在操作锁内取快照并登记读者后
+    /// 立即释放操作锁；远程检索由 [`RetrievalLease::retrieve`] 在锁外发出，同一工作区的多个租约可同时在途。
+    pub fn retrieval_lease(&mut self, scope: RetrievalScope) -> ClientResult<RetrievalLease> {
+        let _guard = self.core.lock_ops();
+        Core::retrieval_lease(&self.core, scope)
+    }
+
+    /// 租约检索得到 404（服务端已没有 `lost_checkpoint_id` 这条链）后的恢复，请求序列与 [`WorkspaceContext::retrieve`]
+    /// 遇到 404 时相同：本地仍是这条链时清掉 token、整体重建后再检索一次（之后再 404 就报错）；已被别的检索或同步
+    /// 换成新链时直接按新链检索。多个检索同时遇到 404 时只有第一个重建，其余复用结果。调用前必须先释放租约。
+    pub fn retrieve_after_lost(
+        &mut self,
+        query: &str,
+        scope: RetrievalScope,
+        lost_checkpoint_id: &str,
+    ) -> ClientResult<RetrievalResult> {
+        let _guard = self.core.lock_ops();
+        self.core
+            .retrieve_after_lost(query, scope, lost_checkpoint_id)
     }
 
     /// Python `start_watching`：启动后台监听，文件变化后在监听线程里按变更路径同步。
@@ -1001,6 +1130,8 @@ impl Core {
                     if !plan.delta.added_blobs.is_empty()
                         || !plan.delta.deleted_blobs.is_empty() =>
                 {
+                    // 推进已有链：等在途检索租约结束，推进期间新的租约排队（见 `ChainGate`）。
+                    let _writer = self.chain_gate.write();
                     match self.api.checkpoint(
                         Some(id),
                         &plan.delta.added_blobs,
@@ -1108,7 +1239,8 @@ impl Core {
         Ok(received.into_iter().map(str::to_string).collect())
     }
 
-    fn retrieve(&self, query: &str, _scope: RetrievalScope) -> ClientResult<RetrievalResult> {
+    /// 检索前置条件：未同步（或本地有未提交的变更）时先同步。调用方持有操作锁。
+    fn sync_if_unsynced(&self) -> ClientResult<()> {
         let synced = self.state.get_meta("synced_generation")?;
         let generation = self.state.get_meta("generation")?;
         // Python 只比较两个值是否相等，从未同步过的新工作区（两者都缺省）会被当作已同步；
@@ -1116,7 +1248,50 @@ impl Core {
         if synced.is_none() || synced != generation {
             self.sync()?;
         }
-        let mut retried = false;
+        Ok(())
+    }
+
+    /// 调用方持有操作锁：同步线程拿不到操作锁，不会有写方在等闸门，登记读者不会阻塞。
+    fn retrieval_lease(core: &Arc<Self>, _scope: RetrievalScope) -> ClientResult<RetrievalLease> {
+        core.sync_if_unsynced()?;
+        // 与 `retrieve` 读取相同的 meta 与名单，保证两条路径发出的请求体逐字相同。
+        let checkpoint_id = core.state.get_meta("checkpoint_id")?;
+        let added_blobs = if checkpoint_id.is_none() {
+            core.state.present_blob_names(false)?
+        } else {
+            Vec::new()
+        };
+        let generation = core.synced_generation()?;
+        core.chain_gate.acquire_read();
+        Ok(RetrievalLease {
+            core: Arc::clone(core),
+            checkpoint_id,
+            added_blobs,
+            generation,
+        })
+    }
+
+    fn retrieve_after_lost(
+        &self,
+        query: &str,
+        scope: RetrievalScope,
+        lost_checkpoint_id: &str,
+    ) -> ClientResult<RetrievalResult> {
+        if self.state.get_meta("checkpoint_id")?.as_deref() != Some(lost_checkpoint_id) {
+            return self.retrieve(query, scope);
+        }
+        self.state.set_meta("checkpoint_id", None)?;
+        self.sync()?;
+        self.retrieve_synced(query, true)
+    }
+
+    fn retrieve(&self, query: &str, _scope: RetrievalScope) -> ClientResult<RetrievalResult> {
+        self.sync_if_unsynced()?;
+        self.retrieve_synced(query, false)
+    }
+
+    /// 按当前 checkpoint（或名单）检索；`retried` 为假时 404 会清掉 token、重建后再试一次。
+    fn retrieve_synced(&self, query: &str, mut retried: bool) -> ClientResult<RetrievalResult> {
         loop {
             // 只读 meta：已有 checkpoint 时检索请求不带名单，完全不需要读 `files` 表。
             let checkpoint_id = self.state.get_meta("checkpoint_id")?;
