@@ -192,6 +192,13 @@ docker compose up -d --build
   向量库回读连接池只保留最近用过的 1 条空闲连接；只在空闲时做，不影响热查询。
 - `OCE_VECTOR_QUANT_PATHS`（默认开启）：设为 `off` 时只给路径表关闭 int8 粗排副本（路径检索改为对 f16 副本精确扫描），
   生产规模约省 28 MB；`OCE_VECTOR_QUANT=off` 时两张表都没有 int8 副本。
+- `OCE_MODEL_WARMUP`（默认 0，生产建议 1）/ `OCE_MODEL_WARMUP_IDLE_SECS`（默认 45）：启动后、以及查询路径空闲超过该秒数后，
+  对查询嵌入与重排的首选渠道发一次 `GET …/models`（不推理、不计费、不计入渠道统计）预先建好 TCP/TLS 连接，
+  避免空闲后第一问付建连与凭据解析的代价（实测冷启动首问出现过 6.3 s，开启后约 0.6 s）。
+- `OCE_HTTP2`（默认 0）、`OCE_HTTP_POOL_IDLE_SECS`（90）、`OCE_HTTP_TCP_KEEPALIVE_SECS`（15）、`OCE_HTTP_CONNECT_TIMEOUT_SECONDS`（10）：
+  模型 HTTP 连接参数；HTTP/2 只对支持的平台生效（硅基流动支持、moark 不支持），实测无稳定收益。
+- `EMBED_QUERY_HEDGE_MS`（默认 0 = 关）：查询嵌入对冲；`EMBED_QUERY_DEADLINE_MS` / `RERANK_DEADLINE_MS`（默认 0）：
+  查询嵌入 / 重排的整轮截止上限。查询路径读错误响应体最多 100 ms（建索引仍为 1 s），只影响错误信息完整度。
 - `EMBED_CHUNK_BATCH_SIZE`（默认 64）/ `EMBED_SYNC_GROUP_CONCURRENCY`（默认 2）：建索引的逻辑嵌入批大小与同步上传同时在途的
   blob 组数（滚动补位）。渠道实际单请求条数、字符上限、并发在模型分组的渠道上设置（`max_batch_size` / `max_batch_chars` /
   `max_concurrency`）；moark 每个密钥的吞吐基本固定，并发调高只会拉长单请求耗时，见方案 §9.15。
