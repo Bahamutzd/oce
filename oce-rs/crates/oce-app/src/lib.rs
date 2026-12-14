@@ -10,6 +10,7 @@ pub mod indexing;
 mod model_groups;
 pub mod retrieval_service;
 mod runtime;
+mod warmup;
 pub mod worker;
 
 pub use admin::{AdminService, HOT_CONFIG_ENV, HotConfigGate};

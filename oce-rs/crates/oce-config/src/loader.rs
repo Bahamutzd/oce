@@ -316,6 +316,12 @@ group!(MemorySettings, "OCE_", {
 
 group!(NetworkSettings, "OCE_", {
     http2: boolean,
+    http_pool_idle_secs: int(1, Some(3600)),
+    http_tcp_keepalive_secs: int(0, Some(7200)),
+    http_connect_timeout_seconds: float(Bound::Ge(0.0), Some(600.0)),
+    http2_keepalive_secs: int(0, Some(3600)),
+    model_warmup: boolean,
+    model_warmup_idle_secs: int(5, Some(3600)),
 });
 
 /// 把环境变量逐字段灌进一个配置组。
@@ -724,10 +730,39 @@ mod tests {
     fn network_switches_default_and_parse() {
         let s = Settings::from_vars(&vars(&[])).unwrap();
         assert!(!s.network.http2, "默认只协商 HTTP/1.1");
-        let s = Settings::from_vars(&vars(&[("OCE_HTTP2", "on")])).unwrap();
+        assert_eq!(s.network.http_pool_idle_secs, 90);
+        assert_eq!(s.network.http_tcp_keepalive_secs, 15);
+        assert_eq!(s.network.http_connect_timeout_seconds, 10.0);
+        assert_eq!(s.network.http2_keepalive_secs, 0);
+        assert!(!s.network.model_warmup, "预热默认关闭");
+        assert_eq!(s.network.model_warmup_idle_secs, 45);
+        let s = Settings::from_vars(&vars(&[
+            ("OCE_HTTP2", "on"),
+            ("OCE_HTTP_POOL_IDLE_SECS", "300"),
+            ("OCE_HTTP_TCP_KEEPALIVE_SECS", "0"),
+            ("OCE_HTTP_CONNECT_TIMEOUT_SECONDS", "2.5"),
+            ("OCE_HTTP2_KEEPALIVE_SECS", "30"),
+            ("OCE_MODEL_WARMUP", "true"),
+            ("OCE_MODEL_WARMUP_IDLE_SECS", "20"),
+        ]))
+        .unwrap();
         assert!(s.network.http2);
-        let err = Settings::from_vars(&vars(&[("OCE_HTTP2", "maybe")])).unwrap_err();
-        assert!(err.to_string().contains("OCE_HTTP2"), "{err}");
+        assert_eq!(s.network.http_pool_idle_secs, 300);
+        assert_eq!(s.network.http_tcp_keepalive_secs, 0);
+        assert_eq!(s.network.http_connect_timeout_seconds, 2.5);
+        assert_eq!(s.network.http2_keepalive_secs, 30);
+        assert!(s.network.model_warmup);
+        assert_eq!(s.network.model_warmup_idle_secs, 20);
+        for (var, raw) in [
+            ("OCE_HTTP2", "maybe"),
+            ("OCE_HTTP_POOL_IDLE_SECS", "0"),
+            ("OCE_HTTP_CONNECT_TIMEOUT_SECONDS", "-1"),
+            ("OCE_MODEL_WARMUP", "x"),
+            ("OCE_MODEL_WARMUP_IDLE_SECS", "4"),
+        ] {
+            let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
+            assert!(err.to_string().contains(var), "{var}={raw}: {err}");
+        }
     }
 
     #[test]

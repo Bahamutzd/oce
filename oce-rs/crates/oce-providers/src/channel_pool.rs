@@ -27,7 +27,7 @@ use crate::channel_observe::{
     InFlightClock,
 };
 use crate::embed_throttle::EmbedThrottle;
-use crate::http::{Ticket, truncate};
+use crate::http::{Ticket, note_query_activity, truncate};
 
 /// 冷却、等待与放弃条件（设计 §5.4）；默认值即设计值，测试里注入毫秒级的值。
 #[derive(Debug, Clone, Copy)]
@@ -756,6 +756,16 @@ impl ChannelSet {
         }
     }
 
+    /// 检索路径前 `depth` 层（按检索优先级）的渠道下标（预热用：查询会先落在这些渠道上）。
+    pub(crate) fn leading_query_channels(&self, depth: usize) -> Vec<usize> {
+        self.query_tiers
+            .iter()
+            .take(depth)
+            .flatten()
+            .copied()
+            .collect()
+    }
+
     /// 参与某条路径的渠道里最长的超时（检索路径据此定整轮截止）。
     pub(crate) fn max_timeout(&self, query: bool) -> Duration {
         self.members(query)
@@ -1084,6 +1094,10 @@ async fn execute<W: BatchWork>(
 ) -> Completed {
     // 第一次被 poll 才真正开始 HTTP 尝试：之前被丢弃的 Lease 会退回预留的额度。
     lease.begin(&meta);
+    if attempt_deadline.is_some() {
+        // 检索路径（查询嵌入 / 重排）的真实 HTTP 尝试：连接预热据此判断查询连接是否空闲（缓存命中不算）。
+        note_query_activity();
+    }
     let channel = lease.channel.clone();
     let started = Instant::now();
     let result = match attempt_deadline {

@@ -28,6 +28,7 @@ use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig
 use crate::embedder::{
     EmbedderConfig, OpenAIEmbedder, default_input_types, default_query_instruction,
 };
+use crate::http::{WarmTarget, client_for_proxy, note_query_activity};
 use crate::intent::{OpenAIIntentProvider, TypeSafeIntentConfig, TypeSafeIntentProvider};
 use crate::llm_client::{LLMClientConfig, OpenAICompatibleLLMClient};
 use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
@@ -399,6 +400,21 @@ impl CredentialConfiguredEmbedder {
         }
     }
 
+    /// 连接预热目标（`OCE_MODEL_WARMUP`）：分组模式 = 检索路径首选层的渠道，单条模式 = 该凭据的端点。
+    /// 委托尚未构造时顺带完成凭据解析与构造（与首个真实请求要做的事相同）；构造失败（如没有可用凭据）返回空。
+    pub async fn warm_targets(&self) -> Vec<WarmTarget> {
+        match self.delegate().await {
+            Ok(delegate) => match delegate.as_ref() {
+                EmbedderDelegate::Pool(pool) => pool.warm_targets(),
+                EmbedderDelegate::Single(embedder) => embedder.warm_target().into_iter().collect(),
+            },
+            Err(error) => {
+                tracing::debug!("嵌入委托尚未就绪，跳过预热: {error}");
+                Vec::new()
+            }
+        }
+    }
+
     /// 当前生效的并发池大小：分组模式 = 渠道数，单条模式 = 1。
     pub fn pool_size(&self) -> usize {
         match self.delegate.slot.load_full().as_deref() {
@@ -415,7 +431,12 @@ impl Embedder for CredentialConfiguredEmbedder {
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
-        self.delegate().await?.embed_query(text).await
+        let delegate = self.delegate().await?;
+        if matches!(delegate.as_ref(), EmbedderDelegate::Single(_)) {
+            // 单条模式没有渠道池记录真实请求：在入口记查询路径活动（渠道池在每次真实 HTTP 尝试时记）。
+            note_query_activity();
+        }
+        delegate.embed_query(text).await
     }
 }
 
@@ -443,15 +464,29 @@ pub struct CredentialConfiguredReranker {
 pub struct RerankerDelegate {
     reranker: Arc<dyn Reranker>,
     pool: Option<Arc<ChannelPoolReranker>>,
+    /// 连接预热目标：分组模式 = priority 最小那一层的渠道，单条模式 = 该凭据的端点，Noop 为空。
+    /// 重排渠道一律用共享 client（不走代理），预热用同一个 client 才能把连接留在它的池里。
+    warm: Vec<WarmTarget>,
 }
 
 impl RerankerDelegate {
-    fn single(reranker: Arc<dyn Reranker>) -> Arc<Self> {
+    fn single(reranker: Arc<dyn Reranker>, warm: Vec<WarmTarget>) -> Arc<Self> {
         Arc::new(Self {
             reranker,
             pool: None,
+            warm,
         })
     }
+}
+
+/// 重排端点的预热目标（共享 client，与重排器实际使用的一致）。
+fn rerank_warm_target(endpoint: &str, api_key: &str) -> OceResult<Option<WarmTarget>> {
+    Ok(WarmTarget::new(
+        client_for_proxy(None)?,
+        endpoint,
+        api_key,
+        false,
+    ))
 }
 
 impl CredentialConfiguredReranker {
@@ -508,6 +543,12 @@ impl CredentialConfiguredReranker {
                 "分组「{name}」没有可用渠道"
             )));
         }
+        // 重排按 priority 分层：最小 priority 那一层就是检索时先落到的渠道。
+        let first_tier = channels.iter().map(|c| c.priority).min();
+        let mut warm = Vec::new();
+        for c in channels.iter().filter(|c| Some(c.priority) == first_tier) {
+            warm.extend(rerank_warm_target(&c.endpoint, &c.api_key)?);
+        }
         // 重排指令：环境变量 → 按分组 model 推导的默认值。
         let instruct = non_empty(&fb.instruct)
             .map(str::to_owned)
@@ -533,13 +574,14 @@ impl CredentialConfiguredReranker {
         Ok(Arc::new(RerankerDelegate {
             reranker: pool.clone(),
             pool: Some(pool),
+            warm,
         }))
     }
 
     async fn build(&self) -> OceResult<Arc<RerankerDelegate>> {
         let fb = &self.fallback;
         if !fb.enabled {
-            return Ok(RerankerDelegate::single(Arc::new(NoopReranker)));
+            return Ok(RerankerDelegate::single(Arc::new(NoopReranker), Vec::new()));
         }
         if let Some(group) = self.resolver.resolve_active_group("rerank").await? {
             return self.build_pool(group);
@@ -560,7 +602,7 @@ impl CredentialConfiguredReranker {
         } else {
             let key = non_empty(&fb.api_key).or_else(|| non_empty(&self.fallback_embedding_key));
             let Some(key) = key else {
-                return Ok(RerankerDelegate::single(Arc::new(NoopReranker)));
+                return Ok(RerankerDelegate::single(Arc::new(NoopReranker), Vec::new()));
             };
             let mut config =
                 RerankerConfig::new(fb.endpoint.clone(), key.to_owned(), fb.model.clone());
@@ -571,9 +613,13 @@ impl CredentialConfiguredReranker {
             apply_determinism(&mut config, fb);
             config
         };
+        let warm = rerank_warm_target(&config.endpoint, &config.api_key)?;
         let reranker: Arc<dyn Reranker> =
             Arc::new(OpenAIReranker::new(config, self.metrics.clone())?);
-        Ok(RerankerDelegate::single(reranker))
+        Ok(RerankerDelegate::single(
+            reranker,
+            warm.into_iter().collect(),
+        ))
     }
 
     /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
@@ -598,17 +644,39 @@ impl CredentialConfiguredReranker {
 impl Reranker for CredentialConfiguredReranker {
     async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
         let delegate = self.delegate.get_or_init(|| self.build()).await?;
+        delegate.note_activity();
         delegate.reranker.rerank(query, hits).await
     }
 
     /// 原样转发委托（单条凭据重排器、分组渠道池或 Noop）显式报告的评分状态。
     async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
         let delegate = self.delegate.get_or_init(|| self.build()).await?;
+        delegate.note_activity();
         delegate.reranker.rerank_checked(query, hits).await
     }
 }
 
+impl RerankerDelegate {
+    /// 单条模式没有渠道池记录真实请求：在入口记查询路径活动（渠道池在每次真实 HTTP 尝试时记）。
+    fn note_activity(&self) {
+        if self.pool.is_none() && !self.warm.is_empty() {
+            note_query_activity();
+        }
+    }
+}
+
 impl CredentialConfiguredReranker {
+    /// 连接预热目标（`OCE_MODEL_WARMUP`）；委托尚未构造时顺带完成凭据解析与构造，失败返回空。
+    pub async fn warm_targets(&self) -> Vec<WarmTarget> {
+        match self.delegate.get_or_init(|| self.build()).await {
+            Ok(delegate) => delegate.warm.clone(),
+            Err(error) => {
+                tracing::debug!("重排委托尚未就绪，跳过预热: {error}");
+                Vec::new()
+            }
+        }
+    }
+
     /// 重排渠道池的运行时统计；单条模式（或尚未初始化）返回空。
     pub fn channel_stats(&self) -> Vec<ChannelRuntimeStats> {
         self.delegate

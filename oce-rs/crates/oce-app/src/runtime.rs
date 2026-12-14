@@ -22,7 +22,7 @@ use oce_intent::IntentResolver;
 use oce_lexical::LexicalSearchStore;
 use oce_providers::{
     ChannelRuntimeReport, CredentialConfiguredEmbedder, CredentialConfiguredIntentProvider,
-    CredentialConfiguredLLMClient, CredentialConfiguredReranker,
+    CredentialConfiguredLLMClient, CredentialConfiguredReranker, WarmTarget,
 };
 use oce_retrieval::{LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline};
 use oce_store::SymbolSearchStore;
@@ -266,6 +266,17 @@ impl RetrievalRuntime {
         let mut reports = self.deps.embedder.channel_runtime();
         reports.extend(self.state.load().reranker.channel_runtime());
         reports
+    }
+
+    /// 连接预热目标（`OCE_MODEL_WARMUP`）：查询嵌入（注入了嵌入器时跳过，检索不走它）+ 当前快照里的重排器。
+    pub(crate) async fn warm_targets(&self) -> Vec<WarmTarget> {
+        let mut targets = Vec::new();
+        if self.deps.embedder_override.is_none() {
+            targets.extend(self.deps.embedder.warm_targets().await);
+        }
+        let reranker = self.state.load().reranker.clone();
+        targets.extend(reranker.warm_targets().await);
+        targets
     }
 
     /// 重新解析全部 kind 的生效凭据并原子替换（对应 Python `_CredentialRuntime.reload`）。

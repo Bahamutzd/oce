@@ -8,7 +8,8 @@
 //! - `monitoring.enabled` 控制 sink / 资源采样 / 清理任务是否装配；
 //! - `memory.*`（`OCE_VECTOR_QUANT_PATHS`、`OCE_SQLITE_IDLE_RELEASE_SECS`）在打开存储之前显式下发给向量库与
 //!   `oce_alloc`（进程级的 SQLite 空闲释放节奏），不经进程环境；
-//! - `network.*`（`OCE_HTTP2` 等）在构造任何模型 client 之前显式下发给 `oce_providers::configure_http`。
+//! - `network.*`（`OCE_HTTP2` 等）在构造任何模型 client 之前显式下发给 `oce_providers::configure_http`；
+//!   `OCE_MODEL_WARMUP` 打开时 `start()` 拉起模型连接预热（见 `warmup`）。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ use crate::indexing::IndexingService;
 use crate::model_groups::EmbedDefaults;
 use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
 use crate::runtime::{RetrievalRuntime, StackDeps};
+use crate::warmup::ModelWarmup;
 use crate::worker::EmbedWorker;
 
 /// 装配选项；默认值即生产行为。
@@ -62,6 +64,7 @@ struct Lifecycle {
     sink: Option<Arc<MetricsSinkService>>,
     sampler: Option<Arc<ResourceSampler>>,
     cleaner: Option<Arc<MonitoringCleaner>>,
+    warmup: Option<Arc<ModelWarmup>>,
 }
 
 /// 进程级容器：HTTP 层从这里取门面与监控 sink。
@@ -234,6 +237,12 @@ impl Container {
             ))
         });
 
+        let warmup = settings.network.model_warmup.then(|| {
+            ModelWarmup::new(
+                runtime.clone(),
+                Duration::from_secs(settings.network.model_warmup_idle_secs.max(1)),
+            )
+        });
         let reports: Arc<dyn ReportsReader> = Arc::new(SqlReportsReader::new(pool.clone()));
         let retrieval = RetrievalService::new(RetrievalServiceDeps {
             uow_factory,
@@ -288,11 +297,12 @@ impl Container {
                 sink: sink_service,
                 sampler,
                 cleaner,
+                warmup,
             }),
         })
     }
 
-    /// 启动后台任务：worker（若启用）、监控 flush、资源采样、清理。
+    /// 启动后台任务：worker（若启用）、监控 flush、资源采样、清理、模型连接预热（若启用）。
     pub async fn start(&self) -> OceResult<()> {
         let Some(life) = &self.lifecycle else {
             return Ok(());
@@ -309,6 +319,10 @@ impl Container {
         if let Some(worker) = &life.worker {
             worker.start().await?;
         }
+        if let Some(warmup) = &life.warmup {
+            // 后台异步：远端模型是否可达不是启动的前提。
+            warmup.start();
+        }
         Ok(())
     }
 
@@ -317,6 +331,9 @@ impl Container {
         let Some(life) = &self.lifecycle else {
             return;
         };
+        if let Some(warmup) = &life.warmup {
+            warmup.shutdown().await;
+        }
         if let Some(worker) = &life.worker {
             worker.stop().await;
         }

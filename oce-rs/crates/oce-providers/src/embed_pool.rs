@@ -30,7 +30,7 @@ use crate::embedder::{
     EmbeddingRequest, FlightRole, FlightState, QUERY_CACHE_CAPACITY, QueryCache, join_flight,
     parse_embedding_response, pool_weighted, split_text,
 };
-use crate::http::{Ticket, client_for_proxy, read_error_body, retry_after};
+use crate::http::{Ticket, WarmTarget, client_for_proxy, read_error_body, retry_after};
 use crate::rate_limiter::estimate_tokens;
 use crate::usage::UsageReporter;
 
@@ -81,6 +81,8 @@ pub struct EmbedPoolConfig {
 
 struct EmbedChannelClient {
     client: Client,
+    /// 走代理（独立 client、独立连接池）。
+    proxied: bool,
     endpoint: String,
     api_key: String,
     model: String,
@@ -164,6 +166,7 @@ impl ChannelPoolEmbedder {
             });
             clients.push(EmbedChannelClient {
                 client: client_for_proxy(c.proxy.as_deref())?,
+                proxied: c.proxy.as_deref().is_some_and(|p| !p.trim().is_empty()),
                 endpoint: c.endpoint,
                 api_key: c.api_key,
                 model: c.model,
@@ -213,6 +216,18 @@ impl ChannelPoolEmbedder {
     /// 各渠道的运行时统计 + 观测字段（生效限制、耗时分位数、装批分布、在途积分、分流量统计）。
     pub fn channel_runtime(&self) -> Vec<ChannelRuntimeReport> {
         self.set.runtime()
+    }
+
+    /// 连接预热目标（`OCE_MODEL_WARMUP`）：检索路径首选层（按检索优先级）的渠道，用各自的 client。
+    pub fn warm_targets(&self) -> Vec<WarmTarget> {
+        self.set
+            .leading_query_channels(1)
+            .into_iter()
+            .filter_map(|index| {
+                let c = &self.clients[index];
+                WarmTarget::new(c.client.clone(), &c.endpoint, &c.api_key, c.proxied)
+            })
+            .collect()
     }
 
     /// 切段（分组参数）→ 共享队列分批并发发送 → 按序号组装并对多段输入加权池化。

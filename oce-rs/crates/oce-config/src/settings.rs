@@ -469,11 +469,43 @@ impl MemorySettings {
 /// 模型调用的网络层开关（环境变量前缀 `OCE_`）。装配层在构造任何模型 client 之前把有效值显式交给
 /// `oce_providers::configure_http`，不经进程环境，所以写在个人模式 `.env` / `--env-file` 里同样生效。
 /// 只作用于模型 client（嵌入、重排、LLM、意图判定）；Milvus REST client 不受影响。
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NetworkSettings {
     /// 模型 client 是否在 TLS ALPN 里提供 HTTP/2（`OCE_HTTP2`，默认关闭 = 只协商 HTTP/1.1，与此前一致）。
     /// 打开后由服务端选择：支持 h2 的端点走 HTTP/2（同一来源的并发请求复用一条连接），不支持的仍是 HTTP/1.1。
     pub http2: bool,
+    /// 连接池空闲连接保留秒数（`OCE_HTTP_POOL_IDLE_SECS`，默认 90 = reqwest 默认）。只管本地回收；
+    /// 服务端 / 中间设备先关的连接要靠预热（`OCE_MODEL_WARMUP`）补。
+    pub http_pool_idle_secs: u64,
+    /// TCP keepalive 空闲探测起点秒数（`OCE_HTTP_TCP_KEEPALIVE_SECS`，默认 15 = reqwest 默认；0 = 不开）。
+    pub http_tcp_keepalive_secs: u64,
+    /// 建连（DNS + TCP + TLS，含代理隧道）独立上限秒数（`OCE_HTTP_CONNECT_TIMEOUT_SECONDS`，默认 10；0 = 不设，
+    /// 只受单次请求超时约束）。正常建连在百毫秒级；此前没有这一项时，黑洞 / 卡住的建连要等满单次请求超时
+    /// （默认 60 秒，检索路径为预算份额）才判失败，现在 10 秒即按连接失败冷却并换渠道。
+    pub http_connect_timeout_seconds: f64,
+    /// HTTP/2 连接空闲时的 PING 间隔秒数（`OCE_HTTP2_KEEPALIVE_SECS`，默认 0 = 不发；只在 `OCE_HTTP2` 打开且协商出 h2 时生效）。
+    pub http2_keepalive_secs: u64,
+    /// 模型连接预热（`OCE_MODEL_WARMUP`，默认关闭）：服务启动后、以及查询路径空闲超过
+    /// `model_warmup_idle_secs` 后，对查询嵌入与重排的首选渠道（开启查询嵌入对冲时含备用渠道）
+    /// 发一个 `GET …/models`（不推理、不计费，绕过渠道池统计），让连接池里保持一条已握手的连接。
+    pub model_warmup: bool,
+    /// 预热的空闲阈值秒数（`OCE_MODEL_WARMUP_IDLE_SECS`，默认 45）：距上次查询路径模型调用或上次预热超过它就再探一次；
+    /// 应小于供应商关闭空闲连接的时长（常见 60–75 秒）。
+    pub model_warmup_idle_secs: u64,
+}
+
+impl Default for NetworkSettings {
+    fn default() -> Self {
+        Self {
+            http2: false,
+            http_pool_idle_secs: 90,
+            http_tcp_keepalive_secs: 15,
+            http_connect_timeout_seconds: 10.0,
+            http2_keepalive_secs: 0,
+            model_warmup: false,
+            model_warmup_idle_secs: 45,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
