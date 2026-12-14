@@ -13,6 +13,7 @@ mod ident;
 mod ident_rank;
 mod lookup;
 mod symbol;
+mod symbol_backfill;
 mod uow;
 
 pub use blob::SqlBlobRepository;
@@ -21,6 +22,9 @@ pub use chunk::SqlChunkRepository;
 pub use ident::SqlIdentSearchStore;
 pub use lookup::SqlChunkLookup;
 pub use symbol::SymbolSearchStore;
+pub use symbol_backfill::{
+    BackfillBlob, BackfillChunk, BackfillProgress, BatchOutcome, SymbolBackfillStore,
+};
 pub use uow::{SqlUnitOfWork, SqlUnitOfWorkFactory};
 
 #[cfg(test)]
