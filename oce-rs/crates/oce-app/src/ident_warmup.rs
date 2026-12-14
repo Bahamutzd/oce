@@ -255,8 +255,7 @@ impl IdentWarmup {
                         );
                         self.update(|s| {
                             s.follow_syncs += 1;
-                            s.follow_signatures_added +=
-                                i64::try_from(added).unwrap_or(i64::MAX);
+                            s.follow_signatures_added += i64::try_from(added).unwrap_or(i64::MAX);
                             s.last_follow_sync_unix_ms = Some(unix_ms());
                         });
                         *seen = None;

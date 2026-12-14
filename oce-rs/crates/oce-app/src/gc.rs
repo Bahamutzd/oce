@@ -163,7 +163,11 @@ impl ChainUsageRecorder {
         let mut state = self.lock();
         state.inflight = state.inflight.saturating_sub(1);
         if saved {
-            if state.unsaved.get(chain_id).is_some_and(|at| *at <= noted_at) {
+            if state
+                .unsaved
+                .get(chain_id)
+                .is_some_and(|at| *at <= noted_at)
+            {
                 state.unsaved.remove(chain_id);
             }
         } else if state.recent.get(chain_id) == Some(&noted_at) {
@@ -836,8 +840,9 @@ mod tests {
     /// 写库一直失败：重试用尽后放开节流位（下一次检索重新写），这条链仍记为在用（GC 不删）；排空不挂住。
     #[tokio::test]
     async fn failed_chain_usage_write_releases_slot_and_keeps_chain_in_use() {
-        let recorder =
-            Arc::new(ChainUsageRecorder::new(Arc::new(NoDb)).with_retry_pause(Duration::from_millis(1)));
+        let recorder = Arc::new(
+            ChainUsageRecorder::new(Arc::new(NoDb)).with_retry_pause(Duration::from_millis(1)),
+        );
         assert!(!recorder.in_use("a"));
         recorder.note("a");
         assert!(recorder.in_use("a"), "记下即在用，写库排队期间 GC 也不删");

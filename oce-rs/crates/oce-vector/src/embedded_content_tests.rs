@@ -725,8 +725,11 @@ fn write_meta_blobs(path: &Path, names: &[String]) {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS blobs (blob_name TEXT PRIMARY KEY)")
         .unwrap();
     for name in names {
-        conn.execute("INSERT OR IGNORE INTO blobs (blob_name) VALUES (?1)", [name])
-            .unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO blobs (blob_name) VALUES (?1)",
+            [name],
+        )
+        .unwrap();
     }
 }
 
@@ -785,8 +788,11 @@ async fn refill_with_missing_content_stays_refilling_until_complete() {
         conn.execute("DELETE FROM blobs WHERE blob_name = ?1", [blob(3)])
             .unwrap();
         for it in items.iter().filter(|it| it.blob_name != blob(1)) {
-            conn.execute("DELETE FROM chunks WHERE content_hash = ?1", [&it.content_hash])
-                .unwrap();
+            conn.execute(
+                "DELETE FROM chunks WHERE content_hash = ?1",
+                [&it.content_hash],
+            )
+            .unwrap();
         }
     }
     let off = |meta: &Path| ContentOptions {

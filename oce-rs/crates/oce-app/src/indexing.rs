@@ -995,10 +995,7 @@ impl IndexingService {
     /// 本次占用结束才写，迟到的删除不会清掉它们。返回实际删了向量的名字。
     ///
     /// 只覆盖本进程内的嵌入（个人模式与单实例服务模式）；多实例共享向量库时，别的进程的嵌入不经这个闸。
-    pub async fn delete_vectors_if_gone(
-        &self,
-        blob_names: &[String],
-    ) -> OceResult<Vec<String>> {
+    pub async fn delete_vectors_if_gone(&self, blob_names: &[String]) -> OceResult<Vec<String>> {
         let mut remaining: Vec<String> = blob_names.to_vec();
         let mut deleted: Vec<String> = Vec::new();
         while !remaining.is_empty() {

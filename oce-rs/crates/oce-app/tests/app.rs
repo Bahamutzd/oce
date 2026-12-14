@@ -120,6 +120,8 @@ impl Env {
         let dir = tempfile::tempdir().unwrap();
         let model = spawn_model().await;
         let mut settings = settings_for(dir.path(), &model.base);
+        // 这些测试用 ttl_days=0 立即过期：关掉默认 6 小时的宽限，否则刚上传的 blob 都在宽限内。
+        settings.gc.recent_grace_hours = 0;
         tweak(&mut settings);
         let container = Container::build_with(settings, Some(dir.path().to_path_buf()), options)
             .await

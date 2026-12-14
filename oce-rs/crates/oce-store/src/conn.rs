@@ -76,9 +76,8 @@ pub(crate) async fn pg_lock_rows(
     }
     let mut sorted: Vec<&String> = keys.iter().collect();
     sorted.sort_unstable();
-    let mut qb = sqlx::QueryBuilder::<Postgres>::new(format!(
-        "SELECT {key} FROM {table} WHERE {key} IN ("
-    ));
+    let mut qb =
+        sqlx::QueryBuilder::<Postgres>::new(format!("SELECT {key} FROM {table} WHERE {key} IN ("));
     let mut list = qb.separated(", ");
     for k in &sorted {
         list.push_bind(k.as_str());

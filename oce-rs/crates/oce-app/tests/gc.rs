@@ -461,11 +461,7 @@ async fn find_missing_hit_protects_blob_until_checkpoint() {
         let gc = env.admin().run_gc(ttl, false, 1000).await.unwrap();
         assert_eq!(gc.deleted_blobs, 0, "ttl={ttl}");
     }
-    let done = env
-        .api()
-        .checkpoint(None, x.clone(), vec![])
-        .await
-        .unwrap();
+    let done = env.api().checkpoint(None, x.clone(), vec![]).await.unwrap();
     assert!(done.missing_blob_names.is_empty());
 
     // 窗口超过宽限：X 被清掉之后 B 才提交 checkpoint。
@@ -475,18 +471,19 @@ async fn find_missing_hit_protects_blob_until_checkpoint() {
     env.age_blobs(40).await;
     let gc = env.admin().run_gc(30, false, 1000).await.unwrap();
     assert_eq!(gc.deleted_blobs, 1, "只删不被任何链引用的 y");
-    let late = env
-        .api()
-        .checkpoint(None, y.clone(), vec![])
-        .await
-        .unwrap();
+    let late = env.api().checkpoint(None, y.clone(), vec![]).await.unwrap();
     assert_eq!(late.missing_blob_names, y, "checkpoint 告诉客户端补传");
     // 客户端补传后，同一条链照常检索，下一次推进不再报缺失。
     env.upload(files("lonely", 1)).await;
     let token = late.new_checkpoint_id;
     let hit = env
         .api()
-        .retrieve("lonely handler request", Some(token.clone()), vec![], vec![])
+        .retrieve(
+            "lonely handler request",
+            Some(token.clone()),
+            vec![],
+            vec![],
+        )
         .await
         .unwrap();
     assert!(hit.formatted_retrieval.contains("lonely/mod_0.py"));

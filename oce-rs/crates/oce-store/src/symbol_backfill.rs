@@ -1152,7 +1152,9 @@ mod tests {
         assert_eq!(old.progress().await.unwrap().done_version, None);
         // 失去所有权后续租同样失败，之后的写入一律拒绝。
         assert!(!old.refresh_lock(lease).await.unwrap());
-        assert!(is_lease_lost(&old.rewrite_batch(&work, &last).await.unwrap_err()));
+        assert!(is_lease_lost(
+            &old.rewrite_batch(&work, &last).await.unwrap_err()
+        ));
 
         // 新持有者正常写入与完成。
         new.rewrite_batch(&work, &last).await.unwrap();

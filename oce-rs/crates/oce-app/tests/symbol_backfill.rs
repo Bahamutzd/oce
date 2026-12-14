@@ -271,7 +271,10 @@ async fn boot_backfill_retries_after_stale_lease_expires() {
     let fresh = rows(&pool, &names).await;
     make_stale(&pool, &names).await;
     // 建进度表，再写一条 2 秒后到期的锁（令牌格式：到期秒 × 10^6 + 微秒）。
-    SymbolBackfillStore::new(pool.clone()).progress().await.unwrap();
+    SymbolBackfillStore::new(pool.clone())
+        .progress()
+        .await
+        .unwrap();
     let DbPool::Sqlite(sp) = &pool else {
         unreachable!()
     };

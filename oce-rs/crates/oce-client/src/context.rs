@@ -28,8 +28,8 @@ use crate::filesystem::{LocalFileSource, ScannedFile};
 use crate::identity::Sha256BlobIdentity;
 use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::{
-    BlobDelta, BlobUpload, CheckpointResult, FileRecord, FileStatus, RetrievalResult, SourceKind, SyncResult,
-    UploadPlan, WorkspaceSnapshot,
+    BlobDelta, BlobUpload, CheckpointResult, FileRecord, FileStatus, RetrievalResult, SourceKind,
+    SyncResult, UploadPlan, WorkspaceSnapshot,
 };
 use crate::ports::BlobApi;
 use crate::state::{FileWrite, ReconcileRow, SQLiteStateStore, UpsertRef};

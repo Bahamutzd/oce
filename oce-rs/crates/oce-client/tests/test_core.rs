@@ -738,9 +738,16 @@ fn checkpoint_missing_blobs_are_reuploaded() {
     fs::write(dir.path().join("c.py"), "ccc-ccc-ccc").unwrap();
     let uploads_before = api.state.lock().unwrap().upload_calls.len();
     let result = context.sync().unwrap();
-    assert_eq!(result.checkpoint_id.as_deref(), Some("chain:2"), "推进原链，不重建");
+    assert_eq!(
+        result.checkpoint_id.as_deref(),
+        Some("chain:2"),
+        "推进原链，不重建"
+    );
     assert_ne!(result.checkpoint_id, first.checkpoint_id);
-    assert!(result.uploaded_blob_names.contains(&lost), "缺失的 blob 被补传");
+    assert!(
+        result.uploaded_blob_names.contains(&lost),
+        "缺失的 blob 被补传"
+    );
     assert_eq!(result.uploaded_blob_names.len(), 2, "新文件 + 补传");
     let state = api.state.lock().unwrap();
     assert_eq!(state.upload_calls.len(), uploads_before + 2);

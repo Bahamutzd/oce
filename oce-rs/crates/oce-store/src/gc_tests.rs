@@ -346,7 +346,11 @@ async fn gc_candidates_respect_recent_grace() {
         .delete_unreferenced(&[bname(1), bname(2)], Some(seen_before))
         .await
         .unwrap();
-    assert_eq!(deleted.blob_names, vec![bname(1)], "宽限内的 blob 复核时同样保留");
+    assert_eq!(
+        deleted.blob_names,
+        vec![bname(1)],
+        "宽限内的 blob 复核时同样保留"
+    );
     uow.commit().await.unwrap();
 }
 
@@ -404,7 +408,10 @@ async fn missing_members_lists_unregistered_names() {
     let mut want = vec![bname(7), bname(8)];
     want.sort();
     assert_eq!(
-        uow.chains().missing_members(&a.chain_id, 100).await.unwrap(),
+        uow.chains()
+            .missing_members(&a.chain_id, 100)
+            .await
+            .unwrap(),
         want
     );
     assert_eq!(
