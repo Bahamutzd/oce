@@ -8,10 +8,14 @@
 //! - 索引状态为 `indexing` / `error` 时仍是成功的调用（`status` 字段区分），与 Python 一致。
 //!
 //! 工具处理函数里的阻塞工作（等待就绪、检索）都放进 `spawn_blocking`，stdout 只留给 MCP 协议，日志只写 stderr。
+//!
+//! 子目录复用祖先索引（`OCE_MCP_REUSE_ANCESTOR`，默认开，只在按需索引时生效）：传入的目录 X 位于本客户端已建索引的
+//! 工作区根 R 之下时，不为 X 新建索引，而在 R 的索引里只检索 `rel(X)/` 之下的文件（服务端一条只含这些 blob 的子集链）。
+//! 服务端按「相对路径 + 内容」识别文件，同一份代码在 R 与 X 下的 blob 名不同，所以只能子目录复用祖先，不能反过来。
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -29,13 +33,17 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use crate::error::{ClientError, ClientResult};
+use crate::http::OceHttpClient;
+use crate::ignore::LayeredIgnoreMatcher;
 use crate::indexer::{
     IndexerBackend, RetrievalPayload, WaitStatus, WorkspaceIndexer, expand_user, resolve_path,
 };
+use crate::ports::BlobApi;
 use crate::runtime::{
     ClientSettings, DEFAULT_MAX_WORKSPACES, InitialSync, McpConfiguration, McpOverrides,
     iter_runtime_patterns,
 };
+use crate::state::{META_WORKSPACE_ROOT, SQLiteStateStore};
 
 /// 工具名。
 pub const TOOL_NAME: &str = "codebase-retrieval";
@@ -222,6 +230,9 @@ pub struct ServerOptions {
     /// `OCE_MCP_PARALLEL_RETRIEVAL`，默认开）：持有工作区名额的调用只在取 checkpoint 快照时短暂加锁，远程请求在锁外。
     /// 关闭时与库的同步入口一样在运行时锁内串行检索。
     pub parallel_retrieval: bool,
+    /// Rust 版新增：子目录复用祖先索引（`--reuse-ancestor` / `OCE_MCP_REUSE_ANCESTOR`，默认开；只在按需索引时生效）。
+    /// 关闭时与此前完全相同：传入的每个目录都单独建索引。
+    pub reuse_ancestor: bool,
 }
 
 impl Default for ServerOptions {
@@ -239,6 +250,7 @@ impl Default for ServerOptions {
             max_workspaces: DEFAULT_MAX_WORKSPACES,
             ondemand_state_dir: None,
             parallel_retrieval: true,
+            reuse_ancestor: true,
         }
     }
 }
@@ -269,6 +281,10 @@ struct Core {
     backend_factory: BackendFactory,
     debounce_ms: u64,
     parallel_retrieval: bool,
+    /// 子目录复用祖先索引（只在按需索引时生效）。
+    reuse_ancestor: bool,
+    /// 祖先候选的核对结论与时间（见 [`AncestorProbe`]），过期后重新核对。
+    ancestor_verdicts: Mutex<HashMap<VerdictKey, (bool, Instant)>>,
     ondemand: Arc<Mutex<OnDemand>>,
     /// 常驻清理线程（只在启用按需索引时创建）：淘汰不再创建任何线程。
     reaper: Option<Reaper>,
@@ -461,6 +477,45 @@ enum Resolved {
         signal: Arc<StopSignal>,
         root: PathBuf,
     },
+    /// 有一个尚未核对的祖先候选：在阻塞上下文里核对（[`OceMcpServer::probe_ancestor`]）后重新解析。
+    Probe(AncestorProbe),
+}
+
+/// 祖先核对结论的键：(祖先 R 的路径键, 请求目录 X 的路径键, 是否核对了 R 的状态库与服务端的链)。
+/// 活动的 R 只核对忽略规则；同一个 R 之后变成未活动时要重新做完整核对，所以两种结论分开记。
+type VerdictKey = (String, String, bool);
+
+/// 一次工具调用最多核对的祖先候选数（每个候选核对后都有结论，正常情况下远到不了这个数）。
+const MAX_PROBES_PER_CALL: usize = 32;
+
+/// 核对结论的有效期：过期后重新核对（祖先的规则文件、状态库或服务端的链可能已经变了）。
+pub const ANCESTOR_VERDICT_TTL: Duration = Duration::from_secs(60);
+/// 核对结论表的条目上限（超出时先清掉过期的，仍超出就整体清空）。
+const MAX_ANCESTOR_VERDICTS: usize = 256;
+/// 核对祖先状态库时向服务端确认链仍在的请求超时上限（不按 `OCE_HTTP_TIMEOUT` 的 300 秒等）。
+const ANCESTOR_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 读祖先状态库 meta 时的忙等上限（祖先可能正被别的进程同步）。
+const ANCESTOR_STATE_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 待核对的祖先候选：R 是 X 的真祖先，且是本客户端已建索引的工作区根。
+struct AncestorProbe {
+    /// 祖先根 R（已解析）。
+    root: PathBuf,
+    /// 请求的目录 X（已解析）。
+    requested: PathBuf,
+    /// R 未活动时它在状态目录里的状态库：要核对状态库已完整同步过、记录的根路径一致、服务端的链仍在。
+    state_path: Option<PathBuf>,
+    verdict_key: VerdictKey,
+}
+
+/// 祖先候选的来源。
+enum AncestorKind {
+    /// 固定工作区（配置里的根）。
+    Static(PathBuf),
+    /// 活动的按需工作区。
+    Active,
+    /// 未活动、状态目录里有它的状态库（含正在退出的按需工作区）。
+    Stored(PathBuf),
 }
 
 struct OnDemandEntry {
@@ -503,23 +558,30 @@ fn evict_over_limit(table: &mut OnDemand, max: usize, keep: Option<&str>) -> Vec
             .min_by_key(|(_, e)| e.last_used)
             .map(|(k, _)| k.clone());
         let Some(key) = victim else { break };
-        if let Some(entry) = table.entries.remove(&key) {
-            let signal = StopSignal::new();
-            table.stopping.insert(
-                key.clone(),
-                StoppingEntry {
-                    signal: Arc::clone(&signal),
-                    indexer: Arc::clone(&entry.indexer),
-                },
-            );
-            evicted.push(Victim {
-                key,
-                indexer: entry.indexer,
-                signal,
-            });
+        match retire_entry(table, &key) {
+            Some(victim) => evicted.push(victim),
+            None => break,
         }
     }
     evicted
+}
+
+/// 把按需工作区移出表、登记为「正在退出」，返回交给清理线程的停止任务（表里没有该键时为 `None`）。
+fn retire_entry(table: &mut OnDemand, key: &str) -> Option<Victim> {
+    let entry = table.entries.remove(key)?;
+    let signal = StopSignal::new();
+    table.stopping.insert(
+        key.to_string(),
+        StoppingEntry {
+            signal: Arc::clone(&signal),
+            indexer: Arc::clone(&entry.indexer),
+        },
+    );
+    Some(Victim {
+        key: key.to_string(),
+        indexer: entry.indexer,
+        signal,
+    })
 }
 
 /// 一次工具调用解析出的目标工作区。
@@ -530,6 +592,8 @@ struct Target {
     guard: Option<InflightGuard>,
     /// 因超出活动上限被移出表、等待停止的按需索引器。
     evicted: Vec<Victim>,
+    /// 复用祖先索引时只检索这个子目录（相对 `indexer` 根的 posix 前缀）；`None` 为整个工作区。
+    subset: Option<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -558,6 +622,160 @@ pub fn is_within_root(path: &str, root: &str, windows: bool) -> bool {
     let root_parts = path_components(root, windows);
     let path_parts = path_components(path, windows);
     path_parts.len() >= root_parts.len() && path_parts[..root_parts.len()] == root_parts[..]
+}
+
+/// `path` 位于祖先 `root` 之下时，返回它相对 `root` 的 posix 前缀（`dtp_web/src`）；等于 `root` 或不在其下时为 `None`。
+/// 两者都应是已解析的绝对路径。`windows` 时按 normcase 比较（不分大小写、`/` 与 `\` 等价），并先剥掉
+/// `\\?\`、`\\?\UNC\` 前缀；前缀里的各级名字取自 `path`（保留原大小写）。纯函数，便于在任意平台上验证 Windows 规则。
+pub fn relative_prefix(path: &str, root: &str, windows: bool) -> Option<String> {
+    let path_parts = raw_components(path, windows);
+    let root_parts = raw_components(root, windows);
+    if path_parts.len() <= root_parts.len() {
+        return None;
+    }
+    let same = |a: &String, b: &String| {
+        if windows {
+            a.to_lowercase() == b.to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    if !root_parts
+        .iter()
+        .zip(&path_parts)
+        .all(|(root_part, path_part)| same(root_part, path_part))
+    {
+        return None;
+    }
+    Some(path_parts[root_parts.len()..].join("/"))
+}
+
+/// 路径的各级名字（保留大小写，忽略空组件与 `.`）。Windows 上先统一分隔符、剥掉 `\\?\` 前缀；
+/// UNC 路径的第一级带上 `\\` 标记，不会与同名的盘符下目录混淆。
+fn raw_components(path: &str, windows: bool) -> Vec<String> {
+    if !windows {
+        return path
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_string)
+            .collect();
+    }
+    let unified = strip_verbatim_prefix(&path.replace('/', "\\"));
+    let (unc, rest) = match unified.strip_prefix("\\\\") {
+        Some(rest) => (true, rest),
+        None => (false, unified.as_str()),
+    };
+    let mut parts: Vec<String> = rest
+        .split('\\')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string)
+        .collect();
+    if unc && let Some(first) = parts.first_mut() {
+        first.insert_str(0, "\\\\");
+    }
+    parts
+}
+
+/// 剥掉 Windows 的 verbatim / 设备前缀：`\\?\C:\x` → `C:\x`，`\\?\UNC\server\share` → `\\server\share`
+/// （`\\.\` 同理）。`text` 的分隔符应已统一为 `\`。
+fn strip_verbatim_prefix(text: &str) -> String {
+    for lead in ["\\\\?\\", "\\\\.\\"] {
+        if let Some(rest) = text.strip_prefix(lead) {
+            if rest
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case("unc\\"))
+            {
+                return format!("\\\\{}", &rest[4..]);
+            }
+            return rest.to_string();
+        }
+    }
+    text.to_string()
+}
+
+/// 核对一个祖先候选（阻塞）：`Err` 是不复用的原因（写进日志）。
+///
+/// - 祖先的忽略规则不能排除请求的目录（被排除的目录不在祖先的索引里，复用只会检索到空结果）；
+/// - 未活动的祖先另要：状态库完整同步过（有 checkpoint 与 `synced_generation`）、记录的根路径与当前解析一致、
+///   服务端仍有这条链（链被清理时不去整体重建祖先，那样会重新上传整个祖先目录）。第一次核对通过时在它的状态库里
+///   记下根路径（[`META_WORKSPACE_ROOT`]）。
+fn check_ancestor(probe: &AncestorProbe, settings: &ClientSettings) -> Result<(), String> {
+    if let Some(ignored) =
+        ignored_by_ancestor(&probe.root, &probe.requested, &settings.runtime_patterns)
+    {
+        return Err(format!("{ignored} is excluded by its ignore rules"));
+    }
+    let Some(state_file) = &probe.state_path else {
+        return Ok(());
+    };
+    let store = SQLiteStateStore::open_existing(state_file, ANCESTOR_STATE_BUSY_TIMEOUT)
+        .map_err(|err| format!("cannot open its state file {}: {err}", state_file.display()))?;
+    let meta = |key: &str| {
+        store
+            .get_meta(key)
+            .map_err(|err| format!("cannot read its state file {}: {err}", state_file.display()))
+    };
+    let Some(checkpoint) = meta("checkpoint_id")? else {
+        return Err("it has never finished a sync (no checkpoint)".to_string());
+    };
+    if meta("synced_generation")?.is_none() {
+        return Err("it has never finished a sync".to_string());
+    }
+    let windows = cfg!(windows);
+    let root_text = probe.root.to_string_lossy().into_owned();
+    let recorded = meta(META_WORKSPACE_ROOT)?;
+    if let Some(recorded) = &recorded
+        && path_key(recorded, windows) != path_key(&root_text, windows)
+    {
+        return Err(format!("its state file belongs to {recorded}"));
+    }
+    let api = OceHttpClient::new(
+        &settings.api_url,
+        &settings.api_key,
+        settings.http_timeout.min(ANCESTOR_PROBE_TIMEOUT),
+    );
+    match api.blob_status(&[], Some(&checkpoint)) {
+        Ok(status) if !status.checkpoint_not_found => {}
+        Ok(_) => return Err("its checkpoint no longer exists on the server".to_string()),
+        Err(err) if err.status_code() == Some(404) => {
+            return Err("its checkpoint no longer exists on the server".to_string());
+        }
+        Err(err) => return Err(format!("cannot verify its checkpoint: {err}")),
+    }
+    if recorded.is_none()
+        && let Err(err) = store.set_meta(META_WORKSPACE_ROOT, Some(&root_text))
+    {
+        // 记不下身份不影响这次复用：之前建的状态库本来就没有这个键，靠状态文件名（根路径的哈希）对应。
+        tracing::debug!("无法在 {} 记录工作区根: {err}", state_file.display());
+    }
+    Ok(())
+}
+
+/// 请求的目录（或它与祖先 `root` 之间的某一级目录）被祖先的忽略规则排除时，返回被排除的那一级（相对 `root`）。
+/// 逐级用该目录自己的规则文件判定（运行时规则只在 `root` 一级生效，与祖先扫描时一致），不遍历整棵树；
+/// 层与层之间按「任何一级排除就算排除」从严处理——判错的代价只是照原样单独建索引。
+fn ignored_by_ancestor(root: &Path, requested: &Path, runtime_patterns: &[String]) -> Option<String> {
+    let relative = requested.strip_prefix(root).ok()?;
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let mut base = root.to_path_buf();
+    for start in 0..parts.len() {
+        let patterns: &[String] = if start == 0 { runtime_patterns } else { &[] };
+        let matcher =
+            LayeredIgnoreMatcher::with_options(&base, patterns, ".oceignore", ".gitignore", false);
+        for end in start + 1..=parts.len() {
+            if matcher.ignores(&parts[start..end].join("/"), true) {
+                return Some(parts[..end].join("/"));
+            }
+        }
+        base.push(&parts[start]);
+    }
+    None
 }
 
 /// 按需工作区默认状态目录：`~/.oce/client-state`（Windows 为 `%USERPROFILE%\.oce\client-state`）。
@@ -714,6 +932,8 @@ pub fn create_server(
             backend_factory,
             debounce_ms: options.debounce_ms,
             parallel_retrieval: options.parallel_retrieval,
+            reuse_ancestor: options.reuse_ancestor,
+            ancestor_verdicts: Mutex::default(),
             ondemand,
             reaper,
         }),
@@ -879,8 +1099,13 @@ impl OceMcpServer {
         )
     }
 
-    /// 解析工具调用的目标工作区；按需工作区在此取或创建，并登记在途调用。
-    fn resolve_target(&self, workspace_folder: Option<&str>) -> Result<Resolved, String> {
+    /// 解析工具调用的目标工作区；按需工作区在此取或创建，并登记在途调用。`allow_probe` 为假时不再返回
+    /// [`Resolved::Probe`]（没核对过的祖先候选当作不可用，见 [`MAX_PROBES_PER_CALL`]）。
+    fn resolve_target(
+        &self,
+        workspace_folder: Option<&str>,
+        allow_probe: bool,
+    ) -> Result<Resolved, String> {
         let core = &self.core;
         let Some(folder) = workspace_folder else {
             // 按需索引时不回退到任何目录：代理托管时当前目录不是项目，静默落到它只会检索错项目。
@@ -925,20 +1150,34 @@ impl OceMcpServer {
             ));
         }
         // `resolve_path` 已解析符号链接并归一 `..`，这里用真实路径判断。
-        let text = requested.to_string_lossy();
+        if let Some(message) = self.ondemand_refusal(&requested) {
+            return Err(message);
+        }
+        if core.reuse_ancestor
+            && let Some(resolved) = self.ancestor_target(&requested, allow_probe)?
+        {
+            return Ok(resolved);
+        }
+        self.ondemand_target(requested)
+    }
+
+    /// 按需索引的准入：零配置时拒绝底线目录（文件系统根、用户主目录及其上一级），配置了 `--workspace-root`
+    /// 时只接受这些根之下的目录。返回拒绝时给模型看的消息。
+    fn ondemand_refusal(&self, path: &Path) -> Option<String> {
+        let core = &self.core;
+        let text = path.to_string_lossy();
         if core.ondemand_roots.is_empty() {
             let home = core.home_dir.as_ref().map(|h| h.to_string_lossy());
-            if let Some(message) = refuse_workspace(&text, home.as_deref(), cfg!(windows)) {
-                return Err(message);
-            }
+            refuse_workspace(&text, home.as_deref(), cfg!(windows))
         } else if !core
             .ondemand_roots
             .iter()
             .any(|root| is_within_root(&text, &root.to_string_lossy(), cfg!(windows)))
         {
-            return Err(self.not_configured(&requested));
+            Some(self.not_configured(path))
+        } else {
+            None
         }
-        self.ondemand_target(requested)
     }
 
     fn not_configured(&self, requested: &Path) -> String {
@@ -957,24 +1196,34 @@ impl OceMcpServer {
                 gate: Arc::clone(gate),
                 guard: None,
                 evicted: Vec::new(),
+                subset: None,
             })),
             _ => Err("at least one workspace is required".to_string()),
         }
     }
 
     fn ondemand_target(&self, requested: PathBuf) -> Result<Resolved, String> {
-        let core = &self.core;
         let key = path_key(&requested.to_string_lossy(), cfg!(windows));
-        let mut table = lock(&core.ondemand);
+        let mut table = lock(&self.core.ondemand);
         if table.closed {
             return Err("server is shutting down".to_string());
         }
+        if let Some(resolved) = self.existing_ondemand(&mut table, &key, &requested) {
+            return Ok(resolved);
+        }
+        let indexer = self.new_ondemand_indexer(&requested);
+        Ok(self.insert_ondemand(&mut table, key, indexer))
+    }
+
+    /// 表里已有的按需工作区：活动的登记一次在途调用并返回目标；旧实例仍在退出时返回 `Stopping`；都没有为 `None`。
+    /// 调用方持有按需表锁。
+    fn existing_ondemand(&self, table: &mut OnDemand, key: &str, root: &Path) -> Option<Resolved> {
         table.tick += 1;
         let tick = table.tick;
-        if let Some(entry) = table.entries.get_mut(&key) {
+        if let Some(entry) = table.entries.get_mut(key) {
             entry.last_used = tick;
             entry.inflight.fetch_add(1, Ordering::SeqCst);
-            return Ok(Resolved::Ready(Target {
+            return Some(Resolved::Ready(Target {
                 indexer: Arc::clone(&entry.indexer),
                 gate: Arc::clone(&entry.gate),
                 guard: Some(InflightGuard {
@@ -982,24 +1231,41 @@ impl OceMcpServer {
                     core: Arc::clone(&self.core),
                 }),
                 evicted: Vec::new(),
+                subset: None,
             }));
         }
         // 旧实例还在退出：同一工作区任意时刻至多一个同步实例，等它结束后再新建。
-        if let Some(entry) = table.stopping.get(&key) {
+        if let Some(entry) = table.stopping.get(key) {
             if !entry.signal.is_done() {
-                return Ok(Resolved::Stopping {
+                return Some(Resolved::Stopping {
                     signal: Arc::clone(&entry.signal),
-                    root: requested,
+                    root: root.to_path_buf(),
                 });
             }
             // 信号已完成但记录还在（不应发生）：视为已退出并清掉，避免反复解析成 Stopping。
-            table.stopping.remove(&key);
+            table.stopping.remove(key);
         }
+        None
+    }
+
+    /// 为按需工作区 `root` 创建（未启动的）索引器，状态库放在按需状态目录。
+    fn new_ondemand_indexer(&self, root: &Path) -> Arc<WorkspaceIndexer> {
+        let core = &self.core;
         let mut settings = core.base_settings.clone();
-        settings.root = requested.clone();
-        settings.state_path = Some(state_path(&core.ondemand_state_dir, &requested));
+        settings.root = root.to_path_buf();
+        settings.state_path = Some(state_path(&core.ondemand_state_dir, root));
         let backend = (core.backend_factory)(&settings);
-        let indexer = Arc::new(WorkspaceIndexer::new(settings, backend, core.debounce_ms));
+        Arc::new(WorkspaceIndexer::new(settings, backend, core.debounce_ms))
+    }
+
+    /// 登记新建的按需索引器（带一次在途调用），并按活动上限淘汰。调用方持有按需表锁，且刚调用过
+    /// [`OceMcpServer::existing_ondemand`]（使用序号已推进）。
+    fn insert_ondemand(
+        &self,
+        table: &mut OnDemand,
+        key: String,
+        indexer: Arc<WorkspaceIndexer>,
+    ) -> Resolved {
         let gate = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS_PER_WORKSPACE));
         let inflight = Arc::new(AtomicUsize::new(1));
         table.entries.insert(
@@ -1008,13 +1274,13 @@ impl OceMcpServer {
                 indexer: Arc::clone(&indexer),
                 gate: Arc::clone(&gate),
                 inflight: Arc::clone(&inflight),
-                last_used: tick,
+                last_used: table.tick,
             },
         );
         // 超出活动上限：停掉最久未使用且没有在途调用的按需索引器（状态库保留）；全部在用时允许暂时超出，
         // 之后由在途调用释放时的收缩恢复上限。
-        let evicted = evict_over_limit(&mut table, core.max_workspaces, Some(&key));
-        Ok(Resolved::Ready(Target {
+        let evicted = evict_over_limit(table, self.core.max_workspaces, Some(&key));
+        Resolved::Ready(Target {
             indexer,
             gate,
             guard: Some(InflightGuard {
@@ -1022,7 +1288,190 @@ impl OceMcpServer {
                 core: Arc::clone(&self.core),
             }),
             evicted,
-        }))
+            subset: None,
+        })
+    }
+
+    /// 子目录复用祖先索引：在 `requested`（X）的各级真祖先里由近到远找本客户端已建索引的工作区根 R——固定工作区、
+    /// 活动的按需工作区、或状态目录里有状态库的目录——核对通过就绑定到 R 的子集检索；都不行时返回 `None`，
+    /// 由调用方照原样为 X 单独建索引。没核对过（或结论已过期）的候选先返回 [`Resolved::Probe`]：核对要读文件、
+    /// 访问服务端，不能在异步侧做。
+    fn ancestor_target(
+        &self,
+        requested: &Path,
+        allow_probe: bool,
+    ) -> Result<Option<Resolved>, String> {
+        let windows = cfg!(windows);
+        let requested_text = requested.to_string_lossy();
+        let requested_key = path_key(&requested_text, windows);
+        for ancestor in requested.ancestors().skip(1) {
+            let ancestor_text = ancestor.to_string_lossy();
+            let Some(prefix) = relative_prefix(&requested_text, &ancestor_text, windows) else {
+                continue;
+            };
+            let key = path_key(&ancestor_text, windows);
+            let Some(kind) = self.ancestor_kind(ancestor, &key) else {
+                continue;
+            };
+            let state_file = match &kind {
+                AncestorKind::Stored(path) => Some(path.clone()),
+                AncestorKind::Static(_) | AncestorKind::Active => None,
+            };
+            let verdict_key = (key.clone(), requested_key.clone(), state_file.is_some());
+            match self.cached_verdict(&verdict_key) {
+                Some(true) => {}
+                Some(false) => continue,
+                None if !allow_probe => continue,
+                None => {
+                    return Ok(Some(Resolved::Probe(AncestorProbe {
+                        root: ancestor.to_path_buf(),
+                        requested: requested.to_path_buf(),
+                        state_path: state_file,
+                        verdict_key,
+                    })));
+                }
+            }
+            if let Some(resolved) =
+                self.bind_ancestor(kind, ancestor, key, prefix, &requested_key)?
+            {
+                return Ok(Some(resolved));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `ancestor` 是否是本客户端已建索引的工作区根（且其运行时支持子集检索）。
+    fn ancestor_kind(&self, ancestor: &Path, key: &str) -> Option<AncestorKind> {
+        let core = &self.core;
+        let windows = cfg!(windows);
+        if let Some(root) = core
+            .roots
+            .iter()
+            .find(|root| path_key(&root.to_string_lossy(), windows) == key)
+        {
+            let supported = core
+                .indexers
+                .get(root)
+                .is_some_and(|indexer| indexer.supports_subsets());
+            return supported.then(|| AncestorKind::Static(root.clone()));
+        }
+        if let Some(entry) = lock(&core.ondemand).entries.get(key) {
+            return entry
+                .indexer
+                .supports_subsets()
+                .then_some(AncestorKind::Active);
+        }
+        // 未活动：它本身必须能当按需工作区（不会因为子目录被检索就去索引主目录之类的目录），
+        // 且状态目录里有它的状态库。
+        if self.ondemand_refusal(ancestor).is_some() {
+            return None;
+        }
+        let path = state_path(&core.ondemand_state_dir, ancestor);
+        path.is_file().then_some(AncestorKind::Stored(path))
+    }
+
+    /// 绑定到祖先 `ancestor` 的子集检索（未活动的祖先在此激活，同步仍以祖先为单位）；X 自己活动着的按需索引器
+    /// 空闲时停掉（状态库保留不删，只是不再使用）。祖先的运行时不支持子集检索时返回 `None`。
+    fn bind_ancestor(
+        &self,
+        kind: AncestorKind,
+        ancestor: &Path,
+        key: String,
+        prefix: String,
+        requested_key: &str,
+    ) -> Result<Option<Resolved>, String> {
+        let core = &self.core;
+        let resolved = match kind {
+            AncestorKind::Static(root) => self.static_target(&root)?,
+            AncestorKind::Active | AncestorKind::Stored(_) => {
+                let mut table = lock(&core.ondemand);
+                if table.closed {
+                    return Err("server is shutting down".to_string());
+                }
+                match self.existing_ondemand(&mut table, &key, ancestor) {
+                    Some(resolved) => resolved,
+                    None => {
+                        let indexer = self.new_ondemand_indexer(ancestor);
+                        if !indexer.supports_subsets() {
+                            return Ok(None);
+                        }
+                        self.insert_ondemand(&mut table, key, indexer)
+                    }
+                }
+            }
+        };
+        let Resolved::Ready(mut target) = resolved else {
+            // 祖先的旧实例还在退出：等它结束后重新解析（届时再绑定）。
+            return Ok(Some(resolved));
+        };
+        target.subset = Some(prefix);
+        let mut table = lock(&core.ondemand);
+        let idle = !table.closed
+            && table
+                .entries
+                .get(requested_key)
+                .is_some_and(|entry| entry.inflight.load(Ordering::SeqCst) == 0);
+        if idle && let Some(victim) = retire_entry(&mut table, requested_key) {
+            tracing::info!(
+                "{} 改用祖先 {} 的索引，停止它单独的按需索引（状态库保留）",
+                victim.indexer.root().display(),
+                target.indexer.root().display()
+            );
+            target.evicted.push(victim);
+        }
+        Ok(Some(Resolved::Ready(target)))
+    }
+
+    fn cached_verdict(&self, key: &VerdictKey) -> Option<bool> {
+        let verdicts = lock(&self.core.ancestor_verdicts);
+        verdicts
+            .get(key)
+            .filter(|(_, at)| at.elapsed() < ANCESTOR_VERDICT_TTL)
+            .map(|(ok, _)| *ok)
+    }
+
+    fn record_verdict(&self, key: VerdictKey, ok: bool) {
+        let mut verdicts = lock(&self.core.ancestor_verdicts);
+        if verdicts.len() >= MAX_ANCESTOR_VERDICTS {
+            verdicts.retain(|_, (_, at)| at.elapsed() < ANCESTOR_VERDICT_TTL);
+            if verdicts.len() >= MAX_ANCESTOR_VERDICTS {
+                verdicts.clear();
+            }
+        }
+        verdicts.insert(key, (ok, Instant::now()));
+    }
+
+    /// 核对一个祖先候选并记下结论（阻塞：读规则文件与状态库、访问服务端；在 `spawn_blocking` 里调用）。
+    fn probe_ancestor(&self, probe: &AncestorProbe) {
+        let verdict = check_ancestor(probe, &self.core.base_settings);
+        match &verdict {
+            Ok(()) => {
+                tracing::info!(
+                    "{} 复用祖先 {} 的索引，检索范围限定为该子目录",
+                    probe.requested.display(),
+                    probe.root.display()
+                );
+                let own = state_path(&self.core.ondemand_state_dir, &probe.requested);
+                if own.is_file() {
+                    tracing::info!(
+                        "{} 以前单独建过索引（状态库 {}）：改用祖先的索引，该状态库保留但不再使用",
+                        probe.requested.display(),
+                        own.display()
+                    );
+                }
+            }
+            Err(reason) => tracing::info!(
+                "不复用祖先 {} 的索引（{reason}），{} 照常单独建索引",
+                probe.root.display(),
+                probe.requested.display()
+            ),
+        }
+        if verdict.is_ok() && probe.state_path.is_some() {
+            // 完整核对已包含忽略规则这一项：祖先随后被激活时不必再核对一次。
+            let (root, requested, _) = probe.verdict_key.clone();
+            self.record_verdict((root, requested, false), true);
+        }
+        self.record_verdict(probe.verdict_key.clone(), verdict.is_ok());
     }
 
     /// Python `codebase_retrieval` 的同步版本（阻塞，调用方应放进 `spawn_blocking`）。
@@ -1051,8 +1500,9 @@ impl OceMcpServer {
             return Err("information_request must not be empty".to_string());
         }
         let mut spun = false;
+        let mut probes = 0;
         let target = loop {
-            match self.resolve_target(workspace_folder)? {
+            match self.resolve_target(workspace_folder, probes < MAX_PROBES_PER_CALL)? {
                 Resolved::Ready(target) => break target,
                 Resolved::Stopping { signal, root } => {
                     // 预算内等旧实例退出；预算用完返回与未就绪时一致的 indexing 载荷。
@@ -1061,15 +1511,24 @@ impl OceMcpServer {
                         return Ok(RetrievalPayload::indexing(root.display().to_string()));
                     }
                 }
+                Resolved::Probe(probe) => {
+                    probes += 1;
+                    self.probe_ancestor(&probe);
+                }
             }
         };
         // 与异步入口一样在后台完成淘汰：旧实例的整个同步可能要很久，不能让无关工作区的请求陪着等。
         // `stopping` 记录会阻止被淘汰的工作区在旧实例退出前被重复创建。
         self.core.dispatch_evictions(target.evicted);
-        let result = target
-            .indexer
-            .retrieve_until(information_request, deadline)
-            .map_err(|err| err.to_string());
+        let result = match target.subset.as_deref() {
+            Some(prefix) => {
+                target
+                    .indexer
+                    .retrieve_subset_until(information_request, prefix, deadline)
+            }
+            None => target.indexer.retrieve_until(information_request, deadline),
+        }
+        .map_err(|err| err.to_string());
         drop(target.guard);
         result
     }
@@ -1197,9 +1656,22 @@ impl ServerHandler for OceMcpServer {
         // 请求进入时建立截止时间：排队等并发名额与就绪等待共用 `ready_timeout` 这一份预算。
         let deadline = Instant::now().checked_add(server.core.ready_timeout);
         let mut spun = false;
+        let mut probes = 0;
         let target = loop {
-            match server.resolve_target(workspace_folder.as_deref()) {
+            match server.resolve_target(workspace_folder.as_deref(), probes < MAX_PROBES_PER_CALL) {
                 Ok(Resolved::Ready(target)) => break target,
+                Ok(Resolved::Probe(probe)) => {
+                    // 核对要读文件、访问服务端：放进 blocking 池。核对线程意外失败时记为不可用，避免反复核对。
+                    probes += 1;
+                    let prober = server.clone();
+                    let key = probe.verdict_key.clone();
+                    if tokio::task::spawn_blocking(move || prober.probe_ancestor(&probe))
+                        .await
+                        .is_err()
+                    {
+                        server.record_verdict(key, false);
+                    }
+                }
                 Ok(Resolved::Stopping { signal, root }) => {
                     // 旧实例仍在退出：在 ready_timeout 预算内等它结束再新建；用完则返回 indexing。
                     // 等完一轮后又解析到「正在退出」说明没有进展，不再忙等。
@@ -1217,6 +1689,7 @@ impl ServerHandler for OceMcpServer {
             gate,
             guard,
             evicted,
+            subset,
         } = target;
         server.core.dispatch_evictions(evicted);
         // 先在异步侧排队再进入 blocking 池：并发调用风暴下线程数有界。
@@ -1255,10 +1728,15 @@ impl ServerHandler for OceMcpServer {
                 let _permit = permit;
                 let _guard = guard;
                 // 已持有本工作区名额：读读并发开启时按快照在锁外检索（同时在途不超过名额数）。
-                let outcome = if parallel {
-                    indexer.retrieve_snapshot_until(&information_request, deadline)
-                } else {
-                    indexer.retrieve_until(&information_request, deadline)
+                let outcome = match (subset.as_deref(), parallel) {
+                    (Some(prefix), true) => {
+                        indexer.retrieve_subset_snapshot_until(&information_request, prefix, deadline)
+                    }
+                    (Some(prefix), false) => {
+                        indexer.retrieve_subset_until(&information_request, prefix, deadline)
+                    }
+                    (None, true) => indexer.retrieve_snapshot_until(&information_request, deadline),
+                    (None, false) => indexer.retrieve_until(&information_request, deadline),
                 };
                 outcome.map_err(|err| err.to_string())
             })
@@ -1367,6 +1845,7 @@ pub fn server_options(configuration: &McpConfiguration) -> ServerOptions {
         ondemand_roots: configuration.ondemand_roots.clone(),
         max_workspaces: configuration.max_workspaces,
         parallel_retrieval: configuration.parallel_retrieval,
+        reuse_ancestor: configuration.reuse_ancestor,
         ..ServerOptions::default()
     }
 }
@@ -1451,6 +1930,14 @@ pub struct McpArgs {
         value_parser = ["1", "0", "true", "false", "yes", "no", "on", "off"]
     )]
     pub parallel_retrieval: Option<String>,
+    /// (Rust 版新增) when workspace_folder lies inside a directory this client has already indexed, search that
+    /// index restricted to the subdirectory instead of indexing the subdirectory again; 0 indexes every folder on its
+    /// own as before (OCE_MCP_REUSE_ANCESTOR, default 1)
+    #[arg(
+        long = "reuse-ancestor",
+        value_parser = ["1", "0", "true", "false", "yes", "no", "on", "off"]
+    )]
+    pub reuse_ancestor: Option<String>,
 }
 
 /// Python `mcp_configuration_from_args` 的第一半：命令行参数 → `McpOverrides`。
@@ -1481,6 +1968,7 @@ pub fn overrides_from_args(args: &McpArgs) -> ClientResult<McpOverrides> {
         ondemand_roots: (!args.workspace_root.is_empty()).then(|| args.workspace_root.clone()),
         max_workspaces: args.max_workspaces,
         parallel_retrieval: args.parallel_retrieval.clone(),
+        reuse_ancestor: args.reuse_ancestor.clone(),
     })
 }
 

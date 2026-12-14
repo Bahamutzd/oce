@@ -24,6 +24,9 @@
 //! （持有工作区名额的调用只在取 checkpoint 快照时短暂加锁，远程请求在锁外，最多 4 个同时在途）；设为 `0` 时检索全程持有
 //! 运行时锁、同一工作区串行（与 Python 版相同）。库的同步入口不受它影响，始终串行。
 //!
+//! `OCE_MCP_REUSE_ANCESTOR`（对应 `--reuse-ancestor`，默认 `1`）：按需索引时，传入的目录位于本客户端已建索引的工作区根之下，
+//! 就复用那个上层目录的索引（只检索该子目录下的文件），不再为子目录单独建索引；设为 `0` 时与此前完全相同。
+//!
 //! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
 use std::path::PathBuf;
@@ -212,6 +215,8 @@ pub struct McpConfiguration {
     pub max_workspaces: usize,
     /// Rust 版新增：异步 MCP 工具调用的同一工作区读读并发（`--parallel-retrieval` / `OCE_MCP_PARALLEL_RETRIEVAL`，默认开）。
     pub parallel_retrieval: bool,
+    /// Rust 版新增：子目录复用上层目录已建的索引（`--reuse-ancestor` / `OCE_MCP_REUSE_ANCESTOR`，默认开）。
+    pub reuse_ancestor: bool,
 }
 
 /// `McpConfiguration::from_environment` 的显式参数（对应 `oce-client-mcp` 的命令行参数）。
@@ -232,6 +237,8 @@ pub struct McpOverrides {
     pub max_workspaces: Option<usize>,
     /// `1/true/yes/on` 或 `0/false/no/off`（不区分大小写）；`None` 时取 `OCE_MCP_PARALLEL_RETRIEVAL`，默认开。
     pub parallel_retrieval: Option<String>,
+    /// 取值同上；`None` 时取 `OCE_MCP_REUSE_ANCESTOR`，默认开。
+    pub reuse_ancestor: Option<String>,
 }
 
 impl McpConfiguration {
@@ -336,23 +343,18 @@ impl McpConfiguration {
                 "log-level must be one of: debug, info, warning, error, critical".into(),
             ));
         }
-        let parallel_text = py_strip(
-            &overrides
-                .parallel_retrieval
-                .or_else(|| env("OCE_MCP_PARALLEL_RETRIEVAL"))
-                .unwrap_or_default(),
-        )
-        .to_lowercase();
-        let parallel_retrieval = match parallel_text.as_str() {
-            // 未设置或空串：默认开。
-            "" | "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => {
-                return Err(ClientError::Configuration(
-                    "parallel-retrieval must be one of: 1, 0, true, false, yes, no, on, off".into(),
-                ));
-            }
-        };
+        let parallel_retrieval = resolve_switch(
+            overrides.parallel_retrieval,
+            "OCE_MCP_PARALLEL_RETRIEVAL",
+            "parallel-retrieval",
+            env,
+        )?;
+        let reuse_ancestor = resolve_switch(
+            overrides.reuse_ancestor,
+            "OCE_MCP_REUSE_ANCESTOR",
+            "reuse-ancestor",
+            env,
+        )?;
         Ok(Self {
             client,
             workspace_roots: roots,
@@ -364,7 +366,25 @@ impl McpConfiguration {
             ondemand_roots,
             max_workspaces,
             parallel_retrieval,
+            reuse_ancestor,
         })
+    }
+}
+
+/// 默认开的布尔开关：参数优先，其次环境变量；`1/true/yes/on` 或 `0/false/no/off`（不区分大小写，未设置或空串为开）。
+fn resolve_switch(
+    value: Option<String>,
+    name: &str,
+    label: &str,
+    env: EnvLookup<'_>,
+) -> ClientResult<bool> {
+    let text = py_strip(&value.or_else(|| env(name)).unwrap_or_default()).to_lowercase();
+    match text.as_str() {
+        "" | "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(ClientError::Configuration(format!(
+            "{label} must be one of: 1, 0, true, false, yes, no, on, off"
+        ))),
     }
 }
 
@@ -758,6 +778,55 @@ mod tests {
             error
                 .to_string()
                 .contains("parallel-retrieval must be one of")
+        );
+    }
+
+    #[test]
+    fn reuse_ancestor_switch_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |pairs: &[(&str, &str)], flag: Option<&str>| {
+            let env = env_of(pairs);
+            McpConfiguration::from_environment_with(
+                McpOverrides {
+                    workspace_roots: Some(vec![dir.path().to_path_buf()]),
+                    reuse_ancestor: flag.map(str::to_string),
+                    ..Default::default()
+                },
+                &|k| env.get(k).cloned(),
+            )
+        };
+        assert!(parse(&[], None).unwrap().reuse_ancestor, "默认开");
+        for on in ["", "1", "true", " Yes ", "ON"] {
+            assert!(
+                parse(&[("OCE_MCP_REUSE_ANCESTOR", on)], None)
+                    .unwrap()
+                    .reuse_ancestor,
+                "{on:?}"
+            );
+        }
+        for off in ["0", "false", "No", " off "] {
+            assert!(
+                !parse(&[("OCE_MCP_REUSE_ANCESTOR", off)], None)
+                    .unwrap()
+                    .reuse_ancestor,
+                "{off:?}"
+            );
+        }
+        // 命令行参数优先于环境变量；与读读并发开关互不影响。
+        let config = parse(
+            &[
+                ("OCE_MCP_REUSE_ANCESTOR", "1"),
+                ("OCE_MCP_PARALLEL_RETRIEVAL", "0"),
+            ],
+            Some("0"),
+        )
+        .unwrap();
+        assert!(!config.reuse_ancestor);
+        assert!(!config.parallel_retrieval);
+        let error = parse(&[("OCE_MCP_REUSE_ANCESTOR", "maybe")], None).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "reuse-ancestor must be one of: 1, 0, true, false, yes, no, on, off"
         );
     }
 }
