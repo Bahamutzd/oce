@@ -266,14 +266,13 @@ mod tests {
             for column in columns {
                 out.push(format!("  column {column:?}"));
             }
-            let fks: Vec<ForeignKey> =
-                sqlx::query_as(&format!(
-                    "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete \
+            let fks: Vec<ForeignKey> = sqlx::query_as(&format!(
+                "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete \
                      FROM pragma_foreign_key_list('{name}') ORDER BY id, seq"
-                ))
-                .fetch_all(pool)
-                .await
-                .unwrap();
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap();
             for fk in fks {
                 out.push(format!("  fk {fk:?}"));
             }
