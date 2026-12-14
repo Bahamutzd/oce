@@ -180,7 +180,7 @@ docker compose up -d --build
   检索范围超过 `RETRIEVAL_EXACT_MAX_SCOPE_BLOBS`（默认 2000）、不超过本上限时仍查符号表，但只用范围内定义/端点片段数不超过
   `MAX_DEFINITIONS` 的标识符（连同小写变体计数；`SSH`、`TODO` 这类缩写会命中几十处 `let ssh = …`、`const todo = …`，被跳过），
   候选至多 `MAX_HITS` 条，去重后只追加在语义融合结果末尾（分数 0）：语义候选的顺序与分数原样保留、一个都不会被挤出
-  送重排的名单（名单最多多出 `MAX_HITS` 条），重排关闭或降级时的置信度过滤结果与关闭时相同。范围不超过 2000 时的完整模式不变。
+  送重排的名单（名单最多多出 `MAX_HITS` 条），追加候选分数为 0：重排正常时由模型重新评分；重排关闭或降级时它们只会在置信度下限大于 0 时被滤掉，下限为 0（默认）时可能为文件多样性占用结果名额。范围不超过 2000 时的完整模式不变。
   `/admin/reports/retrieval` 的 `recent_segments.exact.full` / `.limited` 分别给出两种模式的执行次数与命中数。
 - `OCE_MALLOC_TRIM_INTERVAL_SECS`（默认 10，0 关闭）：Linux glibc 下，建索引之后按此间隔调用一次 `malloc_trim(0)`，
   把分配器留住的空闲堆内存还给系统（大仓库建完索引可少占约 200 MB）；其它平台无效。
@@ -194,6 +194,8 @@ docker compose up -d --build
   不计入渠道统计；任何 HTTP 响应，含 401 / 404，都说明连接已建好）预先建好 TCP/TLS 连接，
   避免空闲后第一问付建连与凭据解析的代价（实测冷启动首问出现过 6.3 s，开启后约 0.6 s）。
   收到 429 时按 `Retry-After`（没有则 60 s 起指数退避，上限 30 min）暂停对该来源的预热；日志只记来源（`scheme://host:port`）与渠道 ID。
+  限制：探针沿用模型 HTTP client 的重定向策略（根路径若返回 3xx 会被跟随，硅基流动根路径直接回 404 不受影响）；
+  同一来源一轮只探一次、优先共享直连连接池，单独走代理的渠道的连接池不保证被预热。
 - `OCE_HTTP_POOL_IDLE_SECS`（90）、`OCE_HTTP_TCP_KEEPALIVE_SECS`（15）、`OCE_HTTP_CONNECT_TIMEOUT_SECONDS`（10）：
   模型 HTTP 连接参数（协议只用 HTTP/1.1）；建连上限只截住异常建连，正常建连在百毫秒级。
 - 查询路径（查询嵌入，分组渠道池与单条凭据 / 环境变量回退模式）读错误响应体最多 100 ms、8 KiB（建索引不变），错误分类只看状态码与 `Retry-After`，只影响错误信息完整度。

@@ -126,10 +126,19 @@ fn report(outcomes: &[WarmOutcome], first: bool) {
                 origin,
                 channel, status, paused_secs, "模型连接预热被限流，暂停对该来源预热"
             ),
-            (Some(status), _, true) => {
+            // 收到了响应头、但读响应体失败（超长、中途断开、超时）：连接多半已被丢弃，不能记成完成。
+            (Some(status), Some(error), true) => warn!(
+                origin,
+                channel, status, error, elapsed_ms, "模型连接预热未完成（读响应体失败）"
+            ),
+            (Some(status), Some(error), false) => debug!(
+                origin,
+                channel, status, error, elapsed_ms, "模型连接预热未完成（读响应体失败）"
+            ),
+            (Some(status), None, true) => {
                 info!(origin, channel, status, elapsed_ms, "模型连接预热完成")
             }
-            (Some(status), _, false) => {
+            (Some(status), None, false) => {
                 debug!(origin, channel, status, elapsed_ms, "模型连接预热完成")
             }
             (None, Some(error), true) => {

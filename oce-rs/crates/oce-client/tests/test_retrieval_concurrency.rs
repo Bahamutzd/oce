@@ -724,7 +724,10 @@ fn blocking_and_async_entries_mixed_on_a_small_blocking_pool_do_not_deadlock() {
         .build()
         .unwrap();
     let mcp = setup.mcp.clone();
-    let finished = runtime.block_on(async move {
+    // block_on 里的任何 panic（含内部 30 秒超时的 expect）都先接住：必须先有界关闭 runtime 再把失败抛出，
+    // 否则 runtime 析构会无限等待卡住的 blocking 任务，测试会挂起而不是失败。
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        runtime.block_on(async move {
         tokio::time::timeout(Duration::from_secs(60), async move {
             let sync_mcp = mcp.clone();
             let alongside = async move {
@@ -745,7 +748,13 @@ fn blocking_and_async_entries_mixed_on_a_small_blocking_pool_do_not_deadlock() {
             concurrent_mcp_calls_with(mcp, 4, alongside).await
         })
         .await
-    });
+    })
+    }));
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let finished = match finished {
+        Ok(finished) => finished,
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
     let (_, payloads) = finished.expect("同步与异步入口混跑卡住");
     for (i, payload) in payloads.iter().enumerate() {
         assert_eq!(payload.status, "ready", "{payload:?}");
@@ -754,6 +763,5 @@ fn blocking_and_async_entries_mixed_on_a_small_blocking_pool_do_not_deadlock() {
             Some(format!("q{i}@cp:1").as_str())
         );
     }
-    runtime.shutdown_timeout(Duration::from_secs(5));
     drop(setup.server);
 }
