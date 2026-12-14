@@ -408,10 +408,17 @@ impl RetrievalLease {
                 if added.is_empty() && deleted.is_empty() {
                     token.to_string()
                 } else {
-                    self.core
-                        .api
-                        .checkpoint(Some(token), &added, &deleted)?
-                        .new_checkpoint_id
+                    match self.core.api.checkpoint(Some(token), &added, &deleted) {
+                        Ok(result) => result.new_checkpoint_id,
+                        Err(error) => {
+                            // 推进失败时提交结果不确定（超时、连接断开、5xx：服务端可能已经推进了链，只是响应丢了）。
+                            // 本地若仍记着旧成员与旧 token，祖先之后回到旧名单时差集为空、继续用这个 token，
+                            // 服务端解析 token 不看版本，实际检索的却是已推进的成员。所以出错就让本地子集失效，
+                            // 下次按完整名单新建链（旧链留给服务端清理）；404 本来也由调用方重置，统一处理。
+                            subset.reset();
+                            return Err(error);
+                        }
+                    }
                 }
             }
             None => {

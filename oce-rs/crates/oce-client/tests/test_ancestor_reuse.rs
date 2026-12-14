@@ -50,6 +50,8 @@ struct Backend {
     chains: BTreeMap<String, (u64, BTreeSet<String>)>,
     /// 按初始成员计的建链次数（同样内容再次建链得到新 ID，与真实服务端每次建链都是新链一致）。
     creations: BTreeMap<String, u32>,
+    /// 下一次推进已有链时照常提交、却回 500（模拟服务端已提交但响应丢失 / 结果不确定）。
+    fail_next_advance: bool,
 }
 
 impl Backend {
@@ -162,6 +164,9 @@ fn handle(backend: &Mutex<Backend>, request: &RecordedRequest) -> (u16, String) 
                 members.retain(|name| !deleted.contains(name));
                 *version += 1;
                 let next = format!("{id}:{version}");
+                if std::mem::take(&mut state.fail_next_advance) {
+                    return (500, json!({"detail": "upstream timeout"}).to_string());
+                }
                 (200, json!({"new_checkpoint_id": next}).to_string())
             }
         }
@@ -233,6 +238,11 @@ impl Server {
     fn drop_chain(&self, token: &str) {
         let id = token.split(':').next().unwrap();
         assert!(self.backend.lock().unwrap().chains.remove(id).is_some());
+    }
+
+    /// 下一次推进已有链：服务端照常提交，但给客户端回 500。
+    fn fail_next_advance(&self) {
+        self.backend.lock().unwrap().fail_next_advance = true;
     }
 
     /// 成员恰好是 `members` 的链（找不到时 panic）。
@@ -662,6 +672,78 @@ fn subset_chain_lost_on_server_is_rebuilt_once() {
             blob("dtp_web/src/y.js", "y1"),
         ]))))
     );
+    mcp.shutdown();
+}
+
+/// 推进子集链的请求服务端已提交、客户端却收到错误（结果不确定）：本地子集失效，下次按完整名单新建链。
+/// 不失效的话，祖先回到推进前的名单时差集为空，客户端继续用旧 token，服务端却按已推进的成员检索。
+#[test]
+fn uncertain_subset_advance_invalidates_local_subset() {
+    let server = Server::start();
+    let fx = fixture();
+    let mcp = mcp(&server, &fx, true);
+    ask(&mcp, &fx.web);
+    ask(&mcp, &fx.dtp);
+    let indexer = mcp.ondemand_indexers()[0].clone();
+    let subset_token = || {
+        indexer
+            .subset_chain("dtp_web")
+            .and_then(|chain| chain.checkpoint_id().map(str::to_string))
+    };
+    let first = subset_token().expect("子集链已建");
+    let notify = |paths: &[PathBuf]| {
+        let changed: HashSet<PathBuf> = paths.iter().cloned().collect();
+        indexer.notify_changes(changed);
+        assert_eq!(
+            indexer
+                .wait_until_ready(Some(Duration::from_secs(20)))
+                .unwrap(),
+            WaitStatus::Ready
+        );
+    };
+
+    // 子目录里的文件变了：推进子集链时服务端已提交（x1 → x2），客户端收到 500。
+    let x = fx.dtp.join("src/x.js");
+    fs::write(&x, "x2").unwrap();
+    notify(std::slice::from_ref(&x));
+    server.fail_next_advance();
+    let mark = server.mark();
+    let failed = mcp
+        .codebase_retrieval("find", Some(fx.dtp.to_str().unwrap()))
+        .unwrap();
+    assert_ne!(failed.status, "ready", "{failed:?}");
+    let requests = server.since(mark);
+    assert_eq!(endpoints(&requests), ["/checkpoint-blobs"]);
+    assert_eq!(body(&requests[0])["blobs"]["checkpoint_id"], first.as_str());
+    assert_eq!(subset_token(), None, "结果不确定时本地子集失效");
+
+    // 祖先回到推进前的名单：按完整名单新建子集链，而不是继续用旧 token（服务端那条链已是 x2）。
+    fs::write(&x, "x1").unwrap();
+    notify(std::slice::from_ref(&x));
+    let mark = server.mark();
+    let sub = ask(&mcp, &fx.dtp);
+    assert_eq!(paths_of(&sub), dtp_paths());
+    let text = sub.formatted_retrieval.clone().unwrap_or_default();
+    assert!(text.contains("\tx1") && !text.contains("\tx2"), "{text}");
+    let requests = server.since(mark);
+    assert_eq!(
+        endpoints(&requests),
+        [
+            "/agents/blob-status",
+            "/checkpoint-blobs",
+            "/agents/codebase-retrieval"
+        ]
+    );
+    let members = sorted(vec![
+        blob("dtp_web/src/x.js", "x1"),
+        blob("dtp_web/src/y.js", "y1"),
+    ]);
+    let create = body(&requests[1]);
+    assert_eq!(create["blobs"]["checkpoint_id"], "");
+    assert_eq!(create["blobs"]["added_blobs"], json!(members));
+    let rebuilt = subset_token().expect("已重建");
+    assert_ne!(rebuilt, first);
+    assert_eq!(body(&requests[2])["blobs"]["checkpoint_id"], rebuilt.as_str());
     mcp.shutdown();
 }
 
