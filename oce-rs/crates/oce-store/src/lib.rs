@@ -28,3 +28,6 @@ mod tests;
 
 #[cfg(test)]
 mod ident_tests;
+
+#[cfg(test)]
+mod gc_tests;

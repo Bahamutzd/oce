@@ -203,6 +203,66 @@ mod tests {
         );
     }
 
+    /// 迁移 0008 用 SQLite 的 `strftime` 回填 `chains.last_used_at`：写出的文本必须能按 `DateTime<Utc>` 解码，
+    /// 且与 sqlx 写入的时间（RFC3339、可变小数位）按文本比较时顺序正确——GC 的过期判定就是文本比较。
+    #[tokio::test]
+    async fn chain_last_used_backfill_text_decodes_and_orders() {
+        use sqlx::types::chrono::{DateTime, Utc};
+        // 整秒时间（sqlx 写成不带小数的 RFC3339），检验与带毫秒的回填文本混合比较。
+        let secs = |s: i64| DateTime::<Utc>::from_timestamp(s, 0).unwrap();
+        let now = Utc::now().timestamp();
+        let pool = connect_and_migrate("sqlite+aiosqlite:///:memory:", 1, 0)
+            .await
+            .unwrap();
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!()
+        };
+        let old = secs(now - 400 * 86_400);
+        sqlx::query("INSERT INTO chains (chain_id, created_at, updated_at) VALUES ('c', ?, ?)")
+            .bind(old)
+            .bind(old)
+            .execute(sqlite)
+            .await
+            .unwrap();
+        // 与迁移 0008 的回填语句相同的表达式。
+        sqlx::query(
+            "UPDATE chains SET last_used_at = strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now') \
+             WHERE last_used_at IS NULL",
+        )
+        .execute(sqlite)
+        .await
+        .unwrap();
+        let (at,): (DateTime<Utc>,) = sqlx::query_as("SELECT last_used_at FROM chains")
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
+        assert!((at.timestamp() - now).abs() < 60, "{at}");
+        for (sql, bound, want) in [
+            (
+                "SELECT COUNT(*) FROM chains WHERE last_used_at < ?",
+                now + 30,
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM chains WHERE last_used_at > ?",
+                now - 60,
+                1,
+            ),
+            (
+                "SELECT COUNT(*) FROM chains WHERE last_used_at < ?",
+                now - 30 * 86_400,
+                0,
+            ),
+        ] {
+            let (n,): (i64,) = sqlx::query_as(sql)
+                .bind(secs(bound))
+                .fetch_one(sqlite)
+                .await
+                .unwrap();
+            assert_eq!(n, want, "{sql} {bound}");
+        }
+    }
+
     #[tokio::test]
     async fn file_sqlite_creates_parent_dirs() {
         let dir = std::env::temp_dir().join(format!("oce-db-test-{}", std::process::id()));

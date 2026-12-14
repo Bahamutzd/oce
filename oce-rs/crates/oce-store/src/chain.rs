@@ -6,7 +6,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use oce_core::OceResult;
-use oce_core::chain::Chain;
+use oce_core::chain::{Chain, ChainSummary};
 use oce_core::ports::ChainRepository;
 use sqlx::{QueryBuilder, Row};
 use uuid::Uuid;
@@ -120,8 +120,8 @@ impl ChainRepository for SqlChainRepository {
         let chain_id = Uuid::new_v4().simple().to_string();
         let total = i64::try_from(unique.len()).unwrap_or(i64::MAX);
         on!(&mut conn, |c, Db| {
-            qb!(Db; "INSERT INTO chains (chain_id, version, total_blobs, created_at, updated_at) \
-                     VALUES ({}, 1, {}, {}, {})"; chain_id.as_str(), total, now, now)
+            qb!(Db; "INSERT INTO chains (chain_id, version, total_blobs, created_at, updated_at, last_used_at) \
+                     VALUES ({}, 1, {}, {}, {}, {})"; chain_id.as_str(), total, now, now, now)
             .build()
             .execute(&mut *c)
             .await?;
@@ -207,17 +207,59 @@ impl ChainRepository for SqlChainRepository {
         })
     }
 
+    /// `max(updated_at, last_used_at) < now - ttl_days`。写成两个 `<` 的合取而不是 `MAX()`/`GREATEST()`，
+    /// 两种方言同一份 SQL；`last_used_at` 为空（迁移前插入、未写该列的插入）时按 `updated_at`。
     async fn find_expired(&self, ttl_days: i64) -> OceResult<Vec<String>> {
         acquire!(self.shared, conn);
         let threshold = Utc::now() - Duration::days(ttl_days);
         on!(&mut conn, |c, Db| {
-            let rows = qb!(Db; "SELECT chain_id FROM chains WHERE updated_at < {} ORDER BY updated_at"; threshold)
+            let rows = qb!(Db; "SELECT chain_id FROM chains WHERE updated_at < {} \
+                                AND COALESCE(last_used_at, updated_at) < {} ORDER BY updated_at"; threshold, threshold)
                 .build()
                 .fetch_all(&mut *c)
                 .await?;
             let mut out = Vec::with_capacity(rows.len());
             for r in rows {
                 out.push(r.try_get::<String, _>(0)?);
+            }
+            Ok::<_, sqlx::Error>(out)
+        })
+    }
+
+    async fn touch_last_used(&self, chain_id: &str) -> OceResult<()> {
+        acquire!(self.shared, conn);
+        let now = Utc::now();
+        on!(&mut conn, |c, Db| {
+            qb!(Db; "UPDATE chains SET last_used_at = {} WHERE chain_id = {}"; now, chain_id)
+                .build()
+                .execute(&mut *c)
+                .await?;
+            Ok::<_, sqlx::Error>(())
+        })
+    }
+
+    async fn list_summaries(&self) -> OceResult<Vec<ChainSummary>> {
+        acquire!(self.shared, conn);
+        on!(&mut conn, |c, Db| {
+            let rows = sqlx::query(
+                "SELECT chain_id, version, total_blobs, created_at, updated_at, last_used_at \
+                 FROM chains ORDER BY created_at, chain_id",
+            )
+            .fetch_all(&mut *c)
+            .await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                let updated_at: DateTime<Utc> = r.try_get("updated_at")?;
+                // 列可空：迁移前或未写该列的插入按 updated_at（与过期判定的 COALESCE 一致）。
+                let last_used_at: Option<DateTime<Utc>> = r.try_get("last_used_at")?;
+                out.push(ChainSummary {
+                    chain_id: r.try_get("chain_id")?,
+                    version: r.try_get("version")?,
+                    total_blobs: r.try_get("total_blobs")?,
+                    created_at: r.try_get("created_at")?,
+                    updated_at,
+                    last_used_at: last_used_at.unwrap_or(updated_at),
+                });
             }
             Ok::<_, sqlx::Error>(out)
         })
