@@ -903,6 +903,31 @@ Cargo.lock 补丁）。四个子 agent 并行：rr7 重排输入、ex7 大范围
 **第三批候选**：修 Java/多语言符号提取（`@interface`、enum、record；排除局部变量）并重建索引，再评估受限 exact；
 增量更新复用未变片段的向量；向量库去掉重复正文（约 140 MB，需迁移）；Java/Vue 按语法切块（需重建索引）。
 
+### 9.17 第八轮 opt8（第三批）审阅修复与回退
+
+**回退流程**（审阅 P1-6：原文档只写了「关闭去重、等正文补回后换回旧二进制」，实际换不回去）。本轮对数据目录有三处旧二进制
+（v0.3.1，`3e2e8da`，元数据库迁移 0001–0007）不认识的改动：迁移 0008（`chains.last_used_at`）、派生表 `symbol_backfill_meta`、
+向量库正文去重。旧二进制的 `sqlx::migrate!().run()` 对库里多出的已应用迁移报 `VersionMissing(8)` 拒绝启动；若只像 §9.13/§9.14 那样
+删迁移记录、保留新列（0005–0007 的新表新列对旧版本无害，那样做没问题），0008 的列留在库里会让之后再次升级时 `ADD COLUMN` 重复失败，
+所以 0008 必须连列一起撤掉。经过验证的步骤（README「回退到旧版本」，端到端测试 `oce-app/tests/downgrade.rs`）：
+
+1. 停服，`OCE_VECTOR_DEDUP_CONTENT=0` 用本版本启动，等 `/admin/reports/storage` 的 `vector.content.state` 变成 `local`
+   （`last_error` 非空说明有正文没补回，先排查）；
+2. 停服、备份数据目录；
+3. `oce downgrade` 预演（检查向量库 `oce_meta.content_state` 为 `local` 或没有记录，打印将执行的语句），`oce downgrade --apply` 执行：
+   一个事务里 `ALTER TABLE chains DROP COLUMN last_used_at`（SQLite 3.35+，内置 3.46）、`DROP TABLE symbol_backfill_meta`
+   （再升级时按新规则重新回填，旧二进制期间写入的旧规则符号也会被重写）、`DELETE FROM _sqlx_migrations WHERE version = 8`。
+   幂等；不跑迁移、不创建空库；库里有比 0008 新或失败未清理的迁移时拒绝；
+4. 换回旧二进制。
+
+验证：oce-db 测试比较「完整迁移后降级」与「只跑 0001–0007」两个库的每张表 `pragma_table_info`、外键、`pragma_index_list` /
+`pragma_index_info` 与 `_sqlx_migrations` 的 (version, description, success, checksum) 完全一致，且用 0001–0007 的迁移文件构造的迁移器
+（模拟旧二进制启动）在降级后的库上通过、在未降级的库上报错，再用完整迁移器升级回来 0008 重新应用；oce-app 端到端测试从默认去重建索引
+走到降级被拒 → 关闭去重补回正文 → 降级 → 旧迁移器通过 → 再升级后旧 checkpoint 照常检索。旧二进制读向量库按列名
+（`SELECT chunk_id, blob_name, vector, content_hash, content, …`、`INSERT OR REPLACE … (列名)`），不检查 `user_version`，
+多出的 `embed_key` 列（可空）、部分索引与 `oce_meta` 表对它无害；`ident_sig_*` 派生表本轮未改结构。
+PostgreSQL 对应 `ALTER TABLE chains DROP COLUMN IF EXISTS last_used_at` 等同样三句，**未实跑，只做了静态核对**。
+
 ## 10. 编译、测试与审阅流程
 
 - **编译**：推送到 `https://github.com/Bahamutzd/oce.git` 的 `rust/rewrite` 分支，由 GitHub Actions `rust.yml` 构建；
