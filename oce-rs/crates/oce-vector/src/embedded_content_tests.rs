@@ -501,7 +501,7 @@ async fn interrupted_migration_resumes_from_cursor() {
         let mut conn = open_writer(&db).unwrap();
         kv_set(&conn, META_STATE, Some(ContentState::Stripping.as_str())).unwrap();
         let pool = ReaderPool::new(meta.clone());
-        let changed = migrate_batch(
+        let batch = migrate_batch(
             &mut conn,
             &pool,
             ContentState::Stripping,
@@ -510,7 +510,8 @@ async fn interrupted_migration_resumes_from_cursor() {
             false,
         )
         .unwrap();
-        assert_eq!(changed, MIGRATE_BATCH_ROWS);
+        assert_eq!(batch.changed, MIGRATE_BATCH_ROWS);
+        assert!(!batch.done && batch.stalled.is_none());
         assert_eq!(kv_get(&conn, META_CURSOR).unwrap().as_deref(), Some("1000"));
     }
     let s = open_content(&db, dim, false, dedup(&meta, false))
@@ -716,4 +717,230 @@ async fn deferred_migration_waits_for_gate_and_stops_on_shutdown() {
     settle(&s).await;
     assert_eq!(s.content_stat().vacuum, "done");
     assert_eq!(snapshot(&s, dim).await, reference);
+}
+
+/// 在模拟元数据库里建 `blobs` 表并登记这些 blob（补回正文据此区分孤儿行与缺正文的有效行）。
+fn write_meta_blobs(path: &Path, names: &[String]) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS blobs (blob_name TEXT PRIMARY KEY)")
+        .unwrap();
+    for name in names {
+        conn.execute("INSERT OR IGNORE INTO blobs (blob_name) VALUES (?1)", [name])
+            .unwrap();
+    }
+}
+
+/// 模拟 sqlx 迁移表（元数据库身份 = 1 号迁移的安装时间）。
+fn write_meta_identity(path: &Path, installed_on: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY, installed_on TEXT NOT NULL)",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO _sqlx_migrations (version, installed_on) VALUES (1, ?1)",
+        [installed_on],
+    )
+    .unwrap();
+}
+
+/// 等后台正文迁移任务退出（补回停在 refilling 时 `settle` 等不到）。
+async fn task_done(s: &EmbeddedVectorStore) {
+    for _ in 0..1000 {
+        if s.content_task_finished() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("正文迁移任务没有退出: {:?}", s.content_stat());
+}
+
+/// 关闭去重补回正文时，元数据库缺了部分仍有效（blob 仍登记）的行的正文：不推进到 `local`，保持 `refilling`
+/// 并给出缺失行数与原因；blob 已不在元数据库里的孤儿行被删掉、不挡完成。补齐元数据库后下次启动补完、回到 `local`。
+#[tokio::test]
+async fn refill_with_missing_content_stays_refilling_until_complete() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    // 三个 blob：1 正常；2 的正文之后从元数据库丢失（blob 仍在）；3 是孤儿（blob 与正文都已不在元数据库）。
+    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 3), dim)).collect();
+    write_meta(&meta, &items);
+    write_meta_blobs(&meta, &[blob(1), blob(2), blob(3)]);
+    {
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        drop(s);
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        settle(&s).await;
+        assert_eq!(s.content_stat().state, "meta");
+        assert!(stored(&db).iter().all(|(_, c)| c.is_empty()));
+    }
+    // 元数据库：blob 3 整个删掉（孤儿），blob 2 的 chunk 正文丢失。
+    {
+        let conn = rusqlite::Connection::open(&meta).unwrap();
+        conn.execute("DELETE FROM blobs WHERE blob_name = ?1", [blob(3)])
+            .unwrap();
+        for it in items.iter().filter(|it| it.blob_name != blob(1)) {
+            conn.execute("DELETE FROM chunks WHERE content_hash = ?1", [&it.content_hash])
+                .unwrap();
+        }
+    }
+    let off = |meta: &Path| ContentOptions {
+        meta_db: Some(meta.to_path_buf()),
+        dedup: false,
+        vacuum: false,
+        ..Default::default()
+    };
+    let s = open_content(&db, dim, false, off(&meta)).await.unwrap();
+    task_done(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "refilling", "{stat:?}");
+    assert_eq!(stat.read_from, "meta_db");
+    assert_eq!(stat.missing_rows, 10, "blob 2 的 10 行缺正文");
+    assert_eq!(stat.orphan_rows_deleted, 10, "blob 3 的 10 行是孤儿");
+    assert!(stat.last_error.unwrap().contains("refilling"));
+    let rows = stored(&db);
+    assert_eq!(rows.len(), 20, "孤儿行已删");
+    assert_eq!(rows.iter().filter(|(_, c)| c.is_empty()).count(), 10);
+    drop(s);
+    // 状态与游标都已落盘：重启仍是 refilling，不会把缺正文的库当成补完。
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(
+            kv_get(&conn, META_STATE).unwrap().as_deref(),
+            Some("refilling")
+        );
+        assert_eq!(kv_get(&conn, META_REFILL_MISSING).unwrap(), None);
+    }
+    // 补齐元数据库里的正文后再启动：补完，回到 local，所有行都有正文。
+    write_meta(&meta, &items);
+    let s = open_content(&db, dim, false, off(&meta)).await.unwrap();
+    settle(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "local", "{stat:?}");
+    assert_eq!(stat.missing_rows, 0);
+    assert!(stored(&db).iter().all(|(_, c)| !c.is_empty()));
+}
+
+/// 正文已去掉之后元数据库被换掉（身份不同）或成了新建的空库：拒绝打开并说明原因，不会读出空正文、
+/// 也不会在关闭去重时把「找不到正文」当成补完。
+#[tokio::test]
+async fn deduped_store_refuses_replaced_or_empty_meta_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..10).map(|i| item(i, &blob(1), dim)).collect();
+    write_meta(&meta, &items);
+    write_meta_identity(&meta, "2026-12-01 08:00:00");
+    {
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        drop(s);
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        settle(&s).await;
+        assert_eq!(s.content_stat().state, "meta");
+    }
+    // 同一个库（例如从备份恢复）：照常打开。
+    open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .unwrap();
+
+    // 换成另一个库（身份不同），哪怕正文都在。
+    let other = dir.path().join("other.db");
+    write_meta(&other, &items);
+    write_meta_identity(&other, "2026-12-09 09:30:00");
+    for options in [
+        dedup(&other, false),
+        ContentOptions {
+            meta_db: Some(other.clone()),
+            dedup: false,
+            vacuum: false,
+            ..Default::default()
+        },
+    ] {
+        let err = open_content(&db, dim, false, options)
+            .await
+            .err()
+            .expect("身份不同应拒绝");
+        assert!(err.to_string().contains("不是去掉正文时用的那个"), "{err}");
+    }
+
+    // DB_URL 指错、新建出来的空库（没有迁移表也没有正文）。
+    let empty = dir.path().join("empty.db");
+    rusqlite::Connection::open(&empty)
+        .unwrap()
+        .execute_batch("CREATE TABLE chunks (content_hash TEXT PRIMARY KEY, content TEXT NOT NULL)")
+        .unwrap();
+    let blank = tempfile::tempdir().unwrap();
+    let db2 = blank.path().join("v.db");
+    std::fs::copy(&db, &db2).unwrap();
+    let wal = dir.path().join("v.db-wal");
+    if wal.exists() {
+        std::fs::copy(&wal, blank.path().join("v.db-wal")).unwrap();
+    }
+    // 去掉身份记录，只靠「元数据库是空的」判定。
+    rusqlite::Connection::open(&db2)
+        .unwrap()
+        .execute("DELETE FROM oce_meta WHERE key = ?1", [META_DB_IDENTITY])
+        .unwrap();
+    let err = open_content(&db2, dim, false, dedup(&empty, false))
+        .await
+        .err()
+        .expect("空元数据库应拒绝");
+    assert!(err.to_string().contains("空的"), "{err}");
+}
+
+/// 停机信号一到就调用的 `request_stop_content_migration` 不等待：等门控 / 静默的后台任务随即退出；
+/// 之后的 `shutdown_content_migration` 及时返回，且返回时写闸空闲（阻塞线程里没有还在写库的迁移或 VACUUM）。
+#[tokio::test]
+async fn stop_request_ends_task_and_shutdown_leaves_write_gate_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..300).map(|i| item(i, &blob(i % 5), dim)).collect();
+    write_meta(&meta, &items);
+    {
+        let s = EmbeddedVectorStore::open_with_opts(&db, dim, false, false, false)
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+    }
+    let deferred = ContentOptions {
+        defer_start: true,
+        ..dedup(&meta, true)
+    };
+    let s = open_content(&db, dim, false, deferred).await.unwrap();
+    let (_release, gate) = tokio::sync::oneshot::channel::<()>();
+    s.start_content_migration(Some(Box::pin(async move {
+        let _ = gate.await;
+    })));
+    for _ in 0..1000 {
+        if s.content_stat().state == "meta" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(s.content_stat().vacuum, "pending");
+    assert!(!s.content_task_finished(), "还在等门控");
+    s.request_stop_content_migration();
+    for _ in 0..200 {
+        if s.content_task_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(s.content_task_finished(), "停机信号后任务随即退出");
+    let started = Instant::now();
+    s.shutdown_content_migration().await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(s.write_gate.try_lock().is_ok(), "写闸空闲");
+    assert_eq!(s.content_stat().vacuum, "pending", "VACUUM 留到下次启动");
 }

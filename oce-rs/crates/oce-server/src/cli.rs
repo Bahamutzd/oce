@@ -169,11 +169,20 @@ async fn serve(args: ServeArgs, verbose: u8) -> u8 {
     }
 }
 
-async fn serve_http(container: &Container, host: &str, port: u16) -> std::io::Result<()> {
+async fn serve_http(container: &Arc<Container>, host: &str, port: u16) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let router = build_router(AppState::from_container(container));
+    // 收到停机信号先通知维护任务停下、中断向量库 VACUUM，再让 axum 排空在途请求：VACUUM 持写闸期间，
+    // 等着写向量的上传请求要等它结束，先排空 HTTP 的话停机会被整个 VACUUM 拖住，超过服务管理器的宽限期。
+    let signal = {
+        let container = Arc::clone(container);
+        async move {
+            shutdown_signal().await;
+            container.begin_shutdown();
+        }
+    };
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(signal)
         .await
 }
 

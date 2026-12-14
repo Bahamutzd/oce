@@ -87,6 +87,10 @@ const CONTENT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 const META_STATE: &str = "content_state";
 const META_CURSOR: &str = "content_cursor";
 const META_VACUUM: &str = "content_vacuum";
+/// 补回正文这一遍累计遇到的「元数据库里找不到正文、blob 却仍登记在元数据库里」的行数（与游标同事务更新）。
+const META_REFILL_MISSING: &str = "content_refill_missing";
+/// 去掉正文时所用元数据库的身份（见 [`meta_identity`]）：之后换成别的库、或新建的空库时拒绝继续。
+const META_DB_IDENTITY: &str = "meta_db_identity";
 
 /// 只读回读语句：按 `CONTENT_IN_BUCKETS` 的档位预先拼好（不足的用最后一个参数补齐），语句形状固定、
 /// 连接上的预编译缓存全部命中。最大档同时是单条语句的参数上限。
@@ -112,6 +116,9 @@ static LOCAL_CONTENT: LazyLock<InQuery> = LazyLock::new(|| {
 static META_CONTENT: LazyLock<InQuery> = LazyLock::new(|| {
     InQuery::new("SELECT content_hash, content FROM chunks WHERE content_hash IN")
 });
+/// 元数据库里仍登记着的 blob（补回正文时区分「孤儿行」与「缺正文的有效行」）。
+static META_BLOBS: LazyLock<InQuery> =
+    LazyLock::new(|| InQuery::new("SELECT blob_name FROM blobs WHERE blob_name IN"));
 /// 按嵌入输入指纹取原始向量（走 `embed_key` 部分索引）。
 static CHUNK_KEYS: LazyLock<InQuery> =
     LazyLock::new(|| InQuery::new("SELECT embed_key, vector FROM chunks WHERE embed_key IN"));
@@ -668,6 +675,28 @@ impl ReaderPool {
         Ok(!stale || drop_stale)
     }
 
+    /// 元数据库 `blobs` 表里登记着的名字；没有 `blobs` 表（不是 oce 的元数据库）时返回 `None`。
+    fn meta_blobs(&self, names: &[&str]) -> OceResult<Option<std::collections::HashSet<String>>> {
+        use rusqlite::OptionalExtension;
+        let has_table = self.with(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blobs'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+        })?;
+        if has_table.is_none() {
+            return Ok(None);
+        }
+        let mut found = std::collections::HashSet::with_capacity(names.len());
+        self.query_in(&META_BLOBS, names, |r| {
+            found.insert(r.get_ref(0)?.as_str()?.to_owned());
+            Ok(())
+        })?;
+        Ok(Some(found))
+    }
+
     /// 按 content_hash 从元数据库批量取正文：content_hash → content。
     fn meta_contents(
         &self,
@@ -1028,6 +1057,9 @@ struct ContentProgress {
     last_vacuum_ms: Option<i64>,
     vacuum_reclaimed_bytes: Option<i64>,
     last_error: Option<String>,
+    /// 本进程补回正文时遇到的缺正文有效行 / 删掉的孤儿行。
+    missing_rows: i64,
+    orphan_rows: i64,
 }
 
 /// 正文存放的运行时控制：当前状态、元数据库回读池与进度。
@@ -1110,6 +1142,8 @@ impl ContentCtl {
             last_vacuum_ms: p.last_vacuum_ms,
             vacuum_reclaimed_bytes: p.vacuum_reclaimed_bytes,
             last_error: p.last_error.clone(),
+            missing_rows: p.missing_rows,
+            orphan_rows_deleted: p.orphan_rows,
         }
     }
 }
@@ -1155,9 +1189,26 @@ fn kv_set(conn: &rusqlite::Connection, key: &str, value: Option<&str>) -> rusqli
     Ok(())
 }
 
+/// 一批迁移的结果。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct BatchResult {
+    /// 去掉或补回了正文的行数。
+    changed: i64,
+    /// 补回时元数据库里找不到正文、blob 却仍登记在元数据库里的行（数据不一致，不能宣布补回完成）。
+    missing: i64,
+    /// 补回时 blob 已不在元数据库里的孤儿行（例如 GC 删了元数据、向量没删成）：直接删掉。
+    orphans: i64,
+    /// 迁移在这一批完成（完成状态已在同一事务里写下）。
+    done: bool,
+    /// 补回这一遍走到了终点，但累计有缺正文的有效行：没有宣布完成，游标归零、保持 `refilling`
+    /// （下次启动再补一遍）。值为累计行数。
+    stalled: Option<i64>,
+}
+
 /// 迁移一批：rowid 在 `(lo, hi]` 的行，一个写事务。去掉正文只动「元数据库里同 hash 的正文与本行逐字相同」的行
-/// （其余行保留本行正文，回读时作为退路）；补回只动元数据库里有的行。`last` 时同一事务里写下完成状态。
-/// 返回改动的行数。
+/// （其余行保留本行正文，回读时作为退路）；补回只动元数据库里有的行，blob 已不在元数据库里的空正文行（孤儿）删掉，
+/// 其余找不到正文的行计入缺失（与游标同事务累计）。`last` 时同一事务里写下完成状态——补回且累计缺失大于 0 时
+/// 不写完成，而是游标归零、保持 `refilling`：绝不在还有有效行缺正文时宣布回到 `local`。
 fn migrate_batch(
     conn: &mut rusqlite::Connection,
     meta: &ReaderPool,
@@ -1165,12 +1216,14 @@ fn migrate_batch(
     lo: i64,
     hi: i64,
     last: bool,
-) -> OceResult<i64> {
+) -> OceResult<BatchResult> {
     let db = |e: rusqlite::Error| infra("迁移向量库正文失败", e);
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(db)?;
     let mut changed = 0i64;
+    let mut missing = 0i64;
+    let mut orphans = 0i64;
     if from == ContentState::Stripping {
         let rows: Vec<(i64, String, String)> = {
             let mut stmt = tx
@@ -1203,14 +1256,14 @@ fn migrate_batch(
             kv_set(&tx, META_VACUUM, Some("pending")).map_err(db)?;
         }
     } else if from == ContentState::Refilling {
-        let rows: Vec<(i64, String)> = {
+        let rows: Vec<(i64, String, String)> = {
             let mut stmt = tx
                 .prepare_cached(
-                    "SELECT rowid, content_hash FROM chunks \
+                    "SELECT rowid, content_hash, blob_name FROM chunks \
                      WHERE rowid > ?1 AND rowid <= ?2 AND content = ''",
                 )
                 .map_err(db)?;
-            stmt.query_map([lo, hi], |r| Ok((r.get(0)?, r.get(1)?)))
+            stmt.query_map([lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
                 .map_err(db)?
                 .collect::<rusqlite::Result<_>>()
                 .map_err(db)?
@@ -1222,31 +1275,79 @@ fn migrate_batch(
         let mut update = tx
             .prepare_cached("UPDATE chunks SET content = ?2 WHERE rowid = ?1")
             .map_err(db)?;
-        for (rowid, hash) in &rows {
-            if let Some(content) = found.get(hash) {
-                update
-                    .execute(rusqlite::params![rowid, content])
-                    .map_err(db)?;
-                changed += 1;
+        let mut unresolved: Vec<&(i64, String, String)> = Vec::new();
+        for row in &rows {
+            match found.get(&row.1) {
+                Some(content) => {
+                    update
+                        .execute(rusqlite::params![row.0, content])
+                        .map_err(db)?;
+                    changed += 1;
+                }
+                None => unresolved.push(row),
+            }
+        }
+        drop(update);
+        if !unresolved.is_empty() {
+            let mut names: Vec<&str> = unresolved.iter().map(|r| r.2.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            // 没有 blobs 表（不是 oce 的元数据库）时无从判断，一律按缺失处理。
+            let present = meta.meta_blobs(&names)?;
+            let mut delete = tx
+                .prepare_cached("DELETE FROM chunks WHERE rowid = ?1")
+                .map_err(db)?;
+            for (rowid, _, blob) in unresolved {
+                match &present {
+                    Some(set) if !set.contains(blob) => {
+                        delete.execute([rowid]).map_err(db)?;
+                        orphans += 1;
+                    }
+                    _ => missing += 1,
+                }
             }
         }
     }
-    if last {
-        let done = if from == ContentState::Stripping {
+    let mut done = last;
+    let mut stalled = None;
+    if from == ContentState::Refilling {
+        let prior = kv_get(&tx, META_REFILL_MISSING)
+            .map_err(db)?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let total = prior + missing;
+        if last && total > 0 {
+            done = false;
+            stalled = Some(total);
+            kv_set(&tx, META_CURSOR, Some("0")).map_err(db)?;
+            kv_set(&tx, META_REFILL_MISSING, None).map_err(db)?;
+        } else if !last && total > 0 {
+            kv_set(&tx, META_REFILL_MISSING, Some(&total.to_string())).map_err(db)?;
+        }
+    }
+    if done {
+        let finished = if from == ContentState::Stripping {
             ContentState::Meta
         } else {
             ContentState::Local
         };
-        kv_set(&tx, META_STATE, Some(done.as_str())).map_err(db)?;
+        kv_set(&tx, META_STATE, Some(finished.as_str())).map_err(db)?;
         kv_set(&tx, META_CURSOR, None).map_err(db)?;
-        if done == ContentState::Local {
+        kv_set(&tx, META_REFILL_MISSING, None).map_err(db)?;
+        if finished == ContentState::Local {
             kv_set(&tx, META_VACUUM, None).map_err(db)?;
         }
-    } else {
+    } else if stalled.is_none() {
         kv_set(&tx, META_CURSOR, Some(&hi.to_string())).map_err(db)?;
     }
     tx.commit().map_err(db)?;
-    Ok(changed)
+    Ok(BatchResult {
+        changed,
+        missing,
+        orphans,
+        done,
+        stalled,
+    })
 }
 
 /// VACUUM 之前要等的外部条件（装配层给出，例如等启动时的符号回填跑完），见
@@ -1321,7 +1422,13 @@ impl MigrationJob {
     async fn run(self, vacuum_gate: Option<VacuumGate>) {
         let state = self.ctl.state();
         if matches!(state, ContentState::Stripping | ContentState::Refilling) {
-            match self.migrate(state).await {
+            let migrated = self.migrate(state).await;
+            *self
+                .task
+                .interrupt
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            match migrated {
                 Ok(true) => {}
                 Ok(false) => return,
                 Err(error) => {
@@ -1375,6 +1482,12 @@ impl MigrationJob {
             .await
             .map_err(|e| infra("迁移向量库正文失败", e))?
             .map_err(|e| infra("迁移向量库正文失败", e))?;
+        // 停机时中断进行中的这一批（事务回滚，游标停在上一批），不必等它写完。
+        *self
+            .task
+            .interrupt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(conn.get_interrupt_handle());
         {
             let mut p = self.ctl.progress();
             p.cursor = Some(cursor);
@@ -1397,29 +1510,48 @@ impl MigrationJob {
             };
             let hi = (cursor + MIGRATE_BATCH_ROWS).min(end).max(cursor);
             let last = hi >= end;
-            let gate = self.gate.lock().await;
+            // 写闸的所有权随这一批一起进阻塞线程：外层任务被中止时，阻塞线程里的事务仍持有写闸直到结束，
+            // 不会出现「写闸已放开、迁移还在写库」的交错（停机据此等写闸来确认迁移已真正停下）。
+            let gate = self.gate.clone().lock_owned().await;
             let (mut c, meta) = (conn.take().expect("迁移连接"), meta.clone());
             let (c, result) = tokio::task::spawn_blocking(move || {
                 let result = migrate_batch(&mut c, &meta, from, cursor, hi, last);
+                drop(gate);
                 (c, result)
             })
             .await
             .map_err(|e| infra("迁移向量库正文失败", e))?;
-            drop(gate);
             conn = Some(c);
             match result {
-                Ok(changed) => {
+                Ok(batch) => {
                     errors = 0;
                     cursor = hi;
                     let mut p = self.ctl.progress();
-                    p.migrated_rows += changed;
+                    p.migrated_rows += batch.changed;
+                    p.missing_rows += batch.missing;
+                    p.orphan_rows += batch.orphans;
                     p.cursor = Some(cursor);
-                    if from == ContentState::Stripping && changed > 0 {
+                    if from == ContentState::Stripping && batch.changed > 0 {
                         p.vacuum = "pending";
                     }
-                    if last {
+                    if let Some(total) = batch.stalled {
+                        p.cursor = None;
+                        p.cursor_end = None;
+                        let message = format!(
+                            "补回正文没有完成：{total} 行在元数据库里找不到正文（对应的 blob 仍在元数据库里），\
+                             保持 refilling，下次启动重新补一遍。请确认 DB_URL 指向原来的元数据库，\
+                             或重新上传这些文件后再试"
+                        );
+                        p.last_error = Some(message.clone());
+                        return Err(infra("迁移向量库正文失败", message));
+                    }
+                    if batch.done {
                         break;
                     }
+                }
+                Err(_) if self.task.stopping() => {
+                    // 停机中断了这一批（事务已回滚，游标停在上一批），下次启动接着做。
+                    return Ok(false);
                 }
                 Err(error) => {
                     errors += 1;
@@ -1490,9 +1622,11 @@ impl MigrationJob {
             file_bytes = before,
             "向量库去掉正文后开始 VACUUM（期间暂停向量写入）"
         );
-        let gate = self.gate.lock().await;
+        // 同迁移批：写闸随 VACUUM 一起进阻塞线程，外层被中止也要等 VACUUM 真正结束才放开。
+        let gate = self.gate.clone().lock_owned().await;
         let (path, task) = (self.path.clone(), self.task.clone());
         let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
+            let _gate = gate;
             let conn = open_writer(&path)?;
             *task.interrupt.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(conn.get_interrupt_handle());
@@ -1512,7 +1646,6 @@ impl MigrationJob {
             Ok(true)
         })
         .await;
-        drop(gate);
         drop(alive);
         let elapsed = started.elapsed().as_millis() as i64;
         let after = db_file_bytes(&self.path);
@@ -1587,7 +1720,109 @@ async fn ensure_schema(pool: &SqlitePool) -> OceResult<()> {
     Ok(())
 }
 
-/// 读出持久化的正文存放状态，按配置决定本次的状态（变了就写回并把迁移游标归零），并校验元数据库可用。
+/// 元数据库的身份：sqlx 迁移表里 1 号迁移的安装时间——建库时写入、之后不变；换成另一个库、或启动时新建出来的
+/// 空库都不同。不是 oce 的元数据库（没有迁移表，例如测试里的最小库）时返回 `None`。
+fn meta_identity(path: &Path) -> OceResult<Option<String>> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let err = |e: rusqlite::Error| infra("读取元数据库身份失败", e);
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(err)?;
+    let has_table = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(err)?;
+    if has_table.is_none() {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT CAST(installed_on AS TEXT) FROM _sqlx_migrations WHERE version = 1",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(err)
+}
+
+/// 元数据库 `chunks` 表是否为空（没有这张表也算空）。
+fn meta_chunks_empty(path: &Path) -> OceResult<bool> {
+    use rusqlite::{Connection, OpenFlags, OptionalExtension};
+    let err = |e: rusqlite::Error| infra("检查元数据库失败", e);
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(err)?;
+    let has_table = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chunks'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(err)?;
+    if has_table.is_none() {
+        return Ok(true);
+    }
+    let any = conn
+        .query_row("SELECT 1 FROM chunks LIMIT 1", [], |_| Ok(()))
+        .optional()
+        .map_err(err)?;
+    Ok(any.is_none())
+}
+
+/// 正文已经（部分）迁到元数据库时，确认现在配置的元数据库还是原来那个：记录过身份而现在不同，或者向量库有行、
+/// 元数据库的 chunks 却是空的（`DB_URL` 指错、文件丢了被新建出空库），都拒绝打开——否则检索读到的正文全是空的，
+/// 关闭去重时补回也补不回来，还会误报完成。
+async fn check_meta_db(
+    pool: &SqlitePool,
+    meta: &Path,
+    stored: ContentState,
+    recorded: Option<&str>,
+    current: Option<&str>,
+) -> OceResult<()> {
+    let refuse = |why: String| {
+        Err(infra(
+            "打开向量库失败",
+            format!(
+                "向量库的 chunk 正文已迁到元数据库（状态 {}），但{why}；请恢复原来的元数据库（DB_URL），\
+                 或删除向量库文件后重建索引",
+                stored.as_str()
+            ),
+        ))
+    };
+    if let Some(recorded) = recorded
+        && current != Some(recorded)
+    {
+        return refuse(format!(
+            "当前元数据库 {} 不是去掉正文时用的那个（身份 {} ≠ 记录的 {recorded}）",
+            meta.display(),
+            current.unwrap_or("未知")
+        ));
+    }
+    if meta_chunks_empty(meta)? {
+        let vector_rows: Option<i64> = sqlx::query_scalar("SELECT 1 FROM chunks LIMIT 1")
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| infra("检查向量库失败", e))?;
+        if vector_rows.is_some() {
+            return refuse(format!(
+                "当前元数据库 {} 的 chunks 表是空的（像是新建出来的空库）",
+                meta.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 读出持久化的正文存放状态，按配置决定本次的状态（变了就写回并把迁移游标归零），并校验元数据库可用、
+/// 且仍是去掉正文时的那个库（[`check_meta_db`]）。
 async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<ContentCtl> {
     let db = |e: sqlx::Error| infra("读取向量库正文存放状态失败", e);
     let get = |key: &'static str| async move {
@@ -1619,6 +1854,23 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
             ),
         ));
     }
+    if let (Some(meta), true) = (&meta_path, state != ContentState::Local) {
+        let current = meta_identity(meta)?;
+        let recorded = get(META_DB_IDENTITY).await.map_err(db)?;
+        if stored != ContentState::Local {
+            check_meta_db(pool, meta, stored, recorded.as_deref(), current.as_deref()).await?;
+        }
+        if recorded.is_none()
+            && let Some(current) = &current
+        {
+            sqlx::query("INSERT OR REPLACE INTO oce_meta (key, value) VALUES (?, ?)")
+                .bind(META_DB_IDENTITY)
+                .bind(current)
+                .execute(pool)
+                .await
+                .map_err(db)?;
+        }
+    }
     if state != stored {
         let mut tx = pool.begin().await.map_err(db)?;
         for (key, value) in [(META_STATE, state.as_str()), (META_CURSOR, "0")] {
@@ -1629,6 +1881,11 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
                 .await
                 .map_err(db)?;
         }
+        sqlx::query("DELETE FROM oce_meta WHERE key = ?")
+            .bind(META_REFILL_MISSING)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
         tx.commit().await.map_err(db)?;
         tracing::info!(
             from = stored.as_str(),
@@ -1920,9 +2177,10 @@ impl EmbeddedVectorStore {
             .unwrap_or_else(|p| p.into_inner()) = Some(handle);
     }
 
-    /// 停机：后台正文迁移在当前一批提交后退出（游标已落盘）；进行中的 VACUUM 被中断、回滚，下次启动再做。
-    /// 最多等 `CONTENT_SHUTDOWN_WAIT`，超时中止任务（未提交的事务由 SQLite 回滚）。
-    pub async fn shutdown_content_migration(&self) {
+    /// 通知后台正文迁移停下（不等待，可在收到停机信号时立即调用）：批间的停顿与等待立即返回，
+    /// 进行中的迁移批与 VACUUM 被中断（事务回滚，游标与「欠一次 VACUUM」都还在，下次启动续做）。
+    /// VACUUM 期间向量写入都在等写闸：停机信号一到就中断它，HTTP 排空才不会被它拖住。
+    pub fn request_stop_content_migration(&self) {
         let task = &self.content_task;
         task.stop.store(true, Ordering::Release);
         task.wake.notify_waiters();
@@ -1934,6 +2192,14 @@ impl EmbeddedVectorStore {
         {
             interrupt.interrupt();
         }
+    }
+
+    /// 停机：先 [`Self::request_stop_content_migration`]，再等后台任务退出（最多 `CONTENT_SHUTDOWN_WAIT`，
+    /// 超时中止）。迁移批与 VACUUM 在阻塞线程里持有写闸直到真正结束，所以最后再取一次写闸：返回时阻塞线程里
+    /// 已没有还在写库的迁移（外层被中止时也一样）。
+    pub async fn shutdown_content_migration(&self) {
+        self.request_stop_content_migration();
+        let task = &self.content_task;
         let handle = task.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(mut handle) = handle
             && tokio::time::timeout(CONTENT_SHUTDOWN_WAIT, &mut handle)
@@ -1943,6 +2209,24 @@ impl EmbeddedVectorStore {
             tracing::warn!("向量库正文迁移未在时限内停下，已中止");
             handle.abort();
         }
+        if tokio::time::timeout(CONTENT_SHUTDOWN_WAIT, self.write_gate.lock())
+            .await
+            .is_err()
+        {
+            tracing::warn!("等待向量库迁移的阻塞操作结束超时");
+        }
+    }
+
+    /// 后台正文迁移任务是否已经结束（或从未拉起）。测试用：补回停在 `refilling` 时 [`Self::content_settled`]
+    /// 永远为假，用它等任务退出。
+    #[doc(hidden)]
+    pub fn content_task_finished(&self) -> bool {
+        self.content_task
+            .handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
     /// 回读正文的入口（按当前正文存放状态选向量库或元数据库）。

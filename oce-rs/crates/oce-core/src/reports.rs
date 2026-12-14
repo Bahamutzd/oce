@@ -398,6 +398,11 @@ pub struct VectorContentStat {
     pub last_vacuum_ms: Option<i64>,
     pub vacuum_reclaimed_bytes: Option<i64>,
     pub last_error: Option<String>,
+    /// 本进程补回正文时，元数据库里找不到正文、而对应 blob 仍登记在元数据库里的行数。大于 0 时补回不会宣布完成
+    /// （保持 `refilling`，下次启动重新补一遍），`last_error` 给出原因。
+    pub missing_rows: i64,
+    /// 本进程补回正文时删掉的孤儿行（blob 已不在元数据库里，例如清理时元数据删了、向量没删成）。
+    pub orphan_rows_deleted: i64,
 }
 
 /// 进程内存分项（Linux `/proc/self/status`，字节）。
