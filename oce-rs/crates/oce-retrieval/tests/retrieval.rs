@@ -3546,6 +3546,68 @@ async fn segments_record_split_rerank_embedding_and_exact() {
     assert_eq!(snapshot["split"]["queries"]["p50"], 4);
     assert_eq!(snapshot["rerank"]["candidates"]["p95"], 8);
     assert_eq!(snapshot["exact"]["ran"], 1);
+    // 测试替身不报告裁剪后的输入量：实际送出量为空。
+    assert_eq!(seg.rerank_sent_chars, None);
+    assert!(snapshot["rerank"]["sent_chars"]["p50"].is_null());
+}
+
+/// 像生产 reranker 一样报告按输入裁剪规则实际送出的文档量（这里固定每篇 10 字符、4 token），评分委托给脚本。
+struct ReportsInputCost(ScriptedReranker);
+
+#[async_trait]
+impl Reranker for ReportsInputCost {
+    async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
+        self.0.rerank(query, hits).await
+    }
+
+    async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
+        let hits = self.0.rerank(query, hits).await?;
+        Ok(RerankOutcome { hits, scored: true })
+    }
+
+    async fn input_cost(&self, _query: &str, hits: &[SearchHit]) -> Option<(usize, usize)> {
+        Some((10 * hits.len(), 4 * hits.len()))
+    }
+}
+
+#[tokio::test]
+async fn segments_record_the_trimmed_input_reported_by_the_reranker() {
+    let stats = Arc::new(SegmentStats::new(8));
+    let candidates = split_candidates();
+    let blobs: Vec<String> = candidates.iter().map(|c| c.blob_name.clone()).collect();
+    let mut h = deps_with(
+        FakeStore {
+            default: split_candidates(),
+            ..Default::default()
+        },
+        Some(FakeExact {
+            hits: vec![hit(SM4_UTIL, 1, 20, 1.0)],
+            ..Default::default()
+        }),
+        None,
+    );
+    h.deps.reranker = Arc::new(ReportsInputCost(split_reranker()));
+    let out = RetrievalPipeline::new(h.deps, settings(), false)
+        .with_symbol_extractor(foo_symbols)
+        .with_segment_stats(stats.clone())
+        .search(MULTI_Q, &blobs)
+        .await
+        .unwrap();
+    let seg = &out.audit.segments;
+    // 原问题 + 3 个子问题，每路 8 个候选：送出量 = 各路查询 + 每路 8 篇 × 10 字符；交给端口的原文量不变。
+    assert_eq!(seg.rerank_calls, 4);
+    let queries: usize = split_queries_sorted()
+        .iter()
+        .map(|q| q.chars().count())
+        .sum();
+    assert_eq!(seg.rerank_sent_chars, Some(queries + 4 * 8 * 10));
+    assert!(seg.rerank_sent_tokens_est.is_some_and(|t| t > 4 * 8 * 4));
+    assert_eq!(seg.rerank_chars, queries + 4 * document_chars(&candidates));
+    let snapshot = stats.snapshot();
+    assert_eq!(
+        snapshot["rerank"]["sent_chars"]["p50"],
+        Value::from(queries + 320)
+    );
 }
 
 #[tokio::test]
