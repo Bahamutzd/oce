@@ -1,0 +1,13 @@
+1:===== [fmt] cargo fmt --all --check
+2:===== [fmt] exit=0 (1s)
+3:===== [clippy] cargo clippy -p oce-retrieval --all-targets --locked -- -D warnings
+339:===== [clippy] exit=0 (37s)
+340:===== [test] cargo test -p oce-retrieval --locked --no-fail-fast
+489:test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+502:test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+537:test result_does_not_depend_on_candidate_input_order ... ok
+576:test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+582:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+584:===== [test] exit=0 (29s)
+585:===== [release] cargo build --release --locked --bin oce --bin oce-fake-model
+1027:===== [release] exit=0 (180s)
