@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use oce_core::blob::{Blob, BlobStatus};
 use oce_core::chunk::ChunkRef;
-use oce_core::ports::{BlobRepository, ChunkedBlobWrite};
+use oce_core::ports::{BlobRepository, ChunkedBlobWrite, DeletedBlobs};
 use oce_core::symbols::SymbolOccurrence;
 use oce_core::{OceError, OceResult};
 use sqlx::{QueryBuilder, Row};
@@ -711,5 +711,106 @@ impl BlobRepository for SqlBlobRepository {
             })?;
         }
         Ok(())
+    }
+
+    /// 按名字主键顺序分页扫描（游标 `after`），整轮 GC 每行只看一次；跳过的行（在飞、复核未过）不会在下一页重现。
+    /// 存活链引用用 `NOT EXISTS` 经 `ix_chain_members_blob_name` 逐行探测，每个 blob 通常只在一两条链里。
+    async fn find_unreferenced_expired(
+        &self,
+        cutoff: DateTime<Utc>,
+        after: Option<&str>,
+        limit: i64,
+    ) -> OceResult<Vec<String>> {
+        acquire!(self.shared, conn);
+        on!(&mut conn, |c, Db| {
+            let mut qb =
+                QueryBuilder::<Db>::new("SELECT b.blob_name FROM blobs b WHERE b.last_seen < ");
+            qb.push_bind(cutoff);
+            if let Some(after) = after {
+                qb.push(" AND b.blob_name > ").push_bind(after);
+            }
+            qb.push(
+                " AND NOT EXISTS (SELECT 1 FROM chain_members cm JOIN chains c ON c.chain_id = cm.chain_id \
+                 WHERE cm.blob_name = b.blob_name AND (c.updated_at >= ",
+            );
+            qb.push_bind(cutoff)
+                .push(" OR COALESCE(c.last_used_at, c.updated_at) >= ")
+                .push_bind(cutoff)
+                .push(")) ORDER BY b.blob_name LIMIT ")
+                .push_bind(limit);
+            let rows = qb.build().fetch_all(&mut *c).await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for r in rows {
+                out.push(r.try_get::<String, _>(0)?);
+            }
+            Ok::<_, sqlx::Error>(out)
+        })
+    }
+
+    async fn count_chunk_links(&self, blob_names: &[String]) -> OceResult<i64> {
+        if blob_names.is_empty() {
+            return Ok(0);
+        }
+        acquire!(self.shared, conn);
+        let names = dedup_names(blob_names);
+        let mut total = 0i64;
+        for group in batches(&names, IN_BATCH) {
+            total += on!(&mut conn, |c, Db| {
+                let mut qb =
+                    QueryBuilder::<Db>::new("SELECT COUNT(*) FROM blob_chunks WHERE blob_name IN ");
+                push_in_list(&mut qb, group);
+                let row = qb.build().fetch_one(&mut *c).await?;
+                row.try_get::<i64, _>(0)
+            })?;
+        }
+        Ok(total)
+    }
+
+    /// 复核用的 SELECT 与删除在同一写事务里：SQLite 的写事务以 `BEGIN IMMEDIATE` 开启，期间没有其它写者；
+    /// PostgreSQL 加 `FOR UPDATE`：并发 checkpoint 的 `touch_members` 已改了 `last_seen` 时，行锁释放后按新值复核而被排除。
+    async fn delete_unreferenced(
+        &self,
+        blob_names: &[String],
+        last_seen_before: Option<DateTime<Utc>>,
+    ) -> OceResult<DeletedBlobs> {
+        if blob_names.is_empty() {
+            return Ok(DeletedBlobs::default());
+        }
+        let names = dedup_names(blob_names);
+        let mut keep: Vec<String> = Vec::new();
+        {
+            acquire!(self.shared, conn);
+            let pg = matches!(conn, Conn::Pg(_));
+            for group in batches(&names, IN_BATCH) {
+                let found: Vec<String> = on!(&mut conn, |c, Db| {
+                    let mut qb = QueryBuilder::<Db>::new(
+                        "SELECT b.blob_name FROM blobs b WHERE b.blob_name IN ",
+                    );
+                    push_in_list(&mut qb, group);
+                    if let Some(before) = last_seen_before {
+                        qb.push(" AND b.last_seen < ").push_bind(before);
+                    }
+                    qb.push(
+                        " AND NOT EXISTS (SELECT 1 FROM chain_members cm WHERE cm.blob_name = b.blob_name)",
+                    );
+                    if pg {
+                        qb.push(" FOR UPDATE");
+                    }
+                    let rows = qb.build().fetch_all(&mut *c).await?;
+                    let mut out = Vec::with_capacity(rows.len());
+                    for r in rows {
+                        out.push(r.try_get::<String, _>(0)?);
+                    }
+                    Ok::<_, sqlx::Error>(out)
+                })?;
+                keep.extend(found);
+            }
+        }
+        let chunk_links = self.count_chunk_links(&keep).await?;
+        self.delete_many(&keep).await?;
+        Ok(DeletedBlobs {
+            blob_names: keep,
+            chunk_links,
+        })
     }
 }

@@ -1,11 +1,12 @@
-//! 链最后使用时间的仓储测试（SQLite 临时文件库）。
+//! 安全 GC 的仓储测试：链最后使用时间、存活链保护、复核删除（SQLite 临时文件库）。
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use oce_core::chunk::sha256_hex;
-use oce_core::ports::UnitOfWorkFactory;
+use oce_core::blob::Blob;
+use oce_core::chunk::{Chunk, ChunkRef, sha256_hex};
+use oce_core::ports::{UnitOfWork, UnitOfWorkFactory};
 use oce_db::DbPool;
 
 use super::*;
@@ -27,6 +28,22 @@ fn bname(i: usize) -> String {
 
 fn days_ago(days: i64) -> DateTime<Utc> {
     Utc::now() - ChronoDuration::days(days)
+}
+
+/// 每个 blob 带一个独有 chunk（`chunk_links` 计数用），`last_seen` 为给定时间。
+async fn save_blobs(uow: &dyn UnitOfWork, items: &[(usize, DateTime<Utc>)]) {
+    let mut chunks = Vec::new();
+    let mut blobs = Vec::new();
+    for (i, seen) in items {
+        let c = Chunk::new("", format!("content of {i}"), 1, 1, None).unwrap();
+        let mut b = Blob::new(bname(*i), format!("f{i}.py")).unwrap();
+        b.add_chunk(ChunkRef::new(c.content_hash.clone(), 1, 1).unwrap());
+        b.last_seen = *seen;
+        chunks.push(c);
+        blobs.push(b);
+    }
+    uow.chunks().save_many(&chunks).await.unwrap();
+    uow.blobs().save_many(&blobs).await.unwrap();
 }
 
 /// 把链的同步与使用时间都改到 `at`（模拟很久没用的链）；`last_used_at = None` 模拟迁移前 / 未写该列的行。
@@ -98,5 +115,121 @@ async fn chain_last_used_keeps_retrieval_only_chain_alive() {
         .find(|s| s.chain_id == legacy.chain_id)
         .unwrap();
     assert_eq!(l.last_used_at, l.updated_at, "空列按 updated_at 回落");
+
+    // 条件删除：仍过期的删，刚用过的不删。
+    let cutoff = days_ago(30);
+    assert!(
+        !uow.chains()
+            .delete_if_expired(&used.chain_id, cutoff)
+            .await
+            .unwrap()
+    );
+    assert!(
+        uow.chains()
+            .delete_if_expired(&legacy.chain_id, cutoff)
+            .await
+            .unwrap()
+    );
+    assert!(!uow.chains().exists(&legacy.chain_id).await.unwrap());
+    assert!(
+        uow.chains()
+            .get_members(&legacy.chain_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(uow.chains().exists(&used.chain_id).await.unwrap());
+    uow.commit().await.unwrap();
+}
+
+/// GC 候选只含「过期且不被任何存活链引用」的 blob；分页游标每行只返回一次；复核删除不删被引用 / 新近的 blob。
+#[tokio::test]
+async fn gc_candidates_skip_blobs_of_live_chains() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    let old = days_ago(40);
+    save_blobs(
+        &*uow,
+        &[(1, old), (2, old), (3, old), (4, old), (5, Utc::now())],
+    )
+    .await;
+    // A 存活（成员 1、2）；B 过期（成员 2、3，2 与 A 共享）；4 不属于任何链；5 新近上传。
+    let a = uow.chains().create(&[bname(1), bname(2)]).await.unwrap();
+    let b = uow.chains().create(&[bname(2), bname(3)]).await.unwrap();
+    uow.commit().await.unwrap();
+    backdate_chain(&pool, &b.chain_id, old, Some(old)).await;
+
+    let cutoff = days_ago(30);
+    let uow = factory.begin_read().await.unwrap();
+    let all = uow
+        .blobs()
+        .find_unreferenced_expired(cutoff, None, 100)
+        .await
+        .unwrap();
+    let mut expected = vec![bname(3), bname(4)];
+    expected.sort();
+    assert_eq!(
+        all, expected,
+        "过期链 B 尚未删除时它独有的 blob 也算候选（dry_run 与实删一致）"
+    );
+    let first = uow
+        .blobs()
+        .find_unreferenced_expired(cutoff, None, 1)
+        .await
+        .unwrap();
+    assert_eq!(first, expected[..1]);
+    let second = uow
+        .blobs()
+        .find_unreferenced_expired(cutoff, Some(&first[0]), 1)
+        .await
+        .unwrap();
+    assert_eq!(second, expected[1..]);
+    assert!(
+        uow.blobs()
+            .find_unreferenced_expired(cutoff, Some(&second[0]), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(uow);
+
+    // 复核删除：B 还在时 3 仍被引用（复核看任何链，不论是否过期），删不掉；B 删掉后才删。
+    let uow = factory.begin().await.unwrap();
+    let names = vec![bname(1), bname(3), bname(4), bname(5)];
+    let deleted = uow
+        .blobs()
+        .delete_unreferenced(&names, Some(cutoff))
+        .await
+        .unwrap();
+    assert_eq!(deleted.blob_names, vec![bname(4)]);
+    assert_eq!(deleted.chunk_links, 1);
+    assert!(
+        uow.chains()
+            .delete_if_expired(&b.chain_id, cutoff)
+            .await
+            .unwrap()
+    );
+    let deleted = uow
+        .blobs()
+        .delete_unreferenced(&names, Some(cutoff))
+        .await
+        .unwrap();
+    assert_eq!(deleted.blob_names, vec![bname(3)]);
+    assert_eq!(deleted.chunk_links, 1);
+    let exists = uow.blobs().exists_many(&names).await.unwrap();
+    assert!(
+        exists[&bname(1)] && exists[&bname(5)],
+        "存活链成员与新近 blob 保留"
+    );
+    assert!(!exists[&bname(3)] && !exists[&bname(4)]);
+    assert!(
+        uow.blobs().exists(&bname(2)).await.unwrap(),
+        "与存活链共享的 blob 保留"
+    );
+    assert_eq!(
+        uow.chains().get_members(&a.chain_id).await.unwrap(),
+        BTreeSet::from([bname(1), bname(2)])
+    );
     uow.commit().await.unwrap();
 }

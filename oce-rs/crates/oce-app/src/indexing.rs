@@ -746,7 +746,7 @@ impl IndexingService {
 
     /// 删除 blob 的 chunk 向量与路径向量（GC 与过滤规则升级共用，两处删的范围必须一致）。
     /// 路径向量不论路径索引此刻是否启用都删（见 [`Self::with_path_cleanup`]）。
-    async fn delete_vectors(&self, blob_names: &[String]) -> OceResult<()> {
+    pub(crate) async fn delete_vectors(&self, blob_names: &[String]) -> OceResult<()> {
         self.vector_index.delete(blob_names).await?;
         if let Some(paths) = self.path_cleanup.as_ref().or(self.path_store.as_ref())
             && let Err(e) = paths.delete_by_blob_names(blob_names).await

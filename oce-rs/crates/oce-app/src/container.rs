@@ -36,6 +36,7 @@ use tracing::{info, warn};
 
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
 use crate::api::{AdminApi, RetrievalApi};
+use crate::gc::IndexGc;
 use crate::indexing::IndexingService;
 use crate::model_groups::EmbedDefaults;
 use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
@@ -237,6 +238,9 @@ impl Container {
             ))
         });
 
+        // 手动 GC 共用一个实例：会删数据的清理同一时刻只有一个。
+        let gc = Arc::new(IndexGc::new(indexing.clone(), queue.clone()));
+
         // 预热任务只拿检索运行时的弱引用：容器释放后不会被它留在内存里。
         let warmup = settings.network.model_warmup.then(|| {
             ModelWarmup::new(
@@ -277,6 +281,7 @@ impl Container {
             vector_index: backend.index.clone(),
             queue,
             worker: worker.clone(),
+            gc,
             data_dir,
             vector_file,
             hot_gate: options.hot_config,

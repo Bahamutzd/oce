@@ -264,4 +264,27 @@ impl ChainRepository for SqlChainRepository {
             Ok::<_, sqlx::Error>(out)
         })
     }
+
+    /// 先条件删除 chains 行（复核仍过期），删成了再删成员；外键 CASCADE 本就会清成员，显式删除让没开外键的环境也一致。
+    async fn delete_if_expired(&self, chain_id: &str, cutoff: DateTime<Utc>) -> OceResult<bool> {
+        acquire!(self.shared, conn);
+        let deleted = on!(&mut conn, |c, Db| {
+            let row = qb!(Db; "DELETE FROM chains WHERE chain_id = {} AND updated_at < {} \
+                               AND COALESCE(last_used_at, updated_at) < {} RETURNING chain_id"; chain_id, cutoff, cutoff)
+            .build()
+            .fetch_optional(&mut *c)
+            .await?;
+            Ok::<_, sqlx::Error>(row.is_some())
+        })?;
+        if deleted {
+            on!(&mut conn, |c, Db| {
+                qb!(Db; "DELETE FROM chain_members WHERE chain_id = {}"; chain_id)
+                    .build()
+                    .execute(&mut *c)
+                    .await?;
+                Ok::<_, sqlx::Error>(())
+            })?;
+        }
+        Ok(deleted)
+    }
 }

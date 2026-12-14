@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::blob::{Blob, BlobStatus};
@@ -33,6 +34,14 @@ pub struct ChunkedBlobWrite {
     pub chunks: Vec<ChunkRef>,
     /// `(content_hash, occurrence)`。
     pub symbols: Vec<(String, SymbolOccurrence)>,
+}
+
+/// [`BlobRepository::delete_unreferenced`] 的结果：实际删除的 blob 与它们的 blob_chunks 关联行数
+/// （每行对应向量库里一条片段向量，用来报告删掉了多少向量）。
+#[derive(Debug, Clone, Default)]
+pub struct DeletedBlobs {
+    pub blob_names: Vec<String>,
+    pub chunk_links: i64,
 }
 
 fn gc_unsupported<T>() -> OceResult<T> {
@@ -134,6 +143,38 @@ pub trait BlobRepository: Send + Sync {
             "save_chunk_links is not supported by this repository",
         ))
     }
+
+    // ---- 以下为安全 GC 新增（Python 无对应方法）。默认实现报错而不是退化成不查引用的删除，
+    // ---- 避免某个实现忘了覆盖时误删仍被存活链引用的 blob。
+
+    /// GC 候选：`last_seen < cutoff`，且不被任何**存活链**引用的 blob 名，按名字升序分页
+    /// （`after` 为上一页最后一个名字）。存活链 = `max(updated_at, last_used_at) >= cutoff` 的链，
+    /// 与 [`ChainRepository::find_expired`] 的判定互补，所以 dry_run 时过期链尚未删除也能得到与实删一致的结果。
+    async fn find_unreferenced_expired(
+        &self,
+        _cutoff: DateTime<Utc>,
+        _after: Option<&str>,
+        _limit: i64,
+    ) -> OceResult<Vec<String>> {
+        gc_unsupported()
+    }
+
+    /// 这些 blob 的 blob_chunks 关联行数（≈ 片段向量条数）。
+    async fn count_chunk_links(&self, _blob_names: &[String]) -> OceResult<i64> {
+        gc_unsupported()
+    }
+
+    /// 在当前写事务里复核并删除：只删仍不被任何链引用（不论链是否过期）、且（给了 `last_seen_before` 时）
+    /// `last_seen` 仍早于它的 blob，连带 blob_chunks / 符号 / staging / 孤儿 chunk（同 `delete_many`）。
+    /// 复核与删除在同一事务里，并发的 checkpoint 刚把它加进链、或同步刚刷新了 `last_seen` 时不会被删。
+    /// 向量由调用方按返回的名字删除。
+    async fn delete_unreferenced(
+        &self,
+        _blob_names: &[String],
+        _last_seen_before: Option<DateTime<Utc>>,
+    ) -> OceResult<DeletedBlobs> {
+        gc_unsupported()
+    }
 }
 
 #[async_trait]
@@ -154,7 +195,7 @@ pub trait ChainRepository: Send + Sync {
     /// 过期链：`max(updated_at, last_used_at) < now - ttl_days`（同步推进与检索使用都算使用）。
     async fn find_expired(&self, ttl_days: i64) -> OceResult<Vec<String>>;
 
-    // ---- 以下为链使用时间新增（Python 无对应方法）
+    // ---- 以下为链使用时间与安全 GC 新增（Python 无对应方法）
 
     /// 记录链被检索使用（`last_used_at = now`）。默认不记录：不跟踪使用时间的实现只按 `updated_at` 判定过期。
     async fn touch_last_used(&self, _chain_id: &str) -> OceResult<()> {
@@ -163,6 +204,12 @@ pub trait ChainRepository: Send + Sync {
 
     /// 全部链的摘要（不含成员），按创建时间升序。
     async fn list_summaries(&self) -> OceResult<Vec<ChainSummary>> {
+        gc_unsupported()
+    }
+
+    /// 仅当链仍然过期（`max(updated_at, last_used_at) < cutoff`）时删除它及其成员，返回是否删除。
+    /// 复核与删除在同一事务里：找出过期链之后、删除之前刚被同步或检索用过的链不会被删。
+    async fn delete_if_expired(&self, _chain_id: &str, _cutoff: DateTime<Utc>) -> OceResult<bool> {
         gc_unsupported()
     }
 }

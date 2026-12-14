@@ -1,0 +1,276 @@
+//! 索引清理（GC）端到端：SQLite 临时文件库 + 嵌入式向量库 + 注入的确定性嵌入器（重排关闭）。
+//! 「很久没用」用直接改库里的时间模拟（chains.updated_at / last_used_at、blobs.last_seen）。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use oce_app::{AdminApi, BlobUpload, BuildOptions, Container, RetrievalApi};
+use oce_config::Settings;
+use oce_core::OceResult;
+use oce_core::ports::Embedder;
+use oce_db::DbPool;
+
+const DIM: usize = 8;
+
+/// 按字节散列的确定性向量：同一文本恒得同一向量，不访问网络。
+struct HashEmbedder;
+
+fn vector(text: &str) -> Vec<f32> {
+    let mut v = [0f32; DIM];
+    for (i, b) in text.bytes().enumerate() {
+        v[i % DIM] += f32::from(b) / 255.0 + 0.01;
+    }
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+    v.iter().map(|x| x / norm).collect()
+}
+
+#[async_trait]
+impl Embedder for HashEmbedder {
+    async fn embed_documents(&self, texts: &[String]) -> OceResult<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|t| vector(t)).collect())
+    }
+
+    async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
+        Ok(vector(text))
+    }
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    db_url: String,
+    container: Container,
+}
+
+impl Env {
+    async fn new(tweak: impl FnOnce(&mut Settings)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = format!(
+            "sqlite+aiosqlite:///{}",
+            dir.path().join("oce.db").display()
+        );
+        let mut s = Settings::defaults();
+        s.database.url = db_url.clone();
+        s.milvus.endpoint = dir
+            .path()
+            .join("oce_vectors.db")
+            .to_string_lossy()
+            .into_owned();
+        s.milvus.dense_dim = DIM;
+        s.embedding.dimensions = DIM;
+        // 不会被调用：嵌入走注入的 embedder。
+        s.embedding.endpoint = "http://127.0.0.1:9/v1/embeddings".into();
+        s.rerank.enabled = false;
+        s.retrieval.intent_provider_enabled = false;
+        s.worker.enabled = false;
+        s.monitoring.enabled = false;
+        tweak(&mut s);
+        let container = Container::build_with(
+            s,
+            Some(dir.path().to_path_buf()),
+            BuildOptions {
+                embedder: Some(Arc::new(HashEmbedder)),
+                ..BuildOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        Self {
+            _dir: dir,
+            db_url,
+            container,
+        }
+    }
+
+    fn api(&self) -> &Arc<dyn RetrievalApi> {
+        &self.container.retrieval
+    }
+
+    fn admin(&self) -> &Arc<dyn AdminApi> {
+        &self.container.admin
+    }
+
+    /// 另开一个连接池直接改时间（同一个库文件）。
+    async fn exec(&self, sql: &str, at: DateTime<Utc>, arg: Option<&str>) {
+        let pool = oce_db::connect_and_migrate(&self.db_url, 1, 0)
+            .await
+            .unwrap();
+        let DbPool::Sqlite(sp) = &pool else {
+            unreachable!()
+        };
+        let mut q = sqlx::query(sql).bind(at);
+        if let Some(arg) = arg {
+            q = q.bind(arg.to_owned());
+        }
+        q.execute(sp).await.unwrap();
+        pool.close().await;
+    }
+
+    /// 链很久没同步、也没被检索用过。
+    async fn age_chain(&self, chain_id: &str, days: i64) {
+        let at = Utc::now() - chrono::Duration::days(days);
+        self.exec(
+            "UPDATE chains SET updated_at = ?1, last_used_at = ?1 WHERE chain_id = ?2",
+            at,
+            Some(chain_id),
+        )
+        .await;
+    }
+
+    /// 全部 blob 很久没上传 / 同步。
+    async fn age_blobs(&self, days: i64) {
+        let at = Utc::now() - chrono::Duration::days(days);
+        self.exec("UPDATE blobs SET last_seen = ?", at, None).await;
+    }
+
+    async fn upload(&self, files: Vec<BlobUpload>) -> Vec<String> {
+        self.api()
+            .batch_upload(files, None)
+            .await
+            .unwrap()
+            .blob_names
+    }
+
+    async fn checkpoint(&self, names: &[String]) -> String {
+        self.api()
+            .checkpoint(None, names.to_vec(), vec![])
+            .await
+            .unwrap()
+            .new_checkpoint_id
+    }
+
+    async fn blob_total(&self) -> i64 {
+        self.admin().index_inventory().await.unwrap().blob_total
+    }
+
+    async fn unknown(&self, names: &[String]) -> usize {
+        self.api()
+            .find_missing(names.to_vec())
+            .await
+            .unwrap()
+            .unknown
+            .len()
+    }
+}
+
+fn files(prefix: &str, n: usize) -> Vec<BlobUpload> {
+    (0..n)
+        .map(|i| BlobUpload {
+            path: format!("{prefix}/mod_{i}.py"),
+            content: format!(
+                "def {prefix}_handler_{i}(request):\n    \"\"\"Handle {prefix} request number {i}.\"\"\"\n    return request.{prefix}_{i}\n"
+            ),
+        })
+        .collect()
+}
+
+fn chain_id(token: &str) -> String {
+    token.split(':').next().unwrap().to_owned()
+}
+
+fn concat(a: &[String], b: &[String]) -> Vec<String> {
+    a.iter().chain(b).cloned().collect()
+}
+
+/// 两条链共享一部分 blob：A 只检索、不同步（updated_at 与全部 blob 的 last_seen 都是 40 天前），B 40 天没用。
+/// 30 天 TTL 的 GC 只删 B 和它独有的 blob；A 的成员（含与 B 共享的）一个不删。dry_run 不改任何数据。
+#[tokio::test]
+async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
+    let env = Env::new(|_| {}).await;
+    let shared = env.upload(files("shared", 2)).await;
+    let only_a = env.upload(files("alpha", 2)).await;
+    let only_b = env.upload(files("beta", 2)).await;
+    let token_a = env.checkpoint(&concat(&shared, &only_a)).await;
+    let token_b = env.checkpoint(&concat(&shared, &only_b)).await;
+    let (a, b) = (chain_id(&token_a), chain_id(&token_b));
+    env.age_chain(&a, 40).await;
+    env.age_chain(&b, 40).await;
+    env.age_blobs(40).await;
+
+    // 只检索 A：后台记录最后使用时间（不阻塞检索）。
+    env.api()
+        .retrieve(
+            "alpha handler request",
+            Some(token_a.clone()),
+            vec![],
+            vec![],
+        )
+        .await
+        .unwrap();
+    // 记录写完后，30 天 TTL 下只剩 B 过期。
+    let mut recorded = false;
+    for _ in 0..250 {
+        if env.admin().run_gc(30, true, 1000).await.unwrap().expired_chains == 1 {
+            recorded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(recorded, "检索后应记录链 A 的最后使用时间");
+
+    let dry = env.admin().run_gc(30, true, 1000).await.unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.expired_chains, 1, "只有 B 过期");
+    assert_eq!(
+        (dry.expired_blobs, dry.deletable_blobs),
+        (2, 2),
+        "只有 B 独有的 blob"
+    );
+    assert!(dry.deletable_vectors >= 2);
+    assert_eq!(
+        (dry.deleted_chains, dry.deleted_blobs, dry.deleted_vectors),
+        (0, 0, 0)
+    );
+    assert_eq!(env.blob_total().await, 6, "dry_run 不删 blob");
+    let status = env
+        .api()
+        .blob_status(vec![], Some(token_b.clone()))
+        .await
+        .unwrap();
+    assert!(!status.checkpoint_not_found, "dry_run 不删链");
+
+    let real = env.admin().run_gc(30, false, 1000).await.unwrap();
+    assert_eq!((real.expired_chains, real.deleted_chains), (1, 1));
+    assert_eq!((real.expired_blobs, real.deleted_blobs), (2, 2));
+    assert_eq!(real.deleted_vectors, dry.deletable_vectors);
+    assert!(real.batches >= 1);
+    assert_eq!(
+        env.unknown(&concat(&shared, &only_a)).await,
+        0,
+        "A 的成员全部保留"
+    );
+    assert_eq!(env.unknown(&only_b).await, 2);
+    let status = env.api().blob_status(vec![], Some(token_b)).await.unwrap();
+    assert!(status.checkpoint_not_found);
+    let status = env
+        .api()
+        .blob_status(vec![], Some(token_a.clone()))
+        .await
+        .unwrap();
+    assert!(!status.checkpoint_not_found);
+    env.api()
+        .retrieve("shared handler", Some(token_a), vec![], vec![])
+        .await
+        .unwrap();
+    // 删掉的 blob 的向量也已删除：用 added 指名它们检索不到任何片段。
+    let gone = env
+        .api()
+        .retrieve("beta handler request", None, only_b, vec![])
+        .await
+        .unwrap();
+    assert!(!gone.formatted_retrieval.contains("Path:"));
+
+    let again = env.admin().run_gc(30, false, 1000).await.unwrap();
+    assert_eq!(
+        (
+            again.expired_chains,
+            again.expired_blobs,
+            again.deleted_blobs
+        ),
+        (0, 0, 0)
+    );
+    // limit 只限制本次检查的 blob 数；TTL 0 时全部链与 blob 都过期。
+    let limited = env.admin().run_gc(0, true, 1).await.unwrap();
+    assert_eq!((limited.expired_chains, limited.expired_blobs), (1, 1));
+}

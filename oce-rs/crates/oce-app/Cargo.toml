@@ -23,6 +23,7 @@ oce-providers.workspace = true
 oce-queue.workspace = true
 oce-metrics.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 tokio.workspace = true
 arc-swap.workspace = true
 serde.workspace = true
@@ -35,6 +36,7 @@ hex.workspace = true
 [dev-dependencies]
 tokio.workspace = true
 axum.workspace = true
+sqlx.workspace = true
 tempfile = "3"
 oce-fake-model = { path = "../../tools/fake-model" }
 
