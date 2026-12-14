@@ -379,6 +379,12 @@ pub trait Reranker: Send + Sync {
                 .any(|h| input.get(&owned(h)).is_none_or(|s| *s != h.score));
         Ok(RerankOutcome { hits, scored })
     }
+
+    /// 观测用：按本实现自己的输入裁剪规则，这批候选送给重排模型时的文档输入量 `(字符数, token 粗估)`，
+    /// 不含查询；只做本地计算，不发请求、不影响结果。默认 `None` = 不提供（不发请求的实现、测试替身）。
+    async fn input_cost(&self, _query: &str, _hits: &[SearchHit]) -> Option<(usize, usize)> {
+        None
+    }
 }
 
 /// 不重排（原样返回）。
