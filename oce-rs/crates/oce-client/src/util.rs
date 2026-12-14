@@ -314,10 +314,69 @@ pub fn mtime_ns(metadata: &Metadata) -> i64 {
     }
 }
 
+/// `path` 以 `prefix`（posix 前缀，按 `/` 分级）的各级目录开头时返回其余部分（非空）；否则 `None`。
+///
+/// 按 `path` 里实际的分隔符切出组件、逐级比较、按组件边界前进，不按前缀的字节长度切片：不分大小写时同一个字母
+/// 两种写法的 UTF-8 字节数可能不同（`Ⱥ` 2 字节、`ⱥ` 3 字节）。`windows` 时组件不分大小写（`to_lowercase`）比较，
+/// `\` 也算分隔符。子集链的成员筛选（状态库）与结果路径的前缀裁剪（MCP）共用它，两处判定一致。
+pub fn strip_path_prefix<'a>(path: &'a str, prefix: &str, windows: bool) -> Option<&'a str> {
+    let is_separator = |c: char| c == '/' || (windows && c == '\\');
+    let mut rest = path;
+    for part in prefix.split('/').filter(|part| !part.is_empty()) {
+        let end = rest.find(is_separator)?;
+        let head = &rest[..end];
+        let same = if windows {
+            head.to_lowercase() == part.to_lowercase()
+        } else {
+            head == part
+        };
+        if !same {
+            return None;
+        }
+        // 分隔符都是单字节，`end + 1` 一定落在字符边界上。
+        rest = &rest[end + 1..];
+    }
+    (!rest.is_empty() && rest.len() < path.len()).then_some(rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn strip_path_prefix_compares_whole_components() {
+        // Unicode 大小写变长：`Ⱥ`（2 字节）与 `ⱥ`（3 字节）不分大小写时是同一级目录。
+        assert_eq!("Ⱥ".len(), 2);
+        assert_eq!("ⱥ".len(), 3);
+        assert_eq!(strip_path_prefix("ⱥ/src/a.rs", "Ⱥ", true), Some("src/a.rs"));
+        assert_eq!(strip_path_prefix("Ⱥ/src/a.rs", "ⱥ", true), Some("src/a.rs"));
+        assert_eq!(strip_path_prefix("ⱥ\\src\\a.rs", "Ⱥ/src", true), Some("a.rs"));
+        // 区分大小写时不匹配。
+        assert_eq!(strip_path_prefix("ⱥ/src/a.rs", "Ⱥ", false), None);
+        assert_eq!(strip_path_prefix("DTP_Web/src/a.js", "dtp_web", false), None);
+        // 多级前缀、首尾 `/`、`\` 分隔（只在 windows 规则下算分隔符）。
+        assert_eq!(
+            strip_path_prefix("dtp_web/src/a.js", "dtp_web/src", false),
+            Some("a.js")
+        );
+        assert_eq!(
+            strip_path_prefix("dtp_web/src/a.js", "/dtp_web/", false),
+            Some("src/a.js")
+        );
+        assert_eq!(
+            strip_path_prefix("DTP_Web\\Src/a.js", "dtp_web/src", true),
+            Some("a.js")
+        );
+        assert_eq!(strip_path_prefix("dtp_web\\src\\a.js", "dtp_web", false), None);
+        // 前缀等于整条路径、名字前缀相同的兄弟目录、不在前缀下、空前缀：都是 `None`。
+        assert_eq!(strip_path_prefix("dtp_web/src", "dtp_web/src", false), None);
+        assert_eq!(strip_path_prefix("dtp_web/src/", "dtp_web/src", false), None);
+        assert_eq!(strip_path_prefix("dtp_webx/a.js", "dtp_web", true), None);
+        assert_eq!(strip_path_prefix("dtp_web0/a.js", "dtp_web", false), None);
+        assert_eq!(strip_path_prefix("other/a.js", "dtp_web", true), None);
+        assert_eq!(strip_path_prefix("a.js", "", false), None);
+    }
 
     #[test]
     fn splitlines_matches_python() {
