@@ -1,0 +1,15 @@
+diff --git a/oce-rs/crates/oce-vector/src/embedded.rs b/oce-rs/crates/oce-vector/src/embedded.rs
+index 5be6fcf..1f3ba5e 100644
+--- a/oce-rs/crates/oce-vector/src/embedded.rs
++++ b/oce-rs/crates/oce-vector/src/embedded.rs
+@@ -1864,7 +1864,9 @@ impl MigrationJob {
+             // （库内容无误，只是文件暂时没缩，下次检查点会收回）。
+             for attempt in 0..20 {
+                 let busy = conn
+-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))
++                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
++                        r.get::<_, i64>(0)
++                    })
+                     .map_or(1, |b| b);
+                 if busy == 0 {
+                     break;

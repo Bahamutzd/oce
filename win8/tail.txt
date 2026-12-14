@@ -1,0 +1,400 @@
+   Compiling sqlx v0.8.6
+   Compiling flate2 v1.1.11
+   Compiling crossbeam-deque v0.8.8
+   Compiling tower v0.5.3
+   Compiling compression-core v0.4.34
+   Compiling compression-codecs v0.4.49
+   Compiling rayon-core v1.13.0
+   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
+   Compiling futures v0.3.34
+   Compiling rayon v1.12.0
+   Compiling ahash v0.8.16
+   Compiling async-compression v0.4.54
+   Compiling tokio-rustls v0.26.6
+   Compiling fastrand v2.5.0
+   Compiling tower-http v0.6.11
+   Compiling hyper-rustls v0.27.10
+   Compiling hashbrown v0.14.5
+   Compiling bytemuck v1.25.2
+   Compiling num-complex v0.4.6
+   Compiling hashlink v0.9.1
+   Compiling reqwest v0.12.28
+   Compiling libm v0.2.16
+   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+   Compiling mime v0.3.18
+   Compiling reborrow v0.5.5
+   Compiling fallible-iterator v0.3.0
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling axum-core v0.5.6
+   Compiling rusqlite v0.32.1
+   Compiling pulp v0.21.5
+   Compiling half v2.7.1
+   Compiling serde_path_to_error v0.1.20
+   Compiling linux-raw-sys v0.12.1
+   Compiling matchit v0.8.4
+   Compiling rustix v1.1.6
+   Compiling axum v0.8.9
+   Compiling aho-corasick v1.1.5
+   Compiling regex-syntax v0.8.12
+   Compiling tempfile v3.27.0
+   Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
+   Compiling regex-automata v0.4.19
+   Compiling oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
+   Compiling utf8parse v0.2.2
+   Compiling anstyle-parse v1.0.1
+   Compiling arc-swap v1.9.5
+   Compiling tree-sitter v0.25.10
+   Compiling num-integer v0.1.47
+   Compiling tree-sitter-rust v0.24.2
+   Compiling regex v1.13.2
+   Compiling tree-sitter-scala v0.26.14
+   Compiling tree-sitter-swift v0.7.4
+   Compiling tree-sitter-kotlin-ng v1.1.0
+   Compiling tree-sitter-lua v0.5.0
+   Compiling tree-sitter-php v0.25.2
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-ruby v0.23.1
+   Compiling colorchoice v1.0.6
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle v1.0.15
+   Compiling anstyle-query v1.1.6
+   Compiling anstream v1.0.1
+   Compiling tree-sitter-javascript v0.25.0
+   Compiling tree-sitter-java v0.23.5
+   Compiling tree-sitter-html v0.23.2
+   Compiling tree-sitter-go v0.25.0
+   Compiling tree-sitter-cpp v0.23.4
+   Compiling tree-sitter-c-sharp v0.24.0
+   Compiling tree-sitter-c v0.24.2
+   Compiling tree-sitter-bash v0.25.1
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling num-bigint v0.4.8
+   Compiling backon v1.7.0
+   Compiling combine v4.6.9
+   Compiling itertools v0.13.0
+   Compiling socket2 v0.5.10
+   Compiling clap_lex v1.1.2
+   Compiling strsim v0.11.1
+   Compiling sha1_smol v1.0.1
+   Compiling streaming-iterator v0.1.9
+   Compiling clap_builder v4.6.10
+   Compiling oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
+   Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
+   Compiling redis v0.27.6
+   Compiling sysinfo v0.33.1
+   Compiling clap_derive v4.6.9
+   Compiling clap v4.6.10
+   Compiling oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
+   Compiling oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
+   Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
+   Compiling oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
+   Compiling oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
+   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
+   Compiling oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
+   Compiling oce-fake-model v0.3.1 (/home/runner/work/oce/oce/oce-rs/tools/fake-model)
+   Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 36s
+     Running unittests src/lib.rs (target/debug/build/oce-app/7ee5d9ea8402c3d4/out/oce_app-7ee5d9ea8402c3d4)
+
+running 27 tests
+test indexing::tests::prefix_stripped_paths_cut_only_at_whole_directories ... ok
+test gc::tests::normalize_chain_ids_dedups_tokens_and_bounds ... ok
+test gc::tests::failed_chain_usage_write_releases_slot_and_keeps_chain_in_use ... ok
+test gc::tests::chain_usage_is_throttled_per_chain ... ok
+test model_groups::tests::activate_requires_a_usable_channel_for_each_path ... ok
+test model_groups::tests::blank_query_instruction_is_normalized ... ok
+test model_groups::tests::activate_requires_matching_dimensions_and_usable_channel ... ok
+test model_groups::tests::channel_batch_budget_must_cover_group_window ... ok
+test model_groups::tests::create_validates_required_fields ... ok
+test model_groups::tests::delete_maps_not_found_and_conflict ... ok
+test model_groups::tests::credential_dimensions_must_match_group ... ok
+test model_groups::tests::disabling_group_skips_activation_checks ... ok
+test model_groups::tests::group_windows_validated_on_create_and_update ... ok
+test retrieval_service::tests::added_scope_cache_hits_only_identical_lists ... ok
+test model_groups::tests::patch_status_active_goes_through_activation_checks ... ok
+test retrieval_service::tests::added_scope_cache_skips_overlong_names ... ok
+test retrieval_service::tests::merge_scope_matches_set_semantics ... ok
+test model_groups::tests::patch_activation_uses_merged_window_and_overlap ... ok
+test model_groups::tests::reactivating_channel_and_group_activation_respect_batch_budget ... ok
+test retrieval_service::tests::added_scope_cache_is_bounded ... ok
+test warmup::tests::released_source_ends_the_loop ... ok
+test warmup::tests::shutdown_interrupts_a_probe_in_flight ... ok
+test warmup::tests::warm_is_due_only_after_both_probe_and_query_went_idle ... ok
+test worker::tests::groups_respect_byte_budget_and_keep_order ... ok
+test runtime::tests::failed_prepare_leaves_running_state_untouched ... ok
+test runtime::tests::config_reads_never_tear_between_settings_and_generation ... ok
+test warmup::tests::dropping_without_shutdown_stops_the_task ... ok
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+
+     Running tests/app.rs (target/debug/build/oce-app/f0b9cd73efe3f210/out/app-f0b9cd73efe3f210)
+
+running 18 tests
+test binary_and_ignored_files_are_ready_without_chunks ... ok
+test embed_disabled_chunks_but_stays_pending ... ok
+test batch_upload_names_are_sha256_of_path_plus_content ... ok
+test checkpoint_version_increments_and_upload_advances_chain ... ok
+test hot_enabling_path_index_after_disabled_start_is_unsupported ... ok
+test missing_embedding_credential_is_service_not_ready_and_recoverable ... ok
+test gc_dry_run_then_delete ... ok
+test hot_config_gate_coercion_generation_and_validation ... ok
+test monitoring_omits_query_text_when_not_stored ... ok
+test personal_mode_has_no_queue ... ok
+test monitoring_records_retrieval_and_storage_report ... ok
+test reload_reports_not_ready_when_nothing_configured ... ok
+test queue_admin_status_reset_requeue_and_stale ... ok
+test retrieve_error_mapping ... ok
+test uploaded_repo_is_indexed ... ok
+test retrieve_by_added_blobs_and_by_checkpoint ... ok
+test worker_consumes_queue_and_indexes ... ok
+test worker_retries_then_marks_error ... ok
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.10s
+
+     Running tests/downgrade.rs (target/debug/build/oce-app/8d2e8d343a261172/out/downgrade-8d2e8d343a261172)
+
+running 2 tests
+test downgrade_inspects_vector_file_for_real ... ok
+test rollback_procedure_end_to_end ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+
+     Running tests/embed_batching.rs (target/debug/build/oce-app/dfa776d85984f136/out/embed_batching-dfa776d85984f136)
+
+running 2 tests
+test path_embeddings_are_reported_as_index_path_traffic ... ok
+test logical_batch_never_exceeds_channel_max_and_keeps_vectors ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/gc.rs (target/debug/build/oce-app/a2cadafae06971a5/out/gc-a2cadafae06971a5)
+
+running 7 tests
+test auto_gc_can_be_disabled ... ok
+test auto_gc_runs_after_start_and_reports_last_result ... ok
+test checkpoint_reports_has_more_beyond_limit ... ok
+test delete_chains_skips_recently_seen_blobs ... ok
+test delete_chains_keeps_blobs_of_other_chains ... ok
+test find_missing_hit_protects_blob_until_checkpoint ... ok
+test retrieval_only_chain_survives_gc_and_keeps_shared_blobs ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+
+     Running tests/gc_vectors.rs (target/debug/build/oce-app/906b987291d57359/out/gc_vectors-906b987291d57359)
+
+running 2 tests
+test late_vector_delete_keeps_reuploaded_generation ... ok
+test vector_delete_waits_for_inflight_embedding ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+     Running tests/indexing_batch.rs (target/debug/build/oce-app/17a193216bd67872/out/indexing_batch-17a193216bd67872)
+
+running 4 tests
+test embedding_failure_marks_batch_error ... ok
+test batch_ingest_and_embed_writes_everything_once ... ok
+test concurrent_ingest_and_embed_never_regress_status ... ok
+test embedding_batches_run_concurrently_and_complete ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s
+
+     Running tests/indexing_concurrency.rs (target/debug/build/oce-app/4a8e4b159e9a4b1c/out/indexing_concurrency-4a8e4b159e9a4b1c)
+
+running 4 tests
+test late_failure_does_not_override_ready_from_other_instance ... ok
+test worker_keeps_consuming_after_restart ... ok
+test same_process_concurrent_embed_pending_is_deduplicated ... ok
+test worker_failure_does_not_touch_blob_already_ready ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+
+     Running tests/indexing_paths.rs (target/debug/build/oce-app/91e43408321804e9/out/indexing_paths-91e43408321804e9)
+
+running 6 tests
+test group_of_only_chunkless_blobs_makes_no_embedding_call ... ok
+test reclassified_ignored_blob_drops_chunk_and_path_vectors ... ok
+test path_vectors_are_deleted_even_when_path_index_is_disabled ... ok
+test blobs_without_chunks_get_no_path_vector ... ok
+test reclassified_ignored_blob_without_chunks_drops_path_vector ... ok
+test reuploading_already_ignored_blob_deletes_nothing ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/indexing_pipeline.rs (target/debug/build/oce-app/88fa90d57e13dec3/out/indexing_pipeline-88fa90d57e13dec3)
+
+running 4 tests
+test written_vectors_match_deterministic_expectation ... ok
+test later_batch_failure_fails_whole_group_without_ready ... ok
+test slow_first_batch_does_not_block_later_writes_and_stays_bounded ... ok
+test cancel_stops_pipeline_and_allows_rerun ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
+
+     Running tests/memory_settings.rs (target/debug/build/oce-app/009343df95acd2e2/out/memory_settings-009343df95acd2e2)
+
+running 1 test
+test container_applies_memory_settings_explicitly ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running tests/symbol_backfill.rs (target/debug/build/oce-app/0073aaa68a73785e/out/symbol_backfill-0073aaa68a73785e)
+
+running 5 tests
+test backfill_matches_fresh_indexing ... ok
+test ident_follow_task_does_not_keep_warmup_alive ... ok
+test interrupted_backfill_resumes_on_next_boot ... ok
+test ident_warmup_runs_in_background_and_follows_new_writes ... ok
+test boot_backfill_retries_after_stale_lease_expires ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.18s
+
+     Running tests/sync_groups.rs (target/debug/build/oce-app/c676dc736a979ac2/out/sync_groups-c676dc736a979ac2)
+
+running 3 tests
+test slow_group_does_not_block_refill ... ok
+test first_failure_stops_taking_groups_and_marks_nothing_ready ... ok
+test in_flight_groups_never_exceed_limit ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
+
+     Running tests/vector_reuse.rs (target/debug/build/oce-app/84a6a76183f2b637/out/vector_reuse-84a6a76183f2b637)
+
+running 3 tests
+test embedding_config_change_disables_reuse ... ok
+test prefix_reuse_shares_chunk_vectors_but_not_path_vectors ... ok
+test reuse_embeds_only_new_inputs_and_matches_full_reembed_bitwise ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/worker_batch.rs (target/debug/build/oce-app/d8b839db37bf4656/out/worker_batch-d8b839db37bf4656)
+
+running 2 tests
+test micro_batch_isolates_bad_blob_and_counts_per_blob ... ok
+test micro_batch_embeds_clean_batch_in_one_call_and_acks_all ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+     Running unittests src/lib.rs (target/debug/build/oce-vector/66b602485a2b6e97/out/oce_vector-66b602485a2b6e97)
+
+running 86 tests
+test content_state::tests::inspect_counts_empty_content_rows_read_only ... ok
+test content_state::tests::reads_recorded_state_or_none ... ok
+test embedded::content_tests::deduped_store_refuses_to_open_without_meta_db ... ok
+test content_state::tests::verify_vector_matches_meta_cases ... ok
+test embedded::content_tests::deduped_store_refuses_replaced_or_empty_meta_db ... ok
+test embedded::content_tests::embed_keys_return_raw_vectors_bitwise_and_survive_reopen ... ok
+test embedded::content_tests::legacy_timestamp_identity_is_rebound_after_association_check ... ok
+test embedded::content_tests::local_store_with_different_recorded_identity_is_not_overwritten ... ok
+test embedded::content_tests::matched_identity_sweeps_only_below_orphan_ratio_threshold ... ok
+test embedded::content_tests::meta_identity_write_failure_stays_local ... ok
+test embedded::content_tests::meta_readback_drops_hits_missing_everywhere ... ok
+test embedded::content_tests::dedup_content_migrates_online_and_keeps_results_bitwise ... ok
+test embedded::content_tests::production_schema0_first_upgrade_binds_after_association_check ... ok
+test embedded::content_tests::production_schema0_wrong_meta_db_never_strips_or_deletes ... ok
+test embedded::content_tests::deferred_migration_waits_for_gate_and_stops_on_shutdown ... ok
+test embedded::content_tests::refill_final_check_catches_rows_behind_stale_cursor ... ok
+test embedded::content_tests::refill_with_missing_content_stays_refilling_until_complete ... ok
+test embedded::content_tests::stop_request_ends_task_and_shutdown_leaves_write_gate_free ... ok
+test embedded::content_tests::interrupted_migration_resumes_from_cursor ... ok
+test embedded::content_tests::unconfirmed_identity_never_deletes_orphans ... ok
+test embedded::content_tests::unknown_identity_with_empty_meta_still_refuses ... ok
+test embedded::content_tests::upgrades_schema_zero_database_in_place ... ok
+test embedded::tests::cancelled_queued_requests_are_skipped_and_do_not_affect_others ... ok
+test embedded::tests::concurrent_queued_searches_equal_individual ... ok
+test embedded::tests::concurrent_searches_and_writes ... ok
+test embedded::tests::delete_between_scan_and_readback_rescans ... ok
+test embedded::tests::delete_filter_threshold_and_empty_scope ... ok
+test embedded::tests::f16_scores_match_roundtrip_reference_and_f32_within_tolerance ... ok
+test embedded::tests::fill_reports_stale_hits ... ok
+test embedded::tests::idle_tracker_releases_once_after_a_quiet_period ... ok
+test embedded::tests::inline_and_blocking_paths_agree ... ok
+test embedded::tests::inline_rescan_yields_so_pending_write_can_finish ... ok
+test embedded::content_tests::refill_completes_when_missing_rows_vanished_meanwhile ... ok
+test embedded::tests::non_resident_keeps_no_content_in_memory ... ok
+test embedded::tests::path_document_on_disk_only_and_path_search_bitwise ... ok
+test embedded::tests::path_search_filter_and_delete ... ok
+test embedded::tests::path_table_without_quant_is_exact_and_agrees_with_quant ... ok
+test embedded::content_tests::stop_request_prevents_next_migration_batch ... ok
+test embedded::tests::persistent_divergence_drops_hit_instead_of_wrong_content ... ok
+test embedded::tests::persists_across_reopen ... ok
+test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
+test embedded::tests::quantized_recall_at_30_on_random_vectors ... ok
+test embedded::tests::queued_requests_merge_into_one_scan_bit_identical ... ok
+test embedded::tests::queued_requests_with_different_keys_do_not_cross_contaminate ... ok
+test embedded::tests::random_ops_match_naive_model ... ok
+test embedded::tests::random_ops_match_naive_model_f16 ... ok
+test embedded::tests::random_ops_match_naive_model_with_quant ... ok
+test embedded::tests::random_ops_match_naive_model_with_quant_f16 ... ok
+test embedded::tests::readback_buckets_cover_all_sizes ... ok
+test embedded::tests::reader_pool_release_keeps_one_connection_and_results ... ok
+test embedded::tests::reader_pool_retries_release_after_long_reads_return ... ok
+test embedded::tests::rejects_dimension_mismatch ... ok
+test embedded::tests::rewrite_between_scan_and_readback_never_returns_old_content ... ok
+test embedded::tests::search_batch_equals_individual_searches ... ok
+test embedded::tests::stats_keep_est_bytes_formula_and_add_memory ... ok
+test embedded::tests::swap_remove_across_segments_stays_consistent ... ok
+test embedded::tests::sync_load_matches_prepared_row_path_bitwise ... ok
+test embedded::tests::ties_are_broken_by_id ... ok
+test embedded::tests::top_k_matches_naive ... ok
+test embedded::tests::perf_smoke_100k_x_1024 ... ok
+test embedded::tests::upsert_overwrite_and_search_fields ... ok
+test kernel::tests::simd_dot_matches_scalar_for_odd_lengths ... ok
+test milvus::tests::empty_scope_sends_no_request_and_bad_blob_rejected ... ok
+test milvus::tests::ensure_creates_collections_indexes_and_loads ... ok
+test milvus::tests::existing_collection_only_loads ... ok
+test milvus::tests::f32_vectors_keep_f64_widened_text ... ok
+test milvus::tests::fit_field_boundaries ... ok
+test milvus::tests::path_body_bytes_match_old_json_construction ... ok
+test milvus::tests::search_body_matches_old_construction_with_and_without_scope ... ok
+test milvus::tests::search_builds_filter_and_parses_hits ... ok
+test milvus::tests::delete_is_batched_and_stats_parse ... ok
+test milvus::tests::upsert_body_bytes_match_old_json_construction ... ok
+test scan_queue::tests::panic_in_scan_fails_only_that_batch ... ok
+test milvus::tests::upsert_truncates_content_on_char_boundary ... ok
+test table::tests::f32_mode_rows_are_bit_identical ... ok
+test table::tests::f16_rows_round_trip_across_segments_and_swap_remove ... ok
+test table::tests::heap_block_and_hash_table_model ... ok
+test table::tests::q8_comes_from_f32_regardless_of_f16 ... ok
+test table::tests::resolve_blobs_cache_is_bounded ... ok
+test table::tests::resolve_blobs_cache_matches_uncached_and_invalidates ... ok
+test table::tests::resolve_blobs_cache_skips_overlong_names ... ok
+test tests::factory_applies_explicit_path_quant_switch ... ok
+test tests::factory_opens_embedded_and_creates_parent_dir ... ok
+test table::tests::memory_stat_counts_effective_and_allocated_bytes ... ok
+test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
+[vec8] 回读延迟（4000 行 × 64 维，top-30，中位数，debug 构建）：仅回读 向量库 333 µs / 元数据库 264 µs；整次检索 向量库 9229 µs / 元数据库 8274 µs
+test embedded::content_tests::readback_latency_meta_vs_local ... ok
+
+test result: ok. 86 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.41s
+
+     Running tests/milvus_integration.rs (target/debug/build/oce-vector/86f612b95c90a81d/out/milvus_integration-86f612b95c90a81d)
+
+running 5 tests
+test scope_filters_empty_small_and_delete ... ok
+test large_scope_951_and_20000_blobs ... ok
+test search_batch_matches_single ... ok
+test stats_and_path_collection ... ok
+test upsert_overwrite_search_and_threshold ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-vector/b010685b36f4d34b/out/sqlite_idle_release-b010685b36f4d34b)
+
+running 1 test
+test idle_release_returns_sqlite_cache_memory ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.69s
+
+   Doc-tests oce_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_vector
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+===== [test] exit=0 (134s)

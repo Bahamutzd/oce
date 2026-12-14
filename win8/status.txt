@@ -1,0 +1,8 @@
+sha=902e19017ac880126a62c83692f5f677ea2a5185
+run_id=49331776817
+scope=oce-app,oce-vector
+ok=0
+fmt=1
+clippy=101
+test=0
+finished=2026-12-14T16:16:17Z
