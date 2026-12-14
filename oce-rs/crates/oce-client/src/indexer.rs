@@ -323,13 +323,10 @@ struct Shared {
     /// 对应 Python `_condition`（锁 + 条件变量）。
     state: Mutex<State>,
     cond: Condvar,
-    /// 对应 Python `_context_lock` + `_runtime`：同步与检索互斥使用运行时。读读并发开启时检索只在取租约时短暂
-    /// 持有它，远程请求在锁外进行（关闭时、或运行时不支持租约时仍在锁内检索）。
+    /// 对应 Python `_context_lock` + `_runtime`：同步与检索互斥使用运行时。公开的检索入口全程持有它；
+    /// 异步 MCP 工具调用的读读并发检索只在取租约时短暂持有，远程请求在锁外进行。
     /// 加锁顺序：先 runtime 后 state；持有 state 时绝不去拿 runtime，避免死锁；持有检索租约时不去拿 runtime。
     runtime: Mutex<Box<dyn IndexerRuntime>>,
-    /// 同一工作区读读并发（`OCE_MCP_PARALLEL_RETRIEVAL`，默认开）：开启时检索在运行时锁内只取租约（一致快照），
-    /// 远程请求在锁外；关闭时与此前相同，在运行时锁内调用 [`IndexerRuntime::retrieve`]，同一工作区的检索串行。
-    parallel_retrieval: bool,
     /// 缓存的忽略规则：构造要遍历目录树收集 .gitignore，watcher 每条事件都重建会在
     /// 十万级目录的仓库上造成明显卡顿。
     matcher: Mutex<Option<Arc<dyn IgnoreMatcher>>>,
@@ -358,19 +355,7 @@ pub struct WorkspaceIndexer {
 }
 
 impl WorkspaceIndexer {
-    /// 同 [`WorkspaceIndexer::with_parallel_retrieval`]，读读并发开启（默认）。
     pub fn new(settings: ClientSettings, backend: IndexerBackend, debounce_ms: u64) -> Self {
-        Self::with_parallel_retrieval(settings, backend, debounce_ms, true)
-    }
-
-    /// `parallel_retrieval` 为假时检索全程持有运行时锁（同一工作区的检索串行，与读读并发之前完全相同）；
-    /// 为真时只在取快照时持锁，远程请求在锁外并发（见 [`WorkspaceIndexer::retrieve_until`]）。
-    pub fn with_parallel_retrieval(
-        settings: ClientSettings,
-        backend: IndexerBackend,
-        debounce_ms: u64,
-        parallel_retrieval: bool,
-    ) -> Self {
         let root = resolve_path(&settings.root);
         let state_files = settings
             .state_path
@@ -386,7 +371,6 @@ impl WorkspaceIndexer {
                 state: Mutex::new(State::new()),
                 cond: Condvar::new(),
                 runtime: Mutex::new(backend.runtime),
-                parallel_retrieval,
                 matcher: Mutex::new(None),
                 matcher_factory: backend.matcher_factory,
                 watch_factory: backend.watch_factory,
@@ -591,10 +575,31 @@ impl WorkspaceIndexer {
 
     /// 与 [`WorkspaceIndexer::retrieve`] 相同，但就绪等待共用调用方给定的截止时间（`None` 表示不设限）。
     /// 截止时间已过时，已就绪的索引仍会直接检索；未就绪则立即返回 indexing/error 载荷。
+    /// 检索全程持有运行时锁，同一工作区的检索串行（与 Python 版相同）。
     pub fn retrieve_until(
         &self,
         query: &str,
         deadline: Option<Instant>,
+    ) -> ClientResult<RetrievalPayload> {
+        self.retrieve_inner(query, deadline, false)
+    }
+
+    /// 读读并发版本（`OCE_MCP_PARALLEL_RETRIEVAL`，只给异步 MCP 工具调用用）：在运行时锁内只取 checkpoint 快照
+    /// （检索租约），远程请求在锁外发出，同一工作区的多个检索可以同时在途。本身不限制并发数：调用方必须已持有
+    /// 该工作区的并发名额（[`crate::mcp_server::MAX_CONCURRENT_CALLS_PER_WORKSPACE`]），所以不对库调用方公开。
+    pub(crate) fn retrieve_snapshot_until(
+        &self,
+        query: &str,
+        deadline: Option<Instant>,
+    ) -> ClientResult<RetrievalPayload> {
+        self.retrieve_inner(query, deadline, true)
+    }
+
+    fn retrieve_inner(
+        &self,
+        query: &str,
+        deadline: Option<Instant>,
+        snapshot: bool,
     ) -> ClientResult<RetrievalPayload> {
         let shared = &self.shared;
         self.start(true)?;
@@ -619,8 +624,7 @@ impl WorkspaceIndexer {
                 // 拿到运行时锁之前又有新变更：重新等待。
                 continue;
             }
-            if !shared.parallel_retrieval {
-                // 读读并发关闭：在运行时锁内检索（同一工作区串行）。
+            if !snapshot {
                 return Ok(retrieval_payload(root, runtime.retrieve(query)));
             }
             let lease = match runtime.retrieval_lease() {

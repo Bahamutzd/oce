@@ -26,7 +26,7 @@ use rmcp::transport::IntoTransport;
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 use crate::error::{ClientError, ClientResult};
 use crate::indexer::{
@@ -218,8 +218,9 @@ pub struct ServerOptions {
     pub home_dir: Option<PathBuf>,
     /// Rust 版新增：按需工作区默认状态目录（无 `state_dir` 时使用）；`None` 为 `~/.oce/client-state`。
     pub ondemand_state_dir: Option<PathBuf>,
-    /// Rust 版新增：同一工作区检索读读并发（`--parallel-retrieval` / `OCE_MCP_PARALLEL_RETRIEVAL`，默认开）。
-    /// 见 [`WorkspaceIndexer::with_parallel_retrieval`]。
+    /// Rust 版新增：异步 MCP 工具调用在同一工作区内读读并发（`--parallel-retrieval` /
+    /// `OCE_MCP_PARALLEL_RETRIEVAL`，默认开）：持有工作区名额的调用只在取 checkpoint 快照时短暂加锁，远程请求在锁外。
+    /// 关闭时与库的同步入口一样在运行时锁内串行检索。
     pub parallel_retrieval: bool,
 }
 
@@ -566,9 +567,10 @@ pub fn default_ondemand_state_dir() -> Option<PathBuf> {
     Some(resolve_path(&expand_user(Path::new("~/.oce/client-state"))))
 }
 
-/// 同一工作区同时进入检索的调用上限（异步工具调用与同步入口 [`OceMcpServer::codebase_retrieval`] 共用同一组名额），
-/// 读读并发开启时也就是同一工作区同时在途的远程检索上限：检索只在取快照时短暂持有运行时锁，远程请求可以并发
-/// （见 [`WorkspaceIndexer::retrieve_until`]）；关闭时检索在运行时锁上串行，多出的名额只让「等就绪」与检索重叠。
+/// 同一工作区同时进入 `spawn_blocking` 的异步工具调用上限。读读并发开启（默认）时也就是同一工作区同时在途的
+/// 远程检索上限：持有名额的调用只在取快照时短暂持有运行时锁，远程请求可以并发；关闭时检索在运行时锁上串行，
+/// 多开线程只让「等就绪」与检索重叠。库的同步入口（[`OceMcpServer::codebase_retrieval`]、
+/// [`WorkspaceIndexer::retrieve`]）不占名额，始终在运行时锁内串行检索。
 pub const MAX_CONCURRENT_CALLS_PER_WORKSPACE: usize = 4;
 
 /// MCP server：持有所有工作区的索引器；`Clone` 只复制句柄。
@@ -661,11 +663,10 @@ pub fn create_server(
         );
         indexers.insert(
             root.clone(),
-            Arc::new(WorkspaceIndexer::with_parallel_retrieval(
+            Arc::new(WorkspaceIndexer::new(
                 root_settings,
                 backend,
                 options.debounce_ms,
-                options.parallel_retrieval,
             )),
         );
     }
@@ -998,12 +999,7 @@ impl OceMcpServer {
         settings.root = requested.clone();
         settings.state_path = Some(state_path(&core.ondemand_state_dir, &requested));
         let backend = (core.backend_factory)(&settings);
-        let indexer = Arc::new(WorkspaceIndexer::with_parallel_retrieval(
-            settings,
-            backend,
-            core.debounce_ms,
-            core.parallel_retrieval,
-        ));
+        let indexer = Arc::new(WorkspaceIndexer::new(settings, backend, core.debounce_ms));
         let gate = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS_PER_WORKSPACE));
         let inflight = Arc::new(AtomicUsize::new(1));
         table.entries.insert(
@@ -1070,77 +1066,12 @@ impl OceMcpServer {
         // 与异步入口一样在后台完成淘汰：旧实例的整个同步可能要很久，不能让无关工作区的请求陪着等。
         // `stopping` 记录会阻止被淘汰的工作区在旧实例退出前被重复创建。
         self.core.dispatch_evictions(target.evicted);
-        // 与异步入口共用同一组每工作区名额、同样的排队规则；名额随检索结束归还。
-        let permit = match acquire_slot_blocking(&target.gate, &target.indexer, deadline) {
-            Ok(permit) => permit,
-            Err(payload) => return Ok(*payload),
-        };
         let result = target
             .indexer
             .retrieve_until(information_request, deadline)
             .map_err(|err| err.to_string());
-        drop(permit);
         drop(target.guard);
         result
-    }
-}
-
-/// 截止前没拿到名额之后的处理（异步与同步入口共用）：索引未就绪就按 indexing 返回、不再排队；已就绪则只是名额被
-/// 其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
-fn unready_after_queueing(indexer: &WorkspaceIndexer) -> Option<RetrievalPayload> {
-    (!indexer.is_ready()).then(|| indexer.unready_payload(indexer.unready_status()))
-}
-
-/// 同步入口取每工作区名额：与异步工具调用同一个信号量、同一个 FIFO 队列，排队规则同 [`unready_after_queueing`]。
-/// `Err` 是不再排队、直接返回的载荷。
-fn acquire_slot_blocking(
-    gate: &Arc<Semaphore>,
-    indexer: &WorkspaceIndexer,
-    deadline: Option<Instant>,
-) -> Result<Option<OwnedSemaphorePermit>, Box<RetrievalPayload>> {
-    if let Some(acquired) = block_on_until(Arc::clone(gate).acquire_owned(), deadline) {
-        return Ok(acquired.ok());
-    }
-    if let Some(payload) = unready_after_queueing(indexer) {
-        return Err(Box::new(payload));
-    }
-    Ok(block_on_until(Arc::clone(gate).acquire_owned(), None).and_then(Result::ok))
-}
-
-/// 在当前线程上阻塞等待 `future`，至多等到 `deadline`（`None` 不设限）；到期返回 `None`（future 随之丢弃，
-/// 排队中的名额请求随之撤销）。tokio 的同步原语不依赖运行时，唤醒用线程 park / unpark，
-/// 同步入口不需要（也不能假设有）tokio 运行时。
-fn block_on_until<F: std::future::Future>(
-    future: F,
-    deadline: Option<Instant>,
-) -> Option<F::Output> {
-    struct ThreadWaker(std::thread::Thread);
-    impl std::task::Wake for ThreadWaker {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = std::task::Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-    let mut cx = std::task::Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    loop {
-        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return Some(output);
-        }
-        // park 可能提前返回（遗留的 unpark、虚假唤醒）：重新 poll 即可。
-        match deadline {
-            None => std::thread::park(),
-            Some(deadline) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return None;
-                }
-                std::thread::park_timeout(remaining);
-            }
-        }
     }
 }
 
@@ -1262,6 +1193,7 @@ impl ServerHandler for OceMcpServer {
             )));
         }
         let server = self.clone();
+        let parallel = server.core.parallel_retrieval;
         // 请求进入时建立截止时间：排队等并发名额与就绪等待共用 `ready_timeout` 这一份预算。
         let deadline = Instant::now().checked_add(server.core.ready_timeout);
         let mut spun = false;
@@ -1302,14 +1234,16 @@ impl ServerHandler for OceMcpServer {
             };
             match waited {
                 Some(acquired) => acquired.ok(),
-                // 预算耗尽仍未拿到名额：见 `unready_after_queueing`。
-                None => match unready_after_queueing(&indexer) {
-                    Some(payload) => {
-                        early_payload = Some(payload);
+                None => {
+                    // 预算耗尽仍未拿到名额：索引未就绪就按 indexing 返回；已就绪则只是名额被
+                    // 其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
+                    if !indexer.is_ready() {
+                        early_payload = Some(indexer.unready_payload(indexer.unready_status()));
                         None
+                    } else {
+                        gate.acquire_owned().await.ok()
                     }
-                    None => gate.acquire_owned().await.ok(),
-                },
+                }
             }
         };
         let payload = if let Some(payload) = early_payload {
@@ -1320,9 +1254,13 @@ impl ServerHandler for OceMcpServer {
                 // 也保证按需索引器不会在检索进行中被淘汰。
                 let _permit = permit;
                 let _guard = guard;
-                indexer
-                    .retrieve_until(&information_request, deadline)
-                    .map_err(|err| err.to_string())
+                // 已持有本工作区名额：读读并发开启时按快照在锁外检索（同时在途不超过名额数）。
+                let outcome = if parallel {
+                    indexer.retrieve_snapshot_until(&information_request, deadline)
+                } else {
+                    indexer.retrieve_until(&information_request, deadline)
+                };
+                outcome.map_err(|err| err.to_string())
             })
             .await;
             match outcome {
@@ -1505,7 +1443,7 @@ pub struct McpArgs {
     /// (its state file is kept) (OCE_MAX_WORKSPACES, default 8)
     #[arg(long = "max-workspaces")]
     pub max_workspaces: Option<usize>,
-    /// (Rust 版新增) concurrent retrievals in the same workspace: take a checkpoint snapshot under the lock and
+    /// (Rust 版新增) concurrent MCP tool calls in the same workspace: take a checkpoint snapshot under the lock and
     /// send the request outside it (up to 4 in flight); 0 retrieves under the workspace lock one at a time
     /// (OCE_MCP_PARALLEL_RETRIEVAL, default 1)
     #[arg(

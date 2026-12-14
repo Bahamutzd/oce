@@ -20,8 +20,9 @@
 //! （按平台路径分隔符分隔，对应 `--workspace-root`，可选的范围限制）与 `OCE_MAX_WORKSPACES`
 //! （同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`）。
 //!
-//! `OCE_MCP_PARALLEL_RETRIEVAL`（对应 `--parallel-retrieval`，默认 `1`）：同一工作区的检索读读并发（只在取 checkpoint
-//! 快照时短暂加锁，远程请求在锁外，最多 4 个同时在途）；设为 `0` 时检索全程持有运行时锁、同一工作区串行（与 Python 版相同）。
+//! `OCE_MCP_PARALLEL_RETRIEVAL`（对应 `--parallel-retrieval`，默认 `1`）：异步 MCP 工具调用在同一工作区内读读并发
+//! （持有工作区名额的调用只在取 checkpoint 快照时短暂加锁，远程请求在锁外，最多 4 个同时在途）；设为 `0` 时检索全程持有
+//! 运行时锁、同一工作区串行（与 Python 版相同）。库的同步入口不受它影响，始终串行。
 //!
 //! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
@@ -209,7 +210,7 @@ pub struct McpConfiguration {
     pub ondemand_roots: Vec<PathBuf>,
     /// Rust 版新增：同时保持活动的按需工作区上限（`--max-workspaces` / `OCE_MAX_WORKSPACES`，默认 8）。
     pub max_workspaces: usize,
-    /// Rust 版新增：同一工作区检索读读并发（`--parallel-retrieval` / `OCE_MCP_PARALLEL_RETRIEVAL`，默认开）。
+    /// Rust 版新增：异步 MCP 工具调用的同一工作区读读并发（`--parallel-retrieval` / `OCE_MCP_PARALLEL_RETRIEVAL`，默认开）。
     pub parallel_retrieval: bool,
 }
 

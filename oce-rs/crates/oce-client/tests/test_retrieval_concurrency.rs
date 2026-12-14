@@ -4,7 +4,8 @@
 //! - 上下文层：用记录调用的内存替身服务端，验证租约期间链不被推进（对账、上传照常进行）、
 //!   检索与同步交错时每次检索拿到的 checkpoint 与 generation 来自同一次提交、404 恢复只重建一次且请求序列不变；
 //! - MCP 层：真实运行时 + 本地 HTTP mock（检索慢响应），读读并发开启（默认）时 4 个并发工具调用同时在途、
-//!   总耗时接近单个；关闭（`OCE_MCP_PARALLEL_RETRIEVAL=0`）时串行、峰值 1；同步入口与异步入口共用每工作区 4 个名额。
+//!   总耗时接近单个；关闭（`OCE_MCP_PARALLEL_RETRIEVAL=0`）时串行、峰值 1；库的同步入口不占名额、始终串行，
+//!   与异步工具调用在受限的 blocking 线程池上混跑不会互相等死。
 
 mod common;
 
@@ -23,8 +24,7 @@ use oce_client::indexer::{
     IgnoreMatcher, IndexerBackend, MatcherFactory, WatchControl, WatchFactory,
 };
 use oce_client::mcp_server::{
-    BackendFactory, MAX_CONCURRENT_CALLS_PER_WORKSPACE, OceMcpServer, ServerOptions, create_server,
-    serve_transport,
+    BackendFactory, OceMcpServer, ServerOptions, create_server, serve_transport,
 };
 use oce_client::models::{
     BlobStatusResult, BlobUpload, CheckpointResult, MissingResult, RetrievalResult, UploadResult,
@@ -559,6 +559,15 @@ fn slow_retrieval_mcp(delay: Duration, parallel_retrieval: bool) -> SlowRetrieva
 
 /// 经 MCP 协议同时发出 `calls` 个检索工具调用，返回最后一个完成的耗时（并校验每个结果）。
 async fn concurrent_mcp_calls(mcp: OceMcpServer, calls: usize) -> Duration {
+    concurrent_mcp_calls_with(mcp, calls, async {}).await.0
+}
+
+/// 同 [`concurrent_mcp_calls`]，发出调用后与收集响应同时执行 `alongside`，两者都结束后才关闭 server。
+async fn concurrent_mcp_calls_with<F: std::future::Future>(
+    mcp: OceMcpServer,
+    calls: usize,
+    alongside: F,
+) -> (Duration, F::Output) {
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     let handle = tokio::spawn(serve_transport(mcp, server_io));
     let (read_half, mut write_half) = tokio::io::split(client_io);
@@ -591,29 +600,32 @@ async fn concurrent_mcp_calls(mcp: OceMcpServer, calls: usize) -> Duration {
     let started = Instant::now();
     write_half.write_all(payload.as_bytes()).await.unwrap();
     write_half.flush().await.unwrap();
-    let mut answers: Vec<(i64, String)> = Vec::new();
-    while answers.len() < calls {
-        let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
-            .await
-            .expect("等待响应超时")
-            .unwrap()
-            .expect("server 提前关闭");
-        let value: Value = serde_json::from_str(&line).unwrap();
-        let Some(id) = value.get("id").and_then(Value::as_i64) else {
-            continue;
-        };
-        let structured = &value["result"]["structuredContent"];
-        assert_eq!(structured["status"], "ready", "{value}");
-        assert!(structured.get("message").is_none(), "{value}");
-        answers.push((
-            id,
-            structured["formatted_retrieval"]
-                .as_str()
+    let collect = async {
+        let mut answers: Vec<(i64, String)> = Vec::new();
+        while answers.len() < calls {
+            let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+                .await
+                .expect("等待响应超时")
                 .unwrap()
-                .to_string(),
-        ));
-    }
-    let last_done = started.elapsed();
+                .expect("server 提前关闭");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            let Some(id) = value.get("id").and_then(Value::as_i64) else {
+                continue;
+            };
+            let structured = &value["result"]["structuredContent"];
+            assert_eq!(structured["status"], "ready", "{value}");
+            assert!(structured.get("message").is_none(), "{value}");
+            answers.push((
+                id,
+                structured["formatted_retrieval"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            ));
+        }
+        (answers, started.elapsed())
+    };
+    let ((mut answers, last_done), extra) = tokio::join!(collect, alongside);
     drop(write_half);
     drop(lines);
     tokio::time::timeout(Duration::from_secs(10), handle)
@@ -627,7 +639,7 @@ async fn concurrent_mcp_calls(mcp: OceMcpServer, calls: usize) -> Duration {
         assert_eq!(*id, 100 + index as i64);
         assert_eq!(answer, &format!("q{index}@cp:1"));
     }
-    last_done
+    (last_done, extra)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -665,16 +677,23 @@ async fn parallel_retrieval_off_keeps_retrievals_serial() {
 }
 
 #[test]
-fn blocking_entry_shares_the_per_workspace_slots() {
-    const DELAY: Duration = Duration::from_millis(400);
-    const CALLERS: usize = 6;
+fn blocking_entries_stay_serial_and_take_no_slots() {
+    const DELAY: Duration = Duration::from_millis(200);
     let setup = slow_retrieval_mcp(DELAY, true);
-    // 同步入口（库调用方在多个线程里直接调用）也要经过每工作区名额：6 个调用最多 4 个同时在途。
-    let workers: Vec<_> = (0..CALLERS)
+    let indexer = setup.mcp.indexers().values().next().cloned().unwrap();
+    // 库的同步入口（`codebase_retrieval()` 与公开的 `WorkspaceIndexer::retrieve()`）与 3e12dd8 相同：
+    // 在运行时锁内检索，多个线程同时调用也是串行，峰值 1。
+    let workers: Vec<_> = (0..6)
         .map(|i| {
             let mcp = setup.mcp.clone();
+            let indexer = Arc::clone(&indexer);
             std::thread::spawn(move || {
-                let payload = mcp.codebase_retrieval(&format!("q{i}"), None).unwrap();
+                let query = format!("q{i}");
+                let payload = if i % 2 == 0 {
+                    mcp.codebase_retrieval(&query, None).unwrap()
+                } else {
+                    indexer.retrieve(&query, Duration::from_secs(10)).unwrap()
+                };
                 assert_eq!(payload.status, "ready", "{payload:?}");
                 assert_eq!(
                     payload.formatted_retrieval.as_deref(),
@@ -686,12 +705,55 @@ fn blocking_entry_shares_the_per_workspace_slots() {
     for worker in workers {
         worker.join().unwrap();
     }
-    assert_eq!(
-        setup.peak.load(Ordering::SeqCst),
-        MAX_CONCURRENT_CALLS_PER_WORKSPACE,
-        "同步入口绕过了每工作区名额"
-    );
+    assert_eq!(setup.peak.load(Ordering::SeqCst), 1, "同步入口不该并发");
     assert_eq!(setup.in_flight.load(Ordering::SeqCst), 0);
     setup.mcp.shutdown();
+    drop(setup.server);
+}
+
+#[test]
+fn blocking_and_async_entries_mixed_on_a_small_blocking_pool_do_not_deadlock() {
+    const DELAY: Duration = Duration::from_millis(200);
+    let setup = slow_retrieval_mcp(DELAY, true);
+    // 只有 2 个 blocking 线程：同步调用方按文档放进 spawn_blocking，与 4 个异步工具调用（持有名额后才进 blocking 池）
+    // 混跑。同步入口不占名额，不会出现「同步占线程等名额、异步占名额等线程」的循环等待。
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mcp = setup.mcp.clone();
+    let finished = runtime.block_on(async move {
+        tokio::time::timeout(Duration::from_secs(60), async move {
+            let sync_mcp = mcp.clone();
+            let alongside = async move {
+                let calls: Vec<_> = (0..4)
+                    .map(|i| {
+                        let mcp = sync_mcp.clone();
+                        tokio::task::spawn_blocking(move || {
+                            mcp.codebase_retrieval(&format!("q{i}"), None).unwrap()
+                        })
+                    })
+                    .collect();
+                let mut payloads = Vec::new();
+                for call in calls {
+                    payloads.push(call.await.unwrap());
+                }
+                payloads
+            };
+            concurrent_mcp_calls_with(mcp, 4, alongside).await
+        })
+        .await
+    });
+    let (_, payloads) = finished.expect("同步与异步入口混跑卡住");
+    for (i, payload) in payloads.iter().enumerate() {
+        assert_eq!(payload.status, "ready", "{payload:?}");
+        assert_eq!(
+            payload.formatted_retrieval.as_deref(),
+            Some(format!("q{i}@cp:1").as_str())
+        );
+    }
+    runtime.shutdown_timeout(Duration::from_secs(5));
     drop(setup.server);
 }
