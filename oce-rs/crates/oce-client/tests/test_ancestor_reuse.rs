@@ -1,14 +1,15 @@
 //! 子目录复用祖先索引（`OCE_MCP_REUSE_ANCESTOR`，默认开）：传入的目录 X 位于本客户端已建索引的工作区根 R 之下时，
-//! 不为 X 新建索引，而在服务端建一条只含 `rel(X)/` 下 blob 的子集链，检索用子集链、结果路径相对 R。
+//! 不为 X 新建索引，而在服务端建一条只含 `rel(X)/` 下 blob 的子集链，检索用子集链；返回给 AI 的 `workspace_folder`
+//! 是 X、结果路径去掉 `rel(X)/` 前缀，与单独为 X 建索引时逐字相同。
 //!
-//! 用本地 HTTP mock（多条 checkpoint 链、按成员列出文件路径作为检索结果）+ 真实运行时验证：
-//! - 子目录复用祖先：不上传、不查缺失，检索请求只带子集链；结果只含该前缀的文件；
+//! 用本地 HTTP mock（多条 checkpoint 链、检索结果按服务端的格式列出全部成员的路径与正文）+ 真实运行时验证：
+//! - 子目录复用祖先：不上传、不查缺失，检索请求只带子集链；结果只含该前缀的文件，且与单独建索引时逐字相同；
 //! - 祖先推进后子集链按差集跟进，子目录外的变化不产生请求；
 //! - 新进程里祖先只有状态库时核对后激活复用（X 以前单独建过的状态库保留但不再使用）；
 //! - 祖先不可用（服务端链被清理、从未同步完、状态库记录的根不一致、被祖先的忽略规则排除）时照原样单独建索引；
 //!   祖先恢复后改用祖先并停掉 X 单独的索引；
 //! - 开关关闭时与此前逐位一致（请求序列与只有 X 时完全相同）；
-//! - Windows 风格路径的规范化（纯函数）。
+//! - Windows 风格路径的规范化、结果文本路径行的改写（纯函数）。
 
 mod common;
 
@@ -29,6 +30,7 @@ use oce_client::indexer::{
 use oce_client::mcp_server::{
     BackendFactory, McpArgs, OceMcpServer, ServerOptions, create_server, overrides_from_args,
     path_key, relative_prefix, serve_transport, server_options, state_file_name, state_path,
+    strip_subset_paths,
 };
 use oce_client::runtime::{ClientRuntime, ClientSettings, InitialSync, McpConfiguration};
 use oce_client::watcher::ChangeCallback;
@@ -42,8 +44,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Default)]
 struct Backend {
-    /// blob 名 → 路径。
-    blobs: BTreeMap<String, String>,
+    /// blob 名 → (路径, 正文)。
+    blobs: BTreeMap<String, (String, String)>,
     /// 链 ID → (版本, 成员)。
     chains: BTreeMap<String, (u64, BTreeSet<String>)>,
     /// 按初始成员计的建链次数（同样内容再次建链得到新 ID，与真实服务端每次建链都是新链一致）。
@@ -98,10 +100,11 @@ fn handle(backend: &Mutex<Backend>, request: &RecordedRequest) -> (u16, String) 
             let mut uploaded = Vec::new();
             for blob in body["blobs"].as_array().unwrap() {
                 let path = blob["path"].as_str().unwrap();
-                let name = Sha256BlobIdentity
-                    .calculate(path, blob["content"].as_str().unwrap())
-                    .unwrap();
-                state.blobs.insert(name.clone(), path.to_string());
+                let content = blob["content"].as_str().unwrap();
+                let name = Sha256BlobIdentity.calculate(path, content).unwrap();
+                state
+                    .blobs
+                    .insert(name.clone(), (path.to_string(), content.to_string()));
                 uploaded.push(name);
             }
             (200, json!({"blob_names": uploaded}).to_string())
@@ -172,19 +175,42 @@ fn handle(backend: &Mutex<Backend>, request: &RecordedRequest) -> (u16, String) 
                     None => return lost(),
                 }
             };
-            let mut paths: Vec<&String> = members
+            let mut hits: Vec<&(String, String)> = members
                 .iter()
                 .filter_map(|name| state.blobs.get(name))
                 .collect();
-            paths.sort();
-            let text: Vec<String> = paths.iter().map(|path| format!("Path: {path}")).collect();
+            hits.sort();
             (
                 200,
-                json!({"formatted_retrieval": text.join("\n")}).to_string(),
+                json!({"formatted_retrieval": format_hits(&hits)}).to_string(),
             )
         }
         _ => (404, "{}".to_string()),
     }
+}
+
+/// 与服务端 `format_retrieval` 相同的结构：标题行，每个片段 `Path:`、`Lines:`、带行号的正文，片段之间空一行。
+fn format_hits(hits: &[&(String, String)]) -> String {
+    const HEADER: &str = "The following code sections were retrieved:";
+    if hits.is_empty() {
+        return HEADER.to_string();
+    }
+    let sections: Vec<String> = hits
+        .iter()
+        .map(|(path, content)| {
+            let body: Vec<String> = content
+                .lines()
+                .enumerate()
+                .map(|(offset, line)| format!("{:>6}\t{}", offset + 1, line))
+                .collect();
+            format!(
+                "Path: {path}\nLines: 1-{}\n{}",
+                content.lines().count().max(1),
+                body.join("\n")
+            )
+        })
+        .collect();
+    format!("{HEADER}\n{}", sections.join("\n\n"))
 }
 
 impl Server {
@@ -332,14 +358,24 @@ fn ask(mcp: &OceMcpServer, folder: &Path) -> RetrievalPayload {
 }
 
 fn paths_of(payload: &RetrievalPayload) -> Vec<String> {
-    payload
-        .formatted_retrieval
-        .as_deref()
-        .unwrap_or_default()
-        .lines()
+    paths_in(payload.formatted_retrieval.as_deref().unwrap_or_default())
+}
+
+fn paths_in(text: &str) -> Vec<String> {
+    text.lines()
         .filter_map(|line| line.strip_prefix("Path: "))
         .map(str::to_string)
         .collect()
+}
+
+/// 关闭复用、只有 `relative`（相对 work 的目录，内容与 [`fixture`] 相同）时单独建索引的检索结果文本。
+fn standalone_text(relative: &Path) -> Option<String> {
+    let server = Server::start();
+    let fx = fixture();
+    let mcp = mcp(&server, &fx, false);
+    let payload = ask(&mcp, &fx.work.join(relative));
+    mcp.shutdown();
+    payload.formatted_retrieval
 }
 
 fn roots(mcp: &OceMcpServer) -> Vec<PathBuf> {
@@ -395,11 +431,9 @@ fn index_ancestor_once(server: &Server, fx: &Fixture) -> (PathBuf, String) {
     (state, checkpoint)
 }
 
+/// 单独为 X 建索引时 X 下文件的路径形式（复用祖先时返回的也是这个形式）。
 fn dtp_paths() -> Vec<String> {
-    vec![
-        "dtp_web/src/x.js".to_string(),
-        "dtp_web/src/y.js".to_string(),
-    ]
+    vec!["src/x.js".to_string(), "src/y.js".to_string()]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -417,9 +451,13 @@ fn subdirectory_reuses_active_ancestor_without_uploading() {
 
     let mark = server.mark();
     let sub = ask(&mcp, &fx.dtp);
-    // 路径仍相对 R，`workspace_folder` 是 R（结果路径相对它）。
+    // 返回给 AI 的形式与单独为 X 建索引时相同：`workspace_folder` 是 X，路径相对 X。
     assert_eq!(paths_of(&sub), dtp_paths());
-    assert_eq!(sub.workspace_folder, fx.web.display().to_string());
+    assert_eq!(sub.workspace_folder, fx.dtp.display().to_string());
+    assert_eq!(
+        sub.formatted_retrieval,
+        standalone_text(fx.dtp.strip_prefix(&fx.work).unwrap())
+    );
     let requests = server.since(mark);
     assert_eq!(
         endpoints(&requests),
@@ -465,7 +503,8 @@ fn subdirectory_reuses_active_ancestor_without_uploading() {
     assert_eq!(roots(&mcp), vec![fx.web.clone()]);
     assert!(!state_path(&fx.states, &fx.dtp).exists());
     let deep = ask(&mcp, &fx.dtp.join("src"));
-    assert_eq!(paths_of(&deep), dtp_paths());
+    assert_eq!(paths_of(&deep), ["x.js", "y.js"]);
+    assert_eq!(deep.workspace_folder, fx.dtp.join("src").display().to_string());
     assert_eq!(roots(&mcp), vec![fx.web.clone()]);
     let indexer = mcp.ondemand_indexers()[0].clone();
     assert_eq!(indexer.subset_chain_count(), 2);
@@ -518,7 +557,7 @@ fn ancestor_advance_updates_subset_chain_by_difference() {
     let sub = ask(&mcp, &fx.dtp);
     assert_eq!(
         paths_of(&sub),
-        ["dtp_web/src/new.js", "dtp_web/src/x.js", "dtp_web/src/y.js"]
+        ["src/new.js", "src/x.js", "src/y.js"]
     );
     let requests = server.since(mark);
     assert_eq!(
@@ -557,7 +596,7 @@ fn ancestor_advance_updates_subset_chain_by_difference() {
     notify(&[y]);
     let mark = server.mark();
     let sub = ask(&mcp, &fx.dtp);
-    assert_eq!(paths_of(&sub), ["dtp_web/src/new.js", "dtp_web/src/x.js"]);
+    assert_eq!(paths_of(&sub), ["src/new.js", "src/x.js"]);
     let requests = server.since(mark);
     assert_eq!(
         endpoints(&requests),
@@ -699,9 +738,9 @@ async fn stored_ancestor_is_verified_and_reused_after_restart() {
     let results = call_over_stdio(fresh.clone(), &[fx.dtp.clone(), fx.dtp.clone()]).await;
     for result in &results {
         assert_eq!(result["status"], "ready", "{result}");
-        assert_eq!(result["workspace_folder"], fx.web.display().to_string());
+        assert_eq!(result["workspace_folder"], fx.dtp.display().to_string());
         let text = result["formatted_retrieval"].as_str().unwrap();
-        assert_eq!(text, "Path: dtp_web/src/x.js\nPath: dtp_web/src/y.js");
+        assert_eq!(paths_in(text), dtp_paths());
     }
     let requests = server.since(mark);
     // 第一个请求：核对 R 的链仍在服务端。之后没有任何上传或缺失检查（R 无变化、子集 blob 已就绪）。
@@ -807,9 +846,11 @@ fn ancestor_with_lost_chain_falls_back_then_takes_over_once_restored() {
 
     // 用户直接用 R（R 自己重建了链）之后，X 改用 R 的索引，停掉 X 单独的索引器（状态库保留）。
     assert_eq!(paths_of(&ask(&mcp, &fx.web)).len(), 4);
+    let mark = server.mark();
     let sub = ask(&mcp, &fx.dtp);
     assert_eq!(paths_of(&sub), dtp_paths());
-    assert_eq!(sub.workspace_folder, fx.web.display().to_string());
+    assert_eq!(sub.workspace_folder, fx.dtp.display().to_string());
+    assert!(server.since(mark).iter().all(|r| r.path != "/batch-upload"));
     settle(&mcp);
     assert_eq!(roots(&mcp), vec![fx.web.clone()]);
     assert!(state_path(&fx.states, &fx.dtp).is_file());
@@ -987,5 +1028,59 @@ fn relative_prefix_follows_windows_normcase_and_verbatim_rules() {
     assert_ne!(
         state_file_name("/w/Web", false),
         state_file_name("/w/web", false)
+    );
+}
+
+#[test]
+fn strip_subset_paths_rewrites_only_path_lines() {
+    let text = [
+        "[提示] 标识符索引尚未就绪",
+        "The following code sections were retrieved:",
+        "Path: dtp_web/src/x.js",
+        "Lines: 3-4",
+        "     3\tPath: dtp_web/src/y.js",
+        "     4\t// dtp_web/src/x.js",
+        "",
+        "Path: dtp_web/src/empty.js",
+        "Lines: 1-1",
+        "",
+        "",
+        "Path: dtp_web/src/z.js",
+        "Lines: 1-1",
+        "     1\tPath: dtp_web/src/x.js",
+        "     2\tLines: 1-1",
+    ]
+    .join("\n");
+    let expected = text
+        .replace("Path: dtp_web/src/x.js\nLines: 3-4", "Path: src/x.js\nLines: 3-4")
+        .replace("Path: dtp_web/src/empty.js", "Path: src/empty.js")
+        .replace("Path: dtp_web/src/z.js", "Path: src/z.js");
+    assert!(expected.contains("     3\tPath: dtp_web/src/y.js"));
+    assert!(expected.contains("     1\tPath: dtp_web/src/x.js"));
+    // 正文（行号开头）里同样的文字不动，只改片段开头的路径行；换行原样保留。
+    assert_eq!(strip_subset_paths(&text, "dtp_web", false), expected);
+    assert_eq!(
+        strip_subset_paths(&text, "dtp_web/src", false)
+            .lines()
+            .filter(|line| line.starts_with("Path: "))
+            .collect::<Vec<_>>(),
+        ["Path: x.js", "Path: empty.js", "Path: z.js"]
+    );
+    // 没有结果（只有标题行）与尾部换行都原样保留。
+    let empty = "The following code sections were retrieved:";
+    assert_eq!(strip_subset_paths(empty, "dtp_web", false), empty);
+    assert_eq!(
+        strip_subset_paths("Path: dtp_web/a\nLines: 1-1\n", "dtp_web", false),
+        "Path: a\nLines: 1-1\n"
+    );
+    // 不在前缀下的路径（不应出现）、名字前缀相同的兄弟目录、后面没有 `Lines:` 的行：原样保留。
+    let others = "Path: other/a.js\nLines: 1-1\n\nPath: dtp_webx/a.js\nLines: 1-1\n\nPath: dtp_web/a.js";
+    assert_eq!(strip_subset_paths(others, "dtp_web", false), others);
+    // 区分大小写（非 Windows）；Windows 不分大小写，`\` 也算分隔符。
+    let mixed = "Path: DTP_Web/Src/a.js\nLines: 1-1\n\nPath: dtp_web\\src\\b.js\nLines: 2-2";
+    assert_eq!(strip_subset_paths(mixed, "dtp_web/src", false), mixed);
+    assert_eq!(
+        strip_subset_paths(mixed, "dtp_web/src", true),
+        "Path: a.js\nLines: 1-1\n\nPath: b.js\nLines: 2-2"
     );
 }
