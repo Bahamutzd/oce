@@ -764,9 +764,14 @@ mod tests {
             let defs = defs_of(path, src);
             assert_has(
                 &defs,
-                &["foo$", "$init", "Foo$", "bar$", "async", "$$", "Color", "Mode"],
+                &[
+                    "foo$", "$init", "Foo$", "bar$", "async", "$$", "Color", "Mode",
+                ],
             );
-            assert_lacks(&defs, &["foo", "bar", "Foo", "extends", "implements", "enum"]);
+            assert_lacks(
+                &defs,
+                &["foo", "bar", "Foo", "extends", "implements", "enum"],
+            );
         }
         let s = extract_symbols_for_path("a.ts", "@Get('/a')\nasync find$() {}\n", 1, 2);
         assert_eq!(ids(&s, SymbolKind::Endpoint), vec!["find$"]);
