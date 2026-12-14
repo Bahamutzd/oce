@@ -496,6 +496,10 @@ impl Container {
             sink.shutdown().await;
         }
         life.pool.close().await;
+        // 向量库文件的全部句柄（sqlx 池与回读连接）也要放掉，否则 Windows 下改名 / 删除向量库文件报「正被占用」。
+        if let Some(vectors) = &life.vectors {
+            vectors.close().await;
+        }
     }
 
     /// 立即把监控缓冲落库（测试与运维排查用；监控关闭时无操作）。

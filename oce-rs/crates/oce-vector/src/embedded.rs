@@ -516,10 +516,22 @@ struct ReaderPool {
     uses: AtomicU64,
     /// 正在借出的连接数：有连接在用时不释放（它们归还后才回到空闲池，此时收缩会白做）。
     borrowed: AtomicUsize,
+    /// 静默中（VACUUM 期间）：新开连接不带 mmap，归还的连接直接关闭而不回空闲池。
+    /// Windows 下被映射的文件无法截短，VACUUM / 检查点收尾的截断会静默失败，文件大小不变。
+    quiesced: AtomicBool,
 }
 
 /// 借出一条只读连接期间持有：drop（含回读出错、panic）时归还借出计数并记一次活动。
 struct Borrow<'a>(&'a ReaderPool);
+
+/// [`ReaderPool::quiesce`] 的守卫：drop 时解除静默。
+struct Quiesced<'a>(&'a ReaderPool);
+
+impl Drop for Quiesced<'_> {
+    fn drop(&mut self) {
+        self.0.quiesced.store(false, Ordering::Release);
+    }
+}
 
 impl Drop for Borrow<'_> {
     fn drop(&mut self) {
@@ -535,7 +547,30 @@ impl ReaderPool {
             idle: Mutex::new(Vec::new()),
             uses: AtomicU64::new(0),
             borrowed: AtomicUsize::new(0),
+            quiesced: AtomicBool::new(false),
         }
+    }
+
+    /// 进入静默：关掉全部空闲连接（释放 mmap 映射 / 文件句柄），之后新开的连接不带 mmap、归还时关闭；
+    /// 等已借出的连接归还（回读是毫秒级短查询）后返回。`timeout` 内仍有借出时照常返回（只是映射可能还在）。
+    /// 返回的守卫 drop 时恢复正常（回读按需重新打开带 mmap 的连接）。
+    fn quiesce(&self, timeout: Duration) -> Quiesced<'_> {
+        self.quiesced.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
+        loop {
+            // 先关空闲连接，再看借出数：归还的连接此后一律被关闭。
+            let closed: Vec<rusqlite::Connection> = self
+                .idle
+                .lock()
+                .map(|mut idle| idle.drain(..).collect())
+                .unwrap_or_default();
+            drop(closed);
+            if self.borrowed() == 0 || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Quiesced(self)
     }
 
     fn uses(&self) -> u64 {
@@ -576,7 +611,9 @@ impl ReaderPool {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "cache_size", -4096)?;
         // 内存映射读：命中行的页直接从 OS 页缓存读，免去每个连接各自的页缓存拷贝（只计入实际触碰的页）。
-        let _ = conn.pragma_update(None, "mmap_size", MMAP_SIZE);
+        if !self.quiesced.load(Ordering::Acquire) {
+            let _ = conn.pragma_update(None, "mmap_size", MMAP_SIZE);
+        }
         conn.set_prepared_statement_cache_capacity(16);
         Ok(conn)
     }
@@ -604,6 +641,7 @@ impl ReaderPool {
         if out.is_ok()
             && let Ok(mut idle) = self.idle.lock()
             && idle.len() < READER_IDLE_MAX
+            && !self.quiesced.load(Ordering::Acquire)
         {
             idle.push(conn);
         }
@@ -1502,6 +1540,8 @@ impl ContentTask {
 /// 停机信号（`task.stop`）同样在批与批之间生效，进行中的 VACUUM 被中断。
 struct MigrationJob {
     path: PathBuf,
+    /// 向量库的回读池：VACUUM 前后要关掉它的 mmap 连接（Windows 下映射会挡住截短）。
+    reader: Arc<ReaderPool>,
     ctl: Arc<ContentCtl>,
     gate: Arc<tokio::sync::Mutex<()>>,
     alive: Weak<CloseGuard>,
@@ -1800,8 +1840,11 @@ impl MigrationJob {
         // 同迁移批：写闸随 VACUUM 一起进阻塞线程，外层被中止也要等 VACUUM 真正结束才放开。
         let gate = self.gate.clone().lock_owned().await;
         let (path, task) = (self.path.clone(), self.task.clone());
+        let reader = self.reader.clone();
         let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
             let _gate = gate;
+            // VACUUM 期间（含收尾的检查点截断）回读池静默：没有映射 / 空闲句柄，新的回读用不带 mmap 的连接。
+            let _quiet = reader.quiesce(Duration::from_secs(10));
             let conn = open_writer(&path)?;
             *task.interrupt.lock().unwrap_or_else(|p| p.into_inner()) =
                 Some(conn.get_interrupt_handle());
@@ -1817,7 +1860,21 @@ impl MigrationJob {
                 return Ok(false);
             }
             kv_set(&conn, META_VACUUM, Some("done"))?;
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            // 检查点把 VACUUM 的结果并回主库并截断：返回 busy（有读者挡住）时稍等重试，仍不成功就记日志
+            // （库内容无误，只是文件暂时没缩，下次检查点会收回）。
+            for attempt in 0..20 {
+                let busy = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))
+                    .map_or(1, |b| b);
+                if busy == 0 {
+                    break;
+                }
+                if attempt == 19 {
+                    tracing::warn!("VACUUM 后的检查点未能截断（有读者占用），文件稍后随检查点收缩");
+                } else {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
             Ok(true)
         })
         .await;
@@ -2500,6 +2557,7 @@ impl EmbeddedVectorStore {
     fn migration_job(&self) -> MigrationJob {
         MigrationJob {
             path: self.path.clone(),
+            reader: self.reader.clone(),
             ctl: self.content.clone(),
             gate: self.write_gate.clone(),
             alive: Arc::downgrade(&self._close),
@@ -2564,6 +2622,17 @@ impl EmbeddedVectorStore {
             .handle
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    }
+
+    /// 关闭向量库的全部文件句柄：回读池（向量库与元数据库）的连接先关，再关 sqlx 连接池（最后一个连接关闭时
+    /// SQLite 顺带检查点并清掉 `-wal` / `-shm`）。用于容器停机之后：Windows 下仍被占用的文件不能改名 / 删除。
+    /// 应在迁移任务停止（[`Self::shutdown_content_migration`]）之后调用；之后不要再用本存储读写。
+    pub async fn close(&self) {
+        self.reader.release_idle(0);
+        if let Some(meta) = &self.content.meta {
+            meta.release_idle(0);
+        }
+        self.pool.close().await;
     }
 
     /// 通知后台正文迁移停下（不等待，可在收到停机信号时立即调用）：批间的停顿与等待立即返回，
