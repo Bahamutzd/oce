@@ -189,8 +189,8 @@ docker compose up -d --build
 - `OCE_MODEL_WARMUP`（默认 0，生产建议 1）/ `OCE_MODEL_WARMUP_IDLE_SECS`（默认 45）：启动后、以及查询路径空闲超过该秒数后，
   对查询嵌入与重排的首选渠道发一次 `GET …/models`（不推理、不计费、不计入渠道统计）预先建好 TCP/TLS 连接，
   避免空闲后第一问付建连与凭据解析的代价（实测冷启动首问出现过 6.3 s，开启后约 0.6 s）。
-- `OCE_HTTP2`（默认 0）、`OCE_HTTP_POOL_IDLE_SECS`（90）、`OCE_HTTP_TCP_KEEPALIVE_SECS`（15）、`OCE_HTTP_CONNECT_TIMEOUT_SECONDS`（10）：
-  模型 HTTP 连接参数；HTTP/2 只对支持的平台生效（硅基流动支持、moark 不支持），实测无稳定收益。
+- `OCE_HTTP_POOL_IDLE_SECS`（90）、`OCE_HTTP_TCP_KEEPALIVE_SECS`（15）、`OCE_HTTP_CONNECT_TIMEOUT_SECONDS`（10）：
+  模型 HTTP 连接参数（协议只用 HTTP/1.1）；建连上限只截住异常建连，正常建连在百毫秒级。
 - 查询路径（查询嵌入）读错误响应体最多 100 ms（建索引仍为 1 s），错误分类只看状态码与 `Retry-After`，只影响错误信息完整度。
 - `EMBED_CHUNK_BATCH_SIZE`（默认 64）/ `EMBED_SYNC_GROUP_CONCURRENCY`（默认 2）：建索引的逻辑嵌入批大小与同步上传同时在途的
   blob 组数（滚动补位）。渠道实际单请求条数、字符上限、并发在模型分组的渠道上设置（`max_batch_size` / `max_batch_chars` /

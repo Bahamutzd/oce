@@ -8,7 +8,7 @@
 //! - `monitoring.enabled` 控制 sink / 资源采样 / 清理任务是否装配；
 //! - `memory.*`（`OCE_VECTOR_QUANT_PATHS`、`OCE_SQLITE_IDLE_RELEASE_SECS`）在打开存储之前显式下发给向量库与
 //!   `oce_alloc`（进程级的 SQLite 空闲释放节奏），不经进程环境；
-//! - `network.*`（`OCE_HTTP2` 等）在构造任何模型 client 之前显式下发给 `oce_providers::configure_http`；
+//! - `network.*`（`OCE_HTTP_CONNECT_TIMEOUT_SECONDS` 等）在构造任何模型 client 之前显式下发给 `oce_providers::configure_http`；
 //!   `OCE_MODEL_WARMUP` 打开时 `start()` 拉起模型连接预热（见 `warmup`）。
 
 use std::path::PathBuf;

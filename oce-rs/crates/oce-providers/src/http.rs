@@ -14,40 +14,32 @@ use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url};
 /// 用 [`configure_http`] 设定；之后新建的 client 按它构造，已建好的 client（在途委托持有）不受影响。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpOptions {
-    /// 在 TLS ALPN 里提供 h2（服务端选择）；关闭时只提供 http/1.1，与开启 reqwest http2 特性之前逐位一致。
-    pub http2: bool,
     /// 连接池里空闲连接的保留时长（reqwest 默认 90 秒）。只管本地回收，挡不住服务端先关连接。
     pub pool_idle_timeout: Duration,
     /// TCP keepalive 的空闲探测起点（reqwest 默认 15 秒，间隔 15 秒、3 次）；`None` = 不开 SO_KEEPALIVE。
     pub tcp_keepalive: Option<Duration>,
     /// 建连（DNS + TCP + TLS，含代理隧道）的独立上限；`None` = 只受单次请求超时约束（reqwest 默认）。
     pub connect_timeout: Option<Duration>,
-    /// HTTP/2 连接空闲时发 PING 的间隔（只在 `http2` 打开且协商出 h2 时生效）；`None` = 不发。
-    pub http2_keepalive: Option<Duration>,
 }
 
 impl HttpOptions {
-    /// 默认值：协议、连接池空闲时间与 TCP keepalive 都与此前（reqwest 0.12 默认）一致；
-    /// 唯一的新增是 10 秒独立建连上限——正常建连在百毫秒级，只有黑洞 / 卡住的建连会被它提前判为连接失败。
+    /// 默认值：连接池空闲时间与 TCP keepalive 都与此前（reqwest 0.12 默认）一致，协议仍只有 HTTP/1.1
+    /// （工作区不开 reqwest 的 http2 特性）；唯一的新增是 10 秒独立建连上限——正常建连在百毫秒级，
+    /// 只有黑洞 / 卡住的建连会被它提前判为连接失败。
     pub const DEFAULT: Self = Self {
-        http2: false,
         pool_idle_timeout: Duration::from_secs(90),
         tcp_keepalive: Some(Duration::from_secs(15)),
         connect_timeout: Some(Duration::from_secs(10)),
-        http2_keepalive: None,
     };
 
     pub fn from_settings(settings: &NetworkSettings) -> Self {
         let connect = settings.http_connect_timeout_seconds;
         Self {
-            http2: settings.http2,
             pool_idle_timeout: Duration::from_secs(settings.http_pool_idle_secs.max(1)),
             tcp_keepalive: (settings.http_tcp_keepalive_secs > 0)
                 .then(|| Duration::from_secs(settings.http_tcp_keepalive_secs)),
             connect_timeout: (connect.is_finite() && connect > 0.0)
                 .then(|| Duration::from_secs_f64(connect.min(3600.0))),
-            http2_keepalive: (settings.http2_keepalive_secs > 0)
-                .then(|| Duration::from_secs(settings.http2_keepalive_secs)),
         }
     }
 
@@ -66,16 +58,7 @@ impl HttpOptions {
         if let Some(limit) = self.connect_timeout {
             builder = builder.connect_timeout(limit);
         }
-        if !self.http2 {
-            // 编译进 http2 特性后 reqwest 默认在 ALPN 里同时提供 h2：关闭时显式只用 HTTP/1.1。
-            return builder.http1_only();
-        }
-        match self.http2_keepalive {
-            Some(interval) => builder
-                .http2_keep_alive_interval(interval)
-                .http2_keep_alive_while_idle(true),
-            None => builder,
-        }
+        builder
     }
 }
 
@@ -234,7 +217,7 @@ pub struct WarmOutcome {
     pub url: String,
     /// 服务端返回的状态码；传输层失败时为 `None`。
     pub status: Option<u16>,
-    /// 协商出的协议（`HTTP/1.1`、`HTTP/2.0`）。
+    /// 响应的协议版本（只用 HTTP/1.1）。
     pub version: Option<String>,
     pub elapsed: Duration,
     pub error: Option<String>,
@@ -798,42 +781,22 @@ mod tests {
     }
 
     #[test]
-    fn http2_switch_controls_alpn_preference() {
-        // 关闭（默认）：显式只用 HTTP/1.1，ALPN 与开启 http2 特性之前一致。
-        let off = format!("{:?}", HttpOptions::DEFAULT.builder());
-        assert!(off.contains("http1_only: true"), "{off}");
-        // 打开：不限制版本，由 TLS ALPN 协商（h2 优先、http/1.1 回落），不是 prior knowledge。
-        let on = HttpOptions {
-            http2: true,
-            ..HttpOptions::DEFAULT
-        };
-        let on = format!("{:?}", on.builder());
-        assert!(!on.contains("http1_only"), "{on}");
-        assert!(!on.contains("http2_prior_knowledge"), "{on}");
-        let settings = NetworkSettings {
-            http2: true,
-            ..NetworkSettings::default()
-        };
-        assert!(HttpOptions::from_settings(&settings).http2);
-        assert_eq!(HttpOptions::default(), HttpOptions::DEFAULT);
-    }
-
-    #[test]
     fn network_settings_defaults_match_previous_client() {
-        // 默认配置 = 默认选项：协议、池空闲 90 秒、TCP keepalive 15 秒与 reqwest 0.12 默认一致，另加 10 秒建连上限。
+        // 默认配置 = 默认选项：池空闲 90 秒、TCP keepalive 15 秒与 reqwest 0.12 默认一致，另加 10 秒建连上限。
         let options = HttpOptions::from_settings(&NetworkSettings::default());
         assert_eq!(options, HttpOptions::DEFAULT);
+        assert_eq!(HttpOptions::default(), HttpOptions::DEFAULT);
         assert_eq!(options.pool_idle_timeout, Duration::from_secs(90));
         assert_eq!(options.tcp_keepalive, Some(Duration::from_secs(15)));
         assert_eq!(options.connect_timeout, Some(Duration::from_secs(10)));
-        assert_eq!(options.http2_keepalive, None);
         let debug = format!("{:?}", options.builder());
         assert!(debug.contains("connect_timeout: 10s"), "{debug}");
+        // 工作区不开 reqwest 的 http2 特性：协议只有 HTTP/1.1，不需要（也不再设）http1_only。
+        assert!(!debug.contains("http1_only"), "{debug}");
         // 0 = 关闭对应项。
         let off = HttpOptions::from_settings(&NetworkSettings {
             http_tcp_keepalive_secs: 0,
             http_connect_timeout_seconds: 0.0,
-            http2_keepalive_secs: 0,
             ..NetworkSettings::default()
         });
         assert_eq!((off.tcp_keepalive, off.connect_timeout), (None, None));

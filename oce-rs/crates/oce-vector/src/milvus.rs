@@ -214,9 +214,6 @@ impl MilvusRestStore {
             headers.insert(reqwest::header::AUTHORIZATION, v);
         }
         let http = reqwest::Client::builder()
-            // 工作区开启了 reqwest 的 http2 特性（给模型 client 的 `OCE_HTTP2` 用）：这里显式只用 HTTP/1.1，
-            // https 的 Milvus 端点保持原有的 ALPN 与协议，不随特性开启而改协商 h2。
-            .http1_only()
             .default_headers(headers)
             .timeout(Duration::from_secs(60))
             .build()
