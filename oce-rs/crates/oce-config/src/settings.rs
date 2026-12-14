@@ -102,10 +102,11 @@ pub struct EmbeddingSettings {
     /// 完整文本）与向量库已有行逐字相同的 chunk / 路径直接复用原始向量，同一轮里相同的输入只嵌入一次。
     /// 同一配置下复用的向量与重新嵌入逐位相同（确定性模型），所以不改变结果；关闭时送模型的输入与旧版完全一致。
     pub reuse_vectors: bool,
-    /// 跨前缀复用 chunk 向量（`EMBED_REUSE_ACROSS_PREFIX`，默认关闭，需同时开启 `reuse_vectors`）：精确指纹没命中时，
+    /// 跨前缀复用 chunk 向量（`EMBED_REUSE_ACROSS_PREFIX`，默认开启，需同时开启 `reuse_vectors`）：精确指纹没命中时，
     /// 若下层项目里已有同一文件的片段——旧路径是新路径去掉若干整段前导目录（新 = 前缀 + "/" + 旧）、
     /// 嵌入输入除 `File:` 行外完全相同（同正文、同作用域、同嵌入配置）——就复用它的向量。路径向量不跨前缀复用。
-    /// 复用的向量来自 `File:` 行不同的输入，会改变检索结果（精度待实测），所以默认关闭。
+    /// 复用的向量来自 `File:` 行不同的输入，会轻微改变检索结果；生产旁路实测（flask 放进上层目录，同一套题）
+    /// 复用组 87.1、重新嵌入组 85.9，在 flask 自身约 ±0.5 的波动范围内，上层建索引 6.5 s → 2.5 s，故默认开启。
     pub reuse_across_prefix: bool,
 }
 
@@ -133,7 +134,7 @@ impl Default for EmbeddingSettings {
             sync_group_concurrency: 2,
             chunk_batch_size: 64,
             reuse_vectors: true,
-            reuse_across_prefix: false,
+            reuse_across_prefix: true,
         }
     }
 }
