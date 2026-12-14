@@ -1,22 +1,22 @@
+   Compiling lazy_static v1.5.1
+   Compiling powerfmt v0.2.1
+   Compiling deranged v0.5.9
+   Compiling sharded-slab v0.1.7
+   Compiling matchers v0.2.0
+   Compiling tracing-log v0.2.0
+   Compiling tracing-serde v0.2.0
+   Compiling thread_local v1.1.10
+   Compiling num-conv v0.1.0
+   Compiling time-core v0.1.7
+   Compiling nu-ansi-term v0.50.3
+   Compiling time v0.3.45
+   Compiling tracing-subscriber v0.3.23
+   Compiling crossbeam-channel v0.5.17
+   Compiling symlink v0.1.0
    Compiling oce-server v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-server)
    Compiling tracing-appender v0.2.5
    Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
-warning: unused import: `AdminApi`
-  --> crates/oce-app/tests/downgrade.rs:12:15
-   |
-12 | use oce_app::{AdminApi, BlobUpload, BuildOptions, Container, RetrievalApi};
-   |               ^^^^^^^^
-   |
-   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
-
-warning: unused import: `RetrievalApi`
-  --> crates/oce-app/tests/downgrade.rs:12:62
-   |
-12 | use oce_app::{AdminApi, BlobUpload, BuildOptions, Container, RetrievalApi};
-   |                                                              ^^^^^^^^^^^^
-
-warning: `oce-app` (test "downgrade") generated 2 warnings
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 07s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 06s
      Running unittests src/lib.rs (target/debug/build/oce-app/d762bd9b1bdf0976/out/oce_app-d762bd9b1bdf0976)
 
 running 26 tests
@@ -25,18 +25,18 @@ test gc::tests::normalize_chain_ids_dedups_tokens_and_bounds ... ok
 test gc::tests::chain_usage_is_throttled_per_chain ... ok
 test model_groups::tests::blank_query_instruction_is_normalized ... ok
 test model_groups::tests::activate_requires_a_usable_channel_for_each_path ... ok
-test model_groups::tests::channel_batch_budget_must_cover_group_window ... ok
 test model_groups::tests::activate_requires_matching_dimensions_and_usable_channel ... ok
+test model_groups::tests::channel_batch_budget_must_cover_group_window ... ok
 test model_groups::tests::create_validates_required_fields ... ok
-test model_groups::tests::delete_maps_not_found_and_conflict ... ok
 test model_groups::tests::credential_dimensions_must_match_group ... ok
-test model_groups::tests::disabling_group_skips_activation_checks ... ok
-test model_groups::tests::group_windows_validated_on_create_and_update ... ok
-test retrieval_service::tests::added_scope_cache_hits_only_identical_lists ... ok
+test model_groups::tests::delete_maps_not_found_and_conflict ... ok
+test model_groups::tests::patch_status_active_goes_through_activation_checks ... ok
 test model_groups::tests::patch_activation_uses_merged_window_and_overlap ... ok
+test retrieval_service::tests::added_scope_cache_hits_only_identical_lists ... ok
+test model_groups::tests::group_windows_validated_on_create_and_update ... ok
 test retrieval_service::tests::added_scope_cache_skips_overlong_names ... ok
 test retrieval_service::tests::merge_scope_matches_set_semantics ... ok
-test model_groups::tests::patch_status_active_goes_through_activation_checks ... ok
+test model_groups::tests::disabling_group_skips_activation_checks ... ok
 test model_groups::tests::reactivating_channel_and_group_activation_respect_batch_budget ... ok
 test retrieval_service::tests::added_scope_cache_is_bounded ... ok
 test warmup::tests::released_source_ends_the_loop ... ok
@@ -57,21 +57,21 @@ test embed_disabled_chunks_but_stays_pending ... ok
 test batch_upload_names_are_sha256_of_path_plus_content ... ok
 test checkpoint_version_increments_and_upload_advances_chain ... ok
 test hot_enabling_path_index_after_disabled_start_is_unsupported ... ok
-test missing_embedding_credential_is_service_not_ready_and_recoverable ... ok
 test gc_dry_run_then_delete ... ok
-test hot_config_gate_coercion_generation_and_validation ... ok
+test missing_embedding_credential_is_service_not_ready_and_recoverable ... ok
 test monitoring_omits_query_text_when_not_stored ... ok
+test hot_config_gate_coercion_generation_and_validation ... ok
 test personal_mode_has_no_queue ... ok
 test monitoring_records_retrieval_and_storage_report ... ok
 test reload_reports_not_ready_when_nothing_configured ... ok
 test queue_admin_status_reset_requeue_and_stale ... ok
-test retrieve_by_added_blobs_and_by_checkpoint ... ok
 test retrieve_error_mapping ... ok
 test uploaded_repo_is_indexed ... ok
+test retrieve_by_added_blobs_and_by_checkpoint ... ok
 test worker_consumes_queue_and_indexes ... ok
 test worker_retries_then_marks_error ... ok
 
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.95s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.29s
 
      Running tests/downgrade.rs (target/debug/build/oce-app/6bb3a41f1730c069/out/downgrade-6bb3a41f1730c069)
 
@@ -106,7 +106,7 @@ test batch_ingest_and_embed_writes_everything_once ... ok
 test concurrent_ingest_and_embed_never_regress_status ... ok
 test embedding_batches_run_concurrently_and_complete ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
 
      Running tests/indexing_concurrency.rs (target/debug/build/oce-app/704c43a73c7b7c0d/out/indexing_concurrency-704c43a73c7b7c0d)
 
@@ -135,26 +135,26 @@ test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 running 4 tests
 test written_vectors_match_deterministic_expectation ... ok
 test later_batch_failure_fails_whole_group_without_ready ... ok
-test cancel_stops_pipeline_and_allows_rerun ... ok
 test slow_first_batch_does_not_block_later_writes_and_stays_bounded ... ok
+test cancel_stops_pipeline_and_allows_rerun ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.99s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
 
      Running tests/memory_settings.rs (target/debug/build/oce-app/7d557187fd6f5cad/out/memory_settings-7d557187fd6f5cad)
 
 running 1 test
 test container_applies_memory_settings_explicitly ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.48s
 
      Running tests/symbol_backfill.rs (target/debug/build/oce-app/21fbda3a827d6681/out/symbol_backfill-21fbda3a827d6681)
 
 running 3 tests
-test interrupted_backfill_resumes_on_next_boot ... ok
 test backfill_matches_fresh_indexing ... ok
+test interrupted_backfill_resumes_on_next_boot ... ok
 test ident_warmup_runs_in_background_and_follows_new_writes ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.19s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.31s
 
      Running tests/sync_groups.rs (target/debug/build/oce-app/f951d33b7e33b2df/out/sync_groups-f951d33b7e33b2df)
 
@@ -163,7 +163,7 @@ test slow_group_does_not_block_refill ... ok
 test first_failure_stops_taking_groups_and_marks_nothing_ready ... ok
 test in_flight_groups_never_exceed_limit ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
 
      Running tests/vector_reuse.rs (target/debug/build/oce-app/5afcfe63864189bb/out/vector_reuse-5afcfe63864189bb)
 
@@ -172,7 +172,7 @@ test embedding_config_change_disables_reuse ... ok
 test prefix_reuse_shares_chunk_vectors_but_not_path_vectors ... ok
 test reuse_embeds_only_new_inputs_and_matches_full_reembed_bitwise ... ok
 
-test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
 
      Running tests/worker_batch.rs (target/debug/build/oce-app/3a5fa2f96cd1c089/out/worker_batch-3a5fa2f96cd1c089)
 
@@ -185,12 +185,12 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running unittests src/lib.rs (target/debug/build/oce-db/1d4c6a9e81ce1d2c/out/oce_db-1d4c6a9e81ce1d2c)
 
 running 7 tests
-test downgrade::tests::downgrade_refuses_unknown_or_dirty_versions ... ok
+test tests::chain_last_used_backfill_text_decodes_and_orders ... ok
 test tests::file_sqlite_creates_parent_dirs ... ok
 test tests::parses_sqlalchemy_urls ... ok
-test tests::chain_last_used_backfill_text_decodes_and_orders ... ok
-test tests::pending_query_uses_partial_index ... ok
+test downgrade::tests::downgrade_refuses_unknown_or_dirty_versions ... ok
 test tests::memory_sqlite_migrates ... ok
+test tests::pending_query_uses_partial_index ... ok
 test downgrade::tests::downgrade_matches_legacy_schema_and_round_trips ... ok
 
 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
@@ -227,32 +227,32 @@ test auth_happens_before_body_validation ... ok
 test batch_upload_validates_path_length ... ok
 test batch_upload_normalizes_checkpoint ... ok
 test admin_key_falls_back_to_api_key_when_unset ... ok
-test business_errors_map_to_status_codes ... ok
 test bulk_write_requests_ask_for_heap_trim ... ok
-test checkpoint_and_blob_status ... ok
+test business_errors_map_to_status_codes ... ok
 test chain_admin_routes_and_inventory_gc_status ... ok
+test checkpoint_and_blob_status ... ok
 test cors_preflight_only_when_configured ... ok
-test credential_group_fields_pass_through_and_serialize ... ok
 test cors_wildcard_does_not_panic_and_allows_any_origin ... ok
+test credential_group_fields_pass_through_and_serialize ... ok
 test credential_not_found_and_conflict ... ok
-test credentials_crud_status_codes_and_defaults ... ok
 test find_missing_maps_field_names ... ok
+test credentials_crud_status_codes_and_defaults ... ok
 test four_unauthorized_messages ... ok
 test health_and_version_are_public ... ok
-test infrastructure_error_is_500_without_leaking_details ... ok
 test hot_config_passthrough_and_gate_error ... ok
-test malformed_json_and_type_errors_are_422_list ... ok
+test infrastructure_error_is_500_without_leaking_details ... ok
 test metrics_disabled_records_nothing ... ok
+test malformed_json_and_type_errors_are_422_list ... ok
 test metrics_record_route_template_and_skip_health ... ok
 test model_groups_crud_and_runtime ... ok
+test model_groups_error_mapping_and_auth ... ok
 test model_groups_request_validation_422 ... ok
 test query_ints_accept_integral_floats ... ok
-test model_groups_error_mapping_and_auth ... ok
 test queue_and_gc_defaults ... ok
 test retrieval_maps_request_and_response ... ok
 test reports_clamp_and_validate ... ok
-test service_not_ready_is_503_with_retry_after ... ok
 test scalar_fields_accept_pydantic_lax_values ... ok
+test service_not_ready_is_503_with_retry_after ... ok
 test stats_window_is_not_clamped ... ok
 test storage_report_adds_memory_ledger ... ok
 test symbol_backfill_routes_and_storage_fields ... ok
@@ -268,13 +268,13 @@ test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 running 8 tests
 test commit_is_embedded_at_build_time ... ok
+test missing_subcommand_exits_with_usage_error ... ok
 test serve_accepts_reload_flag_syntax ... ok
 test serve_dotenv_syntax_error_does_not_leak_line ... ok
-test missing_subcommand_exits_with_usage_error ... ok
 test serve_with_missing_env_file_exits_1 ... ok
-test version_subcommand_and_flag_print_same_line ... ok
 test verbose_flag_only_before_subcommand ... ok
 test init_creates_env_then_refuses_then_force_overwrites ... ok
+test version_subcommand_and_flag_print_same_line ... ok
 
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
@@ -300,8 +300,8 @@ test embedded::tests::inline_rescan_yields_so_pending_write_can_finish ... ok
 test embedded::content_tests::deferred_migration_waits_for_gate_and_stops_on_shutdown ... ok
 test embedded::tests::non_resident_keeps_no_content_in_memory ... ok
 test embedded::tests::path_document_on_disk_only_and_path_search_bitwise ... ok
-test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
 test embedded::tests::path_search_filter_and_delete ... ok
+test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
 test embedded::tests::path_table_without_quant_is_exact_and_agrees_with_quant ... ok
 test embedded::tests::persistent_divergence_drops_hit_instead_of_wrong_content ... ok
 test embedded::tests::persists_across_reopen ... ok
@@ -350,18 +350,18 @@ test tests::factory_applies_explicit_path_quant_switch ... ok
 test tests::factory_opens_embedded_and_creates_parent_dir ... ok
 test embedded::tests::perf_smoke_100k_x_1024 ... ok
 test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
-[vec8] 回读延迟（4000 行 × 64 维，top-30，中位数，debug 构建）：仅回读 向量库 101 µs / 元数据库 113 µs；整次检索 向量库 2529 µs / 元数据库 2578 µs
+[vec8] 回读延迟（4000 行 × 64 维，top-30，中位数，debug 构建）：仅回读 向量库 109 µs / 元数据库 116 µs；整次检索 向量库 2903 µs / 元数据库 3142 µs
 test embedded::content_tests::readback_latency_meta_vs_local ... ok
 
-test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.64s
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.09s
 
      Running tests/milvus_integration.rs (target/debug/build/oce-vector/d556cc5a092b74e8/out/milvus_integration-d556cc5a092b74e8)
 
 running 5 tests
-test scope_filters_empty_small_and_delete ... ok
 test stats_and_path_collection ... ok
-test large_scope_951_and_20000_blobs ... ok
 test search_batch_matches_single ... ok
+test large_scope_951_and_20000_blobs ... ok
+test scope_filters_empty_small_and_delete ... ok
 test upsert_overwrite_search_and_threshold ... ok
 
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
@@ -371,7 +371,7 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 running 1 test
 test idle_release_returns_sqlite_cache_memory ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.76s
 
    Doc-tests oce_app
 
@@ -397,4 +397,4 @@ running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-===== [test] exit=0 (99s)
+===== [test] exit=0 (96s)

@@ -1,192 +1,25 @@
-diff --git a/oce-rs/crates/oce-app/tests/downgrade.rs b/oce-rs/crates/oce-app/tests/downgrade.rs
-index ea4c7df..4359e73 100644
---- a/oce-rs/crates/oce-app/tests/downgrade.rs
-+++ b/oce-rs/crates/oce-app/tests/downgrade.rs
-@@ -130,7 +130,9 @@ async fn legacy_migrator(dir: &Path) -> sqlx::migrate::Migrator {
-             std::fs::copy(entry.path(), dir.join(&name)).unwrap();
-         }
-     }
--    sqlx::migrate::Migrator::new(dir.to_path_buf()).await.unwrap()
-+    sqlx::migrate::Migrator::new(dir.to_path_buf())
-+        .await
-+        .unwrap()
- }
- 
- fn files() -> Vec<BlobUpload> {
-@@ -152,7 +154,12 @@ async fn rollback_procedure_end_to_end() {
-     // 1. 本版本默认去重：新写入的向量行不带正文。
-     let c = build(root, true).await;
-     wait_state(&c, "meta").await;
--    let names = c.retrieval.batch_upload(files(), None).await.unwrap().blob_names;
-+    let names = c
-+        .retrieval
-+        .batch_upload(files(), None)
-+        .await
-+        .unwrap()
-+        .blob_names;
-     let token = c
-         .retrieval
-         .checkpoint(None, names, vec![])
-@@ -162,7 +169,10 @@ async fn rollback_procedure_end_to_end() {
-     c.shutdown().await;
-     drop(c);
-     let (empty, total) = vector_rows(root).await;
--    assert!(total > 0 && empty == total, "去重后正文不在向量库: {empty}/{total}");
-+    assert!(
-+        total > 0 && empty == total,
-+        "去重后正文不在向量库: {empty}/{total}"
-+    );
- 
-     // 2. 正文不在向量库时：预演给出阻止原因，执行被拒、不改库。
-     let s = settings(root, true);
-@@ -213,12 +223,11 @@ async fn rollback_procedure_end_to_end() {
-         .await
-         .unwrap();
-     assert_eq!(max, Some(oce_db::LEGACY_SCHEMA_VERSION));
--    let (chains, blobs): (i64, i64) = sqlx::query_as(
--        "SELECT (SELECT COUNT(*) FROM chains), (SELECT COUNT(*) FROM blobs)",
--    )
--    .fetch_one(sqlite)
--    .await
--    .unwrap();
-+    let (chains, blobs): (i64, i64) =
-+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM chains), (SELECT COUNT(*) FROM blobs)")
-+            .fetch_one(sqlite)
-+            .await
-+            .unwrap();
-     assert_eq!((chains, blobs), (1, 3));
-     pool.close().await;
- 
 diff --git a/oce-rs/crates/oce-db/src/downgrade.rs b/oce-rs/crates/oce-db/src/downgrade.rs
-index 610ded0..cf356c1 100644
+index 92b95f1..49ca962 100644
 --- a/oce-rs/crates/oce-db/src/downgrade.rs
 +++ b/oce-rs/crates/oce-db/src/downgrade.rs
-@@ -140,7 +140,8 @@ pub async fn downgrade_to_v7(pool: &DbPool, apply: bool) -> OceResult<DowngradeR
-     .map_err(OceError::infra)?
-     .ok_or_else(|| {
-         OceError::Conflict(
--            "数据库里没有迁移记录表 _sqlx_migrations，不是 OCE 的元数据库（检查 DB_URL）".to_owned(),
-+            "数据库里没有迁移记录表 _sqlx_migrations，不是 OCE 的元数据库（检查 DB_URL）"
-+                .to_owned(),
-         )
-     })?;
-     if let Some(version) = probe.dirty {
-@@ -201,10 +202,7 @@ mod tests {
- 
-     fn temp_dir(tag: &str) -> PathBuf {
-         let n = SEQ.fetch_add(1, Ordering::SeqCst);
--        std::env::temp_dir().join(format!(
--            "oce-db-downgrade-{tag}-{}-{n}",
--            std::process::id()
--        ))
-+        std::env::temp_dir().join(format!("oce-db-downgrade-{tag}-{}-{n}", std::process::id()))
-     }
- 
-     /// 模拟旧二进制的迁移器：把本 crate 里版本 ≤ 7 的 SQLite 迁移文件拷到 `dir` 再按目录加载
-@@ -216,11 +214,7 @@ mod tests {
-         for entry in std::fs::read_dir(&src).unwrap() {
-             let entry = entry.unwrap();
-             let name = entry.file_name().to_string_lossy().into_owned();
--            let Some(version) = name
--                .split('_')
--                .next()
--                .and_then(|v| v.parse::<i64>().ok())
--            else {
-+            let Some(version) = name.split('_').next().and_then(|v| v.parse::<i64>().ok()) else {
-                 continue;
-             };
-             if version <= LEGACY_SCHEMA_VERSION {
-@@ -355,12 +349,19 @@ mod tests {
-         assert_eq!(plan.statements.len(), 3, "{plan:?}");
-         assert!(!plan.applied);
-         assert_eq!(
--            count(&a, "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8").await,
-+            count(
-+                &a,
-+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8"
-+            )
-+            .await,
-             1
-         );
-         assert_eq!(
--            count(&a, "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'")
--                .await,
-+            count(
-+                &a,
-+                "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'"
-+            )
-+            .await,
-             1
-         );
- 
-@@ -385,11 +386,19 @@ mod tests {
-         // 再次升级：0008 重新应用，已有链回填 last_used_at。
-         migrate(&pool).await.unwrap();
-         assert_eq!(
--            count(&a, "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8").await,
-+            count(
-+                &a,
-+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8"
-+            )
-+            .await,
-             1
-         );
-         assert_eq!(
--            count(&a, "SELECT COUNT(*) FROM chains WHERE last_used_at IS NOT NULL").await,
-+            count(
-+                &a,
-+                "SELECT COUNT(*) FROM chains WHERE last_used_at IS NOT NULL"
-+            )
-+            .await,
-             1
-         );
-         let _ = std::fs::remove_dir_all(dir);
-@@ -421,8 +430,11 @@ mod tests {
-         let err = downgrade_to_v7(&pool, true).await.unwrap_err();
-         assert!(err.to_string().contains('9'), "{err}");
-         assert_eq!(
--            count(&a, "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'")
--                .await,
-+            count(
-+                &a,
-+                "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'"
-+            )
-+            .await,
-             1,
-             "拒绝时不改库"
-         );
-@@ -430,9 +442,16 @@ mod tests {
-             .execute(&a)
-             .await
-             .unwrap();
--        assert!(downgrade_to_v7(&pool, true).await.is_err(), "失败未清理的迁移");
-+        assert!(
-+            downgrade_to_v7(&pool, true).await.is_err(),
-+            "失败未清理的迁移"
-+        );
-         assert_eq!(
--            count(&a, "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8").await,
-+            count(
-+                &a,
-+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8"
-+            )
-+            .await,
-             1
-         );
- 
-diff --git a/oce-rs/crates/oce-server/src/cli.rs b/oce-rs/crates/oce-server/src/cli.rs
-index df1e5b7..b2cc959 100644
---- a/oce-rs/crates/oce-server/src/cli.rs
-+++ b/oce-rs/crates/oce-server/src/cli.rs
-@@ -294,7 +294,10 @@ mod tests {
-         assert!(!args.apply);
-         assert_eq!(args.data_dir.as_deref(), Some(Path::new("/x")));
-         let cli = Cli::try_parse_from(["oce", "downgrade", "--apply"]).unwrap();
--        assert!(matches!(cli.command, Command::Downgrade(DowngradeArgs { apply: true, .. })));
-+        assert!(matches!(
-+            cli.command,
-+            Command::Downgrade(DowngradeArgs { apply: true, .. })
-+        ));
-     }
- 
-     #[tokio::test]
+@@ -266,14 +266,13 @@ mod tests {
+             for column in columns {
+                 out.push(format!("  column {column:?}"));
+             }
+-            let fks: Vec<ForeignKey> =
+-                sqlx::query_as(&format!(
+-                    "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete \
++            let fks: Vec<ForeignKey> = sqlx::query_as(&format!(
++                "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete \
+                      FROM pragma_foreign_key_list('{name}') ORDER BY id, seq"
+-                ))
+-                .fetch_all(pool)
+-                .await
+-                .unwrap();
++            ))
++            .fetch_all(pool)
++            .await
++            .unwrap();
+             for fk in fks {
+                 out.push(format!("  fk {fk:?}"));
+             }
