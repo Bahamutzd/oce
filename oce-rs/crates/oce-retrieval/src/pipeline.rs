@@ -1346,7 +1346,10 @@ impl RetrievalPipeline {
     }
 
     /// 按 `exact_timeout_seconds` 计时（大于 0 时）；超时返回 `None`。
-    async fn within_exact_timeout<T>(&self, call: impl std::future::Future<Output = T>) -> Option<T> {
+    async fn within_exact_timeout<T>(
+        &self,
+        call: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
         if self.settings.exact_timeout_seconds > 0.0 {
             tokio::time::timeout(
                 Duration::from_secs_f64(self.settings.exact_timeout_seconds),
@@ -1638,8 +1641,8 @@ impl RetrievalPipeline {
     }
 
     /// 大检索范围的受限 exact 参与融合：exact 作为一路按 `exact_large_scope_weight` 参与加权 RRF，只决定顺序；
-    /// 送重排的名单 = 不含 exact 时的融合结果（`fuse_channels` 原样的 top_k，语义候选一个不少）
-    /// + 只由 exact 召回、不在其中的候选（至多 `exact_large_scope_max_hits` 条，占用 top_k 之外的追加名额）。
+    /// 送重排的名单 = 不含 exact 时的融合结果（`fuse_channels` 原样的 top_k，语义候选一个不少）加上
+    /// 只由 exact 召回、不在其中的候选（至多 `exact_large_scope_max_hits` 条，占用 top_k 之外的追加名额）。
     /// exact 候选已在名单里时只按 RRF 提前，不重复计数。返回 `(名单, 追加条数)`。
     ///
     /// 不用固定高分（endpoint 1.0 / definition 0.95）与语义候选比较：那样几十个低价值定义会整体排在前面，

@@ -185,8 +185,11 @@ impl SegmentStats {
             .collect();
         let count = |run: fn(&ExactRun) -> bool| recent.iter().filter(|s| run(&s.exact)).count();
         let ran = |s: &&RetrievalSegments| matches!(s.exact, ExactRun::Ran { .. });
-        let full: Vec<&RetrievalSegments> =
-            recent.iter().filter(|s| !s.exact_limited).filter(ran).collect();
+        let full: Vec<&RetrievalSegments> = recent
+            .iter()
+            .filter(|s| !s.exact_limited)
+            .filter(ran)
+            .collect();
         let limited: Vec<&RetrievalSegments> = recent.iter().filter(|s| s.exact_limited).collect();
         let limited_ran: Vec<&RetrievalSegments> = limited.iter().copied().filter(ran).collect();
         let limited_count =

@@ -141,11 +141,19 @@ fn q03_symbols() -> SymbolTable {
         .map(|i| {
             (
                 "ssh",
-                hit(&format!("crates/ide-db/tests/integration/db{i}.rs"), 10, 40, 0.0),
+                hit(
+                    &format!("crates/ide-db/tests/integration/db{i}.rs"),
+                    10,
+                    40,
+                    0.0,
+                ),
             )
         })
         .collect();
-    defs.push(("SSH", hit("src/features/project-tree/selectIn.test.ts", 20, 40, 0.0)));
+    defs.push((
+        "SSH",
+        hit("src/features/project-tree/selectIn.test.ts", 20, 40, 0.0),
+    ));
     defs.push(("sftp", hit(SESSION, 390, 420, 0.0)));
     defs.push(("sftp", hit(TESTING, 230, 260, 0.0)));
     SymbolTable::new(defs)
@@ -199,7 +207,10 @@ impl Reranker for OracleReranker {
 
 /// 名单里的全部 blob（语义 30 条 + 40 个噪声文件 + `selectIn.test.ts`，共 71 个）。
 fn scope() -> Vec<String> {
-    let mut names: Vec<String> = semantic_hits().iter().map(|h| h.blob_name.clone()).collect();
+    let mut names: Vec<String> = semantic_hits()
+        .iter()
+        .map(|h| h.blob_name.clone())
+        .collect();
     names.extend(q03_symbols().defs.iter().map(|(_, h)| h.blob_name.clone()));
     names.sort();
     names.dedup();
@@ -277,7 +288,11 @@ async fn full_mode_exact_crowds_semantic_candidates_out_of_rerank() {
     let input = &full.rerank_inputs[0];
     assert_eq!(input.len(), 30);
     let semantic: HashSet<String> = semantic_labels().into_iter().collect();
-    assert_eq!(input.iter().filter(|l| semantic.contains(*l)).count(), 0, "{input:?}");
+    assert_eq!(
+        input.iter().filter(|l| semantic.contains(*l)).count(),
+        0,
+        "{input:?}"
+    );
     assert!(!input.iter().any(|l| l.starts_with(TARGET)));
     assert!(!final_paths(&full).contains(&TARGET));
     assert!(
@@ -299,7 +314,10 @@ async fn limited_mode_keeps_every_semantic_candidate_in_rerank() {
     let input = &limited.rerank_inputs[0];
     let semantic = semantic_labels();
     for label in &semantic {
-        assert!(input.contains(label), "语义候选 {label} 不在送重排名单里：{input:?}");
+        assert!(
+            input.contains(label),
+            "语义候选 {label} 不在送重排名单里：{input:?}"
+        );
     }
     assert_eq!(input.len(), semantic.len() + 1);
     assert!(input.contains(&format!("{SESSION}:390")));
@@ -410,7 +428,12 @@ fn many_identifiers(_: &str) -> Vec<String> {
 async fn many_selective_identifiers_in_scope_append_at_most_max_hits() {
     let defs: Vec<(String, SearchHit)> = (0..10)
         .flat_map(|i| {
-            (0..3).map(move |j| (format!("id{i}"), hit(&format!("src/def{i}_{j}.rs"), 1, 20, 0.0)))
+            (0..3).map(move |j| {
+                (
+                    format!("id{i}"),
+                    hit(&format!("src/def{i}_{j}.rs"), 1, 20, 0.0),
+                )
+            })
         })
         .collect();
     let mut names = scope();

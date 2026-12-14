@@ -201,7 +201,10 @@ fn uppercase_acronyms_become_exact_identifiers() {
     assert_eq!(extract_symbols(q24), ["TODO"]);
     assert_eq!(intent(q24), Q::Symbol);
     // 同一批里的 Q30 也一样（`Shell` 只有一个大写字母，不算驼峰）。
-    assert_eq!(extract_symbols("SSH 会话中远程 Shell 的实现在哪里？"), ["SSH"]);
+    assert_eq!(
+        extract_symbols("SSH 会话中远程 Shell 的实现在哪里？"),
+        ["SSH"]
+    );
     // 没有符号动作词时不扫裸驼峰（Q01 的 PAC、HTTP）。
     assert!(extract_symbols("HTTP 客户端里 PAC 代理自动配置脚本是怎么解析的？").is_empty());
 }

@@ -369,12 +369,8 @@ impl ExactSearchStore for SymbolSearchStore {
         if identifiers.is_empty() || allowed_blob_names.is_empty() || max_hits == 0 {
             return Ok(SelectiveExact::default());
         }
-        let query = self.query_selective(
-            &identifiers,
-            allowed_blob_names,
-            max_definitions,
-            max_hits,
-        );
+        let query =
+            self.query_selective(&identifiers, allowed_blob_names, max_definitions, max_hits);
         let Some(timeout) = self.timeout else {
             return query.await;
         };
@@ -697,7 +693,10 @@ mod tests {
             .unwrap();
         assert_eq!((got.used_identifiers, got.dropped_identifiers), (1, 1));
         assert_eq!(
-            got.hits.iter().map(|h| h.blob_name.clone()).collect::<Vec<_>>(),
+            got.hits
+                .iter()
+                .map(|h| h.blob_name.clone())
+                .collect::<Vec<_>>(),
             vec![name(100), name(101)]
         );
         // 命中的是小写变体：带大小写不一致的扣分；正文已取回。

@@ -93,7 +93,10 @@ pub struct SelectiveExact {
 impl SelectiveExact {
     /// 合并各标识符的命中：同一位置（blob、内容哈希、行号）只留最高分；分数降序，同分按位置排
     /// （与符号表单次查询多个标识符时的顺序一致）；截取前 `max_hits` 条。
-    pub fn merge_hits(hits: impl IntoIterator<Item = SearchHit>, max_hits: usize) -> Vec<SearchHit> {
+    pub fn merge_hits(
+        hits: impl IntoIterator<Item = SearchHit>,
+        max_hits: usize,
+    ) -> Vec<SearchHit> {
         let mut best: std::collections::BTreeMap<(String, String, u32, u32), SearchHit> =
             std::collections::BTreeMap::new();
         for hit in hits {
