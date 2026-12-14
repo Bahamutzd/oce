@@ -142,6 +142,8 @@ pub struct FakeState {
     pub checkpoint_calls: Vec<(Option<String>, Vec<String>, Vec<String>)>,
     pub fail_upload: bool,
     pub fail_checkpoint: bool,
+    /// 下一次 checkpoint 请求服务端已经处理（名单已推进），但响应丢失（客户端收到传输错误）。
+    pub lose_next_checkpoint_response: bool,
     /// 让 `batch_upload` 返回错误的结果名（模拟服务端哈希不一致）。
     pub bogus_upload_result: bool,
     /// blob-status 报告为「尚未索引」的次数。
@@ -269,6 +271,10 @@ impl BlobApi for FakeApi {
                 detail: "missing checkpoint".into(),
             });
         }
+        if checkpoint_id.is_none() {
+            // 不带 token 的请求新建一条链（与真实服务端一致：名单只含这次给的成员）。
+            state.checkpoint_members.clear();
+        }
         state.checkpoint_members.extend(added.iter().cloned());
         for name in deleted {
             state.checkpoint_members.remove(name);
@@ -300,6 +306,9 @@ impl BlobApi for FakeApi {
         {
             missing_blob_names.truncate(limit);
             missing_has_more = true;
+        }
+        if std::mem::take(&mut state.lose_next_checkpoint_response) {
+            return Err(ClientError::Transport("checkpoint response lost".into()));
         }
         Ok(CheckpointResult {
             new_checkpoint_id: next,

@@ -1009,6 +1009,34 @@ fn checkpoint_missing_members_are_paged_until_all_ready() {
     );
 }
 
+/// 增量推进的响应丢失（服务端已推进、客户端收到传输错误）：本地 token 在发请求之前就已持久失效，
+/// 文件改回旧状态之后也不会沿用旧 token，下次同步按全量名单重建链。
+#[test]
+fn lost_advance_response_never_reuses_old_token() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_files(dir.path());
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.sync().unwrap();
+    assert!(context.snapshot().unwrap().checkpoint_id.is_some());
+    api.state.lock().unwrap().lose_next_checkpoint_response = true;
+    fs::write(dir.path().join("c.py"), "ccc-ccc-ccc").unwrap();
+    assert!(context.sync().is_err(), "响应丢失");
+    assert_eq!(
+        context.snapshot().unwrap().checkpoint_id,
+        None,
+        "推进前已持久失效"
+    );
+    // 文件改回旧状态：差集为空，也必须按全量名单重建，让服务端名单回到只含旧文件。
+    fs::remove_file(dir.path().join("c.py")).unwrap();
+    let calls_before = api.state.lock().unwrap().checkpoint_calls.len();
+    let result = context.sync().unwrap();
+    assert!(result.checkpoint_id.is_some());
+    let state = api.state.lock().unwrap();
+    assert!(state.checkpoint_calls[calls_before].0.is_none(), "重建新链");
+    assert_eq!(state.checkpoint_members, current_blob_names(&context));
+}
+
 /// 增量推进成功后补传失败：本地 checkpoint 持久失效，之后文件改回旧状态也不会沿用旧 token（服务端已是新名单），
 /// 下次同步按全量名单重建链。
 #[test]

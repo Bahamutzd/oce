@@ -1299,10 +1299,11 @@ impl Core {
         let to_upload_sorted: Vec<String> = to_upload.iter().cloned().collect();
         self.wait_ready(&to_upload_sorted, None)?;
 
-        // 增量推进已有链：之后任何一步失败（补传、等就绪、再核验）都要让本地 checkpoint 持久失效。
-        // 服务端这时已经是新名单，本地却还记着旧名单与旧 token；之后文件改回旧状态时差集为空、继续用旧 token，
-        // 而服务端不看 token 版本，实际检索的是已推进的新名单。失效后下次同步按全量名单重建链。
-        let mut advanced = false;
+        // 增量推进已有链：先让本地 token 失效（持久化）再发请求。推进的结果可能不确定（响应超时 / 断开 / 解析失败）、
+        // 或推进后补传 / 本地提交失败、进程崩溃：服务端已是新名单，本地若仍记着旧名单与旧 token，之后文件改回旧状态时
+        // 差集为空、继续用旧 token，而服务端不看 token 版本，实际检索的是已推进的新名单。token 在这里清掉，
+        // 由 `commit_sync` 在推进与补传全部成功后于同一事务里写入新 token；之前任何一步失败（含进程崩溃）token 都已为空，
+        // 下次同步按全量名单重建链。清除失败（写锁 / 磁盘错误）直接返回错误、不发推进请求。
         let committed = if rebuild {
             self.api.checkpoint(None, &current_names, &[])?
         } else {
@@ -1313,15 +1314,13 @@ impl Core {
                 {
                     // 推进已有链：等在途检索租约结束，推进期间新的租约排队（见 `ChainGate`）。
                     let _writer = self.chain_gate.write();
+                    self.state.set_meta("checkpoint_id", None)?;
                     match self.api.checkpoint(
                         Some(id),
                         &plan.delta.added_blobs,
                         &plan.delta.deleted_blobs,
                     ) {
-                        Ok(result) => {
-                            advanced = true;
-                            result
-                        }
+                        Ok(result) => result,
                         Err(error) if error.status_code() == Some(404) => {
                             return Ok(Pushed::ChainLost { uploaded });
                         }
@@ -1340,23 +1339,14 @@ impl Core {
         };
         // 链里登记了、服务端却没有（或没就绪）的成员（查缺之后、checkpoint 之前被服务端清理掉，或被重新登记却没嵌入成功）：
         // 补传本地还有的文件、等就绪，再发 checkpoint 重新核验，直到本次全部成员都就绪才算完成。
-        match self.settle_checkpoint(committed, true) {
-            Ok((checkpoint_id, repaired)) => {
-                uploaded.extend(repaired);
-                uploaded.sort_unstable();
-                uploaded.dedup();
-                Ok(Pushed::Done {
-                    uploaded,
-                    checkpoint_id,
-                })
-            }
-            Err(error) => {
-                if advanced {
-                    let _ = self.state.set_meta("checkpoint_id", None);
-                }
-                Err(error)
-            }
-        }
+        let (checkpoint_id, repaired) = self.settle_checkpoint(committed, true)?;
+        uploaded.extend(repaired);
+        uploaded.sort_unstable();
+        uploaded.dedup();
+        Ok(Pushed::Done {
+            uploaded,
+            checkpoint_id,
+        })
     }
 
     /// 处理 checkpoint 响应里的缺失成员（服务端没有、或状态不是 ready）并循环核验：补传本地还有记录的文件、等就绪，
@@ -1371,10 +1361,20 @@ impl Core {
     ) -> ClientResult<(String, BTreeSet<String>)> {
         let mut repaired_all: BTreeSet<String> = BTreeSet::new();
         let mut current = first;
-        for _ in 0..MAX_REPAIR_ROUNDS {
+        // 子集链（不取写闸）按租约快照里的已提交名单建链：快照里应存在、当前状态库却已无法提供的成员不能当作可忽略。
+        let strict_local = !gate;
+        let mut rounds = 0;
+        loop {
+            // 先判断最新响应是否已完成，再判断轮数：最后一轮补完时不能误报不收敛。
             if current.missing_blob_names.is_empty() && !current.missing_has_more {
                 return Ok((current.new_checkpoint_id, repaired_all));
             }
+            if rounds >= MAX_REPAIR_ROUNDS {
+                return Err(ClientError::State(
+                    "checkpoint missing members did not converge".into(),
+                ));
+            }
+            rounds += 1;
             let missing: BTreeSet<String> = current.missing_blob_names.iter().cloned().collect();
             let local = self.state.present_blob_entries(&missing)?;
             let unrepairable: Vec<String> = missing
@@ -1383,6 +1383,12 @@ impl Core {
                 .cloned()
                 .collect();
             let repairable = missing.len() - unrepairable.len();
+            if strict_local && !unrepairable.is_empty() {
+                return Err(ClientError::State(format!(
+                    "subset checkpoint member {} is missing on the server and no longer available locally",
+                    unrepairable[0]
+                )));
+            }
             if repairable == 0 && !current.missing_has_more {
                 // 剩下的都是本地没有记录的名字：保持原有行为（跳过）。
                 return Ok((current.new_checkpoint_id, repaired_all));
@@ -1401,9 +1407,6 @@ impl Core {
                 .api
                 .checkpoint(Some(&current.new_checkpoint_id), &[], deleted)?;
         }
-        Err(ClientError::State(
-            "checkpoint missing members did not converge".into(),
-        ))
     }
 
     /// 按 Python 的规则把要上传的 blob 切批（≤max_upload_blobs 个、≤max_upload_bytes 字节），

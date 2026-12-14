@@ -29,9 +29,11 @@ use crate::lang::detect_language;
 /// 提取规则版本。1 = 早先「所有模式对所有语言生效」的规则；2 = 按语言分组（本模块说明）；
 /// 3 = 「不可能是定义名」的排除表按语言限定（Python/Go 等不再误删 `static`、`fn` 之类的合法定义名），
 /// JS/TS 标识符结尾支持 `$`；4 = JS/TS 声明模式的关键字与名字之间不再跨行（无分号写法里单独成行的 `type`
-/// 不会把下一行的 `const` 记成定义），排除表只对声明模式生效（非严格模式的 `var implements = 3` 照常提取）。
+/// 不会把下一行的 `const` 记成定义），排除表只对声明模式生效（非严格模式的 `var implements = 3` 照常提取）；
+/// 5 = 恢复保留字（`function` / `class` / `interface` / `enum` / `const enum`）后名字换行的合法写法，
+/// `const enum` 只由声明模式提取、绑定模式排除 `enum`（换行 / 夹注释时不再把 `enum` 记成变量名）。
 /// 只能增大：库里记录的已完成版本与它不同时，服务启动后在后台按新规则重写全部 blob 的符号。
-pub const SYMBOL_RULES_VERSION: i64 = 4;
+pub const SYMBOL_RULES_VERSION: i64 = 5;
 
 /// 词边界一律用 ASCII 版 `(?-u:\b)`：Unicode 版 `\b` 会让 regex 的 DFA 在遇到任何非 ASCII 字节（中文注释、
 /// 字符串里的 emoji）时放弃，整段退回逐位置回溯的慢路径（剖析里占索引 CPU 近 9%）。标识符本身只含 ASCII，
@@ -95,24 +97,27 @@ static PY_TYPE_ALIAS: Pattern =
     Lazy::new(|| compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]\n]*\])?\s*="));
 
 /// JS/TS 声明：`function/class/interface/type/enum/namespace`，可带 `export/default/declare/abstract/async`、
-/// `const enum`、生成器 `function*`。任意缩进都算（嵌套函数也是定义）。关键字与名字之间只允许空格 / 制表符，
-/// 不能跨行：无分号的写法 `const value =\n  type\nconst next = 2` 里单独成行的 `type` 不能把下一行的 `const` 当成名字。
+/// `const enum`、生成器 `function*`。任意缩进都算（嵌套函数也是定义）。`type` / `namespace` 是上下文关键字，
+/// 与名字之间只允许空格 / 制表符（语法上它们与名字之间也不能换行）：无分号的写法
+/// `const value =\n  type\nconst next = 2` 里单独成行的 `type` 不能把下一行的 `const` 当成名字。
+/// 其余是保留字（`function` / `class` / `interface` / `enum` / `const enum`），名字可以换到下一行
+/// （`export default function\nfetchValue() {}` 合法），所以后面用 `\s+`。
 static SCRIPT_DECL: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:declare[ \t]+)?(?:abstract[ \t]+)?(?:async[ \t]+)?(?:const[ \t]+enum|function\*?|class|interface|type|enum|namespace)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
+        r"(?m)^[ \t]*(?:export[ \t]+)?(?:default[ \t]+)?(?:declare[ \t]+)?(?:abstract[ \t]+)?(?:async[ \t]+)?(?:(?:const[ \t]+enum|function\*?|class|interface|enum)\s+|(?:type|namespace)[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 /// JS/TS 模块顶层的 `const/let/var`：只认顶格的行。函数体、`describe(() => { … })` 里的局部变量都有缩进；
 /// 切块保留原文缩进，所以按行首判断在 chunk 内同样成立。
 static SCRIPT_TOP_BINDING: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)^(?:declare[ \t]+)?(?:const[ \t]+enum[ \t]+|(?:const|let|var)[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)",
+        r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 /// `export const/let/var`：任意缩进（`namespace`/`declare module` 里的导出成员）。
 static SCRIPT_EXPORT_BINDING: Pattern = Lazy::new(|| {
     compile(
-        r"(?m)^[ \t]*export[ \t]+(?:declare[ \t]+)?(?:const[ \t]+enum[ \t]+|(?:const|let|var)[ \t]+)([A-Za-z_$][A-Za-z0-9_$]*)",
+        r"(?m)^[ \t]*export[ \t]+(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
     )
 });
 
@@ -289,6 +294,8 @@ const NOT_A_DEFINITION_NAME: &[&str] = &[
 /// 照常提取；`const enum Color` 由绑定模式自己跳过 `enum`（捕获 `Color`），不再靠排除表。
 /// `async`、`static`、`type` 等在 JS 里是合法的绑定名（`const async = require('async')`），不排除。
 const SCRIPT_DECL_REJECT: &[&str] = &["extends", "implements"];
+/// JS/TS 变量绑定模式在 `const enum` 之后换行 / 夹注释时会误捕的保留字 `enum`。
+const SCRIPT_BINDING_REJECT: &[&str] = &["enum"];
 /// C# 类型声明的关键字：`record struct` / `record class` 的可选部分回退时可能被捕获为名字；C# 标识符不带 `@`
 /// 时不可能是这两个关键字，排除没有误伤。
 const CSHARP_REJECT: &[&str] = &["class", "struct"];
@@ -325,7 +332,13 @@ static SCRIPT_RULES: Rules = Rules {
     definitions: &[&SCRIPT_DECL, &SCRIPT_TOP_BINDING, &SCRIPT_EXPORT_BINDING],
     methods: &[],
     reject: &[],
-    pattern_reject: &[(&SCRIPT_DECL, SCRIPT_DECL_REJECT)],
+    pattern_reject: &[
+        (&SCRIPT_DECL, SCRIPT_DECL_REJECT),
+        // `const enum Color`（名字在下一行、或夹着注释时更是如此）会让绑定模式把 `enum` 当成变量名；
+        // `enum` 是保留字，不可能是绑定名。`const enum` 本身由 `SCRIPT_DECL` 提取。
+        (&SCRIPT_TOP_BINDING, SCRIPT_BINDING_REJECT),
+        (&SCRIPT_EXPORT_BINDING, SCRIPT_BINDING_REJECT),
+    ],
 };
 static JAVA_RULES: Rules = Rules {
     endpoints: &[],
@@ -849,5 +862,19 @@ mod tests {
             ids(&s, SymbolKind::Definition),
             vec!["Config", "Foo", "bar"]
         );
+    }
+
+    /// 保留字后名字换行的合法写法照常提取；`const enum` 换行不会把 `enum` 记成变量名；
+    /// 上下文关键字 `type` 单独成行不会吞掉下一行的 `const`。
+    #[test]
+    fn 脚本_保留字后换行的声明与_const_enum() {
+        let src = "export default function\nfetchValue() { return 1 }\n\nexport class\nWidget {}\n\nexport const enum\nColor { Red }\n\nconst enum\nMode { A }\n\nexport const enum /* explanation */ Hidden { B }\nconst value =\n  type\nconst next = 2\n";
+        for path in ["a.ts", "a.js"] {
+            let defs = defs_of(path, src);
+            assert_has(&defs, &["fetchValue", "Widget", "Color", "Mode", "value", "next"]);
+            assert_lacks(&defs, &["enum"]);
+            // `type` 后不跨行：下一行的 `const` 不是定义名。
+            assert_lacks(&defs, &["const"]);
+        }
     }
 }
