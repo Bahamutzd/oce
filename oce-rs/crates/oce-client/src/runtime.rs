@@ -20,9 +20,6 @@
 //! （按平台路径分隔符分隔，对应 `--workspace-root`，可选的范围限制）与 `OCE_MAX_WORKSPACES`
 //! （同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`）。
 //!
-//! `OCE_MCP_FAST_REOPEN`（对应 `--fast-reopen`，默认关）：重新打开已有索引的工作区（MCP 重启、按需工作区被淘汰后再用）时，
-//! 首次全量对账完成前用状态库里上次提交、服务端确认仍存在的 checkpoint 先检索，结果附带「可能不含最近修改」的提示。
-//!
 //! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
 use std::path::PathBuf;
@@ -209,8 +206,6 @@ pub struct McpConfiguration {
     pub ondemand_roots: Vec<PathBuf>,
     /// Rust 版新增：同时保持活动的按需工作区上限（`--max-workspaces` / `OCE_MAX_WORKSPACES`，默认 8）。
     pub max_workspaces: usize,
-    /// Rust 版新增：快速重开（`--fast-reopen` / `OCE_MCP_FAST_REOPEN`，默认关）。
-    pub fast_reopen: bool,
 }
 
 /// `McpConfiguration::from_environment` 的显式参数（对应 `oce-client-mcp` 的命令行参数）。
@@ -229,7 +224,6 @@ pub struct McpOverrides {
     pub http_timeout: Option<Duration>,
     pub ondemand_roots: Option<Vec<PathBuf>>,
     pub max_workspaces: Option<usize>,
-    pub fast_reopen: Option<bool>,
 }
 
 impl McpConfiguration {
@@ -253,10 +247,6 @@ impl McpConfiguration {
                 "max-workspaces must be at least 1".into(),
             ));
         }
-        let fast_reopen = match overrides.fast_reopen {
-            Some(value) => value,
-            None => resolve_bool_option("OCE_MCP_FAST_REOPEN", false, env)?,
-        };
         let roots = resolve_mcp_roots(overrides.workspace_roots, env);
         let resolved_state_dir = resolve_path_option(
             overrides
@@ -348,7 +338,6 @@ impl McpConfiguration {
             log_level,
             ondemand_roots,
             max_workspaces,
-            fast_reopen,
         })
     }
 }
@@ -544,20 +533,6 @@ fn resolve_usize_option(name: &str, default: usize, env: EnvLookup<'_>) -> Clien
     }
 }
 
-/// 布尔开关：`1/true/yes/on` 为真，`0/false/no/off` 与空串为假（不区分大小写、去首尾空白），其它取值报错。
-fn resolve_bool_option(name: &str, default: bool, env: EnvLookup<'_>) -> ClientResult<bool> {
-    let Some(raw) = env(name) else {
-        return Ok(default);
-    };
-    match py_strip(&raw).to_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "" | "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(ClientError::Configuration(format!(
-            "{name} must be one of: 1, 0, true, false, yes, no, on, off"
-        ))),
-    }
-}
-
 fn resolve_float_option(
     value: Option<f64>,
     name: &str,
@@ -690,7 +665,6 @@ mod tests {
         assert_eq!(config.initial_sync, InitialSync::Background);
         assert_eq!(config.ready_timeout, Duration::from_secs(3));
         assert_eq!(config.log_level, "warning");
-        assert!(!config.fast_reopen);
 
         let error = McpConfiguration::from_environment_with(
             McpOverrides {
@@ -713,48 +687,5 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("initial-sync must be one of"));
-    }
-
-    #[test]
-    fn fast_reopen_switch_parsing() {
-        let dir = tempfile::tempdir().unwrap();
-        let parse = |pairs: &[(&str, &str)], flag: Option<bool>| {
-            let env = env_of(pairs);
-            McpConfiguration::from_environment_with(
-                McpOverrides {
-                    workspace_roots: Some(vec![dir.path().to_path_buf()]),
-                    fast_reopen: flag,
-                    ..Default::default()
-                },
-                &|k| env.get(k).cloned(),
-            )
-        };
-        assert!(!parse(&[], None).unwrap().fast_reopen);
-        for on in ["1", "true", " Yes ", "ON"] {
-            assert!(
-                parse(&[("OCE_MCP_FAST_REOPEN", on)], None)
-                    .unwrap()
-                    .fast_reopen
-            );
-        }
-        for off in ["", "0", "false", "No", "off"] {
-            assert!(
-                !parse(&[("OCE_MCP_FAST_REOPEN", off)], None)
-                    .unwrap()
-                    .fast_reopen
-            );
-        }
-        // 命令行参数优先于环境变量。
-        assert!(
-            parse(&[("OCE_MCP_FAST_REOPEN", "0")], Some(true))
-                .unwrap()
-                .fast_reopen
-        );
-        let error = parse(&[("OCE_MCP_FAST_REOPEN", "maybe")], None).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("OCE_MCP_FAST_REOPEN must be one of")
-        );
     }
 }

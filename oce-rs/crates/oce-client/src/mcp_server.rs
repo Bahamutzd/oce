@@ -218,8 +218,6 @@ pub struct ServerOptions {
     pub home_dir: Option<PathBuf>,
     /// Rust 版新增：按需工作区默认状态目录（无 `state_dir` 时使用）；`None` 为 `~/.oce/client-state`。
     pub ondemand_state_dir: Option<PathBuf>,
-    /// Rust 版新增：快速重开（`--fast-reopen` / `OCE_MCP_FAST_REOPEN`，默认关）。见 [`WorkspaceIndexer::with_fast_reopen`]。
-    pub fast_reopen: bool,
 }
 
 impl Default for ServerOptions {
@@ -236,7 +234,6 @@ impl Default for ServerOptions {
             home_dir: None,
             max_workspaces: DEFAULT_MAX_WORKSPACES,
             ondemand_state_dir: None,
-            fast_reopen: false,
         }
     }
 }
@@ -266,7 +263,6 @@ struct Core {
     base_settings: ClientSettings,
     backend_factory: BackendFactory,
     debounce_ms: u64,
-    fast_reopen: bool,
     ondemand: Arc<Mutex<OnDemand>>,
     /// 常驻清理线程（只在启用按需索引时创建）：淘汰不再创建任何线程。
     reaper: Option<Reaper>,
@@ -659,11 +655,10 @@ pub fn create_server(
         );
         indexers.insert(
             root.clone(),
-            Arc::new(WorkspaceIndexer::with_fast_reopen(
+            Arc::new(WorkspaceIndexer::new(
                 root_settings,
                 backend,
                 options.debounce_ms,
-                options.fast_reopen,
             )),
         );
     }
@@ -710,7 +705,6 @@ pub fn create_server(
             base_settings: settings.clone(),
             backend_factory,
             debounce_ms: options.debounce_ms,
-            fast_reopen: options.fast_reopen,
             ondemand,
             reaper,
         }),
@@ -996,12 +990,7 @@ impl OceMcpServer {
         settings.root = requested.clone();
         settings.state_path = Some(state_path(&core.ondemand_state_dir, &requested));
         let backend = (core.backend_factory)(&settings);
-        let indexer = Arc::new(WorkspaceIndexer::with_fast_reopen(
-            settings,
-            backend,
-            core.debounce_ms,
-            core.fast_reopen,
-        ));
+        let indexer = Arc::new(WorkspaceIndexer::new(settings, backend, core.debounce_ms));
         let gate = Arc::new(Semaphore::new(MAX_CONCURRENT_CALLS_PER_WORKSPACE));
         let inflight = Arc::new(AtomicUsize::new(1));
         table.entries.insert(
@@ -1236,9 +1225,9 @@ impl ServerHandler for OceMcpServer {
             match waited {
                 Some(acquired) => acquired.ok(),
                 None => {
-                    // 预算耗尽仍未拿到名额：索引未就绪就按 indexing 返回；已就绪（或可按快速重开检索）
-                    // 则只是名额被其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
-                    if !indexer.can_retrieve() {
+                    // 预算耗尽仍未拿到名额：索引未就绪就按 indexing 返回；已就绪则只是名额被
+                    // 其它检索占用，继续排队（与旧版检索在 context 锁上排队的语义一致）。
+                    if !indexer.is_ready() {
                         early_payload = Some(indexer.unready_payload(indexer.unready_status()));
                         None
                     } else {
@@ -1363,7 +1352,6 @@ pub fn server_options(configuration: &McpConfiguration) -> ServerOptions {
         log_level: configuration.log_level.clone(),
         ondemand_roots: configuration.ondemand_roots.clone(),
         max_workspaces: configuration.max_workspaces,
-        fast_reopen: configuration.fast_reopen,
         ..ServerOptions::default()
     }
 }
@@ -1440,12 +1428,6 @@ pub struct McpArgs {
     /// (its state file is kept) (OCE_MAX_WORKSPACES, default 8)
     #[arg(long = "max-workspaces")]
     pub max_workspaces: Option<usize>,
-    /// (Rust 版新增) when a workspace with an existing index is reopened (MCP restart, on-demand workspace evicted
-    /// and used again), answer the first retrievals from the last synchronized checkpoint while the full
-    /// reconciliation runs in the background; such results carry a note that they may miss the latest changes
-    /// (OCE_MCP_FAST_REOPEN, default off)
-    #[arg(long = "fast-reopen")]
-    pub fast_reopen: bool,
 }
 
 /// Python `mcp_configuration_from_args` 的第一半：命令行参数 → `McpOverrides`。
@@ -1475,7 +1457,6 @@ pub fn overrides_from_args(args: &McpArgs) -> ClientResult<McpOverrides> {
         http_timeout,
         ondemand_roots: (!args.workspace_root.is_empty()).then(|| args.workspace_root.clone()),
         max_workspaces: args.max_workspaces,
-        fast_reopen: args.fast_reopen.then_some(true),
     })
 }
 

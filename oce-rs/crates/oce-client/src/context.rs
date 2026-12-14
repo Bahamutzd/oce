@@ -257,35 +257,6 @@ impl Drop for RetrievalLease {
     }
 }
 
-/// 状态库里最近一次同步提交、且服务端确认仍存在的 checkpoint（MCP 快速重开用）：
-/// 不等本次进程的首次全量对账，直接用它检索；结果可能不含离线期间的修改。
-pub struct CommittedCheckpoint {
-    core: Arc<Core>,
-    checkpoint_id: String,
-    generation: i64,
-}
-
-impl CommittedCheckpoint {
-    pub fn checkpoint_id(&self) -> &str {
-        &self.checkpoint_id
-    }
-
-    pub fn generation(&self) -> i64 {
-        self.generation
-    }
-
-    /// 取一份检索租约：不需要操作锁（后台同步可以正在对账）；同步正在推进这条链时等它推进完。
-    pub fn lease(&self) -> RetrievalLease {
-        self.core.chain_gate.acquire_read();
-        RetrievalLease {
-            core: Arc::clone(&self.core),
-            checkpoint_id: Some(self.checkpoint_id.clone()),
-            added_blobs: Vec::new(),
-            generation: self.generation,
-        }
-    }
-}
-
 struct Core {
     root: PathBuf,
     api: Box<dyn BlobApi>,
@@ -469,27 +440,6 @@ impl WorkspaceContext {
         let _guard = self.core.lock_ops();
         self.core
             .retrieve_after_lost(query, scope, lost_checkpoint_id)
-    }
-
-    /// 快速重开（`OCE_MCP_FAST_REOPEN`）用：状态库里有最近一次同步提交的 checkpoint（`synced_generation == generation`），
-    /// 且服务端确认这条链仍在（空名单 blob-status，与无变化同步的校验相同）时返回它，否则 `None`（照常等同步）。
-    pub fn committed_checkpoint(&mut self) -> ClientResult<Option<CommittedCheckpoint>> {
-        let _guard = self.core.lock_ops();
-        let synced = self.core.state.get_meta("synced_generation")?;
-        if synced.is_none() || synced != self.core.state.get_meta("generation")? {
-            return Ok(None);
-        }
-        let Some(checkpoint_id) = self.core.state.get_meta("checkpoint_id")? else {
-            return Ok(None);
-        };
-        if self.core.checkpoint_missing(&checkpoint_id)? {
-            return Ok(None);
-        }
-        Ok(Some(CommittedCheckpoint {
-            core: Arc::clone(&self.core),
-            checkpoint_id,
-            generation: self.core.synced_generation()?,
-        }))
     }
 
     /// Python `start_watching`：启动后台监听，文件变化后在监听线程里按变更路径同步。
