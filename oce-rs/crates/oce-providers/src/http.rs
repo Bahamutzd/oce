@@ -1296,8 +1296,16 @@ mod tests {
         // 已有 6 KiB，下一块又是 6 KiB：只复制 2 KiB，缓冲区从不超过 8 KiB。
         let mut body = Vec::with_capacity(DRAIN_LIMIT_BYTES);
         let reserved = body.capacity();
-        assert!(!append_capped(&mut body, &[b'a'; 6 * 1024], DRAIN_LIMIT_BYTES));
-        assert!(append_capped(&mut body, &[b'b'; 6 * 1024], DRAIN_LIMIT_BYTES));
+        assert!(!append_capped(
+            &mut body,
+            &[b'a'; 6 * 1024],
+            DRAIN_LIMIT_BYTES
+        ));
+        assert!(append_capped(
+            &mut body,
+            &[b'b'; 6 * 1024],
+            DRAIN_LIMIT_BYTES
+        ));
         assert_eq!(body.len(), DRAIN_LIMIT_BYTES);
         assert_eq!(body.capacity(), reserved, "不应为整块扩容");
         assert_eq!(body.iter().filter(|&&b| b == b'b').count(), 2 * 1024);
