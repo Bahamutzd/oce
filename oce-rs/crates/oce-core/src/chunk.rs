@@ -121,9 +121,15 @@ impl LocatedChunk {
     /// 本出现位置的嵌入输入指纹：与 `embed_key(fingerprint, &self.embedding_text())` 逐位相同，
     /// 但按同样的字节顺序直接喂给哈希，不拼接嵌入文本。
     pub fn embed_key(&self, fingerprint: &str) -> EmbedKey {
+        self.embed_key_at(fingerprint, &self.path)
+    }
+
+    /// 假设本出现位置的文件路径是 `path` 时的嵌入输入指纹（只换 `File:` 行，作用域与正文不变）。
+    /// 跨前缀复用用它算「同一文件在下层项目里的相对路径」对应的指纹。
+    pub fn embed_key_at(&self, fingerprint: &str, path: &str) -> EmbedKey {
         let mut h = embed_key_hasher(fingerprint);
         h.update(b"File: ");
-        h.update(self.path.as_bytes());
+        h.update(path.as_bytes());
         if let Some(scope) = self.scope.as_deref().filter(|s| !s.is_empty()) {
             h.update(b"\nScope: ");
             h.update(scope.as_bytes());
@@ -258,6 +264,8 @@ mod tests {
             ..base.clone()
         };
         assert_ne!(base.embed_key("fp"), renamed.embed_key("fp"));
+        assert_eq!(base.embed_key_at("fp", "src/b.py"), renamed.embed_key("fp"));
+        assert_eq!(renamed.embed_key_at("fp", "src/a.py"), base.embed_key("fp"));
         let edited = LocatedChunk {
             content: "print(2)\n".into(),
             ..base.clone()

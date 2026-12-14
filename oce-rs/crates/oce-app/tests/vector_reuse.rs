@@ -398,3 +398,105 @@ async fn embedding_config_change_disables_reuse() {
     .await;
     assert_eq!(counts(rec.take()), (1, 0), "换回原配置");
 }
+
+/// 上传一个文件，返回 blob 名。
+async fn upload_one_at(c: &Container, path: &str, content: &str) -> String {
+    c.retrieval
+        .batch_upload(
+            vec![BlobUpload {
+                path: path.into(),
+                content: content.into(),
+            }],
+            None,
+        )
+        .await
+        .unwrap()
+        .blob_names
+        .remove(0)
+}
+
+/// 跨前缀复用（`EMBED_REUSE_ACROSS_PREFIX`）：先以下层项目 S 为根建索引（`src/service.py`），再以包含它的
+/// 上层目录 X 建索引（`dtp_web/src/service.py`，blob 名不同）。开关开时 X 里这个文件的片段不再嵌入（复用 S 的向量，
+/// 逐位相同）、路径向量照常嵌入新路径；前缀不是整段目录（`xsrc/service.py`）不复用；开关关时与以前一致（全部嵌入）。
+#[tokio::test]
+async fn prefix_reuse_shares_chunk_vectors_but_not_path_vectors() {
+    let content = file([0; 6], false);
+    let counts = |sent: Vec<String>| {
+        let chunks = sent.iter().filter(|t| is_chunk_text(t)).count();
+        (chunks, sent.len() - chunks)
+    };
+    for enabled in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, rec) = spawn_model().await;
+        let c = build(dir.path(), &base, |s| {
+            s.embedding.reuse_across_prefix = enabled;
+        })
+        .await;
+        let s_name = upload_one_at(&c, "src/service.py", &content).await;
+        let (chunks, paths) = counts(rec.take());
+        assert!(chunks >= NAMES.len());
+        assert_eq!(paths, 1);
+
+        let x_name = upload_one_at(&c, "dtp_web/src/service.py", &content).await;
+        let sent = counts(rec.take());
+        let vector_set = |name: &str| {
+            let mut v: Vec<Vec<u8>> = raw_vectors(dir.path(), name)
+                .0
+                .into_iter()
+                .map(|(_, vector)| vector)
+                .collect();
+            v.sort();
+            v
+        };
+        if enabled {
+            assert_eq!(sent, (0, 1), "片段复用下层项目的向量，路径向量照常嵌入");
+            assert_eq!(
+                vector_set(&x_name),
+                vector_set(&s_name),
+                "复用的向量逐位相同"
+            );
+        } else {
+            assert_eq!(sent, (chunks, 1), "开关关：全部嵌入");
+        }
+        let (_, x_paths) = raw_vectors(dir.path(), &x_name);
+        assert_eq!(x_paths.len(), 1);
+        let hits = c
+            .retrieval
+            .retrieve("compute_charlie factor", None, vec![x_name], vec![])
+            .await
+            .unwrap();
+        assert!(
+            hits.formatted_retrieval
+                .contains("Path: dtp_web/src/service.py"),
+            "{}",
+            hits.formatted_retrieval
+        );
+        rec.take();
+
+        // 前缀不是整段目录：`xsrc/service.py` 去掉前导目录只得到 `service.py`，不会命中 `src/service.py`。
+        upload_one_at(&c, "xsrc/service.py", &content).await;
+        assert_eq!(counts(rec.take()), (chunks, 1), "非整段目录前缀不复用");
+
+        let reuse = c
+            .admin
+            .storage_report()
+            .await
+            .unwrap()
+            .vector
+            .unwrap()
+            .embed_reuse
+            .unwrap();
+        let expected = if enabled { chunks as i64 } else { 0 };
+        assert_eq!(reuse.chunk_prefix_reused, expected, "{reuse:?}");
+        assert_eq!(reuse.chunk_reused, 0, "{reuse:?}");
+        assert_eq!(
+            reuse.saved_embeddings,
+            reuse.chunk_reused
+                + reuse.chunk_deduped
+                + reuse.chunk_prefix_reused
+                + reuse.path_reused
+                + reuse.path_deduped
+        );
+        c.shutdown().await;
+    }
+}

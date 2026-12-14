@@ -343,13 +343,16 @@ pub struct EmbedReuseStat {
     pub chunk_reused: i64,
     /// 同轮去重：与同轮另一位置嵌入输入相同、共用其结果的 chunk 数。
     pub chunk_deduped: i64,
+    /// 跨前缀复用（`EMBED_REUSE_ACROSS_PREFIX`）：精确指纹没命中，但下层项目里同一文件（新路径去掉若干
+    /// 前导目录）的嵌入输入除 `File:` 行外完全相同，复用其向量的 chunk 数（不计入 `chunk_reused`）。
+    pub chunk_prefix_reused: i64,
     /// 实际送去模型的 chunk 文本数。
     pub chunk_embedded: i64,
     pub path_lookups: i64,
     pub path_reused: i64,
     pub path_deduped: i64,
     pub path_embedded: i64,
-    /// 节省的模型输入条数 = 四类复用 / 去重之和。
+    /// 节省的模型输入条数 = 各类复用 / 去重之和。
     pub saved_embeddings: i64,
 }
 
@@ -359,13 +362,17 @@ impl EmbedReuseStat {
         self.chunk_lookups += other.chunk_lookups;
         self.chunk_reused += other.chunk_reused;
         self.chunk_deduped += other.chunk_deduped;
+        self.chunk_prefix_reused += other.chunk_prefix_reused;
         self.chunk_embedded += other.chunk_embedded;
         self.path_lookups += other.path_lookups;
         self.path_reused += other.path_reused;
         self.path_deduped += other.path_deduped;
         self.path_embedded += other.path_embedded;
-        self.saved_embeddings =
-            self.chunk_reused + self.chunk_deduped + self.path_reused + self.path_deduped;
+        self.saved_embeddings = self.chunk_reused
+            + self.chunk_deduped
+            + self.chunk_prefix_reused
+            + self.path_reused
+            + self.path_deduped;
     }
 }
 

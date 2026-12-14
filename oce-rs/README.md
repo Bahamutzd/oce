@@ -222,6 +222,11 @@ docker compose up -d --build
   同一配置下复用的向量与重新嵌入逐位相同（确定性假模型端到端验证），换模型、维度、切段参数、路径或作用域都不会命中。
   升级前写入的行没有指纹，文件改动一次之后开始受益。关闭时送模型的输入与旧版完全一致（新行照样记指纹）。
   `/admin/reports/storage` 的 `vector.embed_reuse` 给出复用、同轮去重、实际嵌入条数与节省的嵌入条数。
+- `EMBED_REUSE_ACROSS_PREFIX`（默认关闭，需同时开 `EMBED_REUSE_VECTORS`）：上层目录复用下层已建索引的片段向量。
+  例如先以 `S` 为根建过索引（`src/a.vue`），再为包含它的上层目录建索引（`dtp_web/src/a.vue`）：精确指纹没命中的片段，
+  若旧路径是新路径去掉若干整段前导目录（`xsrc/a.vue` 不算 `src/a.vue` 的上层）、且嵌入输入除 `File:` 行外完全相同，
+  就复用旧向量（新行记的是旧输入的指纹，精确复用不受影响）。路径向量不跨前缀复用。复用的向量来自 `File:` 行不同的输入，
+  会改变检索结果，精度待实测；条数见 `vector.embed_reuse.chunk_prefix_reused`。
 - `OCE_VECTOR_DEDUP_CONTENT`（默认开启）/ `OCE_VECTOR_VACUUM_AFTER_DEDUP`（默认开启）：元数据库是 SQLite 文件时，个人模式向量库
   不再重复保存 chunk 正文，检索命中后按 content_hash 从元数据库 `chunks` 表批量回读（扫描线程内同步、预编译语句，结果逐位不变）。
   存量由后台任务在线分批去掉（每批 1000 行一个短写事务、批间放开写入，游标存在向量库 `oce_meta` 表，可中断、重启接着做），

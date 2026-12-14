@@ -69,6 +69,8 @@ pub struct IndexingService {
     /// 增量复用向量（`EMBED_REUSE_VECTORS`）：嵌入输入与向量库里已有行逐字相同（同一嵌入配置）的
     /// chunk 出现位置 / 路径直接复用原始向量，同一轮里相同的输入只嵌入一次。见 [`Self::with_vector_reuse`]。
     reuse_vectors: bool,
+    /// 跨前缀复用 chunk 向量（`EMBED_REUSE_ACROSS_PREFIX`，见 [`Self::with_prefix_reuse`]）。
+    reuse_across_prefix: bool,
     /// 正在 `embed_pending` 中的 blob 占用表：同一进程内同一 blob 不并发嵌入，避免重复工作。
     /// 跨进程（多实例）的正确性由条件状态更新（`mark_status_if`）兜底。
     in_flight: Arc<InFlight>,
@@ -156,6 +158,7 @@ impl IndexingService {
             embed_concurrency: DEFAULT_EMBED_CONCURRENCY,
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
             reuse_vectors: DEFAULT_REUSE_VECTORS,
+            reuse_across_prefix: false,
             in_flight: Arc::new(InFlight::default()),
         }
     }
@@ -186,6 +189,18 @@ impl IndexingService {
     #[must_use]
     pub fn with_vector_reuse(mut self, enabled: bool) -> Self {
         self.reuse_vectors = enabled;
+        self
+    }
+
+    /// 跨前缀复用 chunk 向量的开关（取 `embedding.reuse_across_prefix`，默认关闭；只在增量复用开启时生效）。
+    ///
+    /// 场景：下层项目 S 已建好索引（路径相对 S，如 `src/a.vue`），之后为包含它的上层目录 X 建索引（同一文件的路径
+    /// 是 `dtp_web/src/a.vue`，blob 名不同）。精确指纹没命中的 chunk，依次（先长后短）把自己的路径去掉整段前导目录
+    /// 当作旧路径，算出「只换 `File:` 行」的指纹去查：命中就复用那条向量。新行记的是产出该向量的输入（旧路径）的指纹，
+    /// 精确复用因此仍只在逐字相同的输入之间发生。路径向量不跨前缀复用（照常嵌入新路径）。
+    #[must_use]
+    pub fn with_prefix_reuse(mut self, enabled: bool) -> Self {
+        self.reuse_across_prefix = enabled;
         self
     }
 
@@ -724,12 +739,24 @@ impl IndexingService {
                 HashMap::new()
             }
         };
+        let mut prefixed = if self.reuse_across_prefix {
+            self.lookup_across_prefix(&located, &keys, &found, &fingerprint)
+                .await
+        } else {
+            HashMap::new()
+        };
         let mut reused = Vec::new();
         let mut units: Vec<EmbedUnit> = Vec::new();
         let mut first: HashMap<EmbedKey, usize> = HashMap::new();
-        for (chunk, key) in located.into_iter().zip(keys) {
+        for (i, (chunk, key)) in located.into_iter().zip(keys).enumerate() {
             if let Some(vector) = found.get(&key) {
                 reused.push(vector_item(chunk, vector.clone(), Some(key)));
+                continue;
+            }
+            if let Some((old_key, vector)) = prefixed.remove(&i) {
+                // 新行记产出该向量的输入（下层路径）的指纹：精确复用只在逐字相同的输入之间发生。
+                reused.push(vector_item(chunk, vector, Some(old_key)));
+                stat.chunk_prefix_reused += 1;
                 continue;
             }
             match first.entry(key) {
@@ -744,7 +771,7 @@ impl IndexingService {
                 }
             }
         }
-        stat.chunk_reused = count(reused.len());
+        stat.chunk_reused = count(reused.len()) - stat.chunk_prefix_reused;
         stat.chunk_deduped = count(units.iter().map(|u| u.copies.len()).sum());
         ChunkPlan {
             reused,
@@ -752,6 +779,45 @@ impl IndexingService {
             fingerprint: Some(fingerprint),
             stat,
         }
+    }
+
+    /// 跨前缀查找：精确指纹没命中的 chunk，把路径依次去掉整段前导目录作为下层项目里的旧路径，按「只换 `File:` 行」
+    /// 的指纹查向量库。返回 located 下标 → (命中的旧指纹, 向量)，同一 chunk 有多个候选命中时取最长的旧路径。
+    /// 查询失败只记日志（照常嵌入）。
+    async fn lookup_across_prefix(
+        &self,
+        located: &[LocatedChunk],
+        keys: &[EmbedKey],
+        found: &HashMap<EmbedKey, Vec<f32>>,
+        fingerprint: &str,
+    ) -> HashMap<usize, (EmbedKey, Vec<f32>)> {
+        let candidates: Vec<(usize, EmbedKey)> = located
+            .iter()
+            .zip(keys)
+            .enumerate()
+            .filter(|(_, (_, key))| !found.contains_key(*key))
+            .flat_map(|(i, (chunk, _))| {
+                prefix_stripped_paths(&chunk.path)
+                    .map(move |old| (i, chunk.embed_key_at(fingerprint, old)))
+            })
+            .collect();
+        let mut out = HashMap::new();
+        if candidates.is_empty() {
+            return out;
+        }
+        let lookup: Vec<EmbedKey> = candidates.iter().map(|(_, key)| *key).collect();
+        match self.vector_index.vectors_by_embed_keys(&lookup).await {
+            Ok(hits) => {
+                // 候选按旧路径从长到短排列，先到先得即取最长的。
+                for (i, key) in candidates {
+                    if let Some(vector) = hits.get(&key) {
+                        out.entry(i).or_insert_with(|| (key, vector.clone()));
+                    }
+                }
+            }
+            Err(error) => warn!("跨前缀查已有向量失败，本轮照常嵌入: {error}"),
+        }
+        out
     }
 
     async fn mark_failed(&self, blobs: &mut [Blob], error: &OceError) {
@@ -1017,6 +1083,14 @@ fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// 路径去掉整段前导目录后的各个后缀，从长到短：`a/b/c.vue` → `b/c.vue`、`c.vue`。
+/// 只在 `/` 处切，`xsrc/a.vue` 不会得到 `src/a.vue`。
+fn prefix_stripped_paths(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/')
+        .map(move |(i, _)| &path[i + 1..])
+        .filter(|rest| !rest.is_empty())
+}
+
 /// 句柄 drop 时中止后台任务。
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -1028,4 +1102,18 @@ impl Drop for AbortOnDrop {
 
 fn byte_len(content: &str) -> i64 {
     i64::try_from(content.len()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prefix_stripped_paths;
+
+    #[test]
+    fn prefix_stripped_paths_cut_only_at_whole_directories() {
+        let all = |p| prefix_stripped_paths(p).collect::<Vec<_>>();
+        assert_eq!(all("dtp_web/src/a.vue"), ["src/a.vue", "a.vue"]);
+        assert_eq!(all("xsrc/a.vue"), ["a.vue"]);
+        assert!(all("a.vue").is_empty());
+        assert!(all("dir/").is_empty());
+    }
 }

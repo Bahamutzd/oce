@@ -246,7 +246,8 @@ impl Container {
             .with_path_cleanup(backend.paths.clone())
             .with_embed_concurrency(settings.embedding.max_concurrency)
             .with_embed_batch_size(settings.embedding.chunk_batch_size)
-            .with_vector_reuse(settings.embedding.reuse_vectors),
+            .with_vector_reuse(settings.embedding.reuse_vectors)
+            .with_prefix_reuse(settings.embedding.reuse_across_prefix),
         );
 
         // 队列与 worker：个人模式（worker.enabled=false）不建队列，上传走同步嵌入。
