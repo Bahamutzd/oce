@@ -140,7 +140,8 @@ pub async fn downgrade_to_v7(pool: &DbPool, apply: bool) -> OceResult<DowngradeR
     .map_err(OceError::infra)?
     .ok_or_else(|| {
         OceError::Conflict(
-            "数据库里没有迁移记录表 _sqlx_migrations，不是 OCE 的元数据库（检查 DB_URL）".to_owned(),
+            "数据库里没有迁移记录表 _sqlx_migrations，不是 OCE 的元数据库（检查 DB_URL）"
+                .to_owned(),
         )
     })?;
     if let Some(version) = probe.dirty {
@@ -199,12 +200,12 @@ mod tests {
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
+    /// `pragma_foreign_key_list` 的 (id, seq, table, from, to, on_update, on_delete)。
+    type ForeignKey = (i64, i64, String, String, Option<String>, String, String);
+
     fn temp_dir(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!(
-            "oce-db-downgrade-{tag}-{}-{n}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("oce-db-downgrade-{tag}-{}-{n}", std::process::id()))
     }
 
     /// 模拟旧二进制的迁移器：把本 crate 里版本 ≤ 7 的 SQLite 迁移文件拷到 `dir` 再按目录加载
@@ -216,11 +217,7 @@ mod tests {
         for entry in std::fs::read_dir(&src).unwrap() {
             let entry = entry.unwrap();
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(version) = name
-                .split('_')
-                .next()
-                .and_then(|v| v.parse::<i64>().ok())
-            else {
+            let Some(version) = name.split('_').next().and_then(|v| v.parse::<i64>().ok()) else {
                 continue;
             };
             if version <= LEGACY_SCHEMA_VERSION {
@@ -269,7 +266,7 @@ mod tests {
             for column in columns {
                 out.push(format!("  column {column:?}"));
             }
-            let fks: Vec<(i64, i64, String, String, Option<String>, String, String)> =
+            let fks: Vec<ForeignKey> =
                 sqlx::query_as(&format!(
                     "SELECT id, seq, \"table\", \"from\", \"to\", on_update, on_delete \
                      FROM pragma_foreign_key_list('{name}') ORDER BY id, seq"
@@ -355,12 +352,19 @@ mod tests {
         assert_eq!(plan.statements.len(), 3, "{plan:?}");
         assert!(!plan.applied);
         assert_eq!(
-            count(&a, "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8").await,
+            count(
+                &a,
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8"
+            )
+            .await,
             1
         );
         assert_eq!(
-            count(&a, "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'")
-                .await,
+            count(
+                &a,
+                "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'"
+            )
+            .await,
             1
         );
 
@@ -385,11 +389,19 @@ mod tests {
         // 再次升级：0008 重新应用，已有链回填 last_used_at。
         migrate(&pool).await.unwrap();
         assert_eq!(
-            count(&a, "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8").await,
+            count(
+                &a,
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8"
+            )
+            .await,
             1
         );
         assert_eq!(
-            count(&a, "SELECT COUNT(*) FROM chains WHERE last_used_at IS NOT NULL").await,
+            count(
+                &a,
+                "SELECT COUNT(*) FROM chains WHERE last_used_at IS NOT NULL"
+            )
+            .await,
             1
         );
         let _ = std::fs::remove_dir_all(dir);
@@ -421,8 +433,11 @@ mod tests {
         let err = downgrade_to_v7(&pool, true).await.unwrap_err();
         assert!(err.to_string().contains('9'), "{err}");
         assert_eq!(
-            count(&a, "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'")
-                .await,
+            count(
+                &a,
+                "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'"
+            )
+            .await,
             1,
             "拒绝时不改库"
         );
@@ -430,9 +445,16 @@ mod tests {
             .execute(&a)
             .await
             .unwrap();
-        assert!(downgrade_to_v7(&pool, true).await.is_err(), "失败未清理的迁移");
+        assert!(
+            downgrade_to_v7(&pool, true).await.is_err(),
+            "失败未清理的迁移"
+        );
         assert_eq!(
-            count(&a, "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8").await,
+            count(
+                &a,
+                "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8"
+            )
+            .await,
             1
         );
 
