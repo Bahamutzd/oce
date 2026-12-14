@@ -21,7 +21,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::embed_throttle::{BatchGate, EmbedThrottle, ThrottleConfig};
 use crate::http::{
     AttemptGate, QUERY_ERROR_BODY_TIMEOUT, RetryPolicy, WarmTarget, client_for_proxy,
-    send_with_retry_gated,
+    note_query_activity, send_with_retry_gated,
 };
 use crate::usage::UsageReporter;
 
@@ -628,6 +628,11 @@ impl OpenAIEmbedder {
             gate.as_ref().map(|g| g as &dyn AttemptGate),
             error_body_within,
             || {
+                if !use_document_permits {
+                    // 查询路径每次真实 HTTP 尝试（缓存命中与 single-flight 跟随者走不到这里）：
+                    // 连接预热据此判断查询连接是否空闲，口径与渠道池一致。
+                    note_query_activity();
+                }
                 self.client
                     .post(&self.config.endpoint)
                     .bearer_auth(&self.config.api_key)

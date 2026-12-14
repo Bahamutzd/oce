@@ -28,7 +28,7 @@ use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig
 use crate::embedder::{
     EmbedderConfig, OpenAIEmbedder, default_input_types, default_query_instruction,
 };
-use crate::http::{WarmTarget, client_for_proxy, note_query_activity};
+use crate::http::{WarmTarget, client_for_proxy};
 use crate::intent::{OpenAIIntentProvider, TypeSafeIntentConfig, TypeSafeIntentProvider};
 use crate::llm_client::{LLMClientConfig, OpenAICompatibleLLMClient};
 use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
@@ -431,12 +431,7 @@ impl Embedder for CredentialConfiguredEmbedder {
     }
 
     async fn embed_query(&self, text: &str) -> OceResult<Vec<f32>> {
-        let delegate = self.delegate().await?;
-        if matches!(delegate.as_ref(), EmbedderDelegate::Single(_)) {
-            // 单条模式没有渠道池记录真实请求：在入口记查询路径活动（渠道池在每次真实 HTTP 尝试时记）。
-            note_query_activity();
-        }
-        delegate.embed_query(text).await
+        self.delegate().await?.embed_query(text).await
     }
 }
 
@@ -644,24 +639,13 @@ impl CredentialConfiguredReranker {
 impl Reranker for CredentialConfiguredReranker {
     async fn rerank(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<Vec<SearchHit>> {
         let delegate = self.delegate.get_or_init(|| self.build()).await?;
-        delegate.note_activity();
         delegate.reranker.rerank(query, hits).await
     }
 
     /// 原样转发委托（单条凭据重排器、分组渠道池或 Noop）显式报告的评分状态。
     async fn rerank_checked(&self, query: &str, hits: Vec<SearchHit>) -> OceResult<RerankOutcome> {
         let delegate = self.delegate.get_or_init(|| self.build()).await?;
-        delegate.note_activity();
         delegate.reranker.rerank_checked(query, hits).await
-    }
-}
-
-impl RerankerDelegate {
-    /// 单条模式没有渠道池记录真实请求：在入口记查询路径活动（渠道池在每次真实 HTTP 尝试时记）。
-    fn note_activity(&self) {
-        if self.pool.is_none() && !self.warm.is_empty() {
-            note_query_activity();
-        }
     }
 }
 

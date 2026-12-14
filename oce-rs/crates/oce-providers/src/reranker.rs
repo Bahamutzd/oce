@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::channel_pool::AttemptFailure;
-use crate::http::{client_for_proxy, retry_after, truncate};
+use crate::http::{client_for_proxy, note_query_activity, retry_after, truncate};
 use crate::rerank_cache::{RerankCache, cache_key, round_score};
 use crate::usage::UsageReporter;
 
@@ -284,6 +284,8 @@ impl OpenAIReranker {
     }
 
     async fn request(&self, query: &str, documents: &[String]) -> Result<Value, String> {
+        // 单条模式真正发重排请求（缓存命中走不到这里）：连接预热据此判断查询连接是否空闲，口径与渠道池一致。
+        note_query_activity();
         post_rerank(
             &self.client,
             &self.config.endpoint,
