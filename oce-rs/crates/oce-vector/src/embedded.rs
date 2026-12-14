@@ -84,7 +84,7 @@ const MIGRATE_RETRY_PAUSE: Duration = Duration::from_secs(5);
 /// 停机时等后台正文迁移收尾的上限。
 const CONTENT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// `oce_meta` 里的键：正文存放状态、迁移游标、去掉正文后的 VACUUM 是否还欠着。
-const META_STATE: &str = "content_state";
+pub(crate) const META_STATE: &str = "content_state";
 const META_CURSOR: &str = "content_cursor";
 const META_VACUUM: &str = "content_vacuum";
 

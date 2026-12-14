@@ -6,6 +6,7 @@
 pub mod admin;
 pub mod api;
 pub mod container;
+pub mod downgrade;
 mod gc;
 pub mod ident_warmup;
 pub mod indexing;
@@ -24,6 +25,7 @@ pub use api::{
     ResetQueueResult, RetrievalApi, RetrievalConfigResult, RetrieveResult,
 };
 pub use container::{BuildOptions, Container};
+pub use downgrade::DowngradeOutcome;
 pub use ident_warmup::{IdentWarmup, IdentWarmupStatus};
 pub use indexing::{IndexingService, IngestItem};
 pub use retrieval_service::{RetrievalService, compute_blob_name};

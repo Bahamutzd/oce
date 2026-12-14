@@ -28,6 +28,8 @@ pub enum Command {
     Init(InitArgs),
     /// 打印版本号（等价 oce --version）
     Version,
+    /// 回退旧版本（v0.3.1）前降级元数据库 schema；默认只预演，--apply 才执行（须先停服）
+    Downgrade(DowngradeArgs),
 }
 
 #[derive(Args)]
@@ -53,6 +55,18 @@ pub struct InitArgs {
     /// 覆盖已存在的 .env
     #[arg(long)]
     pub force: bool,
+}
+
+#[derive(Args)]
+pub struct DowngradeArgs {
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+    /// 加载指定 .env（最高优先级，与 serve 相同）
+    #[arg(long)]
+    pub env_file: Option<PathBuf>,
+    /// 真正执行（默认只预演、不改库）
+    #[arg(long)]
+    pub apply: bool,
 }
 
 /// 默认数据目录 `~/.oce/data`；`~` 开头的路径展开为家目录。
@@ -89,6 +103,7 @@ pub async fn run(cli: Cli) -> u8 {
         }
         Command::Init(args) => init(&args),
         Command::Serve(args) => serve(args, cli.verbose).await,
+        Command::Downgrade(args) => downgrade(&args).await,
     }
 }
 
@@ -169,6 +184,63 @@ async fn serve(args: ServeArgs, verbose: u8) -> u8 {
     }
 }
 
+/// `oce downgrade`：回退到旧二进制之前的检查与元数据库降级（流程见 README「回退到旧版本」）。
+/// 配置的加载方式与 `serve` 相同，但不创建数据目录、不跑迁移；默认只打印将执行的语句。
+/// 数据目录不存在时个人模式的元数据库文件也不存在，由降级检查拒绝（服务模式用 `--env-file` 指向 PostgreSQL，不需要数据目录）。
+async fn downgrade(args: &DowngradeArgs) -> u8 {
+    let data_dir = resolve(&expand_data_dir(args.data_dir.as_deref()));
+    let env_file = args.env_file.as_deref().map(|p| {
+        resolve(&expand_tilde(
+            p,
+            std::env::var_os("HOME").map(PathBuf::from),
+        ))
+    });
+    if let Some(path) = &env_file {
+        if !path.is_file() {
+            return fail(format!("env file not found: {}", path.display()));
+        }
+    }
+    let settings = match Settings::load_personal(&data_dir, env_file.as_deref()) {
+        Ok(settings) => settings,
+        Err(err) => return fail(err),
+    };
+    let outcome = match oce_app::downgrade::downgrade(&settings, args.apply).await {
+        Ok(outcome) => outcome,
+        Err(err) => return fail(err),
+    };
+    if let Some(file) = &outcome.vector_file {
+        println!(
+            "vector db: {} (content_state: {})",
+            file.display(),
+            outcome.vector_content_state.as_deref().unwrap_or("local")
+        );
+    }
+    let db = &outcome.db;
+    println!(
+        "metadata db ({}): migration version {}",
+        db.dialect,
+        db.from_version
+            .map_or_else(|| "none".to_owned(), |v| v.to_string())
+    );
+    if db.statements.is_empty() {
+        println!("schema already matches v0.3.1 (migration 7); nothing to do");
+    } else {
+        let verb = if db.applied { "applied" } else { "would run" };
+        for sql in &db.statements {
+            println!("  {verb}: {sql}");
+        }
+    }
+    if let Some(blocker) = &outcome.blocker {
+        return fail(format!("cannot downgrade: {blocker}"));
+    }
+    if !args.apply && !db.statements.is_empty() {
+        println!("dry run only; stop the service, back up the data dir, then rerun with --apply");
+    } else if db.applied {
+        println!("done; the v0.3.1 binary can now start on this data dir");
+    }
+    0
+}
+
 async fn serve_http(container: &Container, host: &str, port: u16) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind((host, port)).await?;
     let router = build_router(AppState::from_container(container));
@@ -211,5 +283,29 @@ mod tests {
             expand_tilde(Path::new("/abs"), Some(PathBuf::from("/home/u"))),
             Path::new("/abs")
         );
+    }
+
+    #[test]
+    fn downgrade_defaults_to_dry_run() {
+        let cli = Cli::try_parse_from(["oce", "downgrade", "--data-dir", "/x"]).unwrap();
+        let Command::Downgrade(args) = cli.command else {
+            panic!("应解析为 downgrade");
+        };
+        assert!(!args.apply);
+        assert_eq!(args.data_dir.as_deref(), Some(Path::new("/x")));
+        let cli = Cli::try_parse_from(["oce", "downgrade", "--apply"]).unwrap();
+        assert!(matches!(cli.command, Command::Downgrade(DowngradeArgs { apply: true, .. })));
+    }
+
+    #[tokio::test]
+    async fn downgrade_missing_data_dir_fails_without_creating_it() {
+        let missing = std::env::temp_dir().join(format!("oce-cli-missing-{}", std::process::id()));
+        let args = DowngradeArgs {
+            data_dir: Some(missing.clone()),
+            env_file: None,
+            apply: true,
+        };
+        assert_eq!(downgrade(&args).await, 1);
+        assert!(!missing.exists(), "不创建数据目录");
     }
 }

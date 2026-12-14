@@ -3,6 +3,7 @@
 //! 对应 Python `infrastructure/milvus3`。两种后端都同时实现
 //! `SearchStore` / `VectorIndex` / `PathSearchStore`，由 [`open_vector_backend`] 按配置选择。
 
+mod content_state;
 mod embedded;
 mod kernel;
 mod milvus;
@@ -16,6 +17,7 @@ use oce_config::MilvusSettings;
 use oce_core::OceResult;
 use oce_core::ports::{PathSearchStore, SearchStore, VectorIndex};
 
+pub use content_state::read_content_state;
 pub use embedded::{ContentOptions, EmbeddedVectorStore, VacuumGate};
 pub use milvus::MilvusRestStore;
 
