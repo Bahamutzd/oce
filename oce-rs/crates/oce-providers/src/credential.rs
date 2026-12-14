@@ -1272,7 +1272,8 @@ mod tests {
             ..RerankSettings::default()
         };
         // 默认 chars 模式：32000 字符预算，1.2 万字符的候选原样发送。
-        let chars = CredentialConfiguredReranker::new(resolver.clone(), settings.clone(), None, None);
+        let chars =
+            CredentialConfiguredReranker::new(resolver.clone(), settings.clone(), None, None);
         let full = crate::reranker::document_text(&long).chars().count();
         assert_eq!(chars.input_cost("q", one).await.map(|c| c.0), Some(full));
         let small = RerankSettings {

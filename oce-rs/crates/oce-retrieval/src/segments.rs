@@ -308,7 +308,10 @@ mod tests {
         assert_eq!(snap["rerank"]["candidates"], json!({"p50": 20, "p95": 30}));
         assert_eq!(snap["rerank"]["unscored_calls"], 1);
         // 实际送出量只统计报告了的记录。
-        assert_eq!(snap["rerank"]["sent_chars"], json!({"p50": 600, "p95": 600}));
+        assert_eq!(
+            snap["rerank"]["sent_chars"],
+            json!({"p50": 600, "p95": 600})
+        );
         assert_eq!(
             snap["rerank"]["sent_tokens_est"],
             json!({"p50": 210, "p95": 210})
