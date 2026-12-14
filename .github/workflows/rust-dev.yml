@@ -3,7 +3,8 @@ name: Rust dev
 # 开发分支（dev/**）的快速检查：只跑 Linux 上的 fmt / clippy / test，结果写回 ci-results 分支。
 # 原 8 核测试机已撤，子 agent 没有本地 cargo；匿名 GitHub API 每小时只有 60 次且下载日志要登录，
 # 所以把结果（状态、错误摘要、日志、rustfmt 补丁）提交到 ci-results 分支，用 git fetch 取，不占 API 配额。
-# 提交信息里可写 [ci-crates: a,b] 只检查这些 crate，写 [ci-release] 额外构建 release 二进制并上传 artifact。
+# 提交信息里可写 [ci-crates: a,b] 只检查这些 crate，写 [ci-release] 额外构建 release 二进制并上传 artifact，
+# 写 [ci-lock] 先按改过的 Cargo.toml 重新解析依赖，把 Cargo.lock 的变化作为 lock.patch 写回（本机没有 cargo 生成不了锁文件）。
 on:
   push:
     branches: ["dev/**"]
@@ -53,12 +54,14 @@ jobs:
           echo "args=$args" >> "$GITHUB_OUTPUT"
           echo "crates=${crates:-workspace}" >> "$GITHUB_OUTPUT"
           if printf '%s' "$msg" | grep -q '\[ci-release\]'; then echo "release=1" >> "$GITHUB_OUTPUT"; fi
+          if printf '%s' "$msg" | grep -q '\[ci-lock\]'; then echo "lock=1" >> "$GITHUB_OUTPUT"; fi
 
       - name: fmt / clippy / test
         id: run
         env:
           ARGS: ${{ steps.scope.outputs.args }}
           RELEASE: ${{ steps.scope.outputs.release }}
+          LOCK: ${{ steps.scope.outputs.lock }}
         run: |
           set +e
           : > ci.log; : > rcs.txt
@@ -71,13 +74,20 @@ jobs:
             echo "===== [$name] exit=$rc ($((SECONDS - t0))s)" >> ci.log
             echo "$name=$rc" >> rcs.txt
           }
+          LOCKED=--locked
+          if [ "$LOCK" = 1 ]; then
+            # 只做最小解析（不升级已有依赖），把锁文件变化导出成补丁；本次检查不带 --locked。
+            step lock cargo update --workspace
+            git diff -- Cargo.lock > lock.patch
+            LOCKED=""
+          fi
           step fmt cargo fmt --all --check
           # 生成可直接 git apply 的格式化补丁（子 agent 本地没有 rustfmt）。
-          cargo fmt --all && git diff > fmt.patch && git checkout -- .
-          step clippy cargo clippy $ARGS --all-targets --locked -- -D warnings
-          step test cargo test $ARGS --locked --no-fail-fast
+          cargo fmt --all && git diff -- . ':!Cargo.lock' > fmt.patch && git checkout -- . ':!Cargo.lock'
+          step clippy cargo clippy $ARGS --all-targets $LOCKED -- -D warnings
+          step test cargo test $ARGS $LOCKED --no-fail-fast
           if [ "$RELEASE" = 1 ]; then
-            step release cargo build --release --locked --bin oce --bin oce-fake-model
+            step release cargo build --release $LOCKED --bin oce --bin oce-fake-model
             if [ -f target/release/oce ]; then
               tar -C target/release -czf oce-linux-x86_64.tar.gz oce oce-fake-model
             fi
@@ -119,6 +129,7 @@ jobs:
             gzip -9c "$src/ci.log" > "$out/ci.log.gz"
           fi
           [ -s "$src/fmt.patch" ] && cp "$src/fmt.patch" "$out/fmt.patch" || rm -f "$out/fmt.patch"
+          [ -s "$src/lock.patch" ] && cp "$src/lock.patch" "$out/lock.patch" || rm -f "$out/lock.patch"
           repo="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           for i in 1 2 3 4 5 6; do
             work=$(mktemp -d)
