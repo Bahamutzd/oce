@@ -81,6 +81,8 @@ const MIGRATE_PAUSE: Duration = Duration::from_millis(20);
 /// 迁移连续出错这么多次就停下（下次启动继续），每次出错后等 `MIGRATE_RETRY_PAUSE`。
 const MIGRATE_MAX_ERRORS: usize = 3;
 const MIGRATE_RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// 停机时等后台正文迁移收尾的上限。
+const CONTENT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 /// `oce_meta` 里的键：正文存放状态、迁移游标、去掉正文后的 VACUUM 是否还欠着。
 const META_STATE: &str = "content_state";
 const META_CURSOR: &str = "content_cursor";
@@ -953,6 +955,11 @@ pub struct ContentOptions {
     pub dedup: bool,
     /// 去掉正文完成后做一次 VACUUM 收回磁盘：需要约两倍新文件大小的临时磁盘，期间暂停向量写入（检索不受影响）。
     pub vacuum: bool,
+    /// `true`：打开时不自动拉起后台迁移，由调用方在合适的时机调用
+    /// [`EmbeddedVectorStore::start_content_migration`]（装配层按启动顺序安排）。默认打开即开始。
+    pub defer_start: bool,
+    /// VACUUM 之前要求向量写入静默的时长（默认 0）：装配层设为几十秒，避开客户端重连后的首轮同步。
+    pub vacuum_quiet: Duration,
 }
 
 /// 正文存放状态（持久化在 `oce_meta.content_state`）。
@@ -1028,9 +1035,10 @@ struct ContentCtl {
     /// 元数据库回读池；`None` = 没有可用的 SQLite 元数据库（此时状态必然是 `Local`）。
     meta: Option<Arc<ReaderPool>>,
     state: AtomicU8,
-    /// 配置：去重 / 去掉后做 VACUUM。
+    /// 配置：去重 / 去掉后做 VACUUM / VACUUM 前要求的写入静默时长。
     dedup: bool,
     vacuum: bool,
+    vacuum_quiet: Duration,
     progress: Mutex<ContentProgress>,
 }
 
@@ -1041,6 +1049,7 @@ impl ContentCtl {
             state: AtomicU8::new(state as u8),
             dedup: opts.dedup,
             vacuum: opts.vacuum,
+            vacuum_quiet: opts.vacuum_quiet,
             progress: Mutex::new(ContentProgress {
                 vacuum: "none",
                 ..Default::default()
@@ -1240,17 +1249,76 @@ fn migrate_batch(
     Ok(changed)
 }
 
+/// VACUUM 之前要等的外部条件（装配层给出，例如等启动时的符号回填跑完），见
+/// [`EmbeddedVectorStore::start_content_migration`]。
+pub type VacuumGate = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// 后台正文迁移任务的句柄与停机信号（[`EmbeddedVectorStore::shutdown_content_migration`]）。
+#[derive(Default)]
+struct ContentTask {
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// 已经拉起过（只拉起一次）。
+    started: AtomicBool,
+    stop: AtomicBool,
+    wake: tokio::sync::Notify,
+    /// 正在 VACUUM 的连接的中断句柄：停机时中断（事务回滚，库里仍记着欠一次，下次启动再做）。
+    interrupt: Mutex<Option<rusqlite::InterruptHandle>>,
+}
+
+impl ContentTask {
+    fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// 等 `d`，停机信号来了提前返回；返回是否应当继续。
+    async fn pause(&self, d: Duration) -> bool {
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.stopping() {
+            return false;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(d) => {}
+            () = notified => {}
+        }
+        !self.stopping()
+    }
+
+    /// 等外部条件满足，停机信号来了提前返回；返回是否应当继续。
+    async fn wait_gate(&self, gate: VacuumGate) -> bool {
+        let notified = self.wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.stopping() {
+            return false;
+        }
+        tokio::select! {
+            () = gate => {}
+            () = notified => {}
+        }
+        !self.stopping()
+    }
+}
+
 /// 后台正文迁移：分批去掉 / 补回，去掉完成后按配置做一次 VACUUM。
-/// 只持有存储的弱引用（`alive`）：存储句柄全部释放后，在下一批之前退出（游标已落盘，下次打开接着做）。
+/// 只持有存储的弱引用（`alive`）：存储句柄全部释放后，在下一批之前退出（游标已落盘，下次打开接着做）；
+/// 停机信号（`task.stop`）同样在批与批之间生效，进行中的 VACUUM 被中断。
 struct MigrationJob {
     path: PathBuf,
     ctl: Arc<ContentCtl>,
     gate: Arc<tokio::sync::Mutex<()>>,
     alive: Weak<CloseGuard>,
+    task: Arc<ContentTask>,
+    write_epoch: Arc<AtomicU64>,
+    /// VACUUM 之前要求向量写入静默这么久（避开客户端重连后的首轮同步）。
+    vacuum_quiet: Duration,
 }
 
 impl MigrationJob {
-    async fn run(self) {
+    /// `vacuum_gate`：VACUUM 之前先等它（例如启动时的符号回填跑完）。只在本函数里持有（不放进 `self`：
+    /// 门控 future 只要求 `Send`，放进结构体会让 `&self` 跨 await 不再 `Send`）。
+    async fn run(self, vacuum_gate: Option<VacuumGate>) {
         let state = self.ctl.state();
         if matches!(state, ContentState::Stripping | ContentState::Refilling) {
             match self.migrate(state).await {
@@ -1264,12 +1332,28 @@ impl MigrationJob {
             }
         }
         let pending = self.ctl.progress().vacuum == "pending";
-        if self.ctl.state() == ContentState::Meta && pending && self.ctl.vacuum {
-            self.vacuum().await;
+        if self.ctl.state() != ContentState::Meta || !pending || !self.ctl.vacuum {
+            return;
         }
+        if let Some(gate) = vacuum_gate
+            && !self.task.wait_gate(gate).await
+        {
+            return;
+        }
+        // 向量写入静默满 `vacuum_quiet` 才开始：VACUUM 期间写入要等它做完。
+        loop {
+            let seen = self.write_epoch.load(Ordering::Relaxed);
+            if !self.task.pause(self.vacuum_quiet).await {
+                return;
+            }
+            if self.write_epoch.load(Ordering::Relaxed) == seen {
+                break;
+            }
+        }
+        self.vacuum().await;
     }
 
-    /// 返回 `Ok(true)` = 迁移完成，`Ok(false)` = 存储已释放、中途退出。
+    /// 返回 `Ok(true)` = 迁移完成，`Ok(false)` = 存储已释放或停机、中途退出。
     async fn migrate(&self, from: ContentState) -> OceResult<bool> {
         let Some(meta) = self.ctl.meta.clone() else {
             return Err(infra("迁移向量库正文失败", "没有可用的元数据库"));
@@ -1305,6 +1389,9 @@ impl MigrationJob {
         let mut conn = Some(conn);
         let mut errors = 0usize;
         loop {
+            if self.task.stopping() {
+                return Ok(false);
+            }
             let Some(alive) = self.alive.upgrade() else {
                 return Ok(false);
             };
@@ -1345,12 +1432,16 @@ impl MigrationJob {
                         return Err(error);
                     }
                     drop(alive);
-                    tokio::time::sleep(MIGRATE_RETRY_PAUSE).await;
+                    if !self.task.pause(MIGRATE_RETRY_PAUSE).await {
+                        return Ok(false);
+                    }
                     continue;
                 }
             }
             drop(alive);
-            tokio::time::sleep(MIGRATE_PAUSE).await;
+            if !self.task.pause(MIGRATE_PAUSE).await {
+                return Ok(false);
+            }
         }
         let done = if from == ContentState::Stripping {
             ContentState::Meta
@@ -1387,7 +1478,7 @@ impl MigrationJob {
 
     /// 去掉正文后收回磁盘：VACUUM 重建整个文件（行变短后留下的页内空洞、溢出页都收回）。
     /// 期间持有写闸（向量写入等待；检索读内存与只读连接，不受影响）；临时库走文件（`temp_store = FILE`），
-    /// 不在内存里攒一份整库副本。失败不影响正确性，下次启动再试。
+    /// 不在内存里攒一份整库副本。失败或被停机中断不影响正确性，库里仍记着欠一次，下次启动再做。
     async fn vacuum(&self) {
         let Some(alive) = self.alive.upgrade() else {
             return;
@@ -1400,13 +1491,25 @@ impl MigrationJob {
             "向量库去掉正文后开始 VACUUM（期间暂停向量写入）"
         );
         let gate = self.gate.lock().await;
-        let path = self.path.clone();
-        let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+        let (path, task) = (self.path.clone(), self.task.clone());
+        let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<bool> {
             let conn = open_writer(&path)?;
-            conn.execute_batch("PRAGMA temp_store = FILE; VACUUM;")?;
+            *task.interrupt.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(conn.get_interrupt_handle());
+            // 中断句柄登记之后再看一次停机信号：之前发出的停机不会被漏掉。
+            let outcome = if task.stopping() {
+                Ok(false)
+            } else {
+                conn.execute_batch("PRAGMA temp_store = FILE; VACUUM;")
+                    .map(|()| true)
+            };
+            *task.interrupt.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            if !outcome? {
+                return Ok(false);
+            }
             kv_set(&conn, META_VACUUM, Some("done"))?;
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-            Ok(())
+            Ok(true)
         })
         .await;
         drop(gate);
@@ -1416,10 +1519,15 @@ impl MigrationJob {
         let mut p = self.ctl.progress();
         p.last_vacuum_ms = Some(elapsed);
         match result {
-            Ok(Ok(())) => {
+            Ok(Ok(true)) => {
                 p.vacuum = "done";
                 p.vacuum_reclaimed_bytes = Some(before - after);
                 tracing::info!(before, after, elapsed_ms = elapsed, "向量库 VACUUM 完成");
+            }
+            Ok(Ok(false)) => p.vacuum = "pending",
+            Ok(Err(_)) if self.task.stopping() => {
+                p.vacuum = "pending";
+                tracing::info!("停机中断了向量库 VACUUM（已回滚，下次启动再做）");
             }
             Ok(Err(error)) => {
                 p.vacuum = "failed";
@@ -1569,6 +1677,8 @@ pub struct EmbeddedVectorStore {
     content: Arc<ContentCtl>,
     /// 增量建索引复用向量的累计观测（`record_embed_reuse`）。
     reuse: Arc<Mutex<EmbedReuseStat>>,
+    /// 后台正文迁移任务（拉起、停机）。
+    content_task: Arc<ContentTask>,
 }
 
 impl EmbeddedVectorStore {
@@ -1767,22 +1877,30 @@ impl EmbeddedVectorStore {
             scan_queue: Arc::new(ScanQueue::new()),
             content: content_ctl,
             reuse: Arc::new(Mutex::new(EmbedReuseStat::default())),
+            content_task: Arc::new(ContentTask::default()),
         };
         store.load().await?;
         // 加载连接已关闭、没有读者：把上次运行遗留的 WAL 并回主库并截断。
         checkpoint_truncate(&store.pool).await;
         store.idle.spawn();
-        store.spawn_content_migration();
+        if !content.defer_start {
+            store.start_content_migration(None);
+        }
         Ok(store)
     }
 
-    /// 有进行中的正文迁移，或去掉正文后欠着一次 VACUUM（且配置允许）时，拉起后台任务。
-    fn spawn_content_migration(&self) {
+    /// 有进行中的正文迁移，或去掉正文后欠着一次 VACUUM（且配置允许）时，拉起后台任务（只拉起一次）。
+    /// 迁移本身是短批、在线的，立即开始；VACUUM 先等 `vacuum_gate`（装配层给出，例如等启动时的符号回填跑完），
+    /// 再等向量写入静默 [`ContentOptions::vacuum_quiet`]。没有要做的事时什么也不做。
+    pub fn start_content_migration(&self, vacuum_gate: Option<VacuumGate>) {
         let state = self.content.state();
-        let vacuum_due = state == ContentState::Meta
-            && self.content.vacuum
-            && self.content.progress().vacuum == "pending";
-        if !matches!(state, ContentState::Stripping | ContentState::Refilling) && !vacuum_due {
+        let vacuum_due = self.content.vacuum && self.content.progress().vacuum == "pending";
+        if !matches!(state, ContentState::Stripping | ContentState::Refilling)
+            && !(state == ContentState::Meta && vacuum_due)
+        {
+            return;
+        }
+        if self.content_task.started.swap(true, Ordering::AcqRel) {
             return;
         }
         let job = MigrationJob {
@@ -1790,8 +1908,41 @@ impl EmbeddedVectorStore {
             ctl: self.content.clone(),
             gate: self.write_gate.clone(),
             alive: Arc::downgrade(&self._close),
+            task: self.content_task.clone(),
+            write_epoch: self.write_epoch.clone(),
+            vacuum_quiet: self.content.vacuum_quiet,
         };
-        tokio::spawn(job.run());
+        let handle = tokio::spawn(job.run(vacuum_gate));
+        *self
+            .content_task
+            .handle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    }
+
+    /// 停机：后台正文迁移在当前一批提交后退出（游标已落盘）；进行中的 VACUUM 被中断、回滚，下次启动再做。
+    /// 最多等 `CONTENT_SHUTDOWN_WAIT`，超时中止任务（未提交的事务由 SQLite 回滚）。
+    pub async fn shutdown_content_migration(&self) {
+        let task = &self.content_task;
+        task.stop.store(true, Ordering::Release);
+        task.wake.notify_waiters();
+        if let Some(interrupt) = task
+            .interrupt
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            interrupt.interrupt();
+        }
+        let handle = task.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(mut handle) = handle
+            && tokio::time::timeout(CONTENT_SHUTDOWN_WAIT, &mut handle)
+                .await
+                .is_err()
+        {
+            tracing::warn!("向量库正文迁移未在时限内停下，已中止");
+            handle.abort();
+        }
     }
 
     /// 回读正文的入口（按当前正文存放状态选向量库或元数据库）。

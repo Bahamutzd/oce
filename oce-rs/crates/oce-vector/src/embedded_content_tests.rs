@@ -70,6 +70,7 @@ fn dedup(meta: &Path, vacuum: bool) -> ContentOptions {
         meta_db: Some(meta.to_path_buf()),
         dedup: true,
         vacuum,
+        ..Default::default()
     }
 }
 
@@ -433,6 +434,7 @@ async fn dedup_content_migrates_online_and_keeps_results_bitwise() {
         meta_db: Some(meta.clone()),
         dedup: false,
         vacuum: true,
+        ..Default::default()
     };
     let s = open_content(&db, dim, false, off).await.unwrap();
     assert_eq!(snapshot(&s, dim).await, reference, "补回中");
@@ -473,6 +475,7 @@ async fn deduped_store_refuses_to_open_without_meta_db() {
         meta_db: Some(dir.path().join("gone.db")),
         dedup: true,
         vacuum: false,
+        ..Default::default()
     };
     assert!(open_content(&db, 4, false, missing).await.is_err());
 }
@@ -646,4 +649,71 @@ async fn readback_latency_meta_vs_local() {
     );
     assert!(fd < fl * 3.0 + 500.0, "回读变慢过多：{fl:.0} -> {fd:.0} µs");
     assert!(sd < sl * 3.0 + 500.0, "检索变慢过多：{sl:.0} -> {sd:.0} µs");
+}
+
+/// 延后拉起（装配层按启动顺序安排）：打开时不迁移、读照常走元数据库；拉起后迁移立即进行，VACUUM 等门控放行；
+/// 停机让任务退出，欠着的 VACUUM 留到下次启动再做。
+#[tokio::test]
+async fn deferred_migration_waits_for_gate_and_stops_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..1500).map(|i| item(i, &blob(i % 5), dim)).collect();
+    write_meta(&meta, &items);
+    let reference = {
+        let s = EmbeddedVectorStore::open_with_opts(&db, dim, false, false, false)
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        snapshot(&s, dim).await
+    };
+    let deferred = ContentOptions {
+        defer_start: true,
+        ..dedup(&meta, true)
+    };
+    let s = open_content(&db, dim, false, deferred).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stat = s.content_stat();
+    assert_eq!((stat.state.as_str(), stat.migrated_rows), ("stripping", 0));
+    assert_eq!(
+        snapshot(&s, dim).await,
+        reference,
+        "未拉起时照常从元数据库回读"
+    );
+
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+    s.start_content_migration(Some(Box::pin(async move {
+        let _ = gate.await;
+    })));
+    for _ in 0..1000 {
+        if s.content_stat().state == "meta" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "meta");
+    assert_eq!(stat.migrated_rows, items.len() as i64);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        s.content_stat().vacuum,
+        "pending",
+        "门控没放行，不做 VACUUM"
+    );
+    let started = Instant::now();
+    s.shutdown_content_migration().await;
+    assert!(started.elapsed() < Duration::from_secs(5), "停机及时返回");
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(s.content_stat().vacuum, "pending");
+    assert_eq!(snapshot(&s, dim).await, reference);
+    drop(s);
+
+    // 下次启动（不延后）把欠着的 VACUUM 做掉。
+    let s = open_content(&db, dim, false, dedup(&meta, true))
+        .await
+        .unwrap();
+    settle(&s).await;
+    assert_eq!(s.content_stat().vacuum, "done");
+    assert_eq!(snapshot(&s, dim).await, reference);
 }

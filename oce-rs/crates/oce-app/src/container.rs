@@ -35,7 +35,7 @@ use oce_metrics::{
 use oce_providers::{CredentialConfiguredEmbedder, HttpOptions, configure_http};
 use oce_queue::RedisQueue;
 use oce_store::{SqlChunkLookup, SqlIdentSearchStore, SqlUnitOfWorkFactory};
-use oce_vector::{ContentOptions, open_vector_backend_with};
+use oce_vector::{ContentOptions, EmbeddedVectorStore, open_vector_backend_with};
 use tracing::{info, warn};
 
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
@@ -64,6 +64,9 @@ pub struct BuildOptions {
     pub metrics_sink: Option<Arc<dyn MetricsSink>>,
 }
 
+/// 向量库 VACUUM 等启动时符号回填这一轮跑完的上限：超过就不再等（两者写的是不同的库文件，只是错开 IO）。
+const VACUUM_GATE_MAX_WAIT: Duration = Duration::from_secs(30 * 60);
+
 /// 需要随进程启停的后台部件（私有：HTTP 层只通过 `start/shutdown` 管理）。
 struct Lifecycle {
     pool: DbPool,
@@ -78,6 +81,8 @@ struct Lifecycle {
     symbol_backfill: Arc<SymbolBackfill>,
     /// 启动时是否自动检查并回填（`OCE_SYMBOL_BACKFILL`）。
     auto_symbol_backfill: bool,
+    /// 嵌入式向量库（正文去重的后台迁移与 VACUUM 由 `start` / `shutdown` 拉起与收尾）；Milvus 时为 `None`。
+    vectors: Option<Arc<EmbeddedVectorStore>>,
 }
 
 /// 进程级容器：HTTP 层从这里取门面与监控 sink。
@@ -127,6 +132,9 @@ impl Container {
                 meta_db,
                 dedup: settings.memory.vector_dedup_content,
                 vacuum: settings.memory.vector_vacuum_after_dedup,
+                // 迁移由 `start()` 按启动顺序拉起；VACUUM 等向量写入静默一分钟（避开客户端重连后的首轮同步）。
+                defer_start: true,
+                vacuum_quiet: Duration::from_secs(60),
             },
         )
         .await?;
@@ -357,6 +365,7 @@ impl Container {
                 ident_warmup,
                 symbol_backfill,
                 auto_symbol_backfill,
+                vectors: backend.embedded.clone(),
             }),
         })
     }
@@ -393,6 +402,23 @@ impl Container {
             life.symbol_backfill
                 .start_on_boot(life.ident_warmup.clone());
         }
+        if let Some(vectors) = &life.vectors {
+            // 向量库正文迁移：短批、只写向量库（元数据库只读），立即开始，与上面两项并行无写锁冲突。
+            // 唯一长时间持锁的 VACUUM（向量库写锁，生产规模约一分钟）排在符号回填这一轮之后、
+            // 再等向量写入静默一分钟；自动清理首轮在启动 `GC_AUTO_INITIAL_DELAY_SECONDS`（默认 600 秒）后，
+            // 万一与 VACUUM 重叠，清理的元数据事务已先提交，只是删向量那一步排队等写闸。
+            let backfill = life
+                .auto_symbol_backfill
+                .then(|| life.symbol_backfill.clone());
+            vectors.start_content_migration(Some(Box::pin(async move {
+                if let Some(backfill) = backfill {
+                    let deadline = tokio::time::Instant::now() + VACUUM_GATE_MAX_WAIT;
+                    while backfill.is_running() && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
+            })));
+        }
         Ok(())
     }
 
@@ -403,6 +429,10 @@ impl Container {
         };
         if let Some(warmup) = &life.warmup {
             warmup.shutdown().await;
+        }
+        // 向量库正文迁移在当前一批后退出、进行中的 VACUUM 被中断回滚（下次启动续做），赶在连接池关闭之前。
+        if let Some(vectors) = &life.vectors {
+            vectors.shutdown_content_migration().await;
         }
         // 先停清理：它的写事务要在连接池关闭之前收尾。
         if let Some(auto_gc) = &life.auto_gc {

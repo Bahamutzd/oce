@@ -177,6 +177,11 @@ impl SymbolBackfill {
         f(&mut self.state.lock().unwrap_or_else(|p| p.into_inner()));
     }
 
+    /// 是否有一轮回填在进行（含启动时等标识符预热的阶段）。其它重 IO 的后台维护（如向量库 VACUUM）据此错开。
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+
     /// 内存里的当前状态（不读库）。
     pub fn status(&self) -> SymbolBackfillStatus {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());

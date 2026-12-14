@@ -16,7 +16,7 @@ use oce_config::MilvusSettings;
 use oce_core::OceResult;
 use oce_core::ports::{PathSearchStore, SearchStore, VectorIndex};
 
-pub use embedded::{ContentOptions, EmbeddedVectorStore};
+pub use embedded::{ContentOptions, EmbeddedVectorStore, VacuumGate};
 pub use milvus::MilvusRestStore;
 
 /// 一个后端同时提供的三个端口。
@@ -25,6 +25,8 @@ pub struct VectorBackend {
     pub search: Arc<dyn SearchStore>,
     pub index: Arc<dyn VectorIndex>,
     pub paths: Arc<dyn PathSearchStore>,
+    /// 嵌入式后端的具体句柄（拉起 / 停止正文迁移等生命周期操作用）；Milvus 为 `None`。
+    pub embedded: Option<Arc<EmbeddedVectorStore>>,
 }
 
 /// `settings.is_remote()` 走 Milvus REST（并确保集合就绪）；否则 `endpoint` 视为本地文件路径走嵌入式。
@@ -50,6 +52,7 @@ pub async fn open_vector_backend_with(
             search: store.clone(),
             index: store.clone(),
             paths: store,
+            embedded: None,
         })
     } else {
         let path = PathBuf::from(&settings.endpoint);
@@ -65,7 +68,8 @@ pub async fn open_vector_backend_with(
         Ok(VectorBackend {
             search: store.clone(),
             index: store.clone(),
-            paths: store,
+            paths: store.clone(),
+            embedded: Some(store),
         })
     }
 }
