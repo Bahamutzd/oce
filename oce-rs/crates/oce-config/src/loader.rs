@@ -236,7 +236,7 @@ group!(RerankSettings, "RERANK_", {
     input_min_doc_tokens: int(16, Some(32_768)),
     input_max_doc_tokens: int(32, Some(32_768)),
     input_window_lines: int(0, Some(50)),
-    input_fallback: choice(&["head", "head_tail"]),
+    input_fallback: choice(&["head", "head_tail", "prefix"]),
 });
 
 group!(LLMSettings, "LLM_", {
@@ -608,6 +608,8 @@ mod tests {
         );
         assert_eq!(s.rerank.input_window_lines, 0);
         assert_eq!(s.rerank.input_fallback, "head_tail");
+        let s = Settings::from_vars(&vars(&[("RERANK_INPUT_FALLBACK", "prefix")])).unwrap();
+        assert_eq!(s.rerank.input_fallback, "prefix");
         for (var, raw) in [
             ("RERANK_INPUT_MODE", "tokens"),
             ("RERANK_INPUT_FALLBACK", "tail"),
@@ -622,6 +624,12 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Input should be 'chars' or 'evidence'"),
+            "{err}"
+        );
+        let err = Settings::from_vars(&vars(&[("RERANK_INPUT_FALLBACK", "x")])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Input should be 'head', 'head_tail' or 'prefix'"),
             "{err}"
         );
     }
