@@ -1,315 +1,40 @@
-diff --git a/oce-rs/crates/oce-app/src/indexing.rs b/oce-rs/crates/oce-app/src/indexing.rs
-index 24ade98..8ba1cac 100644
---- a/oce-rs/crates/oce-app/src/indexing.rs
-+++ b/oce-rs/crates/oce-app/src/indexing.rs
-@@ -709,10 +709,7 @@ impl IndexingService {
-                 stat: EmbedReuseStat::default(),
-             };
-         };
--        let keys: Vec<EmbedKey> = located
--            .iter()
--            .map(|c| c.embed_key(&fingerprint))
--            .collect();
-+        let keys: Vec<EmbedKey> = located.iter().map(|c| c.embed_key(&fingerprint)).collect();
-         let mut stat = EmbedReuseStat {
-             chunk_lookups: count(keys.len()),
-             ..Default::default()
-diff --git a/oce-rs/crates/oce-app/tests/vector_reuse.rs b/oce-rs/crates/oce-app/tests/vector_reuse.rs
-index 466a118..785edd3 100644
---- a/oce-rs/crates/oce-app/tests/vector_reuse.rs
-+++ b/oce-rs/crates/oce-app/tests/vector_reuse.rs
-@@ -117,7 +117,9 @@ fn function(name: &str, variant: usize) -> String {
-             "    total_{j} = compute_{name}(value_{j}, factor={variant}) + offset_{j}\n"
-         ));
-     }
--    format!("def {name}(value):\n    \"\"\"Docstring for {name}.\"\"\"\n{body}    return total_0\n\n\n")
-+    format!(
-+        "def {name}(value):\n    \"\"\"Docstring for {name}.\"\"\"\n{body}    return total_0\n\n\n"
-+    )
- }
- 
- const NAMES: [&str; 6] = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
-@@ -224,7 +226,8 @@ async fn reuse_embeds_only_new_inputs_and_matches_full_reembed_bitwise() {
-         // 复用组：没有重复输入，且恰好是对照组这一步的输入里之前没嵌入过的那些。
-         let unique_on: BTreeSet<&String> = sent_on.iter().collect();
-         assert_eq!(unique_on.len(), sent_on.len(), "{step}：复用组有重复输入");
--        let expected: BTreeSet<&String> = sent_off.iter().filter(|t| !seen_on.contains(*t)).collect();
-+        let expected: BTreeSet<&String> =
-+            sent_off.iter().filter(|t| !seen_on.contains(*t)).collect();
-         assert_eq!(unique_on, expected, "{step}：复用组送模型的输入");
-         let chunk_on = sent_on.iter().filter(|t| is_chunk_text(t)).count();
-         let path_on = sent_on.len() - chunk_on;
-@@ -232,7 +235,10 @@ async fn reuse_embeds_only_new_inputs_and_matches_full_reembed_bitwise() {
-         match step {
-             "v1 首次" => {
-                 assert_eq!(sent_on.len(), sent_off.len());
--                assert!(chunk_on >= NAMES.len(), "每个函数至少一个 chunk：{chunk_on}");
-+                assert!(
-+                    chunk_on >= NAMES.len(),
-+                    "每个函数至少一个 chunk：{chunk_on}"
-+                );
-                 assert_eq!(path_on, 1);
-             }
-             "v4 同轮两个版本" => {
-@@ -256,11 +262,16 @@ async fn reuse_embeds_only_new_inputs_and_matches_full_reembed_bitwise() {
-             assert_eq!(chunks_on, chunks_off, "{step}：chunk 向量逐位相同");
-             assert_eq!(paths_on.len(), 1);
-             assert_eq!(paths_on, paths_off, "{step}：路径向量逐位相同");
--            let stored_on = EmbeddedVectorStore::read_raw_rows(&vectors_db(on_dir.path()), "chunks", name)
--                .unwrap();
--            assert!(stored_on.iter().all(|(_, _, c)| c.is_empty()), "复用组向量库不存正文");
--            let stored_off = EmbeddedVectorStore::read_raw_rows(&vectors_db(off_dir.path()), "chunks", name)
--                .unwrap();
-+            let stored_on =
-+                EmbeddedVectorStore::read_raw_rows(&vectors_db(on_dir.path()), "chunks", name)
-+                    .unwrap();
-+            assert!(
-+                stored_on.iter().all(|(_, _, c)| c.is_empty()),
-+                "复用组向量库不存正文"
-+            );
-+            let stored_off =
-+                EmbeddedVectorStore::read_raw_rows(&vectors_db(off_dir.path()), "chunks", name)
-+                    .unwrap();
-             assert!(stored_off.iter().all(|(_, _, c)| !c.is_empty()));
-         }
-         assert_eq!(
-@@ -282,7 +293,10 @@ async fn reuse_embeds_only_new_inputs_and_matches_full_reembed_bitwise() {
-         .unwrap()
-         .embed_reuse
-         .unwrap();
--    assert!(reuse.chunk_reused >= 3 * (NAMES.len() as i64 - 1), "{reuse:?}");
-+    assert!(
-+        reuse.chunk_reused >= 3 * (NAMES.len() as i64 - 1),
-+        "{reuse:?}"
-+    );
-     assert_eq!(reuse.chunk_deduped, 1, "{reuse:?}");
-     assert_eq!(reuse.path_reused, 4, "{reuse:?}");
-     assert_eq!(
-@@ -344,7 +358,10 @@ async fn embedding_config_change_disables_reuse() {
- 
-     // 换模型：同一路径、只改一个函数，也要全部重新嵌入（含路径向量）。
-     upload_one(
--        build(dir.path(), &base, |s| s.embedding.model = "fake-embed-other".into()).await,
-+        build(dir.path(), &base, |s| {
-+            s.embedding.model = "fake-embed-other".into()
-+        })
-+        .await,
-         file([1, 0, 0, 0, 0, 0], false),
-     )
-     .await;
-diff --git a/oce-rs/crates/oce-providers/src/credential.rs b/oce-rs/crates/oce-providers/src/credential.rs
-index 3ca92c1..2aac0ea 100644
---- a/oce-rs/crates/oce-providers/src/credential.rs
-+++ b/oce-rs/crates/oce-providers/src/credential.rs
-@@ -1266,7 +1266,10 @@ mod tests {
-         );
-         let env_fp = e.document_fingerprint().await.unwrap().unwrap();
-         assert!(env_fp.contains("dimensions=4"), "{env_fp}");
--        let (vectors, fp) = e.embed_documents_fingerprinted(&["a".into()]).await.unwrap();
-+        let (vectors, fp) = e
-+            .embed_documents_fingerprinted(&["a".into()])
-+            .await
-+            .unwrap();
-         assert_eq!(vectors.len(), 1);
-         assert_eq!(fp.as_deref(), Some(env_fp.as_str()));
- 
-@@ -1292,7 +1295,10 @@ mod tests {
-         e.reload().await.unwrap();
-         let window_fp = e.document_fingerprint().await.unwrap().unwrap();
-         assert_ne!(window_fp, model_fp);
--        let (_, fp) = e.embed_documents_fingerprinted(&["b".into()]).await.unwrap();
-+        let (_, fp) = e
-+            .embed_documents_fingerprinted(&["b".into()])
-+            .await
-+            .unwrap();
-         assert_eq!(fp.as_deref(), Some(window_fp.as_str()));
-     }
- 
 diff --git a/oce-rs/crates/oce-vector/src/embedded.rs b/oce-rs/crates/oce-vector/src/embedded.rs
-index 981bf7d..41a78dd 100644
+index 29d0d30..2775a24 100644
 --- a/oce-rs/crates/oce-vector/src/embedded.rs
 +++ b/oce-rs/crates/oce-vector/src/embedded.rs
-@@ -23,9 +23,7 @@ use std::time::{Duration, Instant};
- use async_trait::async_trait;
- use oce_core::chunk::EmbedKey;
- use oce_core::ports::{PathDoc, PathSearchStore, SearchStore, VectorIndex, VectorItem};
--use oce_core::reports::{
--    EmbedReuseStat, VectorCollectionStat, VectorContentStat, VectorStoreStat,
--};
-+use oce_core::reports::{EmbedReuseStat, VectorCollectionStat, VectorContentStat, VectorStoreStat};
- use oce_core::search::{PathSearchResult, SearchHit};
- use oce_core::{OceError, OceResult};
- use sqlx::SqlitePool;
-@@ -109,8 +107,9 @@ static LOCAL_CONTENT: LazyLock<InQuery> = LazyLock::new(|| {
-     InQuery::new("SELECT chunk_id, content_hash, content FROM chunks WHERE chunk_id IN")
- });
- /// 元数据库回读正文：`chunks(content_hash PRIMARY KEY, content)`，内容寻址、写入后不再修改。
--static META_CONTENT: LazyLock<InQuery> =
--    LazyLock::new(|| InQuery::new("SELECT content_hash, content FROM chunks WHERE content_hash IN"));
-+static META_CONTENT: LazyLock<InQuery> = LazyLock::new(|| {
-+    InQuery::new("SELECT content_hash, content FROM chunks WHERE content_hash IN")
-+});
- /// 按嵌入输入指纹取原始向量（走 `embed_key` 部分索引）。
- static CHUNK_KEYS: LazyLock<InQuery> =
-     LazyLock::new(|| InQuery::new("SELECT embed_key, vector FROM chunks WHERE embed_key IN"));
-@@ -668,7 +667,10 @@ impl ReaderPool {
-     }
- 
-     /// 按 content_hash 从元数据库批量取正文：content_hash → content。
--    fn meta_contents(&self, hashes: &[&str]) -> OceResult<std::collections::HashMap<String, String>> {
-+    fn meta_contents(
-+        &self,
-+        hashes: &[&str],
-+    ) -> OceResult<std::collections::HashMap<String, String>> {
-         let mut found = std::collections::HashMap::with_capacity(hashes.len());
-         self.query_in(&META_CONTENT, hashes, |r| {
-             found.insert(
-@@ -1328,7 +1330,10 @@ impl MigrationJob {
-                 }
-                 Err(error) => {
-                     errors += 1;
--                    tracing::warn!(cursor, "向量库正文迁移一批失败（{errors}/{MIGRATE_MAX_ERRORS}）: {error}");
-+                    tracing::warn!(
-+                        cursor,
-+                        "向量库正文迁移一批失败（{errors}/{MIGRATE_MAX_ERRORS}）: {error}"
-+                    );
-                     self.ctl.progress().last_error = Some(error.to_string());
-                     if errors >= MIGRATE_MAX_ERRORS {
-                         return Err(error);
-@@ -1386,7 +1391,10 @@ impl MigrationJob {
-         self.ctl.progress().vacuum = "running";
-         let before = db_file_bytes(&self.path);
-         let started = Instant::now();
--        tracing::info!(file_bytes = before, "向量库去掉正文后开始 VACUUM（期间暂停向量写入）");
-+        tracing::info!(
-+            file_bytes = before,
-+            "向量库去掉正文后开始 VACUUM（期间暂停向量写入）"
-+        );
-         let gate = self.gate.lock().await;
-         let path = self.path.clone();
-         let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
-@@ -1407,12 +1415,7 @@ impl MigrationJob {
-             Ok(Ok(())) => {
-                 p.vacuum = "done";
-                 p.vacuum_reclaimed_bytes = Some(before - after);
--                tracing::info!(
--                    before,
--                    after,
--                    elapsed_ms = elapsed,
--                    "向量库 VACUUM 完成"
--                );
-+                tracing::info!(before, after, elapsed_ms = elapsed, "向量库 VACUUM 完成");
-             }
-             Ok(Err(error)) => {
-                 p.vacuum = "failed";
-@@ -1522,11 +1525,7 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
-         );
-     }
-     let vacuum = get(META_VACUUM).await.map_err(db)?;
--    let ctl = ContentCtl::new(
--        meta_path.map(|p| Arc::new(ReaderPool::new(p))),
--        state,
--        opts,
--    );
-+    let ctl = ContentCtl::new(meta_path.map(|p| Arc::new(ReaderPool::new(p))), state, opts);
-     ctl.progress().vacuum = match vacuum.as_deref() {
-         Some("pending") => "pending",
-         Some("done") => "done",
-@@ -2248,7 +2247,11 @@ impl VectorIndex for EmbeddedVectorStore {
-             |q, (it, bytes)| q
-                 .bind(&it.chunk_id)
-                 .bind(&it.content_hash)
--                .bind(if with_content { it.content.as_str() } else { "" })
-+                .bind(if with_content {
-+                    it.content.as_str()
-+                } else {
-+                    ""
-+                })
-                 .bind(&it.blob_name)
-                 .bind(&it.path)
-                 .bind(i64::from(it.start_line))
-@@ -2296,11 +2299,7 @@ impl VectorIndex for EmbeddedVectorStore {
+@@ -1276,20 +1276,21 @@ impl MigrationJob {
          };
-         // WAL 模式下未 checkpoint 的数据在 `-wal` 文件里，一并计入占用。
-         let file_bytes = db_file_bytes(&self.path);
--        let embed_reuse = self
--            .reuse
--            .lock()
--            .unwrap_or_else(|p| p.into_inner())
--            .clone();
-+        let embed_reuse = self.reuse.lock().unwrap_or_else(|p| p.into_inner()).clone();
-         Ok(VectorStoreStat {
-             mode: "embedded".to_owned(),
-             collections: vec![chunks, paths],
-diff --git a/oce-rs/crates/oce-vector/src/embedded_content_tests.rs b/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
-index e53bc72..f21f0d2 100644
---- a/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
-+++ b/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
-@@ -131,10 +131,7 @@ async fn snapshot(s: &EmbeddedVectorStore, dim: usize) -> Vec<Vec<HitKey>> {
-             for hits in s.search_batch(&queries, allowed, k, -2.0).await.unwrap() {
-                 out.push(hits.iter().map(hit_key).collect());
-             }
--            let single = s
--                .search("", &queries[0].1, allowed, k, 0.0)
--                .await
--                .unwrap();
-+            let single = s.search("", &queries[0].1, allowed, k, 0.0).await.unwrap();
-             out.push(single.iter().map(hit_key).collect());
-         }
-     }
-@@ -278,7 +275,9 @@ async fn upgrades_schema_zero_database_in_place() {
-     ] {
-         let n: i64 = conn
-             .query_row(
--                &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'embed_key'"),
-+                &format!(
-+                    "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = 'embed_key'"
-+                ),
-                 [],
-                 |r| r.get(0),
-             )
-@@ -385,7 +384,11 @@ async fn dedup_content_migrates_online_and_keeps_results_bitwise() {
-         .filter(|(_, c)| !c.is_empty())
-         .map(|(id, _)| id.as_str())
-         .collect();
--    assert_eq!(kept, ["c00001", "c00002"], "只有元数据库缺行的（未被覆盖写的）孤儿保留正文");
-+    assert_eq!(
-+        kept,
-+        ["c00001", "c00002"],
-+        "只有元数据库缺行的（未被覆盖写的）孤儿保留正文"
-+    );
-     let stripped = contents.iter().filter(|(_, c)| c.is_empty()).count() as i64;
-     assert_eq!(stat.migrated_rows, stripped);
-     assert_eq!(snapshot(&s, dim).await, reference, "迁移后");
-@@ -504,10 +507,7 @@ async fn interrupted_migration_resumes_from_cursor() {
-         )
-         .unwrap();
-         assert_eq!(changed, MIGRATE_BATCH_ROWS);
--        assert_eq!(
--            kv_get(&conn, META_CURSOR).unwrap().as_deref(),
--            Some("1000")
--        );
-+        assert_eq!(kv_get(&conn, META_CURSOR).unwrap().as_deref(), Some("1000"));
-     }
-     let s = open_content(&db, dim, false, dedup(&meta, false))
-         .await
-diff --git a/oce-rs/crates/oce-vector/src/lib.rs b/oce-rs/crates/oce-vector/src/lib.rs
-index 11cc470..e3a576a 100644
---- a/oce-rs/crates/oce-vector/src/lib.rs
-+++ b/oce-rs/crates/oce-vector/src/lib.rs
-@@ -59,13 +59,8 @@ pub async fn open_vector_backend_with(
-             })?;
-         }
-         let store = Arc::new(
--            EmbeddedVectorStore::open_with_content(
--                &path,
--                settings.dense_dim,
--                quant_paths,
--                content,
--            )
--            .await?,
-+            EmbeddedVectorStore::open_with_content(&path, settings.dense_dim, quant_paths, content)
-+                .await?,
-         );
-         Ok(VectorBackend {
-             search: store.clone(),
+         let started = Instant::now();
+         let path = self.path.clone();
+-        let (conn, mut cursor, end) = tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
+-            let conn = open_writer(&path)?;
+-            let cursor = kv_get(&conn, META_CURSOR)?
+-                .and_then(|v| v.parse::<i64>().ok())
+-                .unwrap_or(0);
+-            let end: i64 =
+-                conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM chunks", [], |r| {
+-                    r.get(0)
+-                })?;
+-            Ok((conn, cursor, end))
+-        })
+-        .await
+-        .map_err(|e| infra("迁移向量库正文失败", e))?
+-        .map_err(|e| infra("迁移向量库正文失败", e))?;
++        let (conn, mut cursor, end) =
++            tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
++                let conn = open_writer(&path)?;
++                let cursor = kv_get(&conn, META_CURSOR)?
++                    .and_then(|v| v.parse::<i64>().ok())
++                    .unwrap_or(0);
++                let end: i64 =
++                    conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM chunks", [], |r| {
++                        r.get(0)
++                    })?;
++                Ok((conn, cursor, end))
++            })
++            .await
++            .map_err(|e| infra("迁移向量库正文失败", e))?
++            .map_err(|e| infra("迁移向量库正文失败", e))?;
+         {
+             let mut p = self.ctl.progress();
+             p.cursor = Some(cursor);

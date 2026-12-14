@@ -1,14 +1,32 @@
 1:===== [fmt] cargo fmt --all --check
-293:===== [fmt] exit=1 (3s)
-294:===== [clippy] cargo clippy -p oce-core -p oce-providers -p oce-config -p oce-vector -p oce-app --all-targets --locked -- -D warnings
-800:error[E0282]: type annotations needed
-801:    --> crates/oce-vector/src/embedded.rs:1288:19
-839:error: could not compile `oce-vector` (lib) due to 1 previous error
-840:warning: build failed, waiting for other jobs to finish...
-841:===== [clippy] exit=101 (47s)
-842:===== [test] cargo test -p oce-core -p oce-providers -p oce-config -p oce-vector -p oce-app --locked --no-fail-fast
-1032:error[E0282]: type annotations needed
-1033:    --> crates/oce-vector/src/embedded.rs:1288:19
-1058:error: could not compile `oce-vector` (lib) due to 1 previous error
-1059:warning: build failed, waiting for other jobs to finish...
-1060:===== [test] exit=101 (30s)
+38:===== [fmt] exit=1 (2s)
+39:===== [clippy] cargo clippy -p oce-core -p oce-providers -p oce-config -p oce-vector -p oce-app --all-targets --locked -- -D warnings
+594:error: very complex type used. Consider factoring parts into `type` definitions
+595:   --> crates/oce-app/tests/vector_reuse.rs:169:43
+604:error: could not compile `oce-app` (test "vector_reuse") due to 1 previous error
+605:warning: build failed, waiting for other jobs to finish...
+606:===== [clippy] exit=101 (58s)
+607:===== [test] cargo test -p oce-core -p oce-providers -p oce-config -p oce-vector -p oce-app --locked --no-fail-fast
+878:test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.58s
+902:test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.53s
+910:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+920:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+930:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+942:test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+952:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
+959:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.57s
+968:test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+976:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+984:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+1019:test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1040:test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1251:test result: ok. 205 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.54s
+1326:test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.93s
+1337:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1344:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.75s
+1350:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1356:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1362:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1368:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1374:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1376:===== [test] exit=0 (101s)
