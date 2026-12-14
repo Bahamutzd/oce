@@ -1,0 +1,17 @@
+diff --git a/oce-rs/crates/oce-app/tests/vector_reuse.rs b/oce-rs/crates/oce-app/tests/vector_reuse.rs
+index 49c34f1..ecf6f6b 100644
+--- a/oce-rs/crates/oce-app/tests/vector_reuse.rs
++++ b/oce-rs/crates/oce-app/tests/vector_reuse.rs
+@@ -450,7 +450,11 @@ async fn prefix_reuse_shares_chunk_vectors_but_not_path_vectors() {
+         };
+         if enabled {
+             assert_eq!(sent, (0, 1), "片段复用下层项目的向量，路径向量照常嵌入");
+-            assert_eq!(vector_set(&x_name), vector_set(&s_name), "复用的向量逐位相同");
++            assert_eq!(
++                vector_set(&x_name),
++                vector_set(&s_name),
++                "复用的向量逐位相同"
++            );
+         } else {
+             assert_eq!(sent, (chunks, 1), "开关关：全部嵌入");
+         }
