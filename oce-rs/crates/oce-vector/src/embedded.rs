@@ -1864,8 +1864,10 @@ impl MigrationJob {
             // （库内容无误，只是文件暂时没缩，下次检查点会收回）。
             for attempt in 0..20 {
                 let busy = conn
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))
-                    .map_or(1, |b| b);
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .unwrap_or(1);
                 if busy == 0 {
                     break;
                 }
