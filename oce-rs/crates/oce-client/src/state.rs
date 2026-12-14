@@ -918,7 +918,9 @@ mod tests {
             vec!["n-a", "n-b"]
         );
         assert_eq!(
-            store.committed_blob_names_under("dtp_web/src", false).unwrap(),
+            store
+                .committed_blob_names_under("dtp_web/src", false)
+                .unwrap(),
             vec!["n-a"]
         );
         // 不区分大小写（Windows）：`Dtp_Web/` 也算，`dtp_web0/`、`dtp_webx/` 仍不算。

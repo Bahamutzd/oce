@@ -126,9 +126,8 @@ fn handle(backend: &Mutex<Backend>, request: &RecordedRequest) -> (u16, String) 
         "/checkpoint-blobs" => {
             let token = body["blobs"]["checkpoint_id"].as_str().unwrap_or("");
             let added = names(&body["blobs"]["added_blobs"]);
-            let deleted: BTreeSet<String> = names(&body["blobs"]["deleted_blobs"])
-                .into_iter()
-                .collect();
+            let deleted: BTreeSet<String> =
+                names(&body["blobs"]["deleted_blobs"]).into_iter().collect();
             if token.is_empty() {
                 let members: BTreeSet<String> = added
                     .into_iter()
@@ -147,7 +146,10 @@ fn handle(backend: &Mutex<Backend>, request: &RecordedRequest) -> (u16, String) 
                     format!("c{digest}-{count}")
                 };
                 state.chains.insert(id.clone(), (1, members));
-                (200, json!({"new_checkpoint_id": format!("{id}:1")}).to_string())
+                (
+                    200,
+                    json!({"new_checkpoint_id": format!("{id}:1")}).to_string(),
+                )
             } else {
                 let id = token.split(':').next().unwrap_or_default().to_string();
                 let Some((version, members)) = state.chains.get_mut(&id) else {
@@ -394,7 +396,10 @@ fn index_ancestor_once(server: &Server, fx: &Fixture) -> (PathBuf, String) {
 }
 
 fn dtp_paths() -> Vec<String> {
-    vec!["dtp_web/src/x.js".to_string(), "dtp_web/src/y.js".to_string()]
+    vec![
+        "dtp_web/src/x.js".to_string(),
+        "dtp_web/src/y.js".to_string(),
+    ]
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -408,8 +413,7 @@ fn subdirectory_reuses_active_ancestor_without_uploading() {
     let mcp = mcp(&server, &fx, true);
     let whole = ask(&mcp, &fx.web);
     assert_eq!(paths_of(&whole).len(), 4);
-    let ancestor_checkpoint =
-        read_meta(&state_path(&fx.states, &fx.web), "checkpoint_id").unwrap();
+    let ancestor_checkpoint = read_meta(&state_path(&fx.states, &fx.web), "checkpoint_id").unwrap();
 
     let mark = server.mark();
     let sub = ask(&mcp, &fx.dtp);
@@ -427,7 +431,10 @@ fn subdirectory_reuses_active_ancestor_without_uploading() {
     );
     // 建子集链前确认祖先的链仍在（空名单）。
     let probe = body(&requests[0]);
-    assert_eq!(probe["blobs"]["checkpoint_id"], ancestor_checkpoint.as_str());
+    assert_eq!(
+        probe["blobs"]["checkpoint_id"],
+        ancestor_checkpoint.as_str()
+    );
     assert_eq!(probe["blobs"]["added_blobs"], json!([]));
     // 新建的子集链只含该前缀下的 blob（名字按相对 R 的路径计算，服务端已有，不触发嵌入）。
     let members = sorted(vec![
@@ -489,7 +496,9 @@ fn ancestor_advance_updates_subset_chain_by_difference() {
         let changed: HashSet<PathBuf> = paths.iter().cloned().collect();
         indexer.notify_changes(changed);
         assert_eq!(
-            indexer.wait_until_ready(Some(Duration::from_secs(20))).unwrap(),
+            indexer
+                .wait_until_ready(Some(Duration::from_secs(20)))
+                .unwrap(),
             WaitStatus::Ready
         );
     };
@@ -606,7 +615,9 @@ fn subset_chain_lost_on_server_is_rebuilt_once() {
     let rebuilt = read_meta(&state_path(&fx.states, &fx.web), "checkpoint_id").unwrap();
     assert_ne!(rebuilt, ancestor);
     assert_eq!(
-        requests.last().map(|r| body(r)["blobs"]["checkpoint_id"].clone()),
+        requests
+            .last()
+            .map(|r| body(r)["blobs"]["checkpoint_id"].clone()),
         Some(json!(server.chain_with(&sorted(vec![
             blob("dtp_web/src/x.js", "x1"),
             blob("dtp_web/src/y.js", "y1"),
@@ -956,13 +967,19 @@ fn relative_prefix_follows_windows_normcase_and_verbatim_rules() {
 
     // 非 Windows：区分大小写、按组件判断。
     let unix = |path: &str, root: &str| relative_prefix(path, root, false);
-    assert_eq!(unix("/w/web/dtp_web/src/", "/w/web").as_deref(), Some("dtp_web/src"));
+    assert_eq!(
+        unix("/w/web/dtp_web/src/", "/w/web").as_deref(),
+        Some("dtp_web/src")
+    );
     assert_eq!(unix("/w/Web/dtp_web", "/w/web"), None);
     assert_eq!(unix("/w/webapp/x", "/w/web"), None);
     assert_eq!(unix("/w/web", "/w/web/"), None);
 
     // 祖先身份：同一个根的不同写法得到同一个比较键与状态文件名（Windows 规则）。
-    assert_eq!(path_key(r"D:\Work\Web", true), path_key("d:/work/web/", true));
+    assert_eq!(
+        path_key(r"D:\Work\Web", true),
+        path_key("d:/work/web/", true)
+    );
     assert_eq!(
         state_file_name(r"D:\Work\Web", true),
         state_file_name(r"d:\work\web", true)

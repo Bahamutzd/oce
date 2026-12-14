@@ -754,7 +754,11 @@ fn check_ancestor(probe: &AncestorProbe, settings: &ClientSettings) -> Result<()
 /// 请求的目录（或它与祖先 `root` 之间的某一级目录）被祖先的忽略规则排除时，返回被排除的那一级（相对 `root`）。
 /// 逐级用该目录自己的规则文件判定（运行时规则只在 `root` 一级生效，与祖先扫描时一致），不遍历整棵树；
 /// 层与层之间按「任何一级排除就算排除」从严处理——判错的代价只是照原样单独建索引。
-fn ignored_by_ancestor(root: &Path, requested: &Path, runtime_patterns: &[String]) -> Option<String> {
+fn ignored_by_ancestor(
+    root: &Path,
+    requested: &Path,
+    runtime_patterns: &[String],
+) -> Option<String> {
     let relative = requested.strip_prefix(root).ok()?;
     let parts: Vec<String> = relative
         .components()
@@ -1729,9 +1733,11 @@ impl ServerHandler for OceMcpServer {
                 let _guard = guard;
                 // 已持有本工作区名额：读读并发开启时按快照在锁外检索（同时在途不超过名额数）。
                 let outcome = match (subset.as_deref(), parallel) {
-                    (Some(prefix), true) => {
-                        indexer.retrieve_subset_snapshot_until(&information_request, prefix, deadline)
-                    }
+                    (Some(prefix), true) => indexer.retrieve_subset_snapshot_until(
+                        &information_request,
+                        prefix,
+                        deadline,
+                    ),
                     (Some(prefix), false) => {
                         indexer.retrieve_subset_until(&information_request, prefix, deadline)
                     }

@@ -366,7 +366,11 @@ impl RetrievalLease {
                     other => other?,
                 }
             };
-            match self.core.api.retrieve(query, Some(token.as_str()), &[], &[]) {
+            match self
+                .core
+                .api
+                .retrieve(query, Some(token.as_str()), &[], &[])
+            {
                 Err(error) if error.status_code() == Some(404) && !rebuilt => {
                     rebuilt = true;
                     let mut chain = lock_subset(subset);
@@ -417,7 +421,10 @@ impl RetrievalLease {
                         "ancestor checkpoint no longer exists on the server".into(),
                     ));
                 }
-                self.core.api.checkpoint(None, &names, &[])?.new_checkpoint_id
+                self.core
+                    .api
+                    .checkpoint(None, &names, &[])?
+                    .new_checkpoint_id
             }
         };
         subset.checkpoint_id = Some(token.clone());
@@ -1518,7 +1525,8 @@ mod tests {
 
     #[test]
     fn sorted_difference_splits_added_and_deleted() {
-        let (added, deleted) = sorted_difference(&names(&["a", "c", "e"]), &names(&["b", "c", "f"]));
+        let (added, deleted) =
+            sorted_difference(&names(&["a", "c", "e"]), &names(&["b", "c", "f"]));
         assert_eq!(added, names(&["b", "f"]));
         assert_eq!(deleted, names(&["a", "e"]));
         let (added, deleted) = sorted_difference(&[], &names(&["x"]));

@@ -710,10 +710,7 @@ impl WorkspaceIndexer {
     pub fn subset_chain(&self, prefix: &str) -> Option<SubsetChain> {
         let key = subset_key(prefix);
         let table = lock(&self.shared.subsets);
-        table
-            .chains
-            .get(&key)
-            .map(|(chain, _)| lock(chain).clone())
+        table.chains.get(&key).map(|(chain, _)| lock(chain).clone())
     }
 
     /// 子目录复用祖先索引：在本工作区（祖先）的索引里只检索 `prefix/` 之下的文件，返回的载荷与
