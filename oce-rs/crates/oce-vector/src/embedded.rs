@@ -3,14 +3,27 @@
 //! 向量在内存里保存 L2 归一化后的副本（检索即点积），SQLite 里保存原始向量（f32 小端）。
 //! 写入顺序为「先 SQLite、后内存」，落盘失败时内存不会领先于磁盘。
 //! 内存布局与扫描内核见 [`crate::table`] 与 [`crate::kernel`]。
+//!
+//! **schema 版本**（`PRAGMA user_version`，向量库自己管理，不走 sqlx 迁移）：
+//! - 0：初版。
+//! - 1：`chunks` / `paths` 各加 `embed_key BLOB` 列（嵌入输入指纹，见 `oce_core::chunk::EmbedKey`）与只覆盖
+//!   非空值的部分索引，供增量建索引按指纹复用原始向量；新增 `oce_meta` 键值表记录正文存放状态。
+//!   加列是 O(1) 的 `ALTER TABLE`，旧行该列为 NULL（不参与复用）；旧版本二进制仍能读写（按列名插入）。
+//!
+//! **正文去重**（[`ContentOptions`]）：元数据库是 SQLite 文件时，`chunks.content` 不再重复保存正文
+//! （写空串），检索命中后按 `content_hash` 从元数据库 `chunks` 表回读（同样在扫描线程内同步、批量、
+//! 预编译语句）。存量行由后台任务分批去掉正文（可中断、游标存在 `oce_meta`），完成后可选 VACUUM 收回磁盘；
+//! 关闭开关则反向把正文补回，之后才能退回不认识这个状态的旧版本。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use oce_core::chunk::EmbedKey;
 use oce_core::ports::{PathDoc, PathSearchStore, SearchStore, VectorIndex, VectorItem};
-use oce_core::reports::{VectorCollectionStat, VectorStoreStat};
+use oce_core::reports::{EmbedReuseStat, VectorCollectionStat, VectorContentStat, VectorStoreStat};
 use oce_core::search::{PathSearchResult, SearchHit};
 use oce_core::{OceError, OceResult};
 use sqlx::SqlitePool;
@@ -24,7 +37,7 @@ const CHUNKS_TABLE: &str = "chunks";
 const PATHS_TABLE: &str = "paths";
 /// SQLite 绑定参数上限保守取值。
 const DELETE_BATCH: usize = 500;
-/// 一条多行 INSERT 的行数（8 列 × 64 = 512 个绑定参数，远低于上限）。
+/// 一条多行 INSERT 的行数（最多 9 列 × 64 = 576 个绑定参数，远低于上限）。
 const INSERT_ROWS_PER_STMT: usize = 64;
 /// 估算乘加次数（行数 × 维度 × 查询数）不超过此值的检索直接在调用线程内同步完成（约 1ms 量级）。
 static INLINE_MAX_WORK: AtomicUsize = AtomicUsize::new(2 << 20);
@@ -59,6 +72,49 @@ const CHECKPOINT_QUIET: std::time::Duration = std::time::Duration::from_millis(1
 const JOURNAL_SIZE_LIMIT: u64 = 64 << 20;
 /// 回读发现命中已被删除/改写时，重新扫描的最大次数；仍不一致则丢弃该命中。
 const CONTENT_MAX_RESCANS: usize = 2;
+/// 向量库自己的 schema 版本（见模块说明）。
+const SCHEMA_VERSION: i64 = 1;
+/// 正文迁移（去掉 / 补回）每批处理的 rowid 区间长度：一批在一个短写事务里完成，批间放开写闸。
+const MIGRATE_BATCH_ROWS: i64 = 1000;
+/// 批与批之间的停顿：让建索引的写入插得进来。
+const MIGRATE_PAUSE: Duration = Duration::from_millis(20);
+/// 迁移连续出错这么多次就停下（下次启动继续），每次出错后等 `MIGRATE_RETRY_PAUSE`。
+const MIGRATE_MAX_ERRORS: usize = 3;
+const MIGRATE_RETRY_PAUSE: Duration = Duration::from_secs(5);
+/// `oce_meta` 里的键：正文存放状态、迁移游标、去掉正文后的 VACUUM 是否还欠着。
+const META_STATE: &str = "content_state";
+const META_CURSOR: &str = "content_cursor";
+const META_VACUUM: &str = "content_vacuum";
+
+/// 只读回读语句：按 `CONTENT_IN_BUCKETS` 的档位预先拼好（不足的用最后一个参数补齐），语句形状固定、
+/// 连接上的预编译缓存全部命中。最大档同时是单条语句的参数上限。
+struct InQuery {
+    sql: Vec<String>,
+}
+
+impl InQuery {
+    fn new(prefix: &str) -> Self {
+        let sql = CONTENT_IN_BUCKETS
+            .iter()
+            .map(|n| format!("{prefix} ({})", vec!["?"; *n].join(",")))
+            .collect();
+        Self { sql }
+    }
+}
+
+/// 向量库回读正文（旧方式 / 元数据库缺行时的退路）：按 chunk_id。
+static LOCAL_CONTENT: LazyLock<InQuery> = LazyLock::new(|| {
+    InQuery::new("SELECT chunk_id, content_hash, content FROM chunks WHERE chunk_id IN")
+});
+/// 元数据库回读正文：`chunks(content_hash PRIMARY KEY, content)`，内容寻址、写入后不再修改。
+static META_CONTENT: LazyLock<InQuery> = LazyLock::new(|| {
+    InQuery::new("SELECT content_hash, content FROM chunks WHERE content_hash IN")
+});
+/// 按嵌入输入指纹取原始向量（走 `embed_key` 部分索引）。
+static CHUNK_KEYS: LazyLock<InQuery> =
+    LazyLock::new(|| InQuery::new("SELECT embed_key, vector FROM chunks WHERE embed_key IN"));
+static PATH_KEYS: LazyLock<InQuery> =
+    LazyLock::new(|| InQuery::new("SELECT embed_key, vector FROM paths WHERE embed_key IN"));
 
 // ------------------------------------------------------------------ 启动加载
 
@@ -119,18 +175,28 @@ fn load_table<M>(
     Ok(skipped)
 }
 
+/// `meta`：正文已（部分）去掉、要从元数据库取正文时的元数据库路径（只在正文常驻时用到）。
 fn load_state(
     path: &Path,
     dim: usize,
     quant: TableQuant,
     f16: bool,
     resident: bool,
+    meta: Option<&Path>,
 ) -> rusqlite::Result<(State, usize)> {
     use rusqlite::{Connection, OpenFlags};
     let mut conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    let meta = meta.filter(|_| resident);
+    if let Some(meta) = meta {
+        // 附加库沿用本连接的只读打开方式；ATTACH 不能放在事务里。
+        conn.execute(
+            "ATTACH DATABASE ?1 AS meta",
+            [meta.to_string_lossy().as_ref()],
+        )?;
+    }
     // 一个读事务覆盖两张表：chunks 与 paths 来自同一个 WAL 快照。
     let tx = conn.transaction()?;
     let mut state = State::new(dim, quant, f16);
@@ -140,13 +206,23 @@ fn load_state(
     };
     let mut skipped = load_table(
         &tx,
-        // 正文不常驻时不读 content 列（用空串占位），省掉启动时的读取与分配。
-        if resident {
-            "SELECT chunk_id, blob_name, vector, content_hash, content, path, start_line, end_line \
-             FROM chunks ORDER BY rowid"
-        } else {
-            "SELECT chunk_id, blob_name, vector, content_hash, '', path, start_line, end_line \
-             FROM chunks ORDER BY rowid"
+        // 正文不常驻时不读 content 列（用空串占位），省掉启动时的读取与分配；正文常驻且已去重时
+        // 从元数据库按 content_hash 取（元数据库缺行的退回本行留下的正文）。
+        match (resident, meta.is_some()) {
+            (false, _) => {
+                "SELECT chunk_id, blob_name, vector, content_hash, '', path, start_line, end_line \
+                 FROM chunks ORDER BY rowid"
+            }
+            (true, false) => {
+                "SELECT chunk_id, blob_name, vector, content_hash, content, path, start_line, end_line \
+                 FROM chunks ORDER BY rowid"
+            }
+            (true, true) => {
+                "SELECT c.chunk_id, c.blob_name, c.vector, c.content_hash, COALESCE(m.content, c.content), \
+                 c.path, c.start_line, c.end_line \
+                 FROM main.chunks c LEFT JOIN meta.chunks m ON m.content_hash = c.content_hash \
+                 ORDER BY c.rowid"
+            }
         },
         dim,
         quant.chunks,
@@ -211,7 +287,7 @@ fn encode_vector(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-#[cfg(test)]
+/// f32 小端字节还原成向量（与 `encode_vector` 互逆，逐位不变）。
 fn decode_vector(bytes: &[u8]) -> Vec<f32> {
     bytes
         .chunks_exact(4)
@@ -411,12 +487,11 @@ fn scan_paths(
 
 /// 同步只读连接池：回读正文在扫描所在的阻塞线程里直接完成，不经过 sqlx 的异步通道与工作线程。
 /// 每个连接缓存预编译语句；只在一次查询期间持有读事务（语句跑完即复位），不会拖住 WAL 检查点。
+/// 向量库与（正文去重时的）元数据库各一个。
 struct ReaderPool {
     path: PathBuf,
     /// 空闲连接，末尾是最近归还的（`with` 从末尾取，空闲释放从头部关）。
     idle: Mutex<Vec<rusqlite::Connection>>,
-    /// 各档位的 SQL 文本（预先拼好，`prepare_cached` 以文本为键）。
-    sql: Vec<String>,
     /// 回读活动计数（空闲判定用）：借出与归还各记一次，跨过观察周期的长回读在归还时也算活动。
     uses: AtomicU64,
     /// 正在借出的连接数：有连接在用时不释放（它们归还后才回到空闲池，此时收缩会白做）。
@@ -435,19 +510,9 @@ impl Drop for Borrow<'_> {
 
 impl ReaderPool {
     fn new(path: PathBuf) -> Self {
-        let sql = CONTENT_IN_BUCKETS
-            .iter()
-            .map(|n| {
-                let marks = vec!["?"; *n].join(",");
-                format!(
-                    "SELECT chunk_id, content_hash, content FROM chunks WHERE chunk_id IN ({marks})"
-                )
-            })
-            .collect();
         Self {
             path,
             idle: Mutex::new(Vec::new()),
-            sql,
             uses: AtomicU64::new(0),
             borrowed: AtomicUsize::new(0),
         }
@@ -515,7 +580,7 @@ impl ReaderPool {
                 .open()
                 .map_err(|e| infra("打开向量库只读连接失败", e))?,
         };
-        let out = f(&conn).map_err(|e| infra("回读 chunk 正文失败", e));
+        let out = f(&conn).map_err(|e| infra("向量库 / 元数据库只读查询失败", e));
         if out.is_ok()
             && let Ok(mut idle) = self.idle.lock()
             && idle.len() < READER_IDLE_MAX
@@ -525,18 +590,16 @@ impl ReaderPool {
         out
     }
 
-    /// 扫描结果里的 `content` 是 chunk_id 占位：按 chunk_id 批量回读正文（所有查询的候选一次查完）
-    /// 并校验 content_hash。全部一致返回 `true`；缺失/不一致的命中一律从 `hits` 里剔除，
-    /// 返回值 = `!有剔除 || drop_stale`，调用方据此决定是否重扫。
-    fn fill(&self, hits: &mut [Vec<SearchHit>], drop_stale: bool) -> OceResult<bool> {
-        let mut ids: Vec<&str> = hits.iter().flatten().map(|h| h.content.as_str()).collect();
-        ids.sort_unstable();
-        ids.dedup();
+    /// 在一条借出的连接上跑 `q`（`... IN (...)`）：参数按档位分批补齐，每行交给 `on_row`。
+    fn query_in<T: rusqlite::ToSql>(
+        &self,
+        q: &InQuery,
+        ids: &[T],
+        mut on_row: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+    ) -> OceResult<()> {
         if ids.is_empty() {
-            return Ok(true);
+            return Ok(());
         }
-        let mut found: std::collections::HashMap<String, (String, String)> =
-            std::collections::HashMap::with_capacity(ids.len());
         let max = CONTENT_IN_BUCKETS[CONTENT_IN_BUCKETS.len() - 1];
         self.with(|conn| {
             for batch in ids.chunks(max) {
@@ -545,22 +608,48 @@ impl ReaderPool {
                     .position(|n| *n >= batch.len())
                     .unwrap_or(CONTENT_IN_BUCKETS.len() - 1);
                 let pad = CONTENT_IN_BUCKETS[b] - batch.len();
-                let last = batch[batch.len() - 1];
-                let params = batch.iter().copied().chain(std::iter::repeat_n(last, pad));
-                let mut stmt = conn.prepare_cached(&self.sql[b])?;
+                let last = &batch[batch.len() - 1];
+                let params = batch.iter().chain(std::iter::repeat_n(last, pad));
+                let mut stmt = conn.prepare_cached(&q.sql[b])?;
                 let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
                 while let Some(r) = rows.next()? {
-                    found.insert(
-                        r.get_ref(0)?.as_str()?.to_owned(),
-                        (
-                            r.get_ref(1)?.as_str()?.to_owned(),
-                            r.get_ref(2)?.as_str()?.to_owned(),
-                        ),
-                    );
+                    on_row(r)?;
                 }
             }
             Ok(())
+        })
+    }
+
+    /// 按 chunk_id 批量回读向量库本行的正文：chunk_id → (content_hash, content)。空串（已去掉正文的行）不算有。
+    fn local_contents(
+        &self,
+        ids: &[&str],
+    ) -> OceResult<std::collections::HashMap<String, (String, String)>> {
+        let mut found = std::collections::HashMap::with_capacity(ids.len());
+        self.query_in(&LOCAL_CONTENT, ids, |r| {
+            let content = r.get_ref(2)?.as_str()?;
+            if !content.is_empty() {
+                found.insert(
+                    r.get_ref(0)?.as_str()?.to_owned(),
+                    (r.get_ref(1)?.as_str()?.to_owned(), content.to_owned()),
+                );
+            }
+            Ok(())
         })?;
+        Ok(found)
+    }
+
+    /// 扫描结果里的 `content` 是 chunk_id 占位：按 chunk_id 批量回读正文（所有查询的候选一次查完）
+    /// 并校验 content_hash。全部一致返回 `true`；缺失/不一致（含正文已去掉的空串）的命中一律从 `hits` 里剔除，
+    /// 返回值 = `!有剔除 || drop_stale`，调用方据此决定是否重扫。
+    fn fill(&self, hits: &mut [Vec<SearchHit>], drop_stale: bool) -> OceResult<bool> {
+        let mut ids: Vec<&str> = hits.iter().flatten().map(|h| h.content.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            return Ok(true);
+        }
+        let found = self.local_contents(&ids)?;
         let mut stale = false;
         for list in hits.iter_mut() {
             list.retain_mut(|h| match found.get(&h.content) {
@@ -576,6 +665,94 @@ impl ReaderPool {
         }
         Ok(!stale || drop_stale)
     }
+
+    /// 按 content_hash 从元数据库批量取正文：content_hash → content。
+    fn meta_contents(
+        &self,
+        hashes: &[&str],
+    ) -> OceResult<std::collections::HashMap<String, String>> {
+        let mut found = std::collections::HashMap::with_capacity(hashes.len());
+        self.query_in(&META_CONTENT, hashes, |r| {
+            found.insert(
+                r.get_ref(0)?.as_str()?.to_owned(),
+                r.get_ref(1)?.as_str()?.to_owned(),
+            );
+            Ok(())
+        })?;
+        Ok(found)
+    }
+}
+
+/// 检索命中后回读正文：正文在向量库（`local`）还是元数据库（`ctl.meta`），由当前的正文存放状态决定。
+#[derive(Clone)]
+struct ContentReader {
+    local: Arc<ReaderPool>,
+    ctl: Arc<ContentCtl>,
+}
+
+impl ContentReader {
+    /// 同 [`ReaderPool::fill`]：返回值 = `!有剔除 || drop_stale`。
+    fn fill(&self, hits: &mut [Vec<SearchHit>], drop_stale: bool) -> OceResult<bool> {
+        match self.ctl.meta_reader() {
+            Some(meta) => fill_from_meta(meta, &self.local, hits, drop_stale),
+            None => self.local.fill(hits, drop_stale),
+        }
+    }
+}
+
+/// 正文去重后的回读：按命中的 content_hash 从元数据库批量取正文（内容寻址：hash 相同正文必然相同，
+/// 与扫描时看到的元数据天然一致，不存在「读到改写后的新正文」）。元数据库里没有的 hash（孤儿行、
+/// 或迁移时因不一致而保留了本行正文的少数行）退回按 chunk_id 读向量库本行；两处都没有的命中剔除并要求重扫。
+fn fill_from_meta(
+    meta: &ReaderPool,
+    local: &ReaderPool,
+    hits: &mut [Vec<SearchHit>],
+    drop_stale: bool,
+) -> OceResult<bool> {
+    let mut hashes: Vec<&str> = hits
+        .iter()
+        .flatten()
+        .map(|h| h.content_hash.as_str())
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    if hashes.is_empty() {
+        return Ok(true);
+    }
+    let found = meta.meta_contents(&hashes)?;
+    let mut missing: Vec<&str> = hits
+        .iter()
+        .flatten()
+        .filter(|h| !found.contains_key(&h.content_hash))
+        .map(|h| h.content.as_str())
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    let fallback = if missing.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        local.local_contents(&missing)?
+    };
+    let mut stale = false;
+    for list in hits.iter_mut() {
+        list.retain_mut(|h| {
+            if let Some(text) = found.get(&h.content_hash) {
+                h.content = text.clone();
+                return true;
+            }
+            match fallback.get(&h.content) {
+                Some((hash, text)) if *hash == h.content_hash => {
+                    h.content = text.clone();
+                    true
+                }
+                _ => {
+                    stale = true;
+                    false
+                }
+            }
+        });
+    }
+    Ok(!stale || drop_stale)
 }
 
 /// 一次「扫描 + 回读」。读锁只在扫描期间持有，回读与重试之间不持锁。
@@ -585,7 +762,7 @@ impl ReaderPool {
 #[allow(clippy::too_many_arguments)]
 fn scan_attempt(
     state: &RwLock<State>,
-    reader: &ReaderPool,
+    reader: &ContentReader,
     resident: bool,
     scope: Option<&[u32]>,
     qs: &[Vec<f32>],
@@ -617,7 +794,7 @@ fn scan_attempt(
 #[allow(clippy::too_many_arguments)]
 fn scan_with_content(
     state: &RwLock<State>,
-    reader: &ReaderPool,
+    reader: &ContentReader,
     resident: bool,
     scope: Option<&[u32]>,
     qs: &[Vec<f32>],
@@ -673,6 +850,8 @@ impl IdleTracker {
 struct IdleRelease {
     pool: SqlitePool,
     reader: Arc<ReaderPool>,
+    /// 正文去重时元数据库的回读池（与向量库回读池各自判定静默）。
+    meta_reader: Option<Arc<ReaderPool>>,
     write_epoch: Arc<AtomicU64>,
 }
 
@@ -697,6 +876,10 @@ impl IdleRelease {
         let weak = Arc::downgrade(self);
         let mut writes = IdleTracker::new(self.write_epoch.load(Ordering::Relaxed));
         let mut reads = IdleTracker::new(self.reader.uses());
+        let mut meta_reads = self
+            .meta_reader
+            .as_ref()
+            .map(|m| IdleTracker::new(m.uses()));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(period).await;
@@ -711,6 +894,9 @@ impl IdleRelease {
                     }
                 }
                 released |= reader_tick(&idle.reader, &mut reads);
+                if let (Some(meta), Some(meta_reads)) = (&idle.meta_reader, meta_reads.as_mut()) {
+                    released |= reader_tick(meta, meta_reads);
+                }
                 drop(idle);
                 if released {
                     // SQLite 归还的页缓存回到 glibc 后仍计入 RSS：请后台整理任务择机还给系统（有防抖）。
@@ -755,6 +941,603 @@ async fn checkpoint_truncate(pool: &SqlitePool) {
         .await;
 }
 
+// ------------------------------------------------------------------ 正文去重
+
+/// chunk 正文存放方式（见模块说明「正文去重」）。默认值 = 旧行为：没有元数据库、正文留在向量库。
+#[derive(Debug, Clone, Default)]
+pub struct ContentOptions {
+    /// 元数据库（SQLite 文件）路径：它的 `chunks(content_hash, content)` 表是正文的权威来源
+    /// （内容寻址、写入后不再修改）。`None` = 没有可用的 SQLite 元数据库（PostgreSQL / 内存库），正文只能留在向量库。
+    pub meta_db: Option<PathBuf>,
+    /// 向量库不再重复保存正文（需要 `meta_db`）。关闭时把已经去掉的正文补回。
+    pub dedup: bool,
+    /// 去掉正文完成后做一次 VACUUM 收回磁盘：需要约两倍新文件大小的临时磁盘，期间暂停向量写入（检索不受影响）。
+    pub vacuum: bool,
+}
+
+/// 正文存放状态（持久化在 `oce_meta.content_state`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentState {
+    /// 各行都有正文（旧方式），回读读向量库。
+    Local = 0,
+    /// 正在分批去掉正文：新行不带正文，回读走元数据库。
+    Stripping = 1,
+    /// 已去掉正文。
+    Meta = 2,
+    /// 正在分批补回正文：新行带正文，回读仍走元数据库（还有行是空的），补完回到 `Local`。
+    Refilling = 3,
+}
+
+impl ContentState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Stripping => "stripping",
+            Self::Meta => "meta",
+            Self::Refilling => "refilling",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        [Self::Local, Self::Stripping, Self::Meta, Self::Refilling]
+            .into_iter()
+            .find(|s| s.as_str() == raw)
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Stripping,
+            2 => Self::Meta,
+            3 => Self::Refilling,
+            _ => Self::Local,
+        }
+    }
+
+    /// 新写入的行是否带正文。切换只发生在打开时（迁移完成只在「带 / 不带」相同的状态之间转换），
+    /// 所以写入不会与迁移的方向打架。
+    fn writes_content(self) -> bool {
+        matches!(self, Self::Local | Self::Refilling)
+    }
+
+    /// 打开时按配置决定的状态：想去重就（继续）去掉，不想就（继续）补回。
+    fn next(self, dedup: bool) -> Self {
+        match (self, dedup) {
+            (Self::Local | Self::Refilling, true) => Self::Stripping,
+            (Self::Stripping | Self::Meta, false) => Self::Refilling,
+            (state, _) => state,
+        }
+    }
+}
+
+/// 迁移与 VACUUM 的进度（存储报表 `vector.content`）。
+#[derive(Default)]
+struct ContentProgress {
+    migrated_rows: i64,
+    cursor: Option<i64>,
+    cursor_end: Option<i64>,
+    /// `pending`（库里欠着一次 VACUUM）| `running` | `done` | `failed` | `none`。
+    vacuum: &'static str,
+    last_migration_ms: Option<i64>,
+    last_vacuum_ms: Option<i64>,
+    vacuum_reclaimed_bytes: Option<i64>,
+    last_error: Option<String>,
+}
+
+/// 正文存放的运行时控制：当前状态、元数据库回读池与进度。
+struct ContentCtl {
+    /// 元数据库回读池；`None` = 没有可用的 SQLite 元数据库（此时状态必然是 `Local`）。
+    meta: Option<Arc<ReaderPool>>,
+    state: AtomicU8,
+    /// 配置：去重 / 去掉后做 VACUUM。
+    dedup: bool,
+    vacuum: bool,
+    progress: Mutex<ContentProgress>,
+}
+
+impl ContentCtl {
+    fn new(meta: Option<Arc<ReaderPool>>, state: ContentState, opts: &ContentOptions) -> Self {
+        Self {
+            meta,
+            state: AtomicU8::new(state as u8),
+            dedup: opts.dedup,
+            vacuum: opts.vacuum,
+            progress: Mutex::new(ContentProgress {
+                vacuum: "none",
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn state(&self) -> ContentState {
+        ContentState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    fn set_state(&self, state: ContentState) {
+        self.state.store(state as u8, Ordering::Release);
+    }
+
+    /// 回读走元数据库时返回它的连接池（状态不是 `Local` 就一定有，打开时已校验）。
+    fn meta_reader(&self) -> Option<&ReaderPool> {
+        (self.state() != ContentState::Local)
+            .then_some(self.meta.as_deref())
+            .flatten()
+    }
+
+    fn writes_content(&self) -> bool {
+        self.state().writes_content()
+    }
+
+    fn progress(&self) -> std::sync::MutexGuard<'_, ContentProgress> {
+        self.progress.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn stat(&self) -> VectorContentStat {
+        let state = self.state();
+        let p = self.progress();
+        let vacuum = if p.vacuum == "pending" && !self.vacuum {
+            "disabled"
+        } else {
+            p.vacuum
+        };
+        VectorContentStat {
+            target: if self.dedup && self.meta.is_some() {
+                "meta_db"
+            } else {
+                "vector_db"
+            }
+            .to_owned(),
+            state: state.as_str().to_owned(),
+            read_from: if self.meta_reader().is_some() {
+                "meta_db"
+            } else {
+                "vector_db"
+            }
+            .to_owned(),
+            migrated_rows: p.migrated_rows,
+            cursor: p.cursor,
+            cursor_end: p.cursor_end,
+            vacuum: vacuum.to_owned(),
+            last_migration_ms: p.last_migration_ms,
+            last_vacuum_ms: p.last_vacuum_ms,
+            vacuum_reclaimed_bytes: p.vacuum_reclaimed_bytes,
+            last_error: p.last_error.clone(),
+        }
+    }
+}
+
+/// 向量库文件（含 WAL）当前字节数。
+fn db_file_bytes(path: &Path) -> i64 {
+    let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len() as i64);
+    let mut wal = path.to_path_buf().into_os_string();
+    wal.push("-wal");
+    size(path) + size(Path::new(&wal))
+}
+
+/// 迁移 / VACUUM 用的同步读写连接（与 sqlx 写连接互斥由写闸保证，`busy_timeout` 兜住检查点等短暂的锁）。
+fn open_writer(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    use rusqlite::{Connection, OpenFlags};
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.busy_timeout(Duration::from_secs(30))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "cache_size", -4096)?;
+    conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT as i64)?;
+    Ok(conn)
+}
+
+fn kv_get(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row("SELECT value FROM oce_meta WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+}
+
+fn kv_set(conn: &rusqlite::Connection, key: &str, value: Option<&str>) -> rusqlite::Result<()> {
+    match value {
+        Some(v) => conn.execute(
+            "INSERT OR REPLACE INTO oce_meta (key, value) VALUES (?1, ?2)",
+            [key, v],
+        )?,
+        None => conn.execute("DELETE FROM oce_meta WHERE key = ?1", [key])?,
+    };
+    Ok(())
+}
+
+/// 迁移一批：rowid 在 `(lo, hi]` 的行，一个写事务。去掉正文只动「元数据库里同 hash 的正文与本行逐字相同」的行
+/// （其余行保留本行正文，回读时作为退路）；补回只动元数据库里有的行。`last` 时同一事务里写下完成状态。
+/// 返回改动的行数。
+fn migrate_batch(
+    conn: &mut rusqlite::Connection,
+    meta: &ReaderPool,
+    from: ContentState,
+    lo: i64,
+    hi: i64,
+    last: bool,
+) -> OceResult<i64> {
+    let db = |e: rusqlite::Error| infra("迁移向量库正文失败", e);
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(db)?;
+    let mut changed = 0i64;
+    if from == ContentState::Stripping {
+        let rows: Vec<(i64, String, String)> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT rowid, content_hash, content FROM chunks \
+                     WHERE rowid > ?1 AND rowid <= ?2 AND content <> ''",
+                )
+                .map_err(db)?;
+            stmt.query_map([lo, hi], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(db)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db)?
+        };
+        let mut hashes: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        let found = meta.meta_contents(&hashes)?;
+        let mut update = tx
+            .prepare_cached("UPDATE chunks SET content = '' WHERE rowid = ?1")
+            .map_err(db)?;
+        for (rowid, hash, content) in &rows {
+            if found.get(hash) == Some(content) {
+                update.execute([rowid]).map_err(db)?;
+                changed += 1;
+            }
+        }
+        drop(update);
+        if changed > 0 {
+            // 真的去掉过正文才欠一次 VACUUM（全新的库、或各行早就不带正文时不做）。
+            kv_set(&tx, META_VACUUM, Some("pending")).map_err(db)?;
+        }
+    } else if from == ContentState::Refilling {
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT rowid, content_hash FROM chunks \
+                     WHERE rowid > ?1 AND rowid <= ?2 AND content = ''",
+                )
+                .map_err(db)?;
+            stmt.query_map([lo, hi], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(db)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(db)?
+        };
+        let mut hashes: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        let found = meta.meta_contents(&hashes)?;
+        let mut update = tx
+            .prepare_cached("UPDATE chunks SET content = ?2 WHERE rowid = ?1")
+            .map_err(db)?;
+        for (rowid, hash) in &rows {
+            if let Some(content) = found.get(hash) {
+                update
+                    .execute(rusqlite::params![rowid, content])
+                    .map_err(db)?;
+                changed += 1;
+            }
+        }
+    }
+    if last {
+        let done = if from == ContentState::Stripping {
+            ContentState::Meta
+        } else {
+            ContentState::Local
+        };
+        kv_set(&tx, META_STATE, Some(done.as_str())).map_err(db)?;
+        kv_set(&tx, META_CURSOR, None).map_err(db)?;
+        if done == ContentState::Local {
+            kv_set(&tx, META_VACUUM, None).map_err(db)?;
+        }
+    } else {
+        kv_set(&tx, META_CURSOR, Some(&hi.to_string())).map_err(db)?;
+    }
+    tx.commit().map_err(db)?;
+    Ok(changed)
+}
+
+/// 后台正文迁移：分批去掉 / 补回，去掉完成后按配置做一次 VACUUM。
+/// 只持有存储的弱引用（`alive`）：存储句柄全部释放后，在下一批之前退出（游标已落盘，下次打开接着做）。
+struct MigrationJob {
+    path: PathBuf,
+    ctl: Arc<ContentCtl>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    alive: Weak<CloseGuard>,
+}
+
+impl MigrationJob {
+    async fn run(self) {
+        let state = self.ctl.state();
+        if matches!(state, ContentState::Stripping | ContentState::Refilling) {
+            match self.migrate(state).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    tracing::warn!("向量库正文迁移暂停（下次启动继续）: {error}");
+                    self.ctl.progress().last_error = Some(error.to_string());
+                    return;
+                }
+            }
+        }
+        let pending = self.ctl.progress().vacuum == "pending";
+        if self.ctl.state() == ContentState::Meta && pending && self.ctl.vacuum {
+            self.vacuum().await;
+        }
+    }
+
+    /// 返回 `Ok(true)` = 迁移完成，`Ok(false)` = 存储已释放、中途退出。
+    async fn migrate(&self, from: ContentState) -> OceResult<bool> {
+        let Some(meta) = self.ctl.meta.clone() else {
+            return Err(infra("迁移向量库正文失败", "没有可用的元数据库"));
+        };
+        let started = Instant::now();
+        let path = self.path.clone();
+        let (conn, mut cursor, end) =
+            tokio::task::spawn_blocking(move || -> rusqlite::Result<_> {
+                let conn = open_writer(&path)?;
+                let cursor = kv_get(&conn, META_CURSOR)?
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(0);
+                let end: i64 =
+                    conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM chunks", [], |r| {
+                        r.get(0)
+                    })?;
+                Ok((conn, cursor, end))
+            })
+            .await
+            .map_err(|e| infra("迁移向量库正文失败", e))?
+            .map_err(|e| infra("迁移向量库正文失败", e))?;
+        {
+            let mut p = self.ctl.progress();
+            p.cursor = Some(cursor);
+            p.cursor_end = Some(end);
+        }
+        tracing::info!(
+            state = from.as_str(),
+            cursor,
+            end,
+            "向量库正文迁移开始（在线、分批，可中断）"
+        );
+        let mut conn = Some(conn);
+        let mut errors = 0usize;
+        loop {
+            let Some(alive) = self.alive.upgrade() else {
+                return Ok(false);
+            };
+            let hi = (cursor + MIGRATE_BATCH_ROWS).min(end).max(cursor);
+            let last = hi >= end;
+            let gate = self.gate.lock().await;
+            let (mut c, meta) = (conn.take().expect("迁移连接"), meta.clone());
+            let (c, result) = tokio::task::spawn_blocking(move || {
+                let result = migrate_batch(&mut c, &meta, from, cursor, hi, last);
+                (c, result)
+            })
+            .await
+            .map_err(|e| infra("迁移向量库正文失败", e))?;
+            drop(gate);
+            conn = Some(c);
+            match result {
+                Ok(changed) => {
+                    errors = 0;
+                    cursor = hi;
+                    let mut p = self.ctl.progress();
+                    p.migrated_rows += changed;
+                    p.cursor = Some(cursor);
+                    if from == ContentState::Stripping && changed > 0 {
+                        p.vacuum = "pending";
+                    }
+                    if last {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    errors += 1;
+                    tracing::warn!(
+                        cursor,
+                        "向量库正文迁移一批失败（{errors}/{MIGRATE_MAX_ERRORS}）: {error}"
+                    );
+                    self.ctl.progress().last_error = Some(error.to_string());
+                    if errors >= MIGRATE_MAX_ERRORS {
+                        return Err(error);
+                    }
+                    drop(alive);
+                    tokio::time::sleep(MIGRATE_RETRY_PAUSE).await;
+                    continue;
+                }
+            }
+            drop(alive);
+            tokio::time::sleep(MIGRATE_PAUSE).await;
+        }
+        let done = if from == ContentState::Stripping {
+            ContentState::Meta
+        } else {
+            ContentState::Local
+        };
+        self.ctl.set_state(done);
+        let elapsed = started.elapsed();
+        let migrated = {
+            let mut p = self.ctl.progress();
+            p.cursor = None;
+            p.cursor_end = None;
+            p.last_migration_ms = Some(elapsed.as_millis() as i64);
+            if done == ContentState::Local {
+                p.vacuum = "none";
+            }
+            p.migrated_rows
+        };
+        tracing::info!(
+            state = done.as_str(),
+            migrated,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "向量库正文迁移完成"
+        );
+        // 迁移写进 WAL 的页并回主库、截断 WAL（有读者时做不完也无妨，之后的静默检查点会再做）。
+        if let Some(conn) = conn {
+            let _ = tokio::task::spawn_blocking(move || {
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            })
+            .await;
+        }
+        Ok(true)
+    }
+
+    /// 去掉正文后收回磁盘：VACUUM 重建整个文件（行变短后留下的页内空洞、溢出页都收回）。
+    /// 期间持有写闸（向量写入等待；检索读内存与只读连接，不受影响）；临时库走文件（`temp_store = FILE`），
+    /// 不在内存里攒一份整库副本。失败不影响正确性，下次启动再试。
+    async fn vacuum(&self) {
+        let Some(alive) = self.alive.upgrade() else {
+            return;
+        };
+        self.ctl.progress().vacuum = "running";
+        let before = db_file_bytes(&self.path);
+        let started = Instant::now();
+        tracing::info!(
+            file_bytes = before,
+            "向量库去掉正文后开始 VACUUM（期间暂停向量写入）"
+        );
+        let gate = self.gate.lock().await;
+        let path = self.path.clone();
+        let result = tokio::task::spawn_blocking(move || -> rusqlite::Result<()> {
+            let conn = open_writer(&path)?;
+            conn.execute_batch("PRAGMA temp_store = FILE; VACUUM;")?;
+            kv_set(&conn, META_VACUUM, Some("done"))?;
+            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            Ok(())
+        })
+        .await;
+        drop(gate);
+        drop(alive);
+        let elapsed = started.elapsed().as_millis() as i64;
+        let after = db_file_bytes(&self.path);
+        let mut p = self.ctl.progress();
+        p.last_vacuum_ms = Some(elapsed);
+        match result {
+            Ok(Ok(())) => {
+                p.vacuum = "done";
+                p.vacuum_reclaimed_bytes = Some(before - after);
+                tracing::info!(before, after, elapsed_ms = elapsed, "向量库 VACUUM 完成");
+            }
+            Ok(Err(error)) => {
+                p.vacuum = "failed";
+                p.last_error = Some(format!("VACUUM 失败: {error}"));
+                tracing::warn!("向量库 VACUUM 失败（下次启动再试）: {error}");
+            }
+            Err(error) => {
+                p.vacuum = "failed";
+                p.last_error = Some(format!("VACUUM 任务失败: {error}"));
+            }
+        }
+    }
+}
+
+/// 建表并升级到 [`SCHEMA_VERSION`]（见模块说明）。全部幂等：加列前先查列在不在，索引 `IF NOT EXISTS`。
+/// 旧库第一次升级时建 `embed_key` 部分索引要顺序扫一遍表（存量行该列都是 NULL，索引本身是空的），
+/// 之后每次打开只是几条元数据查询。
+async fn ensure_schema(pool: &SqlitePool) -> OceResult<()> {
+    let ddl = |e: sqlx::Error| infra("初始化向量库表失败", e);
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS chunks (chunk_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, \
+         content TEXT NOT NULL, blob_name TEXT NOT NULL, path TEXT NOT NULL, \
+         start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, vector BLOB NOT NULL, embed_key BLOB)",
+        "CREATE INDEX IF NOT EXISTS idx_chunks_blob ON chunks(blob_name)",
+        "CREATE TABLE IF NOT EXISTS paths (path_id TEXT PRIMARY KEY, blob_name TEXT NOT NULL, \
+         path TEXT NOT NULL, path_document TEXT NOT NULL, vector BLOB NOT NULL, embed_key BLOB)",
+        "CREATE INDEX IF NOT EXISTS idx_paths_blob ON paths(blob_name)",
+        "CREATE TABLE IF NOT EXISTS oce_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    ] {
+        sqlx::query(sql).execute(pool).await.map_err(ddl)?;
+    }
+    for table in [CHUNKS_TABLE, PATHS_TABLE] {
+        let has: Option<i64> = sqlx::query_scalar(&format!(
+            "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'embed_key'"
+        ))
+        .fetch_optional(pool)
+        .await
+        .map_err(ddl)?;
+        if has.is_none() {
+            sqlx::query(&format!("ALTER TABLE {table} ADD COLUMN embed_key BLOB"))
+                .execute(pool)
+                .await
+                .map_err(ddl)?;
+        }
+        sqlx::query(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_{table}_embed_key ON {table}(embed_key) \
+             WHERE embed_key IS NOT NULL"
+        ))
+        .execute(pool)
+        .await
+        .map_err(ddl)?;
+    }
+    sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+        .execute(pool)
+        .await
+        .map_err(ddl)?;
+    Ok(())
+}
+
+/// 读出持久化的正文存放状态，按配置决定本次的状态（变了就写回并把迁移游标归零），并校验元数据库可用。
+async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<ContentCtl> {
+    let db = |e: sqlx::Error| infra("读取向量库正文存放状态失败", e);
+    let get = |key: &'static str| async move {
+        sqlx::query_scalar::<_, String>("SELECT value FROM oce_meta WHERE key = ?")
+            .bind(key)
+            .fetch_optional(pool)
+            .await
+    };
+    let stored = get(META_STATE)
+        .await
+        .map_err(db)?
+        .and_then(|v| ContentState::parse(&v))
+        .unwrap_or(ContentState::Local);
+    let meta_path = opts.meta_db.clone().filter(|p| {
+        let ok = p.is_file();
+        if !ok {
+            tracing::warn!(path = %p.display(), "元数据库文件不存在，chunk 正文留在向量库");
+        }
+        ok
+    });
+    let state = stored.next(opts.dedup && meta_path.is_some());
+    if state != ContentState::Local && meta_path.is_none() {
+        return Err(infra(
+            "打开向量库失败",
+            format!(
+                "向量库的 chunk 正文已迁到元数据库（状态 {}），当前却没有可用的 SQLite 元数据库；\
+                 请恢复原来的元数据库（DB_URL），或删除向量库文件后重建索引",
+                stored.as_str()
+            ),
+        ));
+    }
+    if state != stored {
+        let mut tx = pool.begin().await.map_err(db)?;
+        for (key, value) in [(META_STATE, state.as_str()), (META_CURSOR, "0")] {
+            sqlx::query("INSERT OR REPLACE INTO oce_meta (key, value) VALUES (?, ?)")
+                .bind(key)
+                .bind(value)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        tx.commit().await.map_err(db)?;
+        tracing::info!(
+            from = stored.as_str(),
+            to = state.as_str(),
+            "向量库 chunk 正文存放方式变更，后台迁移"
+        );
+    }
+    let vacuum = get(META_VACUUM).await.map_err(db)?;
+    let ctl = ContentCtl::new(meta_path.map(|p| Arc::new(ReaderPool::new(p))), state, opts);
+    ctl.progress().vacuum = match vacuum.as_deref() {
+        Some("pending") => "pending",
+        Some("done") => "done",
+        _ => "none",
+    };
+    Ok(ctl)
+}
+
 // ------------------------------------------------------------------ 存储
 
 /// 个人模式向量存储，克隆开销为一次 `Arc` 计数。
@@ -782,6 +1565,10 @@ pub struct EmbeddedVectorStore {
     resident: Arc<AtomicBool>,
     /// chunk 检索的扫描合并队列（并发请求共享一次库扫描）。
     scan_queue: Arc<ScanQueue>,
+    /// chunk 正文存放（向量库 / 元数据库）与迁移进度（见 [`ContentOptions`]）。
+    content: Arc<ContentCtl>,
+    /// 增量建索引复用向量的累计观测（`record_embed_reuse`）。
+    reuse: Arc<Mutex<EmbedReuseStat>>,
 }
 
 impl EmbeddedVectorStore {
@@ -806,7 +1593,51 @@ impl EmbeddedVectorStore {
             chunks: quant,
             paths: quant && quant_paths,
         };
-        Self::open_inner(path, dim, quant, kernel::f16_enabled(), content_resident()).await
+        Self::open_inner(
+            path,
+            dim,
+            quant,
+            kernel::f16_enabled(),
+            content_resident(),
+            ContentOptions::default(),
+        )
+        .await
+    }
+
+    /// 同 [`Self::open_with_quant_paths`]，另指定 chunk 正文的存放方式（装配层传入：元数据库是 SQLite 文件时
+    /// 的路径与 `OCE_VECTOR_DEDUP_CONTENT` / `OCE_VECTOR_VACUUM_AFTER_DEDUP` 的有效值）。
+    pub async fn open_with_content(
+        path: impl AsRef<Path>,
+        dim: usize,
+        quant_paths: bool,
+        content: ContentOptions,
+    ) -> OceResult<Self> {
+        let quant = kernel::quant_enabled();
+        let quant = TableQuant {
+            chunks: quant,
+            paths: quant && quant_paths,
+        };
+        Self::open_inner(
+            path,
+            dim,
+            quant,
+            kernel::f16_enabled(),
+            content_resident(),
+            content,
+        )
+        .await
+    }
+
+    /// 显式指定 int8、f16、正文常驻与正文存放（测试与基准用）。
+    pub async fn open_with_content_opts(
+        path: impl AsRef<Path>,
+        dim: usize,
+        quant: bool,
+        f16: bool,
+        resident: bool,
+        content: ContentOptions,
+    ) -> OceResult<Self> {
+        Self::open_inner(path, dim, TableQuant::both(quant), f16, resident, content).await
     }
 
     /// 分别指定 chunk 表与路径表是否维护 int8 粗排副本（测试与基准用）。
@@ -822,7 +1653,7 @@ impl EmbeddedVectorStore {
             chunks: quant_chunks,
             paths: quant_paths,
         };
-        Self::open_inner(path, dim, quant, f16, resident).await
+        Self::open_inner(path, dim, quant, f16, resident, ContentOptions::default()).await
     }
 
     /// 显式指定 int8 粗排与 f16 精排副本两个开关（测试与基准用）。
@@ -832,7 +1663,15 @@ impl EmbeddedVectorStore {
         quant: bool,
         f16: bool,
     ) -> OceResult<Self> {
-        Self::open_inner(path, dim, TableQuant::both(quant), f16, content_resident()).await
+        Self::open_inner(
+            path,
+            dim,
+            TableQuant::both(quant),
+            f16,
+            content_resident(),
+            ContentOptions::default(),
+        )
+        .await
     }
 
     /// 同时显式指定正文是否常驻（测试与基准用）。
@@ -843,7 +1682,15 @@ impl EmbeddedVectorStore {
         f16: bool,
         resident: bool,
     ) -> OceResult<Self> {
-        Self::open_inner(path, dim, TableQuant::both(quant), f16, resident).await
+        Self::open_inner(
+            path,
+            dim,
+            TableQuant::both(quant),
+            f16,
+            resident,
+            ContentOptions::default(),
+        )
+        .await
     }
 
     /// 显式指定是否启用 int8 粗排 + f32 精排（默认开启，环境变量 `OCE_VECTOR_QUANT=off` 可关闭）。
@@ -854,6 +1701,7 @@ impl EmbeddedVectorStore {
             TableQuant::both(quant),
             kernel::f16_enabled(),
             content_resident(),
+            ContentOptions::default(),
         )
         .await
     }
@@ -864,6 +1712,7 @@ impl EmbeddedVectorStore {
         quant: TableQuant,
         f16: bool,
         resident: bool,
+        content: ContentOptions,
     ) -> OceResult<Self> {
         let path = path.as_ref().to_path_buf();
         // WAL + NORMAL：提交不再每次 fsync，批量写入明显更快；崩溃最多丢最近几次提交，
@@ -891,25 +1740,14 @@ impl EmbeddedVectorStore {
             .connect_with(options)
             .await
             .map_err(|e| infra("打开向量库失败", e))?;
-        for ddl in [
-            "CREATE TABLE IF NOT EXISTS chunks (chunk_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, \
-             content TEXT NOT NULL, blob_name TEXT NOT NULL, path TEXT NOT NULL, \
-             start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, vector BLOB NOT NULL)",
-            "CREATE INDEX IF NOT EXISTS idx_chunks_blob ON chunks(blob_name)",
-            "CREATE TABLE IF NOT EXISTS paths (path_id TEXT PRIMARY KEY, blob_name TEXT NOT NULL, \
-             path TEXT NOT NULL, path_document TEXT NOT NULL, vector BLOB NOT NULL)",
-            "CREATE INDEX IF NOT EXISTS idx_paths_blob ON paths(blob_name)",
-        ] {
-            sqlx::query(ddl)
-                .execute(&pool)
-                .await
-                .map_err(|e| infra("初始化向量库表失败", e))?;
-        }
+        ensure_schema(&pool).await?;
+        let content_ctl = Arc::new(open_content(&pool, &content).await?);
         let reader = Arc::new(ReaderPool::new(path.clone()));
         let write_epoch = Arc::new(AtomicU64::new(0));
         let idle = Arc::new(IdleRelease {
             pool: pool.clone(),
             reader: reader.clone(),
+            meta_reader: content_ctl.meta.clone(),
             write_epoch: write_epoch.clone(),
         });
         let store = Self {
@@ -927,12 +1765,85 @@ impl EmbeddedVectorStore {
             f16,
             resident: Arc::new(AtomicBool::new(resident)),
             scan_queue: Arc::new(ScanQueue::new()),
+            content: content_ctl,
+            reuse: Arc::new(Mutex::new(EmbedReuseStat::default())),
         };
         store.load().await?;
         // 加载连接已关闭、没有读者：把上次运行遗留的 WAL 并回主库并截断。
         checkpoint_truncate(&store.pool).await;
         store.idle.spawn();
+        store.spawn_content_migration();
         Ok(store)
+    }
+
+    /// 有进行中的正文迁移，或去掉正文后欠着一次 VACUUM（且配置允许）时，拉起后台任务。
+    fn spawn_content_migration(&self) {
+        let state = self.content.state();
+        let vacuum_due = state == ContentState::Meta
+            && self.content.vacuum
+            && self.content.progress().vacuum == "pending";
+        if !matches!(state, ContentState::Stripping | ContentState::Refilling) && !vacuum_due {
+            return;
+        }
+        let job = MigrationJob {
+            path: self.path.clone(),
+            ctl: self.content.clone(),
+            gate: self.write_gate.clone(),
+            alive: Arc::downgrade(&self._close),
+        };
+        tokio::spawn(job.run());
+    }
+
+    /// 回读正文的入口（按当前正文存放状态选向量库或元数据库）。
+    fn content_reader(&self) -> ContentReader {
+        ContentReader {
+            local: self.reader.clone(),
+            ctl: self.content.clone(),
+        }
+    }
+
+    /// 后台正文迁移与 VACUUM 是否都已结束（测试用）。
+    #[doc(hidden)]
+    pub fn content_settled(&self) -> bool {
+        let state = self.content.state();
+        let vacuum = self.content.progress().vacuum;
+        matches!(state, ContentState::Local | ContentState::Meta)
+            && (vacuum != "pending" || !self.content.vacuum)
+            && vacuum != "running"
+    }
+
+    /// 正文存放状态与迁移进度（存储报表 `vector.content`）。
+    pub fn content_stat(&self) -> VectorContentStat {
+        self.content.stat()
+    }
+
+    /// 仅测试用：直接读向量库文件里某个 blob 的行 `(主键, 原始向量字节, 正文列)`，按主键排序；
+    /// `paths` 表没有正文列，返回空串。供上层测试逐位比较复用的向量与重新嵌入的向量。
+    #[doc(hidden)]
+    pub fn read_raw_rows(
+        path: &Path,
+        table: &str,
+        blob_name: &str,
+    ) -> OceResult<Vec<(String, Vec<u8>, String)>> {
+        let sql = match table {
+            CHUNKS_TABLE => {
+                "SELECT chunk_id, vector, content FROM chunks WHERE blob_name = ?1 ORDER BY chunk_id"
+            }
+            PATHS_TABLE => {
+                "SELECT path_id, vector, '' FROM paths WHERE blob_name = ?1 ORDER BY path_id"
+            }
+            other => return Err(infra("读取向量库行失败", format!("未知的表 {other}"))),
+        };
+        let read = || -> rusqlite::Result<Vec<(String, Vec<u8>, String)>> {
+            let conn = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let mut stmt = conn.prepare(sql)?;
+            stmt.query_map([blob_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect()
+        };
+        read().map_err(|e| infra("读取向量库行失败", e))
     }
 
     /// 立即做一次空闲释放（不等静默周期）：写连接归还页缓存、只读连接池只留一条。返回是否释放了什么。
@@ -941,7 +1852,12 @@ impl EmbeddedVectorStore {
     pub async fn release_idle_memory(&self) -> bool {
         let writer = self.idle.release_writer().await;
         let readers = self.reader.release_idle(READER_IDLE_KEEP);
-        writer || readers > 0
+        let meta = self
+            .content
+            .meta
+            .as_ref()
+            .map_or(0, |m| m.release_idle(READER_IDLE_KEEP));
+        writer || readers > 0 || meta > 0
     }
 
     /// 启动加载：在一个阻塞线程里用独立的只读同步连接，于同一个读事务（WAL 快照）里顺序扫描
@@ -950,11 +1866,18 @@ impl EmbeddedVectorStore {
     async fn load(&self) -> OceResult<()> {
         let (path, dim, quant, f16) = (self.path.clone(), self.dim, self.quant, self.f16);
         let resident = self.is_resident();
-        let (state, skipped) =
-            tokio::task::spawn_blocking(move || load_state(&path, dim, quant, f16, resident))
-                .await
-                .map_err(|e| infra("加载向量库任务失败", e))?
-                .map_err(|e| infra("加载向量失败", e))?;
+        // 正文常驻且（部分）已去掉时，启动加载从元数据库取正文。
+        let meta = self
+            .content
+            .meta_reader()
+            .map(|m| m.path.clone())
+            .filter(|_| resident);
+        let (state, skipped) = tokio::task::spawn_blocking(move || {
+            load_state(&path, dim, quant, f16, resident, meta.as_deref())
+        })
+        .await
+        .map_err(|e| infra("加载向量库任务失败", e))?
+        .map_err(|e| infra("加载向量失败", e))?;
         if skipped > 0 {
             tracing::warn!(
                 skipped,
@@ -1087,7 +2010,7 @@ impl EmbeddedVectorStore {
         for attempt in 0.. {
             let (hits, ok) = scan_attempt(
                 &self.state,
-                &self.reader,
+                &self.content_reader(),
                 resident,
                 scope,
                 qs,
@@ -1156,7 +2079,7 @@ impl EmbeddedVectorStore {
         top_k: usize,
         vector_threshold: f64,
     ) -> OceResult<Vec<Vec<SearchHit>>> {
-        let (state, reader) = (self.state.clone(), self.reader.clone());
+        let (state, reader) = (self.state.clone(), self.content_reader());
         let (dim, resident) = (self.dim, self.is_resident());
         let key = ScanKey::new(scope, top_k, vector_threshold);
         self.scan_queue
@@ -1174,6 +2097,40 @@ impl EmbeddedVectorStore {
                 )
             })
             .await
+    }
+
+    /// 按嵌入输入指纹从向量库取原始向量（阻塞线程里走只读连接池与 `embed_key` 部分索引，不占写连接）。
+    /// 同一指纹有多行时取先读到的一行（同一配置下逐字相同的输入，哪一行都是同一个模型输出）；
+    /// 维度与当前配置不符的行跳过（换了模型维度的旧行不会被复用）。
+    async fn lookup_embed_keys(
+        &self,
+        query: &'static LazyLock<InQuery>,
+        keys: &[EmbedKey],
+    ) -> OceResult<std::collections::HashMap<EmbedKey, Vec<f32>>> {
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let (reader, dim) = (self.reader.clone(), self.dim);
+        let mut keys = keys.to_vec();
+        tokio::task::spawn_blocking(move || {
+            keys.sort_unstable();
+            keys.dedup();
+            let params: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+            let mut out = std::collections::HashMap::with_capacity(keys.len());
+            reader.query_in(query, &params, |r| {
+                let key = r.get_ref(0)?.as_blob()?;
+                let bytes = r.get_ref(1)?.as_blob()?;
+                if let Ok(key) = EmbedKey::try_from(key)
+                    && bytes.len() == dim * 4
+                {
+                    out.entry(key).or_insert_with(|| decode_vector(bytes));
+                }
+                Ok(())
+            })?;
+            Ok(out)
+        })
+        .await
+        .map_err(|e| infra("按嵌入指纹查向量任务失败", e))?
     }
 
     /// 仅测试 / 基准用：绕过 SQLite 直接填充内存（性能冒烟需要 10 万条大向量）。
@@ -1273,6 +2230,8 @@ impl VectorIndex for EmbeddedVectorStore {
             .collect();
         let pairs: Vec<(&VectorItem, &Vec<u8>)> = items.iter().zip(&encoded).collect();
         let _gate = self.write_gate.lock().await;
+        // 正文去重后新行不带正文（检索时从元数据库回读）；状态只在打开时切换，持闸期间不会变。
+        let with_content = self.content.writes_content();
         insert_rows!(
             self,
             CHUNKS_TABLE,
@@ -1285,18 +2244,24 @@ impl VectorIndex for EmbeddedVectorStore {
                 "start_line",
                 "end_line",
                 "vector",
+                "embed_key",
             ],
             pairs,
             "写入 chunk 向量失败",
             |q, (it, bytes)| q
                 .bind(&it.chunk_id)
                 .bind(&it.content_hash)
-                .bind(&it.content)
+                .bind(if with_content {
+                    it.content.as_str()
+                } else {
+                    ""
+                })
                 .bind(&it.blob_name)
                 .bind(&it.path)
                 .bind(i64::from(it.start_line))
                 .bind(i64::from(it.end_line))
                 .bind(bytes.as_slice())
+                .bind(it.embed_key.as_ref().map(|k| k.as_slice()))
         );
         let mut st = self
             .state
@@ -1337,17 +2302,30 @@ impl VectorIndex for EmbeddedVectorStore {
             )
         };
         // WAL 模式下未 checkpoint 的数据在 `-wal` 文件里，一并计入占用。
-        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len() as i64);
-        let mut wal = self.path.clone().into_os_string();
-        wal.push("-wal");
-        let file_bytes = size(&self.path) + size(Path::new(&wal));
+        let file_bytes = db_file_bytes(&self.path);
+        let embed_reuse = self.reuse.lock().unwrap_or_else(|p| p.into_inner()).clone();
         Ok(VectorStoreStat {
             mode: "embedded".to_owned(),
             collections: vec![chunks, paths],
             file_bytes,
             error: None,
-            ..Default::default()
+            embed_reuse: Some(embed_reuse),
+            content: Some(self.content.stat()),
         })
+    }
+
+    async fn vectors_by_embed_keys(
+        &self,
+        keys: &[EmbedKey],
+    ) -> OceResult<std::collections::HashMap<EmbedKey, Vec<f32>>> {
+        self.lookup_embed_keys(&CHUNK_KEYS, keys).await
+    }
+
+    fn record_embed_reuse(&self, delta: &EmbedReuseStat) {
+        self.reuse
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .add(delta);
     }
 }
 
@@ -1402,7 +2380,14 @@ impl PathSearchStore for EmbeddedVectorStore {
         insert_rows!(
             self,
             PATHS_TABLE,
-            &["path_id", "blob_name", "path", "path_document", "vector"],
+            &[
+                "path_id",
+                "blob_name",
+                "path",
+                "path_document",
+                "vector",
+                "embed_key"
+            ],
             pairs,
             "写入路径向量失败",
             |q, (d, bytes)| q
@@ -1411,6 +2396,7 @@ impl PathSearchStore for EmbeddedVectorStore {
                 .bind(&d.path)
                 .bind(&d.path_document)
                 .bind(bytes.as_slice())
+                .bind(d.embed_key.as_ref().map(|k| k.as_slice()))
         );
         let mut st = self
             .state
@@ -1438,7 +2424,18 @@ impl PathSearchStore for EmbeddedVectorStore {
         self.note_write();
         Ok(())
     }
+
+    async fn path_vectors_by_embed_keys(
+        &self,
+        keys: &[EmbedKey],
+    ) -> OceResult<std::collections::HashMap<EmbedKey, Vec<f32>>> {
+        self.lookup_embed_keys(&PATH_KEYS, keys).await
+    }
 }
+
+#[cfg(test)]
+#[path = "embedded_content_tests.rs"]
+mod content_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2378,7 +3375,7 @@ mod tests {
     ) -> Vec<Vec<SearchHit>> {
         scan_with_content(
             &s.state,
-            &s.reader,
+            &s.content_reader(),
             false,
             None,
             &[normalized(q)],

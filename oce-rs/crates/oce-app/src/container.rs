@@ -27,7 +27,7 @@ use oce_core::ports::{ChunkLookup, Embedder, Queue, UnitOfWorkFactory};
 use oce_core::reports::{MetricsWriter, ReportsReader};
 use oce_core::{OceError, OceResult};
 use oce_credentials::SqlCredentialStore;
-use oce_db::{DbPool, connect_and_migrate};
+use oce_db::{DbPool, DbTarget, connect_and_migrate, parse_db_url};
 use oce_lexical::SqlLexicalSearchStore;
 use oce_metrics::{
     MetricsSinkService, MonitoringCleaner, ResourceSampler, SqlMetricsWriter, SqlReportsReader,
@@ -35,7 +35,7 @@ use oce_metrics::{
 use oce_providers::{CredentialConfiguredEmbedder, HttpOptions, configure_http};
 use oce_queue::RedisQueue;
 use oce_store::{SqlChunkLookup, SqlIdentSearchStore, SqlUnitOfWorkFactory};
-use oce_vector::open_vector_backend;
+use oce_vector::{ContentOptions, open_vector_backend_with};
 use tracing::{info, warn};
 
 use crate::admin::{AdminDeps, AdminService, HotConfigGate};
@@ -115,8 +115,21 @@ impl Container {
             settings.database.max_overflow,
         )
         .await?;
-        let backend =
-            open_vector_backend(&settings.milvus, settings.memory.vector_quant_paths).await?;
+        // 元数据库是 SQLite 文件时，嵌入式向量库不再重复保存 chunk 正文，命中后从它的 chunks 表回读。
+        let meta_db = match parse_db_url(&settings.database.url)? {
+            DbTarget::Sqlite(path) => path,
+            DbTarget::Postgres(_) => None,
+        };
+        let backend = open_vector_backend_with(
+            &settings.milvus,
+            settings.memory.vector_quant_paths,
+            ContentOptions {
+                meta_db,
+                dedup: settings.memory.vector_dedup_content,
+                vacuum: settings.memory.vector_vacuum_after_dedup,
+            },
+        )
+        .await?;
 
         // 监控 sink 先于其它部件构造：模型客户端与检索审计都要拿它作为上报落点。
         // 构造无副作用，后台落库任务在 `start()` 才拉起。

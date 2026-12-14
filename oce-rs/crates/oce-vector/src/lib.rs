@@ -16,7 +16,7 @@ use oce_config::MilvusSettings;
 use oce_core::OceResult;
 use oce_core::ports::{PathSearchStore, SearchStore, VectorIndex};
 
-pub use embedded::EmbeddedVectorStore;
+pub use embedded::{ContentOptions, EmbeddedVectorStore};
 pub use milvus::MilvusRestStore;
 
 /// 一个后端同时提供的三个端口。
@@ -32,6 +32,16 @@ pub struct VectorBackend {
 pub async fn open_vector_backend(
     settings: &MilvusSettings,
     quant_paths: bool,
+) -> OceResult<VectorBackend> {
+    open_vector_backend_with(settings, quant_paths, ContentOptions::default()).await
+}
+
+/// 同 [`open_vector_backend`]，另指定嵌入式向量库 chunk 正文的存放方式（装配层传入：元数据库是 SQLite 文件时的
+/// 路径、`OCE_VECTOR_DEDUP_CONTENT` 与 `OCE_VECTOR_VACUUM_AFTER_DEDUP`）。Milvus 不适用，忽略。
+pub async fn open_vector_backend_with(
+    settings: &MilvusSettings,
+    quant_paths: bool,
+    content: ContentOptions,
 ) -> OceResult<VectorBackend> {
     if settings.is_remote() {
         let store = Arc::new(MilvusRestStore::new(settings)?);
@@ -49,7 +59,7 @@ pub async fn open_vector_backend(
             })?;
         }
         let store = Arc::new(
-            EmbeddedVectorStore::open_with_quant_paths(&path, settings.dense_dim, quant_paths)
+            EmbeddedVectorStore::open_with_content(&path, settings.dense_dim, quant_paths, content)
                 .await?,
         );
         Ok(VectorBackend {
