@@ -194,7 +194,6 @@ group!(EmbeddingSettings, "EMBED_", {
     tpm_optimistic_start: boolean,
     sync_group_concurrency: int(1, Some(16)),
     chunk_batch_size: int(1, Some(1024)),
-    query_deadline_ms: int(0, Some(600_000)),
 });
 
 group!(RerankSettings, "RERANK_", {
@@ -212,7 +211,6 @@ group!(RerankSettings, "RERANK_", {
     split_reserve: int(0, Some(10)),
     timeout_seconds: float(Bound::Gt(0.0), None),
     instruct: opt_string,
-    deadline_ms: int(0, Some(600_000)),
 });
 
 group!(LLMSettings, "LLM_", {
@@ -722,31 +720,6 @@ mod tests {
             ("OCE_VECTOR_QUANT_PATHS", "maybe"),
             ("OCE_SQLITE_IDLE_RELEASE_SECS", "-1"),
             ("OCE_SQLITE_IDLE_RELEASE_SECS", "x"),
-        ] {
-            let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
-            assert!(err.to_string().contains(var), "{var}={raw}: {err}");
-        }
-    }
-
-    #[test]
-    fn query_deadlines_default_off_and_parse() {
-        let s = Settings::from_vars(&vars(&[])).unwrap();
-        assert_eq!(
-            (s.embedding.query_deadline_ms, s.rerank.deadline_ms),
-            (0, 0)
-        );
-        let s = Settings::from_vars(&vars(&[
-            ("EMBED_QUERY_DEADLINE_MS", "1200"),
-            ("RERANK_DEADLINE_MS", "2000"),
-        ]))
-        .unwrap();
-        assert_eq!(
-            (s.embedding.query_deadline_ms, s.rerank.deadline_ms),
-            (1200, 2000)
-        );
-        for (var, raw) in [
-            ("EMBED_QUERY_DEADLINE_MS", "-1"),
-            ("RERANK_DEADLINE_MS", "600001"),
         ] {
             let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={raw}: {err}");

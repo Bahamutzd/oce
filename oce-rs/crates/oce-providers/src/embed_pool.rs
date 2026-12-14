@@ -193,12 +193,6 @@ impl ChannelPoolEmbedder {
         })
     }
 
-    /// 检索路径（查询嵌入）整轮截止的上限（`EMBED_QUERY_DEADLINE_MS`）；`None` = 按检索路径渠道最长超时（原行为）。
-    pub fn with_query_deadline(mut self, deadline: Option<Duration>) -> Self {
-        self.set.policy.retrieval_deadline = deadline.filter(|d| !d.is_zero());
-        self
-    }
-
     /// 覆盖冷却 / 等待策略（测试用毫秒级值）。必须在首次使用前调用。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_policy(mut self, policy: PoolPolicy) -> Self {

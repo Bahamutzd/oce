@@ -54,11 +54,6 @@ pub struct PoolPolicy {
     /// 建索引路径给检索预留的额度比例（预留 = max(1, 上限 × 比例)）：建索引最多用上限的 90%，
     /// 检索路径可以用满，满负荷建索引时检索仍有额度。
     pub index_reserve_ratio: f64,
-    /// 检索路径整轮截止的上限（`EMBED_QUERY_DEADLINE_MS` / `RERANK_DEADLINE_MS`）；`None` = 不另设上限，
-    /// 整轮截止 = 参与检索路径的渠道里最长的超时（原行为）。设了就取两者较小值：单次尝试按剩余预算分份
-    /// （且不超过渠道自己的超时），故障切换、排队等待（`retrieval_max_wait` 也不会越过整轮截止）
-    /// 都消耗同一份剩余预算。
-    pub retrieval_deadline: Option<Duration>,
 }
 
 impl Default for PoolPolicy {
@@ -75,7 +70,6 @@ impl Default for PoolPolicy {
             rate_window: Duration::from_secs(60),
             rate_window_slack: Duration::from_secs(1),
             index_reserve_ratio: 0.1,
-            retrieval_deadline: None,
         }
     }
 }
@@ -1142,12 +1136,7 @@ pub(crate) async fn run_batches<W: BatchWork>(
         DispatchMode::Retrieval => {
             // 整轮截止时间在入口确定一次，向下传递；单次尝试与 `run_inner` 内部的兜底都用它。
             // 外层再留一小段宽限作最后的保险（正常情况下内部先到期并做完失败记账）。
-            let budget = set.max_timeout(true);
-            let budget = set
-                .policy
-                .retrieval_deadline
-                .map_or(budget, |cap| cap.min(budget));
-            let deadline = Instant::now() + budget;
+            let deadline = Instant::now() + set.max_timeout(true);
             let inner = run_inner(set, work, total, mode, what, Some(deadline));
             tokio::time::timeout_at(deadline + OUTER_GRACE, inner)
                 .await
@@ -1305,16 +1294,10 @@ async fn run_inner<W: BatchWork>(
             {
                 return Err(state.give_up(what, "所有渠道均被限流或处于冷却，无法放行"));
             }
-            // 检索路径的空转等待也不越过整轮截止（截止很短时，例如设了 `retrieval_deadline`，
-            // 到点即放弃，而不是睡满一个冷却提示再由外层兜底超时截断）。
-            let to_deadline = deadline.map_or(Duration::MAX, |d| {
-                d.saturating_duration_since(Instant::now())
-            });
             let nap = wait_hint
                 .map_or(Duration::from_secs(1), |h| h + Duration::from_millis(1))
                 .min(Duration::from_secs(1))
-                .min(remaining.max(Duration::from_millis(1)))
-                .min(to_deadline.max(Duration::from_millis(1)));
+                .min(remaining.max(Duration::from_millis(1)));
             let started = Instant::now();
             tokio::select! {
                 () = &mut notified => {}
