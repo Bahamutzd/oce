@@ -2,8 +2,9 @@
 //! 在进程内存里保留最近 [`DEFAULT_CAPACITY`] 次，管理接口读取时再算 p50/p95。
 //!
 //! 只在内存里：不落库、不记查询原文与正文，服务重启清零；每次检索只多一次短暂加锁的入队。
-//! 测量点都在管线这一侧（不改 provider），所以重排字符数是交给 `Reranker` 端口的量，
-//! 渠道侧再按字符预算（默认每次 32000 字符）裁剪；查询嵌入耗时包含渠道池里的排队、切换与进程级缓存命中。
+//! 测量点都在管线这一侧：`rerank_chars` 是交给 `Reranker` 端口的量，渠道侧再按 `RERANK_INPUT_MODE` 裁剪
+//! （默认每次 32000 字符）；裁剪之后实际送出的量由 reranker 报告（`Reranker::input_cost`），记在 `rerank_sent_*`。
+//! 查询嵌入耗时包含渠道池里的排队、切换与进程级缓存命中。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -44,6 +45,11 @@ pub struct RetrievalSegments {
     pub rerank_chars: usize,
     /// 同上的 token 粗估：中日韩字符 1 字 1 token，其余 3 字符 1 token，每段另加 1（与渠道侧限流估算同一口径）。
     pub rerank_tokens_est: usize,
+    /// 同 `rerank_chars`，但文档按 reranker 自己的输入裁剪规则（`RERANK_INPUT_MODE`）裁剪之后，即实际送给重排模型的量
+    /// （查询 + 文档，各次调用合计；命中重排缓存时同样计入）；reranker 不报告（Noop、测试替身）时为 `None`。
+    pub rerank_sent_chars: Option<usize>,
+    /// 同上的 token 粗估（口径同 `rerank_tokens_est`）。
+    pub rerank_sent_tokens_est: Option<usize>,
     /// 多目标拆分重排的路数（含原问题）；不拆分为 0。
     pub split_queries: usize,
     /// 拆分时各路里最慢一路的重排耗时（失败短路时只算已完成的）；不拆分为 `None`。
@@ -94,6 +100,11 @@ impl TextCost {
 
     pub(crate) fn of_query(query: &str) -> Self {
         Self::of_parts(&[query], 0)
+    }
+
+    /// reranker 报告的文档输入量 `(字符数, token 粗估)`。
+    pub(crate) fn reported(chars: usize, tokens: usize) -> Self {
+        Self { chars, tokens }
     }
 
     /// 全部候选文档的输入量；文档文本与渠道侧 `document_text` 的拼法一致（路径为空时只有正文）。
@@ -203,6 +214,8 @@ impl SegmentStats {
                 "calls": usize_of(&reranked, |s| s.rerank_calls),
                 "chars": usize_of(&reranked, |s| s.rerank_chars),
                 "tokens_est": usize_of(&reranked, |s| s.rerank_tokens_est),
+                "sent_chars": percentiles(reranked.iter().filter_map(|s| s.rerank_sent_chars).map(as_i64).collect()),
+                "sent_tokens_est": percentiles(reranked.iter().filter_map(|s| s.rerank_sent_tokens_est).map(as_i64).collect()),
                 "unscored_calls": reranked.iter().map(|s| s.rerank_unscored_calls).sum::<usize>(),
             },
             "split": {
@@ -248,11 +261,11 @@ impl SegmentStats {
 
 /// 一组记录上某个计数字段的 p50/p95。
 fn usize_of(rows: &[&RetrievalSegments], f: fn(&RetrievalSegments) -> usize) -> Value {
-    percentiles(
-        rows.iter()
-            .map(|s| i64::try_from(f(s)).unwrap_or(i64::MAX))
-            .collect(),
-    )
+    percentiles(rows.iter().map(|s| as_i64(f(s))).collect())
+}
+
+fn as_i64(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// `{"p50": …, "p95": …}`，最近邻秩法（第 ⌈p·n⌉ 小的值）；没有样本时两项都是 null。
@@ -318,6 +331,8 @@ mod tests {
             rerank_unscored_calls: 1,
             rerank_chars: 1000,
             rerank_tokens_est: 350,
+            rerank_sent_chars: Some(600),
+            rerank_sent_tokens_est: Some(210),
             exact: ExactRun::SkippedScope,
             ..Default::default()
         });
@@ -327,6 +342,12 @@ mod tests {
         assert_eq!(snap["rerank"]["samples"], 2);
         assert_eq!(snap["rerank"]["candidates"], json!({"p50": 20, "p95": 30}));
         assert_eq!(snap["rerank"]["unscored_calls"], 1);
+        // 实际送出量只统计报告了的记录。
+        assert_eq!(snap["rerank"]["sent_chars"], json!({"p50": 600, "p95": 600}));
+        assert_eq!(
+            snap["rerank"]["sent_tokens_est"],
+            json!({"p50": 210, "p95": 210})
+        );
         assert_eq!(snap["split"]["samples"], 1);
         assert_eq!(snap["split"]["slowest_ms"], json!({"p50": 700, "p95": 700}));
         assert_eq!(snap["embed"]["samples"], 1);

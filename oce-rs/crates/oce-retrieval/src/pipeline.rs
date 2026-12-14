@@ -6,7 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -211,6 +211,10 @@ struct RerankMeter {
     unscored: AtomicUsize,
     chars: AtomicUsize,
     tokens: AtomicUsize,
+    /// reranker 按自己的输入裁剪规则报告的实际送出量（查询 + 裁剪后的文档）；`reported` 为 false 时不输出。
+    sent_chars: AtomicUsize,
+    sent_tokens: AtomicUsize,
+    reported: AtomicBool,
     /// 拆分各路里最慢一路的耗时；-1 = 没有拆分。
     slowest_ms: AtomicI64,
 }
@@ -231,6 +235,17 @@ impl RerankMeter {
         self.tokens.fetch_add(cost.tokens, Ordering::Relaxed);
     }
 
+    /// 记一次重排调用实际送出的量：reranker 报告的裁剪后文档量加上查询；不报告（`None`）时不计。
+    fn trimmed(&self, query: &str, docs: Option<(usize, usize)>) {
+        let Some((chars, tokens)) = docs else {
+            return;
+        };
+        let cost = TextCost::of_query(query).plus(TextCost::reported(chars, tokens));
+        self.sent_chars.fetch_add(cost.chars, Ordering::Relaxed);
+        self.sent_tokens.fetch_add(cost.tokens, Ordering::Relaxed);
+        self.reported.store(true, Ordering::Relaxed);
+    }
+
     fn unscored(&self) {
         self.unscored.fetch_add(1, Ordering::Relaxed);
     }
@@ -240,6 +255,10 @@ impl RerankMeter {
         segments.rerank_unscored_calls = self.unscored.load(Ordering::Relaxed);
         segments.rerank_chars = self.chars.load(Ordering::Relaxed);
         segments.rerank_tokens_est = self.tokens.load(Ordering::Relaxed);
+        if self.reported.load(Ordering::Relaxed) {
+            segments.rerank_sent_chars = Some(self.sent_chars.load(Ordering::Relaxed));
+            segments.rerank_sent_tokens_est = Some(self.sent_tokens.load(Ordering::Relaxed));
+        }
         let slowest = self.slowest_ms.load(Ordering::Relaxed);
         segments.split_slowest_ms = (slowest >= 0).then_some(slowest);
     }
@@ -1094,6 +1113,7 @@ impl RetrievalPipeline {
     ) -> OceResult<Vec<SearchHit>> {
         let input: HashMap<HitKey, f64> =
             hits.iter().map(|h| (search_hit_key(h), h.score)).collect();
+        meter.trimmed(query, self.deps.reranker.input_cost(query, &hits).await);
         let outcome = self.deps.reranker.rerank_checked(query, hits).await?;
         if !outcome.scored {
             meter.unscored();
@@ -1135,6 +1155,7 @@ impl RetrievalPipeline {
         hits: Vec<SearchHit>,
         meter: &RerankMeter,
     ) -> OceResult<Option<Vec<SearchHit>>> {
+        meter.trimmed(query, self.deps.reranker.input_cost(query, &hits).await);
         let outcome = self.deps.reranker.rerank_checked(query, hits).await?;
         if !outcome.scored {
             meter.unscored();
