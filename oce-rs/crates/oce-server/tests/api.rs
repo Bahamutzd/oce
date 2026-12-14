@@ -287,6 +287,15 @@ impl AdminApi for StubAdmin {
             ..Default::default()
         })
     }
+    /// 不记调用：库存报表一次请求同时取库存与清理状态，`last()` 仍指向库存。
+    async fn gc_status(&self) -> OceResult<GcStatus> {
+        Ok(GcStatus {
+            auto_enabled: true,
+            auto_interval_hours: 24,
+            ttl_days: 30,
+            ..Default::default()
+        })
+    }
     async fn monitoring_stats(&self, w: i64) -> OceResult<MonitoringStats> {
         self.record(format!("stats {w}"))?;
         Ok(MonitoringStats {
@@ -1439,6 +1448,20 @@ async fn reports_clamp_and_validate() {
         let (s, _) = admin_get(&h, &format!("/admin/reports/{path}")).await;
         assert_eq!(s, StatusCode::OK);
     }
+}
+
+/// 库存报表只新增 `gc` 字段（自动清理配置、下次运行时间与最近一次结果），原有字段原样平铺。
+#[tokio::test]
+async fn inventory_report_adds_gc_status() {
+    let h = harness();
+    let (s, v) = admin_get(&h, "/admin/reports/index-inventory").await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(h.admin.last(), "inventory");
+    assert_eq!(v["blob_total"], 0, "原有字段原样平铺");
+    assert_eq!(v["gc"]["auto_enabled"], true);
+    assert_eq!(v["gc"]["ttl_days"], 30);
+    assert_eq!(v["gc"]["auto_interval_hours"], 24);
+    assert_eq!(v["gc"]["last_auto"], Value::Null);
 }
 
 /// 存储报表补齐内存账本：进程内存、glibc 堆统计（非 glibc 平台为 null）与 SQLite 进程级内存，只新增字段。

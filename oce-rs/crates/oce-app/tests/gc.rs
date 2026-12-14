@@ -274,3 +274,61 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
     let limited = env.admin().run_gc(0, true, 1).await.unwrap();
     assert_eq!((limited.expired_chains, limited.expired_blobs), (1, 1));
 }
+
+/// 自动清理：启动后按初始延迟跑第一轮，结果记在清理状态里（库存报表的 `gc` 字段）；关闭时任务停止。
+#[tokio::test]
+async fn auto_gc_runs_after_start_and_reports_last_result() {
+    let env = Env::new(|s| {
+        s.gc.auto_initial_delay_seconds = 0;
+        s.gc.auto_interval_hours = 1;
+        s.gc.ttl_days = 30;
+    })
+    .await;
+    let old = env.upload(files("legacy", 3)).await;
+    let token = env.checkpoint(&old).await;
+    let fresh = env.upload(files("fresh", 2)).await;
+    env.checkpoint(&fresh).await;
+    env.age_chain(&chain_id(&token), 45).await;
+    env.age_blobs(45).await;
+
+    let before = env.admin().gc_status().await.unwrap();
+    assert!(before.auto_enabled);
+    assert_eq!((before.auto_interval_hours, before.ttl_days), (1, 30));
+    assert!(before.last_auto.is_none());
+
+    env.container.start().await.unwrap();
+    let mut status = None;
+    for _ in 0..250 {
+        let s = env.admin().gc_status().await.unwrap();
+        // 一轮跑完后任务才排下一轮：两者都就绪再断言。
+        let next_scheduled = s
+            .next_auto_at
+            .is_some_and(|at| at > Utc::now() + chrono::Duration::minutes(50));
+        if s.last_auto.is_some() && next_scheduled {
+            status = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = status.expect("自动清理应在启动后运行一轮");
+    let record = status.last_auto.unwrap();
+    assert!(!record.skipped);
+    assert!(record.error.is_none(), "{:?}", record.error);
+    let result = record.result.unwrap();
+    assert!(!result.dry_run);
+    assert_eq!((result.deleted_chains, result.deleted_blobs), (1, 3));
+    assert!(record.finished_at >= record.started_at);
+    assert!(status.next_auto_at.unwrap() < Utc::now() + chrono::Duration::minutes(61));
+    assert_eq!(env.unknown(&old).await, 3);
+    assert_eq!(env.unknown(&fresh).await, 0, "新近同步的链与 blob 保留");
+    env.container.shutdown().await;
+}
+
+/// 自动清理关闭（任一开关为 0）：不装配任务，状态如实反映。
+#[tokio::test]
+async fn auto_gc_can_be_disabled() {
+    let env = Env::new(|s| s.gc.auto_interval_hours = 0).await;
+    let status = env.admin().gc_status().await.unwrap();
+    assert!(!status.auto_enabled);
+    assert!(status.next_auto_at.is_none());
+}

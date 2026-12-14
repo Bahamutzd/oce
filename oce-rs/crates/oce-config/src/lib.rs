@@ -12,7 +12,7 @@ pub use hot::{
 pub use loader::{ConfigError, DISABLE_DOTENV_ENV};
 pub use personal::{personal_defaults, render_env_template_personal};
 pub use settings::{
-    ChunkingSettings, DatabaseSettings, EmbeddingSettings, LLMSettings, LogSettings,
+    ChunkingSettings, DatabaseSettings, EmbeddingSettings, GcSettings, LLMSettings, LogSettings,
     MemorySettings, MilvusSettings, MonitoringSettings, NetworkSettings, RedisSettings,
     RerankSettings, RetrievalSettings, Settings, WorkerSettings,
 };

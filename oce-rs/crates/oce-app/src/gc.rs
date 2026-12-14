@@ -1,4 +1,4 @@
-//! 索引清理（GC）：记录链的最后使用时间与安全 GC。
+//! 索引清理（GC）：记录链的最后使用时间、安全 GC 与自动清理。
 //!
 //! 过期判定（同一轮用同一个 `cutoff = now - ttl_days`）：
 //! - 链：`max(updated_at, last_used_at) < cutoff`——这段时间既没同步推进、也没被检索使用；
@@ -8,18 +8,22 @@
 //! 删除分批进行，每批一个短写事务，删前在同一事务里复核（`BlobRepository::delete_unreferenced`：
 //! 期间被并发 checkpoint 加进链或刚刷新过 `last_seen` 的 blob 不删），批间暂停让出写锁；
 //! 队列在飞的 blob 跳过；向量在元数据提交后按实际删除的名字删除。
-//! 会删数据的清理同一时刻只有一个（并发的手动 GC 返回冲突）；dry_run 不占用。
+//! 会删数据的操作（手动 GC、自动清理）同一时刻只有一个；dry_run 不占用。
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use oce_config::GcSettings;
 use oce_core::ports::{DeletedBlobs, Queue, UnitOfWorkFactory};
 use oce_core::{OceError, OceResult};
-use tracing::warn;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
 
-use crate::api::GcResult;
+use crate::api::{GcResult, GcRunRecord, GcStatus};
 use crate::indexing::IndexingService;
 
 /// 同一条链两次记录使用时间的最短间隔：频繁检索时每条链约 10 分钟最多一次写事务；过期以天计，这点粒度无关紧要。
@@ -28,10 +32,10 @@ const CHAIN_USAGE_WRITE_INTERVAL: Duration = Duration::from_secs(600);
 const CHAIN_USAGE_MAX_ENTRIES: usize = 4096;
 /// 两批删除之间的暂停：让同步 / 建索引的写事务有机会拿到写锁（SQLite 的写锁不排队）。
 const GC_BATCH_PAUSE: Duration = Duration::from_millis(50);
-/// 每批（一个写事务）最多删除的 blob 数；批间暂停让出写锁。
-const GC_BATCH_SIZE: usize = 500;
 /// TTL 取值范围（天）：手动接口接受任意整数，换算时间前先夹住，避免溢出。
 const MAX_TTL_DAYS: i64 = 36_500;
+/// 关闭时等待进行中的自动清理收尾的上限：批间会检查停止标记，正常一批之内就退出。
+const AUTO_GC_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
 fn count(n: usize) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
@@ -110,28 +114,54 @@ impl ChainUsageRecorder {
 
 // ---------------------------------------------------------------- 清理
 
+/// 自动清理的配置（状态报表用）与最近一次结果。
+#[derive(Default)]
+struct AutoState {
+    next_auto_at: Option<DateTime<Utc>>,
+    last_auto: Option<GcRunRecord>,
+}
+
 pub(crate) struct IndexGc {
     indexing: Arc<IndexingService>,
     queue: Option<Arc<dyn Queue>>,
     batch_size: usize,
     pause: Duration,
+    auto_enabled: bool,
+    auto_interval_hours: i64,
+    auto_ttl_days: i64,
     /// 会删数据的清理同一时刻只有一个。
     running: tokio::sync::Mutex<()>,
+    /// 进程关闭中：进行中的清理在下一批之前停下。
+    stopping: AtomicBool,
+    state: Mutex<AutoState>,
 }
 
 impl IndexGc {
-    pub(crate) fn new(indexing: Arc<IndexingService>, queue: Option<Arc<dyn Queue>>) -> Self {
+    pub(crate) fn new(
+        indexing: Arc<IndexingService>,
+        queue: Option<Arc<dyn Queue>>,
+        settings: &GcSettings,
+    ) -> Self {
         Self {
             indexing,
             queue,
-            batch_size: GC_BATCH_SIZE,
+            batch_size: settings.batch_size.max(1),
             pause: GC_BATCH_PAUSE,
+            auto_enabled: settings.auto_enabled(),
+            auto_interval_hours: i64::try_from(settings.auto_interval_hours).unwrap_or(i64::MAX),
+            auto_ttl_days: settings.ttl_days,
             running: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
+            state: Mutex::new(AutoState::default()),
         }
     }
 
     fn uow_factory(&self) -> &Arc<dyn UnitOfWorkFactory> {
         self.indexing.uow_factory()
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
     }
 
     fn lock(&self) -> OceResult<tokio::sync::MutexGuard<'_, ()>> {
@@ -196,6 +226,9 @@ impl IndexGc {
         // 先删过期链：之后它们的成员才可能变成「不被存活链引用」。dry_run 不删，候选查询本来就只认存活链。
         if !dry_run {
             for chain_id in &expired_chains {
+                if self.stopping() {
+                    break;
+                }
                 let uow = self.uow_factory().begin().await?;
                 let deleted = uow.chains().delete_if_expired(chain_id, cutoff).await?;
                 uow.commit().await?;
@@ -208,7 +241,7 @@ impl IndexGc {
         let batch = count(self.batch_size);
         let mut cursor: Option<String> = None;
         let mut examined = 0i64;
-        while examined < limit {
+        while examined < limit && !self.stopping() {
             let page_size = (limit - examined).min(batch);
             let (page_len, deletable, vectors) = {
                 let uow = self.uow_factory().begin_read().await?;
@@ -244,6 +277,175 @@ impl IndexGc {
         }
         result.elapsed_ms = millis(started.elapsed());
         Ok(result)
+    }
+
+    pub(crate) fn status(&self) -> GcStatus {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        GcStatus {
+            auto_enabled: self.auto_enabled,
+            auto_interval_hours: self.auto_interval_hours,
+            ttl_days: self.auto_ttl_days,
+            running: self.running.try_lock().is_err(),
+            next_auto_at: state.next_auto_at,
+            last_auto: state.last_auto.clone(),
+        }
+    }
+
+    fn set_next_auto(&self, at: Option<DateTime<Utc>>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .next_auto_at = at;
+    }
+
+    /// 自动清理一轮：不限条数，跑到没有候选为止；已有清理在运行就跳过本轮。结果记日志并留作状态报表。
+    pub(crate) async fn run_auto(&self) {
+        let started_at = Utc::now();
+        let ttl_days = self.auto_ttl_days;
+        let record = match self.running.try_lock() {
+            Err(_) => {
+                info!(ttl_days, "索引自动清理跳过：已有清理在运行");
+                GcRunRecord {
+                    started_at,
+                    finished_at: Utc::now(),
+                    skipped: true,
+                    result: None,
+                    error: None,
+                }
+            }
+            Ok(_guard) => {
+                let outcome = self.run_locked(ttl_days, false, i64::MAX).await;
+                match &outcome {
+                    Ok(r) => {
+                        info!(
+                            ttl_days,
+                            expired_chains = r.expired_chains,
+                            deleted_chains = r.deleted_chains,
+                            expired_blobs = r.expired_blobs,
+                            deleted_blobs = r.deleted_blobs,
+                            deleted_vectors = r.deleted_vectors,
+                            skipped_inflight = r.skipped_inflight,
+                            batches = r.batches,
+                            elapsed_ms = r.elapsed_ms,
+                            "索引自动清理完成"
+                        );
+                        if r.deleted_blobs > 0 {
+                            // 删向量释放了大量堆内存：请后台整理任务择机还给系统（有防抖）。
+                            oce_alloc::request_trim();
+                        }
+                    }
+                    Err(error) => warn!(ttl_days, %error, "索引自动清理失败"),
+                }
+                GcRunRecord {
+                    started_at,
+                    finished_at: Utc::now(),
+                    skipped: false,
+                    error: outcome.as_ref().err().map(ToString::to_string),
+                    result: outcome.ok(),
+                }
+            }
+        };
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_auto = Some(record);
+    }
+}
+
+// ---------------------------------------------------------------- 自动清理
+
+/// 后台自动清理（`GC_AUTO_INTERVAL_HOURS` / `GC_TTL_DAYS`）：启动后等 `GC_AUTO_INITIAL_DELAY_SECONDS` 跑第一轮，
+/// 之后每隔一个间隔跑一轮。关闭时设停止标记，进行中的一轮在下一批之前停下。
+pub(crate) struct AutoGc {
+    gc: Arc<IndexGc>,
+    initial_delay: Duration,
+    interval: Duration,
+    stop: Arc<Notify>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AutoGc {
+    /// 自动清理关闭时返回 `None`。
+    pub(crate) fn new(gc: Arc<IndexGc>, settings: &GcSettings) -> Option<Self> {
+        if !settings.auto_enabled() {
+            return None;
+        }
+        Some(Self::with_timing(
+            gc,
+            Duration::from_secs(settings.auto_initial_delay_seconds),
+            Duration::from_secs(settings.auto_interval_hours.saturating_mul(3600)),
+        ))
+    }
+
+    fn with_timing(gc: Arc<IndexGc>, initial_delay: Duration, interval: Duration) -> Self {
+        Self {
+            gc,
+            initial_delay,
+            interval: interval.max(Duration::from_millis(1)),
+            stop: Arc::new(Notify::new()),
+            task: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn start(&self) {
+        let Ok(mut task) = self.task.lock() else {
+            return;
+        };
+        if task.is_some() {
+            return;
+        }
+        let gc = self.gc.clone();
+        let stop = self.stop.clone();
+        let (initial_delay, interval) = (self.initial_delay, self.interval);
+        *task = Some(tokio::spawn(async move {
+            let mut delay = initial_delay;
+            loop {
+                gc.set_next_auto(
+                    chrono::Duration::from_std(delay)
+                        .ok()
+                        .and_then(|d| Utc::now().checked_add_signed(d)),
+                );
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    () = stop.notified() => return,
+                }
+                gc.run_auto().await;
+                if gc.stopping() {
+                    return;
+                }
+                delay = interval;
+            }
+        }));
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        let handle = self.task.lock().ok().and_then(|mut t| t.take());
+        let Some(mut handle) = handle else {
+            return;
+        };
+        self.gc.stopping.store(true, Ordering::Relaxed);
+        self.stop.notify_one();
+        if tokio::time::timeout(AUTO_GC_SHUTDOWN_WAIT, &mut handle)
+            .await
+            .is_err()
+        {
+            warn!("索引自动清理未在时限内停下，已中止");
+            handle.abort();
+        }
+        self.gc.set_next_auto(None);
+    }
+}
+
+impl Drop for AutoGc {
+    fn drop(&mut self) {
+        // 没有经 `shutdown` 就被释放：中止后台任务，不让它在连接池关闭后继续跑。
+        let task = match self.task.get_mut() {
+            Ok(task) => task.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = task {
+            handle.abort();
+        }
     }
 }
 

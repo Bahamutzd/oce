@@ -10,8 +10,8 @@ use oce_app::api::{
 };
 use oce_core::credentials::{CredentialRecord, ModelGroupRecord};
 use oce_core::reports::{
-    AllocatorStat, ApiCallsReport, IndexInventoryReport, MonitoringStats, ProcessMemoryStat,
-    ResourcesReport, SqliteMemoryStat, StorageReport, TokensReport,
+    AllocatorStat, ApiCallsReport, MonitoringStats, ProcessMemoryStat, ResourcesReport,
+    SqliteMemoryStat, StorageReport, TokensReport,
 };
 use oce_retrieval::SegmentStats;
 use serde_json::Value;
@@ -20,9 +20,9 @@ use super::QueryParams;
 use crate::AppState;
 use crate::dto::{
     CredentialCreateRequest, CredentialDuplicateRequest, CredentialListResponse,
-    CredentialPatchRequest, GcRequest, ModelGroupCreateRequest, ModelGroupListResponse,
-    ModelGroupPatchRequest, ModelGroupRuntimeResponse, QueueResetMode, QueueResetRequest,
-    RequeueStaleRequest, RetrievalConfigPatchRequest, RetrievalConfigResponse,
+    CredentialPatchRequest, GcRequest, IndexInventoryResponse, ModelGroupCreateRequest,
+    ModelGroupListResponse, ModelGroupPatchRequest, ModelGroupRuntimeResponse, QueueResetMode,
+    QueueResetRequest, RequeueStaleRequest, RetrievalConfigPatchRequest, RetrievalConfigResponse,
     RetrievalQueryListResponse, RetrievalReportResponse, normalize_effective,
 };
 use crate::errors::{ApiError, ApiJson, ApiResult, FieldError};
@@ -376,8 +376,11 @@ async fn report_tokens(State(state): State<AppState>, uri: Uri) -> ApiResult<Jso
 
 async fn report_index_inventory(
     State(state): State<AppState>,
-) -> ApiResult<Json<IndexInventoryReport>> {
-    Ok(Json(state.admin.index_inventory().await?))
+) -> ApiResult<Json<IndexInventoryResponse>> {
+    Ok(Json(IndexInventoryResponse {
+        report: state.admin.index_inventory().await?,
+        gc: state.admin.gc_status().await?,
+    }))
 }
 
 async fn report_resources(
