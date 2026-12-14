@@ -18,7 +18,9 @@ use oce_core::{OceError, OceResult, SearchHit};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use crate::channel_observe::{BatchEndCounts, EmbedTraffic, HistogramBucket, with_embed_traffic};
+use crate::channel_observe::{
+    BatchEndCounts, EmbedTraffic, HedgeCounts, HistogramBucket, with_embed_traffic,
+};
 use crate::channel_pool::PoolPolicy;
 use crate::credential::{CredentialConfiguredEmbedder, CredentialConfiguredReranker};
 use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
@@ -67,6 +69,8 @@ struct Mock {
     /// 预热探针（`GET /v1/models`）次数与鉴权头；不计入 `calls`。
     warm_calls: AtomicUsize,
     warm_auth: Mutex<Vec<String>>,
+    /// 嵌入向量第 3 维写入的标记（默认 0）：对冲测试据此看出结果来自哪个渠道。
+    tag: AtomicUsize,
 }
 
 impl Mock {
@@ -85,7 +89,14 @@ impl Mock {
             bodies: Mutex::new(Vec::new()),
             warm_calls: AtomicUsize::new(0),
             warm_auth: Mutex::new(Vec::new()),
+            tag: AtomicUsize::new(0),
         })
+    }
+
+    fn tagged(latency_ms: u64, tag: usize) -> Arc<Self> {
+        let mock = Self::new(latency_ms);
+        mock.tag.store(tag, Ordering::SeqCst);
+        mock
     }
 
     fn with_mode(latency_ms: u64, mode: Mode) -> Arc<Self> {
@@ -203,6 +214,7 @@ async fn embed_handler(
             let mut v = vec![0.0; dims];
             v[0] = text.chars().count() as f64;
             v[1] = 1.0;
+            v[2] = mock.tag.load(Ordering::SeqCst) as f64;
             json!({"index": i, "embedding": v})
         })
         .collect();
@@ -2257,4 +2269,238 @@ async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
         None,
     );
     assert!(empty.warm_targets().await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 查询嵌入对冲（EMBED_QUERY_HEDGE_MS）
+// ---------------------------------------------------------------------------
+
+/// 主渠道 A（检索优先）与备用渠道 B；向量第 3 维是各自的标记（A = 1、B = 2），能看出结果来自哪一方。
+async fn hedge_pair(
+    a_ms: u64,
+    b_ms: u64,
+    hedge_ms: Option<u64>,
+) -> (Arc<Mock>, Arc<Mock>, ChannelPoolEmbedder) {
+    let (a, b) = (Mock::tagged(a_ms, 1), Mock::tagged(b_ms, 2));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = embed_pool(vec![
+        embed_channel(1, 1, &base_a, "m"),
+        embed_channel(2, 2, &base_b, "m"),
+    ])
+    .with_query_hedge(hedge_ms.map(Duration::from_millis));
+    (a, b, pool)
+}
+
+fn hedge_counts(pool: &ChannelPoolEmbedder) -> Vec<HedgeCounts> {
+    pool.channel_runtime()
+        .into_iter()
+        .map(|r| r.observation.hedge)
+        .collect()
+}
+
+fn no_hedge(pool: &ChannelPoolEmbedder) -> bool {
+    hedge_counts(pool)
+        .iter()
+        .all(|h| *h == HedgeCounts::default())
+}
+
+#[tokio::test]
+async fn hedge_off_keeps_waiting_for_the_slow_primary() {
+    // 未设置与显式 0 都是关闭：慢主渠道照样等满，不向备用渠道发请求，对冲计数全为 0。
+    for hedge in [None, Some(0)] {
+        let (a, b, pool) = hedge_pair(400, 1, hedge).await;
+        let started = Instant::now();
+        let v = pool.embed_query("hello").await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(380));
+        assert_eq!(v[2], 1.0, "结果来自主渠道");
+        assert_eq!((a.calls(), b.calls()), (1, 0));
+        assert!(no_hedge(&pool));
+    }
+}
+
+#[tokio::test]
+async fn hedge_sends_backup_after_threshold_and_cancels_the_loser() {
+    let (a, b, pool) = hedge_pair(1500, 20, Some(100)).await;
+    let started = Instant::now();
+    let v = pool.embed_query("hello").await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(100) && elapsed < Duration::from_millis(900),
+        "{elapsed:?}"
+    );
+    assert_eq!(v[2], 2.0, "备用渠道先返回，结果来自它");
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+    let h = hedge_counts(&pool);
+    assert_eq!(
+        h[0],
+        HedgeCounts {
+            triggered: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        h[1],
+        HedgeCounts {
+            sent: 1,
+            won: 1,
+            ..Default::default()
+        }
+    );
+    // 被取消的主请求：计一次请求，但不记成功、不记失败、不冷却，名额已释放。
+    let stats = pool.channel_stats();
+    assert_eq!(
+        (stats[0].requests, stats[0].successes, stats[0].failures),
+        (1, 0, 0)
+    );
+    assert_eq!(stats[0].cooldown_seconds, 0.0);
+    assert_eq!(stats[0].in_flight, 0);
+    assert_eq!((stats[1].requests, stats[1].successes), (1, 1));
+    // 结果进了查询缓存：同一问题不再发请求。
+    pool.embed_query("hello").await.unwrap();
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+}
+
+#[tokio::test]
+async fn hedge_is_not_sent_when_the_primary_answers_in_time() {
+    let (a, b, pool) = hedge_pair(20, 1, Some(300)).await;
+    for q in ["one", "two", "three"] {
+        let v = pool.embed_query(q).await.unwrap();
+        assert_eq!(v[2], 1.0);
+    }
+    assert_eq!((a.calls(), b.calls()), (3, 0));
+    assert!(no_hedge(&pool));
+}
+
+#[tokio::test]
+async fn hedge_error_is_never_the_winner() {
+    // 对冲方立刻 500：不能当成胜出者，继续等主请求；对冲方的失败照常记账。
+    let a = Mock::tagged(400, 1);
+    let b = Mock::with_mode(1, Mode::Status(500, None));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = embed_pool(vec![
+        embed_channel(1, 1, &base_a, "m"),
+        embed_channel(2, 2, &base_b, "m"),
+    ])
+    .with_policy(PoolPolicy {
+        failure_cooldown_base: Duration::from_secs(30),
+        failure_cooldown_max: Duration::from_secs(30),
+        ..fast_policy()
+    })
+    .with_query_hedge(Some(Duration::from_millis(50)));
+    let v = pool.embed_query("hello").await.unwrap();
+    assert_eq!(v[2], 1.0);
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+    let h = hedge_counts(&pool);
+    assert_eq!(
+        h[0],
+        HedgeCounts {
+            triggered: 1,
+            primary_won: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        h[1],
+        HedgeCounts {
+            sent: 1,
+            ..Default::default()
+        }
+    );
+    let stats = pool.channel_stats();
+    assert_eq!((stats[0].successes, stats[0].failures), (1, 0));
+    assert_eq!(stats[1].failures, 1);
+    assert!(stats[1].cooldown_seconds > 0.0);
+}
+
+#[tokio::test]
+async fn hedge_failover_before_threshold_is_not_a_hedge() {
+    // 主渠道在阈值之前就失败：走原有的故障切换，不算对冲。
+    let a = Mock::with_mode(1, Mode::Status(500, None));
+    let b = Mock::tagged(1, 2);
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let pool = embed_pool(vec![
+        embed_channel(1, 1, &base_a, "m"),
+        embed_channel(2, 2, &base_b, "m"),
+    ])
+    .with_query_hedge(Some(Duration::from_millis(200)));
+    let v = pool.embed_query("hello").await.unwrap();
+    assert_eq!(v[2], 2.0);
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+    assert!(no_hedge(&pool));
+}
+
+#[tokio::test]
+async fn hedge_sends_at_most_one_extra_request() {
+    // 三个渠道：A、B 都慢，C 快。到点只对冲一次（发往检索次优的 B），不再发往 C。
+    let (a, b, c) = (
+        Mock::tagged(500, 1),
+        Mock::tagged(800, 2),
+        Mock::tagged(1, 3),
+    );
+    let (base_a, base_b, base_c) = (serve(&a).await, serve(&b).await, serve(&c).await);
+    let pool = embed_pool(vec![
+        embed_channel(1, 1, &base_a, "m"),
+        embed_channel(2, 2, &base_b, "m"),
+        embed_channel(3, 3, &base_c, "m"),
+    ])
+    .with_query_hedge(Some(Duration::from_millis(50)));
+    let v = pool.embed_query("hello").await.unwrap();
+    assert_eq!(v[2], 1.0, "主请求先返回");
+    assert_eq!((a.calls(), b.calls(), c.calls()), (1, 1, 0));
+    let h = hedge_counts(&pool);
+    assert_eq!(
+        (h[0].triggered, h[0].primary_won, h[1].sent, h[1].won),
+        (1, 1, 1, 0)
+    );
+    assert_eq!(h[2], HedgeCounts::default());
+}
+
+#[tokio::test]
+async fn hedge_respects_backup_admission() {
+    // 备用渠道 B 的 RPM（1）已被建索引用掉：到点不可放行，不对冲（记 skipped），查询照常等主渠道 A。
+    let a = Mock::tagged(300, 1);
+    let b = Mock::tagged(1, 2);
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut cb = embed_channel(1, 1, &base_b, "m");
+    cb.rpm = Some(1);
+    cb.query_priority = Some(2);
+    let mut ca = embed_channel(2, 2, &base_a, "m");
+    ca.query_priority = Some(1);
+    let pool = embed_pool(vec![cb, ca]).with_query_hedge(Some(Duration::from_millis(50)));
+    pool.embed_documents(&texts(1)).await.unwrap();
+    assert_eq!((a.calls(), b.calls()), (0, 1), "建索引走 B");
+    let started = Instant::now();
+    let v = pool.embed_query("hello").await.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(280));
+    assert_eq!(v[2], 1.0);
+    assert_eq!((a.calls(), b.calls()), (1, 1), "B 没有收到对冲请求");
+    // 渠道按 (priority, id) 排序：下标 0 = B，1 = A。
+    let h = hedge_counts(&pool);
+    assert_eq!(
+        h[1],
+        HedgeCounts {
+            skipped: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(h[0], HedgeCounts::default());
+}
+
+#[tokio::test]
+async fn indexing_and_rerank_never_hedge() {
+    let (a, b, pool) = hedge_pair(300, 1, Some(50)).await;
+    pool.embed_documents(&texts(1)).await.unwrap();
+    assert_eq!((a.calls(), b.calls()), (1, 0));
+    assert!(no_hedge(&pool));
+    let (ra, rb) = (Mock::new(300), Mock::new(1));
+    let (base_ra, base_rb) = (serve(&ra).await, serve(&rb).await);
+    let pool = rerank_pool(
+        vec![
+            rerank_channel(1, 1, &base_ra, "r"),
+            rerank_channel(2, 2, &base_rb, "r"),
+        ],
+        3,
+    );
+    pool.rerank("q", hits(4)).await.unwrap();
+    assert_eq!((ra.calls(), rb.calls()), (1, 0));
 }
