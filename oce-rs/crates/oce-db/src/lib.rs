@@ -16,6 +16,10 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
 
+mod downgrade;
+
+pub use downgrade::{DowngradeReport, LEGACY_SCHEMA_VERSION, downgrade_to_v7};
+
 /// 单条语句绑定参数的保守上限（SQLite 32766、PG 65535 取较小值并留余量）。
 pub const MAX_BIND_PARAMS: usize = 30_000;
 
