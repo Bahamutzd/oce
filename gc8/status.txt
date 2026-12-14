@@ -1,0 +1,8 @@
+sha=a983da8183da095d5a190b935560329254c80a3e
+run_id=49230410361
+scope=oce-core,oce-store,oce-config,oce-app,oce-server,oce-db
+ok=0
+fmt=1
+clippy=101
+test=0
+finished=2026-12-14T06:55:03Z

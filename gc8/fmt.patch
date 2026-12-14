@@ -1,0 +1,437 @@
+diff --git a/oce-rs/crates/oce-app/src/gc.rs b/oce-rs/crates/oce-app/src/gc.rs
+index b38aaec..c9e72ac 100644
+--- a/oce-rs/crates/oce-app/src/gc.rs
++++ b/oce-rs/crates/oce-app/src/gc.rs
+@@ -170,9 +170,9 @@ impl IndexGc {
+     }
+ 
+     fn lock(&self) -> OceResult<tokio::sync::MutexGuard<'_, ()>> {
+-        self.running.try_lock().map_err(|_| {
+-            OceError::Conflict("index gc is already running; retry later".to_owned())
+-        })
++        self.running
++            .try_lock()
++            .map_err(|_| OceError::Conflict("index gc is already running; retry later".to_owned()))
+     }
+ 
+     async fn inflight(&self) -> OceResult<BTreeSet<String>> {
+@@ -203,7 +203,12 @@ impl IndexGc {
+     }
+ 
+     /// 手动 GC（`/admin/gc`）：`limit` 是本次最多检查的过期 blob 数。
+-    pub(crate) async fn run(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult> {
++    pub(crate) async fn run(
++        &self,
++        ttl_days: i64,
++        dry_run: bool,
++        limit: i64,
++    ) -> OceResult<GcResult> {
+         let _guard = if dry_run { None } else { Some(self.lock()?) };
+         self.run_locked(ttl_days, dry_run, limit).await
+     }
+@@ -599,7 +604,10 @@ mod tests {
+         let recorder = ChainUsageRecorder::new(Arc::new(NoDb));
+         let t0 = Instant::now();
+         assert!(recorder.claim("a", t0));
+-        assert!(!recorder.claim("a", t0 + Duration::from_secs(599)), "间隔内不再写");
++        assert!(
++            !recorder.claim("a", t0 + Duration::from_secs(599)),
++            "间隔内不再写"
++        );
+         assert!(recorder.claim("b", t0), "各链独立节流");
+         assert!(recorder.claim("a", t0 + CHAIN_USAGE_WRITE_INTERVAL));
+         // 表满时先清掉过了间隔的条目，仍然有界。
+@@ -630,6 +638,11 @@ mod tests {
+             normalize_chain_ids(&many),
+             Err(OceError::Validation { .. })
+         ));
+-        assert_eq!(normalize_chain_ids(&many[..MAX_DELETE_CHAINS]).unwrap().len(), 100);
++        assert_eq!(
++            normalize_chain_ids(&many[..MAX_DELETE_CHAINS])
++                .unwrap()
++                .len(),
++            100
++        );
+     }
+ }
+diff --git a/oce-rs/crates/oce-app/tests/gc.rs b/oce-rs/crates/oce-app/tests/gc.rs
+index 7932192..84c785b 100644
+--- a/oce-rs/crates/oce-app/tests/gc.rs
++++ b/oce-rs/crates/oce-app/tests/gc.rs
+@@ -93,7 +93,9 @@ impl Env {
+ 
+     /// 另开一个连接池直接改时间（同一个库文件）。
+     async fn exec(&self, sql: &str, at: DateTime<Utc>, arg: Option<&str>) {
+-        let pool = oce_db::connect_and_migrate(&self.db_url, 1, 0).await.unwrap();
++        let pool = oce_db::connect_and_migrate(&self.db_url, 1, 0)
++            .await
++            .unwrap();
+         let DbPool::Sqlite(sp) = &pool else {
+             unreachable!()
+         };
+@@ -123,7 +125,11 @@ impl Env {
+     }
+ 
+     async fn upload(&self, files: Vec<BlobUpload>) -> Vec<String> {
+-        self.api().batch_upload(files, None).await.unwrap().blob_names
++        self.api()
++            .batch_upload(files, None)
++            .await
++            .unwrap()
++            .blob_names
+     }
+ 
+     async fn checkpoint(&self, names: &[String]) -> String {
+@@ -184,7 +190,12 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
+ 
+     // 只检索 A：后台记录最后使用时间（不阻塞检索）。
+     env.api()
+-        .retrieve("alpha handler request", Some(token_a.clone()), vec![], vec![])
++        .retrieve(
++            "alpha handler request",
++            Some(token_a.clone()),
++            vec![],
++            vec![],
++        )
+         .await
+         .unwrap();
+     let mut used = None;
+@@ -209,27 +220,35 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
+     let dry = env.admin().run_gc(30, true, 1000).await.unwrap();
+     assert!(dry.dry_run);
+     assert_eq!(dry.expired_chains, 1, "只有 B 过期");
+-    assert_eq!((dry.expired_blobs, dry.deletable_blobs), (2, 2), "只有 B 独有的 blob");
++    assert_eq!(
++        (dry.expired_blobs, dry.deletable_blobs),
++        (2, 2),
++        "只有 B 独有的 blob"
++    );
+     assert!(dry.deletable_vectors >= 2);
+     assert_eq!(
+         (dry.deleted_chains, dry.deleted_blobs, dry.deleted_vectors),
+         (0, 0, 0)
+     );
+     assert_eq!(env.blob_total().await, 6, "dry_run 不删 blob");
+-    assert_eq!(env.admin().list_chains().await.unwrap().total, 2, "dry_run 不删链");
++    assert_eq!(
++        env.admin().list_chains().await.unwrap().total,
++        2,
++        "dry_run 不删链"
++    );
+ 
+     let real = env.admin().run_gc(30, false, 1000).await.unwrap();
+     assert_eq!((real.expired_chains, real.deleted_chains), (1, 1));
+     assert_eq!((real.expired_blobs, real.deleted_blobs), (2, 2));
+     assert_eq!(real.deleted_vectors, dry.deletable_vectors);
+     assert!(real.batches >= 1);
+-    assert_eq!(env.unknown(&concat(&shared, &only_a)).await, 0, "A 的成员全部保留");
++    assert_eq!(
++        env.unknown(&concat(&shared, &only_a)).await,
++        0,
++        "A 的成员全部保留"
++    );
+     assert_eq!(env.unknown(&only_b).await, 2);
+-    let status = env
+-        .api()
+-        .blob_status(vec![], Some(token_b))
+-        .await
+-        .unwrap();
++    let status = env.api().blob_status(vec![], Some(token_b)).await.unwrap();
+     assert!(status.checkpoint_not_found);
+     let status = env
+         .api()
+@@ -251,7 +270,11 @@ async fn retrieval_only_chain_survives_gc_and_keeps_shared_blobs() {
+ 
+     let again = env.admin().run_gc(30, false, 1000).await.unwrap();
+     assert_eq!(
+-        (again.expired_chains, again.expired_blobs, again.deleted_blobs),
++        (
++            again.expired_chains,
++            again.expired_blobs,
++            again.deleted_blobs
++        ),
+         (0, 0, 0)
+     );
+     // limit 只限制本次检查的 blob 数；TTL 0 时全部链与 blob 都过期。
+@@ -300,7 +323,11 @@ async fn delete_chains_keeps_blobs_of_other_chains() {
+     assert_eq!((real.deletable_blobs, real.deleted_blobs), (2, 2));
+     assert_eq!(real.deleted_vectors, dry.deletable_vectors);
+     assert_eq!(env.unknown(&only_a).await, 2);
+-    assert_eq!(env.unknown(&concat(&shared, &only_b)).await, 0, "B 的成员全部保留");
++    assert_eq!(
++        env.unknown(&concat(&shared, &only_b)).await,
++        0,
++        "B 的成员全部保留"
++    );
+     let chains = env.admin().list_chains().await.unwrap();
+     assert_eq!(chains.total, 1);
+     assert_eq!(chains.chains[0].summary.chain_id, b);
+@@ -309,11 +336,7 @@ async fn delete_chains_keeps_blobs_of_other_chains() {
+         .retrieve("shared handler", Some(token_b), vec![], vec![])
+         .await
+         .unwrap();
+-    let status = env
+-        .api()
+-        .blob_status(vec![], Some(token_a))
+-        .await
+-        .unwrap();
++    let status = env.api().blob_status(vec![], Some(token_a)).await.unwrap();
+     assert!(status.checkpoint_not_found);
+ 
+     // 再删一次：链已不存在，什么都不删。
+diff --git a/oce-rs/crates/oce-server/src/routes/admin.rs b/oce-rs/crates/oce-server/src/routes/admin.rs
+index 5b7c486..ef6b813 100644
+--- a/oce-rs/crates/oce-server/src/routes/admin.rs
++++ b/oce-rs/crates/oce-server/src/routes/admin.rs
+@@ -21,10 +21,10 @@ use crate::AppState;
+ use crate::dto::{
+     ChainDeleteRequest, CredentialCreateRequest, CredentialDuplicateRequest,
+     CredentialListResponse, CredentialPatchRequest, GcRequest, IndexInventoryResponse,
+-    ModelGroupCreateRequest, ModelGroupListResponse,
+-    ModelGroupPatchRequest, ModelGroupRuntimeResponse, QueueResetMode, QueueResetRequest,
+-    RequeueStaleRequest, RetrievalConfigPatchRequest, RetrievalConfigResponse,
+-    RetrievalQueryListResponse, RetrievalReportResponse, normalize_effective,
++    ModelGroupCreateRequest, ModelGroupListResponse, ModelGroupPatchRequest,
++    ModelGroupRuntimeResponse, QueueResetMode, QueueResetRequest, RequeueStaleRequest,
++    RetrievalConfigPatchRequest, RetrievalConfigResponse, RetrievalQueryListResponse,
++    RetrievalReportResponse, normalize_effective,
+ };
+ use crate::errors::{ApiError, ApiJson, ApiResult, FieldError};
+ 
+diff --git a/oce-rs/crates/oce-server/tests/api.rs b/oce-rs/crates/oce-server/tests/api.rs
+index 9002bb9..5b65a47 100644
+--- a/oce-rs/crates/oce-server/tests/api.rs
++++ b/oce-rs/crates/oce-server/tests/api.rs
+@@ -1487,7 +1487,10 @@ async fn chain_admin_routes_and_inventory_gc_status() {
+     let (s, v) = admin_get(&h, "/admin/chains").await;
+     assert_eq!(s, StatusCode::OK);
+     assert_eq!(h.admin.last(), "list_chains");
+-    assert_eq!((v["total"].clone(), v["auto_gc_ttl_days"].clone()), (json!(1), json!(30)));
++    assert_eq!(
++        (v["total"].clone(), v["auto_gc_ttl_days"].clone()),
++        (json!(1), json!(30))
++    );
+     let chain = &v["chains"][0];
+     assert_eq!(chain["chain_id"], "c1");
+     assert_eq!(chain["total_blobs"], 12);
+@@ -1498,9 +1501,21 @@ async fn chain_admin_routes_and_inventory_gc_status() {
+ 
+     let (s, v) = admin_post(&h, "/admin/chains/delete", json!({"chain_ids": ["a", "b"]})).await;
+     assert_eq!(s, StatusCode::OK);
+-    assert_eq!(h.admin.last(), "delete_chains a,b true", "dry_run 默认 true");
+-    assert_eq!((v["dry_run"].clone(), v["requested_chains"].clone()), (json!(true), json!(2)));
+-    for key in ["deleted_chains", "deleted_blobs", "deleted_vectors", "deletable_blobs"] {
++    assert_eq!(
++        h.admin.last(),
++        "delete_chains a,b true",
++        "dry_run 默认 true"
++    );
++    assert_eq!(
++        (v["dry_run"].clone(), v["requested_chains"].clone()),
++        (json!(true), json!(2))
++    );
++    for key in [
++        "deleted_chains",
++        "deleted_blobs",
++        "deleted_vectors",
++        "deletable_blobs",
++    ] {
+         assert_eq!(v[key], 0, "{key}");
+     }
+     let (s, v) = admin_post(
+@@ -1525,7 +1540,11 @@ async fn chain_admin_routes_and_inventory_gc_status() {
+     let (s, v) = admin_post(&h, "/admin/chains/delete", json!({ "chain_ids": many })).await;
+     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+     assert_eq!(v["detail"][0]["type"], "too_long");
+-    assert_eq!(h.admin.calls.lock().unwrap().len(), calls, "校验失败不调用应用层");
++    assert_eq!(
++        h.admin.calls.lock().unwrap().len(),
++        calls,
++        "校验失败不调用应用层"
++    );
+ 
+     // 数据面 key 不能调用运维面。
+     let (s, _, _) = send(&h, Method::GET, "/admin/chains", Some(KEY), None).await;
+diff --git a/oce-rs/crates/oce-store/src/blob.rs b/oce-rs/crates/oce-store/src/blob.rs
+index 4685225..67515ed 100644
+--- a/oce-rs/crates/oce-store/src/blob.rs
++++ b/oce-rs/crates/oce-store/src/blob.rs
+@@ -723,7 +723,8 @@ impl BlobRepository for SqlBlobRepository {
+     ) -> OceResult<Vec<String>> {
+         acquire!(self.shared, conn);
+         on!(&mut conn, |c, Db| {
+-            let mut qb = QueryBuilder::<Db>::new("SELECT b.blob_name FROM blobs b WHERE b.last_seen < ");
++            let mut qb =
++                QueryBuilder::<Db>::new("SELECT b.blob_name FROM blobs b WHERE b.last_seen < ");
+             qb.push_bind(cutoff);
+             if let Some(after) = after {
+                 qb.push(" AND b.blob_name > ").push_bind(after);
+@@ -759,8 +760,9 @@ impl BlobRepository for SqlBlobRepository {
+         let mut out = Vec::new();
+         for group in batches(&names, IN_BATCH.saturating_sub(exclude_chains.len()).max(1)) {
+             let found: Vec<String> = on!(&mut conn, |c, Db| {
+-                let mut qb =
+-                    QueryBuilder::<Db>::new("SELECT b.blob_name FROM blobs b WHERE b.blob_name IN ");
++                let mut qb = QueryBuilder::<Db>::new(
++                    "SELECT b.blob_name FROM blobs b WHERE b.blob_name IN ",
++                );
+                 push_in_list(&mut qb, group);
+                 qb.push(" AND NOT EXISTS (SELECT 1 FROM chain_members cm WHERE cm.blob_name = b.blob_name");
+                 if !exclude_chains.is_empty() {
+diff --git a/oce-rs/crates/oce-store/src/gc_tests.rs b/oce-rs/crates/oce-store/src/gc_tests.rs
+index c94850f..50e7db5 100644
+--- a/oce-rs/crates/oce-store/src/gc_tests.rs
++++ b/oce-rs/crates/oce-store/src/gc_tests.rs
+@@ -47,7 +47,12 @@ async fn save_blobs(uow: &dyn UnitOfWork, items: &[(usize, DateTime<Utc>)]) {
+ }
+ 
+ /// 把链的同步与使用时间都改到 `at`（模拟很久没用的链）；`last_used_at = None` 模拟迁移前 / 未写该列的行。
+-async fn backdate_chain(pool: &DbPool, chain_id: &str, at: DateTime<Utc>, used: Option<DateTime<Utc>>) {
++async fn backdate_chain(
++    pool: &DbPool,
++    chain_id: &str,
++    at: DateTime<Utc>,
++    used: Option<DateTime<Utc>>,
++) {
+     let DbPool::Sqlite(sp) = pool else {
+         unreachable!()
+     };
+@@ -113,18 +118,26 @@ async fn chain_last_used_keeps_retrieval_only_chain_alive() {
+ 
+     // 条件删除：仍过期的删，刚用过的不删。
+     let cutoff = days_ago(30);
+-    assert!(!uow
+-        .chains()
+-        .delete_if_expired(&used.chain_id, cutoff)
+-        .await
+-        .unwrap());
+-    assert!(uow
+-        .chains()
+-        .delete_if_expired(&legacy.chain_id, cutoff)
+-        .await
+-        .unwrap());
++    assert!(
++        !uow.chains()
++            .delete_if_expired(&used.chain_id, cutoff)
++            .await
++            .unwrap()
++    );
++    assert!(
++        uow.chains()
++            .delete_if_expired(&legacy.chain_id, cutoff)
++            .await
++            .unwrap()
++    );
+     assert!(!uow.chains().exists(&legacy.chain_id).await.unwrap());
+-    assert!(uow.chains().get_members(&legacy.chain_id).await.unwrap().is_empty());
++    assert!(
++        uow.chains()
++            .get_members(&legacy.chain_id)
++            .await
++            .unwrap()
++            .is_empty()
++    );
+     assert!(uow.chains().exists(&used.chain_id).await.unwrap());
+     uow.commit().await.unwrap();
+ }
+@@ -136,7 +149,11 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
+     let factory = SqlUnitOfWorkFactory::new(pool.clone());
+     let uow = factory.begin().await.unwrap();
+     let old = days_ago(40);
+-    save_blobs(&*uow, &[(1, old), (2, old), (3, old), (4, old), (5, Utc::now())]).await;
++    save_blobs(
++        &*uow,
++        &[(1, old), (2, old), (3, old), (4, old), (5, Utc::now())],
++    )
++    .await;
+     // A 存活（成员 1、2）；B 过期（成员 2、3，2 与 A 共享）；4 不属于任何链；5 新近上传。
+     let a = uow.chains().create(&[bname(1), bname(2)]).await.unwrap();
+     let b = uow.chains().create(&[bname(2), bname(3)]).await.unwrap();
+@@ -152,7 +169,10 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
+         .unwrap();
+     let mut expected = vec![bname(3), bname(4)];
+     expected.sort();
+-    assert_eq!(all, expected, "过期链 B 尚未删除时它独有的 blob 也算候选（dry_run 与实删一致）");
++    assert_eq!(
++        all, expected,
++        "过期链 B 尚未删除时它独有的 blob 也算候选（dry_run 与实删一致）"
++    );
+     let first = uow
+         .blobs()
+         .find_unreferenced_expired(cutoff, None, 1)
+@@ -165,12 +185,13 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
+         .await
+         .unwrap();
+     assert_eq!(second, expected[1..]);
+-    assert!(uow
+-        .blobs()
+-        .find_unreferenced_expired(cutoff, Some(&second[0]), 1)
+-        .await
+-        .unwrap()
+-        .is_empty());
++    assert!(
++        uow.blobs()
++            .find_unreferenced_expired(cutoff, Some(&second[0]), 1)
++            .await
++            .unwrap()
++            .is_empty()
++    );
+     drop(uow);
+ 
+     // 复核删除：B 还在时 3 仍被引用（复核看任何链，不论是否过期），删不掉；B 删掉后才删。
+@@ -183,7 +204,12 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
+         .unwrap();
+     assert_eq!(deleted.blob_names, vec![bname(4)]);
+     assert_eq!(deleted.chunk_links, 1);
+-    assert!(uow.chains().delete_if_expired(&b.chain_id, cutoff).await.unwrap());
++    assert!(
++        uow.chains()
++            .delete_if_expired(&b.chain_id, cutoff)
++            .await
++            .unwrap()
++    );
+     let deleted = uow
+         .blobs()
+         .delete_unreferenced(&names, Some(cutoff))
+@@ -192,9 +218,15 @@ async fn gc_candidates_skip_blobs_of_live_chains() {
+     assert_eq!(deleted.blob_names, vec![bname(3)]);
+     assert_eq!(deleted.chunk_links, 1);
+     let exists = uow.blobs().exists_many(&names).await.unwrap();
+-    assert!(exists[&bname(1)] && exists[&bname(5)], "存活链成员与新近 blob 保留");
++    assert!(
++        exists[&bname(1)] && exists[&bname(5)],
++        "存活链成员与新近 blob 保留"
++    );
+     assert!(!exists[&bname(3)] && !exists[&bname(4)]);
+-    assert!(uow.blobs().exists(&bname(2)).await.unwrap(), "与存活链共享的 blob 保留");
++    assert!(
++        uow.blobs().exists(&bname(2)).await.unwrap(),
++        "与存活链共享的 blob 保留"
++    );
+     assert_eq!(
+         uow.chains().get_members(&a.chain_id).await.unwrap(),
+         BTreeSet::from([bname(1), bname(2)])
+@@ -241,11 +273,21 @@ async fn unreferenced_after_chain_delete_keeps_shared_blobs() {
+             .unwrap()),
+         set(&[bname(1), bname(2)])
+     );
+-    assert!(uow.blobs().find_unreferenced(&members, &[]).await.unwrap().is_empty());
++    assert!(
++        uow.blobs()
++            .find_unreferenced(&members, &[])
++            .await
++            .unwrap()
++            .is_empty()
++    );
+     assert_eq!(uow.blobs().count_chunk_links(&members).await.unwrap(), 2);
+ 
+     uow.chains().delete(&a.chain_id).await.unwrap();
+-    let deleted = uow.blobs().delete_unreferenced(&members, None).await.unwrap();
++    let deleted = uow
++        .blobs()
++        .delete_unreferenced(&members, None)
++        .await
++        .unwrap();
+     assert_eq!(deleted.blob_names, vec![bname(1)]);
+     assert!(uow.blobs().exists(&bname(2)).await.unwrap());
+     assert_eq!(
