@@ -6,7 +6,8 @@
 //!   `[下限, 上限]` 之间。放得下的候选原样发送（与 `chars` 模式的文本相同）；超额的候选保留 `File:`/`Lines:` 头、
 //!   片段开头的少量声明行（跳过导入行与文件头的许可证注释），再按查询线索在正文里的命中密度挑选证据窗口
 //!   （命中行前后各若干行，预算有余时各窗口继续向两侧扩展），不相邻的片段之间插入一行 `...`；
-//!   正文里没有任何线索时按 `RERANK_INPUT_FALLBACK` 只留开头（`head`）或开头 + 结尾（`head_tail`）。
+//!   正文里没有任何线索时按 `RERANK_INPUT_FALLBACK` 取声明头（`head`，跳过导入行，默认）、声明头 + 结尾（`head_tail`）
+//!   或原样开头（`prefix`，即 `chars` 模式的取法，只是额度按 token 算）。
 //!
 //! 两种模式都发送全部候选、每个都能被评分（历史实验：均分预算比顺序截断高约 3.8 / 4.7 分）。
 //! 这里只决定发给模型的文本：返回给用户的 `SearchHit` 正文、`content_hash`、分数取整与排序都不经过这里。
@@ -37,11 +38,24 @@ pub enum RerankInputMode {
 /// `evidence` 模式下候选正文里没有任何查询线索时的裁剪（`RERANK_INPUT_FALLBACK`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EvidenceFallback {
-    /// 只留开头（与 `chars` 模式取法相同，只是额度按 token 算）。
+    /// 声明头：从开头按行取，跳过空行、导入行与文件头的许可证注释（Java 片段不再只剩 package / import），
+    /// 最后一行放不下时取它的开头一段（默认）。
     #[default]
     Head,
-    /// 开头约 2/3 + 结尾约 1/3。
+    /// 声明头约 2/3 + 结尾约 1/3。
     HeadTail,
+    /// 原样开头（与 `chars` 模式取法相同，只是额度按 token 算）：用来单独比较「证据窗口」本身的效果。
+    Prefix,
+}
+
+impl EvidenceFallback {
+    fn as_str(self) -> &'static str {
+        match self {
+            EvidenceFallback::Head => "head",
+            EvidenceFallback::HeadTail => "head_tail",
+            EvidenceFallback::Prefix => "prefix",
+        }
+    }
 }
 
 /// 重排输入的裁剪参数（`RERANK_INPUT_*`）。`chars` 模式的字符预算仍是各重排器配置里的 `char_budget`。
@@ -88,15 +102,10 @@ impl RerankInputConfig {
             min_doc_tokens: settings.input_min_doc_tokens,
             max_doc_tokens: settings.input_max_doc_tokens,
             window_lines: settings.input_window_lines,
-            fallback: if settings
-                .input_fallback
-                .trim()
-                .eq_ignore_ascii_case("head_tail")
-            {
-                EvidenceFallback::HeadTail
-            } else {
-                EvidenceFallback::Head
-            },
+            fallback: [EvidenceFallback::HeadTail, EvidenceFallback::Prefix]
+                .into_iter()
+                .find(|f| settings.input_fallback.trim().eq_ignore_ascii_case(f.as_str()))
+                .unwrap_or_default(),
         }
     }
 
@@ -110,10 +119,7 @@ impl RerankInputConfig {
                 self.min_doc_tokens,
                 self.max_doc_tokens,
                 self.window_lines,
-                match self.fallback {
-                    EvidenceFallback::Head => "head",
-                    EvidenceFallback::HeadTail => "head_tail",
-                }
+                self.fallback.as_str()
             ),
         }
     }
@@ -863,17 +869,22 @@ impl<'a> Selection<'a> {
         true
     }
 
-    /// 开头的声明行：跳过空行、导入行与文件头的许可证注释，按顺序选到 `limit`，遇到放不下的行即停。
-    fn add_declarations(&mut self, limit: usize) {
+    /// 开头的声明行：跳过空行、导入行与文件头的许可证注释，按顺序选到 `limit`（已选的行越过），
+    /// 遇到放不下的行即停，`partial` 时取它的开头一段。返回是否因额度停下（false = 声明行都已选入）。
+    fn add_declarations(&mut self, limit: usize, partial: bool) -> bool {
         for i in license_end(self.content, self.lines)..self.lines.len() {
             if self.lines[i].blank || is_import_line(self.lines[i].text(self.content).trim_start())
             {
                 continue;
             }
             if !self.add(i, limit) {
-                break;
+                if partial {
+                    self.add_partial(i, None, limit);
+                }
+                return true;
             }
         }
+        false
     }
 
     /// 从开头往下按行选（已选的跳过），放不下即停；`partial` 时把放不下的那一行取开头一段。
@@ -1029,8 +1040,8 @@ impl<'a> Selection<'a> {
 /// 把一篇超额候选裁到 `allot` token 以内（路径与行号头必留；头本身超额时只剩头和一行 `...`）。
 ///
 /// - 正文里有查询线索：开头声明行（≤ 正文额度的 1/4）→ 证据窗口 → 窗口向两侧扩展用完余量；
-/// - 没有线索：`head` 从开头按行取、最后一行放不下时取它的开头一段；`head_tail` 先取开头约 2/3、
-///   再从结尾往上取，余量再回到开头继续。
+/// - 没有线索：`head` 取声明头（放不下的那一行取开头一段；声明行都放下了再从开头补导入行等）；
+///   `head_tail` 先取声明头约 2/3、再从结尾往上取，余量回到声明头继续；`prefix` 原样从开头按行取。
 fn trim_document(
     hit: &SearchHit,
     lower: &str,
@@ -1044,16 +1055,23 @@ fn trim_document(
     let mut selection = Selection::new(&hit.content, &lines, Cost::of(&header));
     let body = allot.saturating_sub(selection.header_tokens);
     if line_hits.iter().any(|h| h.score > 0.0) {
-        selection.add_declarations(selection.header_tokens + body / HEAD_SHARE_DIV);
+        selection.add_declarations(selection.header_tokens + body / HEAD_SHARE_DIV, false);
         selection.add_evidence(&line_hits, input.window_lines, allot);
     } else {
         match input.fallback {
-            EvidenceFallback::Head => selection.fill_from_top(allot, true),
-            EvidenceFallback::HeadTail => {
-                selection.fill_from_top(selection.header_tokens + body * 2 / 3, false);
-                selection.fill_from_bottom(allot);
-                selection.fill_from_top(allot, true);
+            EvidenceFallback::Head => {
+                if !selection.add_declarations(allot, true) {
+                    selection.fill_from_top(allot, true);
+                }
             }
+            EvidenceFallback::HeadTail => {
+                selection.add_declarations(selection.header_tokens + body * 2 / 3, false);
+                selection.fill_from_bottom(allot);
+                if !selection.add_declarations(allot, true) {
+                    selection.fill_from_top(allot, true);
+                }
+            }
+            EvidenceFallback::Prefix => selection.fill_from_top(allot, true),
         }
     }
     if selection.chosen.is_empty() {
@@ -1198,6 +1216,14 @@ mod tests {
                 fallback: EvidenceFallback::HeadTail,
             }
         );
+        let prefix = RerankSettings {
+            input_fallback: "prefix".into(),
+            ..settings
+        };
+        assert_eq!(
+            RerankInputConfig::from_settings(&prefix).fallback,
+            EvidenceFallback::Prefix
+        );
     }
 
     #[test]
@@ -1225,6 +1251,10 @@ mod tests {
             },
             RerankInputConfig {
                 fallback: EvidenceFallback::HeadTail,
+                ..base.clone()
+            },
+            RerankInputConfig {
+                fallback: EvidenceFallback::Prefix,
                 ..base.clone()
             },
         ];
@@ -1400,35 +1430,50 @@ mod tests {
     }
 
     #[test]
-    fn no_hits_fall_back_to_head_or_head_and_tail() {
+    fn no_hits_fall_back_to_declarations_prefix_or_head_and_tail() {
         let java = java_service();
         let hits = vec![hit(JAVA_PATH, &java)];
         let query = "消息队列的消费位点怎么提交";
         let header = format!("File: {JAVA_PATH}\nLines: 1-{}\n\n", hits[0].end_line);
 
+        // head（默认）：声明头跳过 package / import 与空行，最后一行放不下时截取其开头。
         let doc = &documents(query, &hits, &evidence(200))[0];
+        assert!(tokens(doc) <= 200 && tokens(doc) >= 198, "{}", tokens(doc));
+        let body = doc.strip_prefix(&header).expect(doc);
+        assert!(
+            body.starts_with(
+                "...\n/**\n * 用户 业务层处理\n */\n@Service\npublic class SysUserServiceImpl implements ISysUserService {\n    @Autowired\n    private SysUserMapper userMapper;\n    @Autowired\n"
+            ),
+            "{body}"
+        );
+        assert!(body.ends_with("\n..."), "{body}");
+        assert!(!body.contains("import ") && !body.contains("package "), "{body}");
+
+        // prefix：原样开头（含 package 与 import），即 chars 模式的取法。
+        let prefix = RerankInputConfig {
+            fallback: EvidenceFallback::Prefix,
+            ..evidence(200)
+        };
+        let doc = &documents(query, &hits, &prefix)[0];
         assert!(tokens(doc) <= 200 && tokens(doc) >= 198, "{}", tokens(doc));
         let body = doc
             .strip_prefix(&header)
             .and_then(|b| b.strip_suffix("\n..."))
             .expect(doc);
-        // 开头原样（含 package 与 import），最后一行放不下时截取其开头。
         let body = body.strip_suffix(MARKER).unwrap_or(body);
         assert!(java.starts_with(body), "{body}");
         assert!(
             body.starts_with("package com.example.system.service.impl;\n\nimport java.util.List;")
         );
 
+        // head_tail：声明头 + 结尾。
         let head_tail = RerankInputConfig {
             fallback: EvidenceFallback::HeadTail,
             ..evidence(200)
         };
         let doc = &documents(query, &hits, &head_tail)[0];
         assert!(tokens(doc) <= 200);
-        assert!(
-            doc.starts_with(&format!("{header}package com.example")),
-            "{doc}"
-        );
+        assert!(doc.starts_with(&format!("{header}...\n/**\n")), "{doc}");
         assert!(
             doc.contains("throw new UserPasswordNotMatchException();"),
             "{doc}"
@@ -1438,6 +1483,7 @@ mod tests {
             .find("throw new UserPasswordNotMatchException();")
             .expect(doc);
         assert!(doc[..tail].contains("\n...\n"));
+        assert!(!doc.contains("import "), "{doc}");
     }
 
     #[test]
@@ -1537,7 +1583,11 @@ mod tests {
                 (1_000, 16, 512),
                 (256, 64, 512),
             ] {
-                for fallback in [EvidenceFallback::Head, EvidenceFallback::HeadTail] {
+                for fallback in [
+                    EvidenceFallback::Head,
+                    EvidenceFallback::HeadTail,
+                    EvidenceFallback::Prefix,
+                ] {
                     let input = RerankInputConfig {
                         mode: RerankInputMode::Evidence,
                         token_budget: budget,

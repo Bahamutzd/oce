@@ -170,7 +170,8 @@ pub struct RerankSettings {
     /// `evidence` 模式证据窗口在命中行前后各保留的行数（`RERANK_INPUT_WINDOW_LINES`）；预算有余时窗口再向两侧扩展。
     pub input_window_lines: usize,
     /// `evidence` 模式下候选正文里没有任何查询线索时的裁剪（`RERANK_INPUT_FALLBACK`）：
-    /// `head`（默认，只留开头，同 `chars` 模式的取法）或 `head_tail`（开头约 2/3 + 结尾约 1/3）。
+    /// `head`（默认，声明头：跳过导入行、空行与文件头许可证注释后从开头取）、`head_tail`（声明头约 2/3 + 结尾约 1/3）
+    /// 或 `prefix`（原样开头，同 `chars` 模式的取法，用于单独比较证据窗口的效果）。
     pub input_fallback: String,
 }
 

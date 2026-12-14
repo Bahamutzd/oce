@@ -149,7 +149,7 @@ EMBED_API_KEY=your_embedding_api_key_here
 # RERANK_INPUT_MAX_DOC_TOKENS=512
 # evidence 模式命中行前后各保留的行数
 # RERANK_INPUT_WINDOW_LINES=4
-# evidence 模式片段里没有问题线索时：head = 只留开头；head_tail = 开头 + 结尾
+# evidence 模式片段里没有问题线索时：head = 跳过导入行后的开头；head_tail = 开头 + 结尾；prefix = 原样开头
 # RERANK_INPUT_FALLBACK=head
 
 # ======================== LLM（可选：语义重排 / 查询改写 / 意图判定） ========================
