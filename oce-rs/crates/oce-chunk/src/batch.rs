@@ -12,7 +12,7 @@ use oce_core::ports::Chunker;
 use oce_core::symbols::SymbolOccurrence;
 use rayon::prelude::*;
 
-use crate::symbols::extract_symbols;
+use crate::symbols::extract_symbols_for_path;
 
 /// 工作线程栈大小：切块对深层 AST 递归，给足余量（与主线程同级）。
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -24,13 +24,14 @@ pub struct ChunkedContent {
     pub symbols: Vec<(String, SymbolOccurrence)>,
 }
 
-/// 串行：切块并对每个 chunk 提取符号。并行版本的结果必须与它逐项相同。
+/// 串行：切块并对每个 chunk 按文件语言提取符号。并行版本的结果必须与它逐项相同。
+/// 符号只取决于（路径、chunk 正文、行区间）：存量回填从库里的 chunk 正文重新提取时与这里逐项相同。
 pub fn chunk_with_symbols(chunker: &dyn Chunker, content: &str, path: &str) -> ChunkedContent {
     let chunks = chunker.chunk(content, path);
     let mut symbols = Vec::new();
     for chunk in &chunks {
         symbols.extend(
-            extract_symbols(&chunk.content, chunk.start_line, chunk.end_line)
+            extract_symbols_for_path(path, &chunk.content, chunk.start_line, chunk.end_line)
                 .into_iter()
                 .map(|s| (chunk.content_hash.clone(), s)),
         );

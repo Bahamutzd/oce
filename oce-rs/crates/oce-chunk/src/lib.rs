@@ -32,7 +32,9 @@ pub use recursive::RecursiveChunker;
 pub use router::LanguageChunkerRouter;
 pub use source_filter::{is_binary_source, is_ignored_source_path};
 pub use spans::{cap_span, slice_lines, trim_trailing_blank_lines};
-pub use symbols::extract_symbols;
+pub use symbols::{
+    SYMBOL_RULES_VERSION, extract_symbols, extract_symbols_for_language, extract_symbols_for_path,
+};
 pub use vue::VueChunker;
 
 /// 装配默认的语言路由切块器（对应 Python `application/factories/chunker.py`）。
