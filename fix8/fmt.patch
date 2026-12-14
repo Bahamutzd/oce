@@ -215,7 +215,7 @@ index 4994eeb..0d6363a 100644
          // 新持有者正常写入与完成。
          new.rewrite_batch(&work, &last).await.unwrap();
 diff --git a/oce-rs/crates/oce-vector/src/embedded_content_tests.rs b/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
-index 808dedc..d220dd0 100644
+index 8f2cf75..34d87dc 100644
 --- a/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
 +++ b/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
 @@ -725,8 +725,11 @@ fn write_meta_blobs(path: &Path, names: &[String]) {
