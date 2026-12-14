@@ -1,60 +1,113 @@
 diff --git a/oce-rs/crates/oce-config/src/loader.rs b/oce-rs/crates/oce-config/src/loader.rs
-index 8e2959c..23162fb 100644
+index 31ffc9f..760e00e 100644
 --- a/oce-rs/crates/oce-config/src/loader.rs
 +++ b/oce-rs/crates/oce-config/src/loader.rs
-@@ -698,7 +698,10 @@ mod tests {
-         assert_eq!(s.embedding.query_hedge_ms, 250);
-         for raw in ["-1", "60001", "x"] {
-             let err = Settings::from_vars(&vars(&[("EMBED_QUERY_HEDGE_MS", raw)])).unwrap_err();
--            assert!(err.to_string().contains("EMBED_QUERY_HEDGE_MS"), "{raw}: {err}");
-+            assert!(
-+                err.to_string().contains("EMBED_QUERY_HEDGE_MS"),
-+                "{raw}: {err}"
-+            );
-         }
-     }
- 
+@@ -710,13 +710,19 @@ mod tests {
+     #[test]
+     fn query_deadlines_default_off_and_parse() {
+         let s = Settings::from_vars(&vars(&[])).unwrap();
+-        assert_eq!((s.embedding.query_deadline_ms, s.rerank.deadline_ms), (0, 0));
++        assert_eq!(
++            (s.embedding.query_deadline_ms, s.rerank.deadline_ms),
++            (0, 0)
++        );
+         let s = Settings::from_vars(&vars(&[
+             ("EMBED_QUERY_DEADLINE_MS", "1200"),
+             ("RERANK_DEADLINE_MS", "2000"),
+         ]))
+         .unwrap();
+-        assert_eq!((s.embedding.query_deadline_ms, s.rerank.deadline_ms), (1200, 2000));
++        assert_eq!(
++            (s.embedding.query_deadline_ms, s.rerank.deadline_ms),
++            (1200, 2000)
++        );
+         for (var, raw) in [
+             ("EMBED_QUERY_DEADLINE_MS", "-1"),
+             ("RERANK_DEADLINE_MS", "600001"),
 diff --git a/oce-rs/crates/oce-providers/src/channel_pool.rs b/oce-rs/crates/oce-providers/src/channel_pool.rs
-index 3a949c2..6f67b90 100644
+index 77e6a23..84b5419 100644
 --- a/oce-rs/crates/oce-providers/src/channel_pool.rs
 +++ b/oce-rs/crates/oce-providers/src/channel_pool.rs
-@@ -1338,7 +1338,8 @@ async fn run_inner<W: BatchWork>(
-                     let attempt = next_attempt;
-                     next_attempt += 1;
-                     if hedge_after.is_none() {
--                        let run = execute(work, policy, lease, index, batch, attempt_deadline, meta);
-+                        let run =
-+                            execute(work, policy, lease, index, batch, attempt_deadline, meta);
-                         inflight.push(Box::pin(run.map(move |done| (attempt, Some(done)))));
-                     } else {
-                         // 可能被对冲：留一份批次，尝试可取消（另一方先成功时取消它）。
-@@ -1457,7 +1458,11 @@ async fn run_inner<W: BatchWork>(
-                 let excluded = |index: usize| {
-                     index == primary || batch.iter().any(|&item| bit_is_set(&tried[item], index))
-                 };
--                let tokens = base + batch.iter().map(|&item| work.item_tokens(item)).sum::<u64>();
-+                let tokens = base
-+                    + batch
-+                        .iter()
-+                        .map(|&item| work.item_tokens(item))
-+                        .sum::<u64>();
-                 let estimate = |_: &Channel| tokens;
-                 let acquired = match set.select(&estimate, &excluded, options) {
-                     Selection::Acquired { lease, index } => {
+@@ -1405,8 +1405,9 @@ async fn run_inner<W: BatchWork>(
+             }
+             // 检索路径的空转等待也不越过整轮截止（截止很短时，例如设了 `retrieval_deadline`，
+             // 到点即放弃，而不是睡满一个冷却提示再由外层兜底超时截断）。
+-            let to_deadline =
+-                deadline.map_or(Duration::MAX, |d| d.saturating_duration_since(Instant::now()));
++            let to_deadline = deadline.map_or(Duration::MAX, |d| {
++                d.saturating_duration_since(Instant::now())
++            });
+             let nap = wait_hint
+                 .map_or(Duration::from_secs(1), |h| h + Duration::from_millis(1))
+                 .min(Duration::from_secs(1))
+diff --git a/oce-rs/crates/oce-providers/src/credential.rs b/oce-rs/crates/oce-providers/src/credential.rs
+index 9994489..28fad9b 100644
+--- a/oce-rs/crates/oce-providers/src/credential.rs
++++ b/oce-rs/crates/oce-providers/src/credential.rs
+@@ -24,6 +24,7 @@ use serde_json::{Value, json};
+ use tokio::sync::Mutex;
+ 
+ use crate::channel_observe::ChannelRuntimeReport;
++use crate::channel_pool::PoolPolicy;
+ use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
+ use crate::embedder::{
+     EmbedderConfig, OpenAIEmbedder, default_input_types, default_query_instruction,
+@@ -31,7 +32,6 @@ use crate::embedder::{
+ use crate::http::{WarmTarget, client_for_proxy, note_query_activity};
+ use crate::intent::{OpenAIIntentProvider, TypeSafeIntentConfig, TypeSafeIntentProvider};
+ use crate::llm_client::{LLMClientConfig, OpenAICompatibleLLMClient};
+-use crate::channel_pool::PoolPolicy;
+ use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
+ use crate::reranker::{OpenAIReranker, RerankerConfig, default_rerank_instruction};
+ 
+@@ -568,20 +568,20 @@ impl CredentialConfiguredReranker {
+             .or_else(|| default_rerank_instruction(&group.model).map(str::to_owned));
+         let defaults = RerankerConfig::new(String::new(), String::new(), group.model.clone());
+         let mut pool = ChannelPoolReranker::new(
+-                RerankPoolConfig {
+-                    model: group.model.clone(),
+-                    top_n: positive_usize(group.top_n, fb.top_n),
+-                    min_score: group.min_score.unwrap_or(fb.min_score),
+-                    instruct,
+-                    char_budget: defaults.char_budget,
+-                    score_precision: fb.score_precision,
+-                    cache_size: fb.cache_size,
+-                    cache_ttl_seconds: fb.cache_ttl_seconds,
+-                    channels,
+-                },
+-                self.metrics.clone(),
+-            )
+-            .map_err(|e| OceError::ServiceNotReady(format!("Invalid rerank group: {e}")))?;
++            RerankPoolConfig {
++                model: group.model.clone(),
++                top_n: positive_usize(group.top_n, fb.top_n),
++                min_score: group.min_score.unwrap_or(fb.min_score),
++                instruct,
++                char_budget: defaults.char_budget,
++                score_precision: fb.score_precision,
++                cache_size: fb.cache_size,
++                cache_ttl_seconds: fb.cache_ttl_seconds,
++                channels,
++            },
++            self.metrics.clone(),
++        )
++        .map_err(|e| OceError::ServiceNotReady(format!("Invalid rerank group: {e}")))?;
+         if let Some(deadline) = millis(fb.deadline_ms) {
+             // 整轮截止上限（`RERANK_DEADLINE_MS`）；其余策略保持默认。
+             pool = pool.with_policy(PoolPolicy {
 diff --git a/oce-rs/crates/oce-providers/src/pool_tests.rs b/oce-rs/crates/oce-providers/src/pool_tests.rs
-index 15cd853..6f6cd97 100644
+index d6f07a5..f5713c9 100644
 --- a/oce-rs/crates/oce-providers/src/pool_tests.rs
 +++ b/oce-rs/crates/oce-providers/src/pool_tests.rs
-@@ -2432,7 +2432,11 @@ async fn hedge_failover_before_threshold_is_not_a_hedge() {
+@@ -2572,7 +2572,10 @@ async fn query_path_reads_slow_error_body_briefly_indexing_keeps_one_second() {
  #[tokio::test]
- async fn hedge_sends_at_most_one_extra_request() {
-     // 三个渠道：A、B 都慢，C 快。到点只对冲一次（发往检索次优的 B），不再发往 C。
--    let (a, b, c) = (Mock::tagged(500, 1), Mock::tagged(800, 2), Mock::tagged(1, 3));
-+    let (a, b, c) = (
-+        Mock::tagged(500, 1),
-+        Mock::tagged(800, 2),
-+        Mock::tagged(1, 3),
-+    );
-     let (base_a, base_b, base_c) = (serve(&a).await, serve(&b).await, serve(&c).await);
-     let pool = embed_pool(vec![
-         embed_channel(1, 1, &base_a, "m"),
+ async fn query_deadline_caps_the_whole_round() {
+     let hung_pair = || async {
+-        let (a, b) = (Mock::with_mode(1, Mode::Hang), Mock::with_mode(1, Mode::Hang));
++        let (a, b) = (
++            Mock::with_mode(1, Mode::Hang),
++            Mock::with_mode(1, Mode::Hang),
++        );
+         let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+         let mut ca = embed_channel(1, 1, &base_a, "m");
+         let mut cb = embed_channel(2, 2, &base_b, "m");
