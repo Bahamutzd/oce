@@ -241,6 +241,10 @@ group!(RetrievalSettings, "RETRIEVAL_", {
     confidence_floor: float(Bound::Ge(0.0), Some(1.0)),
     exact_max_scope_blobs: int(0, None),
     exact_timeout_seconds: float(Bound::Gt(0.0), None),
+    exact_large_scope_blobs: int(0, None),
+    exact_large_scope_max_hits: int(1, Some(30)),
+    exact_large_scope_max_definitions: int(1, Some(1000)),
+    exact_large_scope_weight: float(Bound::Ge(0.0), Some(4.0)),
     query_decomposition_enabled: boolean,
     query_max_queries: int(1, Some(8)),
     query_min_facet_chars: int(1, None),
@@ -595,6 +599,39 @@ mod tests {
         for (var, val) in cases {
             let err = Settings::from_vars(&vars(&[(var, val)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={val}: {err}");
+        }
+    }
+
+    /// 大检索范围的受限 exact 默认关闭；四个开关都能从环境变量读，越界时报出变量名。
+    #[test]
+    fn exact_large_scope_settings_default_off_and_parse() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert_eq!(s.retrieval.exact_max_scope_blobs, 2_000);
+        assert_eq!(s.retrieval.exact_large_scope_blobs, 0);
+        assert_eq!(s.retrieval.exact_large_scope_max_hits, 5);
+        assert_eq!(s.retrieval.exact_large_scope_max_definitions, 8);
+        assert_eq!(s.retrieval.exact_large_scope_weight, 1.0);
+        let s = Settings::from_vars(&vars(&[
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_BLOBS", "20000"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_MAX_HITS", "3"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_MAX_DEFINITIONS", "12"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_WEIGHT", "0.5"),
+        ]))
+        .unwrap();
+        assert_eq!(s.retrieval.exact_large_scope_blobs, 20_000);
+        assert_eq!(s.retrieval.exact_large_scope_max_hits, 3);
+        assert_eq!(s.retrieval.exact_large_scope_max_definitions, 12);
+        assert_eq!(s.retrieval.exact_large_scope_weight, 0.5);
+        for (var, raw) in [
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_BLOBS", "-1"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_MAX_HITS", "0"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_MAX_HITS", "31"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_MAX_DEFINITIONS", "0"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_WEIGHT", "-0.1"),
+            ("RETRIEVAL_EXACT_LARGE_SCOPE_WEIGHT", "4.5"),
+        ] {
+            let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
+            assert!(err.to_string().contains(var), "{var}={raw}: {err}");
         }
     }
 
