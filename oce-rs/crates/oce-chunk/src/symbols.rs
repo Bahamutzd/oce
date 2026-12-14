@@ -80,13 +80,11 @@ static RUST_CONST: Pattern = Lazy::new(|| {
 static RUST_MACRO: Pattern =
     Lazy::new(|| compile(r"(?m)^\s*macro_rules!\s*([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
 
-static PY_DEF: Pattern = Lazy::new(|| {
-    compile(r"(?m)^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)")
-});
+static PY_DEF: Pattern =
+    Lazy::new(|| compile(r"(?m)^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
 /// Python 3.12 `type X = …` 类型别名（早先经 TS 的 `type` 模式记录，分组后单独保留）。
-static PY_TYPE_ALIAS: Pattern = Lazy::new(|| {
-    compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]\n]*\])?\s*=")
-});
+static PY_TYPE_ALIAS: Pattern =
+    Lazy::new(|| compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]\n]*\])?\s*="));
 
 /// JS/TS 声明：`function/class/interface/type/enum/namespace`，可带 `export/default/declare/abstract/async`、
 /// `const enum`、生成器 `function*`。任意缩进都算（嵌套函数也是定义）。
@@ -98,9 +96,7 @@ static SCRIPT_DECL: Pattern = Lazy::new(|| {
 /// JS/TS 模块顶层的 `const/let/var`：只认顶格的行。函数体、`describe(() => { … })` 里的局部变量都有缩进；
 /// 切块保留原文缩进，所以按行首判断在 chunk 内同样成立。
 static SCRIPT_TOP_BINDING: Pattern = Lazy::new(|| {
-    compile(
-        r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)",
-    )
+    compile(r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)(?-u:\b)")
 });
 /// `export const/let/var`：任意缩进（`namespace`/`declare module` 里的导出成员）。
 static SCRIPT_EXPORT_BINDING: Pattern = Lazy::new(|| {
@@ -159,12 +155,10 @@ static KOTLIN_TYPEALIAS: Pattern = Lazy::new(|| {
 });
 
 /// Go：函数/方法（顶格）。
-static GO_FUNC: Pattern = Lazy::new(|| {
-    compile(r"(?m)^func\s+(?:\([^)\n]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]")
-});
+static GO_FUNC: Pattern =
+    Lazy::new(|| compile(r"(?m)^func\s+(?:\([^)\n]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]"));
 /// Go 类型声明：任何 `type X …`（struct、interface、函数类型、别名）。
-static GO_TYPE: Pattern =
-    Lazy::new(|| compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
+static GO_TYPE: Pattern = Lazy::new(|| compile(r"(?m)^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
 /// Go 包级 `const/var`（gofmt 保证函数体内有缩进，顶格即包级）。
 static GO_TOP_VALUE: Pattern =
     Lazy::new(|| compile(r"(?m)^(?:const|var)[ \t]+([A-Za-z_][A-Za-z0-9_]*)(?-u:\b)"));
@@ -537,7 +531,14 @@ mod tests {
             assert_lacks(
                 &defs,
                 &[
-                    "todo", "count", "tmp", "local", "hidden", "enum", "extends", "createTodo",
+                    "todo",
+                    "count",
+                    "tmp",
+                    "local",
+                    "hidden",
+                    "enum",
+                    "extends",
+                    "createTodo",
                 ],
             );
         }
@@ -592,7 +593,8 @@ mod tests {
             ],
         );
         // return/if 之类不是方法名。
-        let none = extract_symbols_for_path("A.java", "    if (x) {\n    return foo(1);\n    }\n", 1, 3);
+        let none =
+            extract_symbols_for_path("A.java", "    if (x) {\n    return foo(1);\n    }\n", 1, 3);
         assert!(none.is_empty(), "{none:?}");
     }
 
@@ -604,7 +606,10 @@ mod tests {
         let defs = defs_of("common/CestcIgnore.java", annotation);
         assert_has(&defs, &["CestcIgnore", "value"]);
         assert_has(
-            &defs_of("x/EncryptDecryptData.java", "@Inherited\n@interface EncryptDecryptData {\n    boolean encrypt() default true;\n}\n"),
+            &defs_of(
+                "x/EncryptDecryptData.java",
+                "@Inherited\n@interface EncryptDecryptData {\n    boolean encrypt() default true;\n}\n",
+            ),
             &["EncryptDecryptData", "encrypt"],
         );
         let feign = "@FeignClient(name = \"user-service\", fallback = UserFallback.class)\npublic interface UserClient extends BaseClient<User> {\n    @GetMapping(\"/user/{id}\")\n    Result<User> getUser(@PathVariable(\"id\") Long id);\n\n    List<Map<String, Object>> selectList(@Param(\"ew\") Wrapper<User> w);\n    default String name() { return \"u\"; }\n    void ping();\n}\n";
@@ -631,7 +636,9 @@ mod tests {
         let defs = defs_of("app/User.kt", kt);
         assert_has(
             &defs,
-            &["User", "Registry", "loadUser", "shout", "Dto", "Handler", "main"],
+            &[
+                "User", "Registry", "loadUser", "shout", "Dto", "Handler", "main",
+            ],
         );
         assert_lacks(&defs, &["ssh", "todo"]);
         let go = "package srv\n\nvar ErrNotFound = errors.New(\"nf\")\nconst MaxConn = 10\ntype Server struct {\n}\nfunc (s *Server) Handle(w http.ResponseWriter) {\n\tvar local = 1\n\tconst inner = 2\n}\nfunc main() {}\ntype Reader interface {\n}\ntype HandlerFunc func(int)\n";
@@ -685,7 +692,10 @@ mod tests {
         let java = "@Controller(\"/hello\")\npublic class HelloController {\n    @Get(\"/\")\n    public String index() { return \"\"; }\n}\n";
         let s = extract_symbols_for_path("HelloController.java", java, 1, 5);
         assert!(ids(&s, SymbolKind::Endpoint).is_empty(), "{s:?}");
-        assert_eq!(ids(&s, SymbolKind::Definition), vec!["HelloController", "index"]);
+        assert_eq!(
+            ids(&s, SymbolKind::Definition),
+            vec!["HelloController", "index"]
+        );
     }
 
     #[test]
