@@ -1,82 +1,400 @@
-===== [fmt] cargo fmt --all --check
-===== [fmt] exit=0 (2s)
-===== [clippy] cargo clippy --workspace --all-targets --locked -- -D warnings
-    Updating crates.io index
-    Checking oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
-    Checking oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
-   Compiling oce-client v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-client)
-    Checking oce-fake-model v0.3.1 (/home/runner/work/oce/oce/oce-rs/tools/fake-model)
-   Compiling oce-server v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-server)
-    Checking oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
-    Checking oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
-    Checking oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
-    Checking oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
-    Checking oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
-    Checking oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
-error: future cannot be sent between threads safely
-    --> crates/oce-vector/src/embedded.rs:1916:35
-     |
-1916 |         let handle = tokio::spawn(job.run());
-     |                                   ^^^^^^^^^ future returned by `run` is not `Send`
-     |
-     = help: the trait `std::marker::Sync` is not implemented for `(dyn futures::Future<Output = ()> + std::marker::Send + 'static)`
-note: future is not `Send` as this value is used across an await
-    --> crates/oce-vector/src/embedded.rs:1375:14
-     |
-1357 |     async fn migrate(&self, from: ContentState) -> OceResult<bool> {
-     |                      ----- has type `&embedded::MigrationJob` which is not `Send`
-...
-1375 |             .await
-     |              ^^^^^ await occurs here, with `&self` maybe used later
-note: required by a bound in `tokio::spawn`
-    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/task/spawn.rs:176:21
-     |
- 174 |     pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
- 175 |     where
- 176 |         F: Future + Send + 'static,
-     |                     ^^^^ required by this bound in `spawn`
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-    Checking oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
-    Checking oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
-error: could not compile `oce-vector` (lib) due to 1 previous error
-warning: build failed, waiting for other jobs to finish...
-===== [clippy] exit=101 (9s)
-===== [test] cargo test --workspace --locked --no-fail-fast
-   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
-   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
-   Compiling oce-client v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-client)
-   Compiling oce-fake-model v0.3.1 (/home/runner/work/oce/oce/oce-rs/tools/fake-model)
-   Compiling oce-server v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-server)
-   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
-   Compiling oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
-   Compiling oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
-   Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
-   Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
-   Compiling oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
-error: future cannot be sent between threads safely
-    --> crates/oce-vector/src/embedded.rs:1916:35
-     |
-1916 |         let handle = tokio::spawn(job.run());
-     |                                   ^^^^^^^^^ future returned by `run` is not `Send`
-     |
-     = help: the trait `Sync` is not implemented for `(dyn futures::Future<Output = ()> + std::marker::Send + 'static)`
-note: future is not `Send` as this value is used across an await
-    --> crates/oce-vector/src/embedded.rs:1375:14
-     |
-1357 |     async fn migrate(&self, from: ContentState) -> OceResult<bool> {
-     |                      ----- has type `&MigrationJob` which is not `Send`
-...
-1375 |             .await
-     |              ^^^^^ await occurs here, with `&self` maybe used later
-note: required by a bound in `tokio::spawn`
-    --> /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/task/spawn.rs:176:21
-     |
- 174 |     pub fn spawn<F>(future: F) -> JoinHandle<F::Output>
- 175 |     where
- 176 |         F: Future + Send + 'static,
-     |                     ^^^^ required by this bound in `spawn`
+     Running tests/api.rs (target/debug/build/oce-server/5f5c545c4e8e47df/out/api-5f5c545c4e8e47df)
 
-   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
-error: could not compile `oce-vector` (lib) due to 1 previous error
-warning: build failed, waiting for other jobs to finish...
-===== [test] exit=101 (10s)
+running 38 tests
+test auth_happens_before_body_validation ... ok
+test batch_upload_validates_path_length ... ok
+test batch_upload_normalizes_checkpoint ... ok
+test admin_key_falls_back_to_api_key_when_unset ... ok
+test bulk_write_requests_ask_for_heap_trim ... ok
+test business_errors_map_to_status_codes ... ok
+test checkpoint_and_blob_status ... ok
+test chain_admin_routes_and_inventory_gc_status ... ok
+test cors_preflight_only_when_configured ... ok
+test credential_group_fields_pass_through_and_serialize ... ok
+test cors_wildcard_does_not_panic_and_allows_any_origin ... ok
+test credential_not_found_and_conflict ... ok
+test credentials_crud_status_codes_and_defaults ... ok
+test find_missing_maps_field_names ... ok
+test four_unauthorized_messages ... ok
+test health_and_version_are_public ... ok
+test infrastructure_error_is_500_without_leaking_details ... ok
+test hot_config_passthrough_and_gate_error ... ok
+test malformed_json_and_type_errors_are_422_list ... ok
+test metrics_disabled_records_nothing ... ok
+test metrics_record_route_template_and_skip_health ... ok
+test model_groups_crud_and_runtime ... ok
+test model_groups_request_validation_422 ... ok
+test model_groups_error_mapping_and_auth ... ok
+test query_ints_accept_integral_floats ... ok
+test queue_and_gc_defaults ... ok
+test reports_clamp_and_validate ... ok
+test retrieval_maps_request_and_response ... ok
+test service_not_ready_is_503_with_retry_after ... ok
+test scalar_fields_accept_pydantic_lax_values ... ok
+test stats_window_is_not_clamped ... ok
+test storage_report_adds_memory_ledger ... ok
+test trailing_slash_redirects_with_307 ... ok
+test symbol_backfill_routes_and_storage_fields ... ok
+test unknown_route_and_wrong_method ... ok
+test validation_error_carries_details ... ok
+test validation_error_does_not_echo_whole_body ... ok
+test body_over_2mb_is_accepted ... ok
+
+test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests/cli.rs (target/debug/build/oce-server/6a8bdf6d5e331b60/out/cli-6a8bdf6d5e331b60)
+
+running 8 tests
+test commit_is_embedded_at_build_time ... ok
+test missing_subcommand_exits_with_usage_error ... ok
+test serve_dotenv_syntax_error_does_not_leak_line ... ok
+test serve_accepts_reload_flag_syntax ... ok
+test serve_with_missing_env_file_exits_1 ... ok
+test version_subcommand_and_flag_print_same_line ... ok
+test verbose_flag_only_before_subcommand ... ok
+test init_creates_env_then_refuses_then_force_overwrites ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/build/oce-store/4677de54cd268f70/out/oce_store-4677de54cd268f70)
+
+running 86 tests
+test gc_tests::chain_last_used_keeps_retrieval_only_chain_alive ... ok
+test gc_tests::gc_candidates_skip_blobs_of_live_chains ... ok
+test gc_tests::unreferenced_after_chain_delete_keeps_shared_blobs ... ok
+test ident::union_tests::aux_candidates_never_push_base_past_the_verify_cap ... ok
+test ident::union_tests::aux_groups_share_a_total_budget ... ok
+test conn::tests::release_idle_restores_read_budget_and_keeps_data ... ok
+test ident_rank::tests::annotation_is_data_driven_when_defined_in_scope ... ok
+test ident_rank::tests::annotation_noise_only_dropped_when_handlers_exist ... ok
+test ident_rank::tests::csharp_and_ts_handler_usage_outscores_plain_attribute ... ok
+test ident_rank::tests::csharp_attribute_class_is_an_annotation_definition ... ok
+test ident_rank::tests::data_driven_needs_application_for_csharp_and_ts ... ok
+test ident::union_tests::union_interleaves_so_a_global_cap_keeps_every_identifier ... ok
+test ident_rank::tests::distinct_identifiers_beat_repeats_and_filenames_win ... ok
+test ident_rank::tests::handler_usage_outscores_plain_annotation ... ok
+test ident_rank::tests::language_rules_only_apply_with_definition_in_scope ... ok
+test ident_rank::tests::parse_needles_filters_and_dedups ... ok
+test ident_rank::tests::path_prior_demotes_docs_and_tests ... ok
+test ident_rank::tests::select_reserves_best_hit_per_identifier_and_caps_per_path ... ok
+test ident_rank::tests::selectivity_discounts_common_words ... ok
+test ident_rank::tests::signature_never_misses_a_substring ... ok
+test ident_rank::tests::ts_decorator_definition_needs_decorator_traits ... ok
+test ident_tests::annotation_definition_of_longer_name_does_not_mark_prefix_as_annotation ... ok
+test ident_tests::annotation_detected_from_definition_without_at_sign ... ok
+test ident_tests::bench_existing_db ... ignored
+test ident_rank::tests::definition_check_stays_linear_on_long_lines ... ok
+test ident_tests::csharp_entity_and_plain_ts_function_are_not_annotations ... ok
+test ident_tests::csharp_and_ts_annotations_detected_from_definition ... ok
+test ident_tests::deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries ... ok
+test ident_tests::handler_chunk_deep_in_candidates_is_still_verified ... ok
+test ident_tests::lookalike_definitions_without_application_keep_references ... ok
+test ident_tests::matches_brute_force_grep ... ok
+test ident_tests::multiple_selective_identifiers_are_reserved_and_common_words_are_not ... ok
+test ident_tests::no_annotation_definition_means_no_filtering ... ok
+test ident_tests::not_ready_is_reported_not_silently_empty ... ok
+test ident_tests::out_of_scope_matches_do_not_exhaust_candidate_quota ... ok
+test ident_tests::incremental_append_crosses_segment_boundary ... ok
+test ident_tests::postgres_annotation_handlers_first_when_configured ... ok
+test ident_tests::postgres_concurrent_syncs_end_consistent_when_configured ... ok
+test ident_tests::postgres_late_commit_below_watermark_is_repaired_when_configured ... ok
+test ident_tests::postgres_substring_scope_and_incremental_when_configured ... ok
+test ident_tests::pending_fingerprint_tracks_new_writes_and_other_instances ... ok
+test ident_tests::reserve_only_from_handler_usage_when_identifier_is_everywhere ... ok
+test ident_tests::reserve_prefers_filename_match_and_never_plain_annotation_usage ... ok
+test ident_tests::single_strong_identifier_gets_reserved_handler_chunks ... ok
+test ident_tests::sqlite_annotation_handlers_first ... ok
+test ident_tests::short_identifier_matches_brute_force_in_all_forms ... ok
+test ident_tests::sqlite_late_commit_below_watermark_is_repaired ... ok
+test ident_tests::sqlite_substring_scope_and_incremental ... ok
+test ident_tests::sqlite_concurrent_syncs_end_consistent ... ok
+test ident_tests::stripped_annotation_hits_do_not_keep_their_score ... ok
+test ident_tests::table_creation_failure_is_retried ... ok
+test ident_tests::warm_pages_reads_tables_without_changing_results ... ok
+test lookup::tests::begin_read_does_not_wait_for_writer_and_keeps_snapshot ... ok
+test lookup::tests::chain_members_shared_cache_follows_version ... ok
+test lookup::tests::pending_among_matches_blob_statuses ... ok
+test lookup::tests::postgres_begin_read_and_pending_when_configured ... ok
+test conn::tests::idle_release_waits_for_write_quiet ... ok
+test ident_tests::sync_is_serialized_by_a_database_lock ... ok
+test symbol::tests::selective_exact_drops_low_selectivity_identifiers ... ok
+test symbol_backfill::tests::batches_rewrite_only_changed_blobs ... ok
+test symbol::tests::large_scope_matches_direct_scope_query ... ok
+test symbol_backfill::tests::expected_hash_matches_chunk_new ... ok
+test symbol_backfill::tests::blobs_changed_after_snapshot_are_skipped ... ok
+test symbol_backfill::tests::lock_is_exclusive_and_expires ... ok
+test tests::background_wal_checkpoint_keeps_data_and_advances ... ok
+test tests::blob_upsert_overwrites_fields_and_chunks ... ok
+test tests::chain_lifecycle ... ok
+test tests::chunk_lookup_first_chunks_and_chain_members ... ok
+test tests::chunk_scope_follows_occurrence ... ok
+test symbol_backfill::tests::resume_from_cursor_matches_uninterrupted_run ... ok
+test tests::delete_cascades_and_cleans_only_orphan_chunks ... ok
+test tests::concurrent_checkpoints_do_not_lose_updates ... ok
+test tests::find_pending_for_blobs_orders_and_limits ... ok
+test tests::expiry_and_touch ... ok
+test tests::mark_status_if_only_updates_matching_status ... ok
+test tests::pending_and_staging_flow ... ok
+test tests::postgres_batch_write_paths_when_configured ... ok
+test tests::postgres_roundtrip_when_configured ... ok
+test tests::sqlite_batch_write_paths ... ok
+test tests::sqlite_content_sizes_match_get_many ... ok
+test tests::sqlite_roundtrip ... ok
+test tests::symbol_search_scoring_scope_and_limits ... ok
+test tests::symbol_search_timeout_can_be_left_to_the_caller ... ok
+[ident 冷启动计时参考] 6000 个文件，库文件约 40 MB，建库 + 签名 3.074521576s
+  页缓存已丢弃: true
+  启动同步（水位未变）12.391155ms
+  A 冷启动首问 q1                   total=   122.6ms ensure_fresh=  284.2µs scan=   27.1ms locate=   17.6ms fetch=   40.1ms verified=203 fetched=621KB
+  A 紧接第二问 q1（同题）               total=    60.7ms ensure_fresh=  292.5µs scan=    6.8ms locate=    9.6ms fetch=    5.8ms verified=203 fetched=621KB
+  A 第三问 q2（常见词）                total=   311.6ms ensure_fresh=  371.5µs scan=    8.3ms locate=   22.9ms fetch=  121.5ms verified=570 fetched=3262KB
+  B 页预热（缓存已丢弃: true）118.450794ms：5 张表、25 条语句、25366 行、正文 28482 KB
+  B 预热后首问 q1                   total=    61.5ms ensure_fresh=    1.3ms scan=    9.9ms locate=    8.2ms fetch=    9.5ms verified=203 fetched=621KB
+  B 预热后 q2（常见词）                total=   205.9ms ensure_fresh=  205.0µs scan=    7.1ms locate=   26.2ms fetch=   14.6ms verified=570 fetched=3262KB
+test ident::cold_start_tests::first_query_cold_vs_warm_reference ... ok
+test tests::large_lists_are_batched ... ok
+[exact 规模参考] 30000 blobs / 240000 符号行，建库 2.89747618s
+  scope=   400 ids=Svc15000                     hits= 1 best=1.438374ms (scope 建 HashSet 232.937µs)
+  scope=   400 ids=mid7                         hits= 0 best=1.158132ms (scope 建 HashSet 232.937µs)
+  scope=   400 ids=common3                      hits= 0 best=870.594µs (scope 建 HashSet 232.937µs)
+  scope=   400 ids=hot                          hits=30 best=14.278954ms (scope 建 HashSet 232.937µs)
+  scope=   400 ids=Svc15000,mid7,common3        hits= 1 best=2.007468ms (scope 建 HashSet 232.937µs)
+  scope=  2000 ids=Svc15000                     hits= 1 best=1.41895ms (scope 建 HashSet 639.633µs)
+  scope=  2000 ids=mid7                         hits= 0 best=1.408939ms (scope 建 HashSet 639.633µs)
+  scope=  2000 ids=common3                      hits= 0 best=25.338975ms (scope 建 HashSet 639.633µs)
+  scope=  2000 ids=hot                          hits=30 best=212.587941ms (scope 建 HashSet 639.633µs)
+  scope=  2000 ids=Svc15000,mid7,common3        hits= 1 best=25.262041ms (scope 建 HashSet 639.633µs)
+  scope=  5000 ids=Svc15000                     hits= 1 best=2.162686ms (scope 建 HashSet 1.635832ms)
+  scope=  5000 ids=mid7                         hits= 0 best=2.152023ms (scope 建 HashSet 1.635832ms)
+  scope=  5000 ids=common3                      hits= 0 best=26.058507ms (scope 建 HashSet 1.635832ms)
+  scope=  5000 ids=hot                          hits=30 best=276.525139ms (scope 建 HashSet 1.635832ms)
+  scope=  5000 ids=Svc15000,mid7,common3        hits= 1 best=30.906689ms (scope 建 HashSet 1.635832ms)
+  scope= 20000 ids=Svc10000                     hits= 1 best=7.363281ms (scope 建 HashSet 10.675447ms)
+  scope= 20000 ids=mid7                         hits=20 best=8.377982ms (scope 建 HashSet 10.675447ms)
+  scope= 20000 ids=common3                      hits=30 best=54.640304ms (scope 建 HashSet 10.675447ms)
+  scope= 20000 ids=hot                          hits=30 best=235.098436ms (scope 建 HashSet 10.675447ms)
+  scope= 20000 ids=Svc10000,mid7,common3        hits=30 best=42.221379ms (scope 建 HashSet 10.675447ms)
+  scope= 30000 ids=Svc15000                     hits= 1 best=10.875209ms (scope 建 HashSet 9.706849ms)
+  scope= 30000 ids=mid7                         hits=30 best=11.936684ms (scope 建 HashSet 9.706849ms)
+  scope= 30000 ids=common3                      hits=30 best=45.365809ms (scope 建 HashSet 9.706849ms)
+  scope= 30000 ids=hot                          hits=30 best=238.564083ms (scope 建 HashSet 9.706849ms)
+  scope= 30000 ids=Svc15000,mid7,common3        hits=30 best=46.98117ms (scope 建 HashSet 9.706849ms)
+  拆分 scope=20000 id=mid7     全库行=   30 只计数=1.007494ms 取回全部=329.761µs narrow_scope=7.537364ms（留 20 个 blob） 整个查询=8.50103ms
+  拆分 scope=20000 id=common3  全库行= 3000 只计数=5.656545ms 取回全部=14.448508ms narrow_scope=28.452615ms（留 600 个 blob） 整个查询=39.615222ms
+  拆分 scope=20000 id=hot      全库行=30000 只计数=47.404626ms 取回全部=126.9838ms narrow_scope=186.596568ms（留 600 个 blob） 整个查询=191.271506ms
+test symbol::tests::large_scope_query_cost_reference ... ok
+
+test result: ok. 85 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 10.44s
+
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-store/9114bab95941f2a2/out/sqlite_idle_release-9114bab95941f2a2)
+
+running 1 test
+test metadata_db_releases_page_cache_after_write_quiet ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.09s
+
+     Running unittests src/lib.rs (target/debug/build/oce-vector/2be9ceb104019886/out/oce_vector-2be9ceb104019886)
+
+running 69 tests
+test embedded::content_tests::embed_keys_return_raw_vectors_bitwise_and_survive_reopen ... ok
+test embedded::content_tests::deduped_store_refuses_to_open_without_meta_db ... ok
+test embedded::content_tests::meta_readback_drops_hits_missing_everywhere ... ok
+test embedded::content_tests::dedup_content_migrates_online_and_keeps_results_bitwise ... ok
+test embedded::content_tests::upgrades_schema_zero_database_in_place ... ok
+test embedded::tests::cancelled_queued_requests_are_skipped_and_do_not_affect_others ... ok
+test embedded::tests::concurrent_queued_searches_equal_individual ... ok
+test embedded::tests::concurrent_searches_and_writes ... ok
+test embedded::tests::delete_between_scan_and_readback_rescans ... ok
+test embedded::tests::delete_filter_threshold_and_empty_scope ... ok
+test embedded::tests::f16_scores_match_roundtrip_reference_and_f32_within_tolerance ... ok
+test embedded::tests::fill_reports_stale_hits ... ok
+test embedded::tests::idle_tracker_releases_once_after_a_quiet_period ... ok
+test embedded::tests::inline_and_blocking_paths_agree ... ok
+test embedded::tests::inline_rescan_yields_so_pending_write_can_finish ... ok
+test embedded::content_tests::deferred_migration_waits_for_gate_and_stops_on_shutdown ... ok
+test embedded::tests::non_resident_keeps_no_content_in_memory ... ok
+test embedded::tests::path_document_on_disk_only_and_path_search_bitwise ... ok
+test embedded::tests::path_search_filter_and_delete ... ok
+test embedded::tests::path_table_without_quant_is_exact_and_agrees_with_quant ... ok
+test embedded::content_tests::interrupted_migration_resumes_from_cursor ... ok
+test embedded::tests::persistent_divergence_drops_hit_instead_of_wrong_content ... ok
+test embedded::tests::persists_across_reopen ... ok
+test embedded::tests::non_resident_content_matches_resident_bitwise ... ok
+test embedded::tests::quantized_recall_at_30_on_random_vectors ... ok
+test embedded::tests::queued_requests_merge_into_one_scan_bit_identical ... ok
+test embedded::tests::queued_requests_with_different_keys_do_not_cross_contaminate ... ok
+test embedded::tests::random_ops_match_naive_model ... ok
+test embedded::tests::random_ops_match_naive_model_f16 ... ok
+test embedded::tests::random_ops_match_naive_model_with_quant ... ok
+test embedded::tests::random_ops_match_naive_model_with_quant_f16 ... ok
+test embedded::tests::readback_buckets_cover_all_sizes ... ok
+test embedded::tests::reader_pool_release_keeps_one_connection_and_results ... ok
+test embedded::tests::reader_pool_retries_release_after_long_reads_return ... ok
+test embedded::tests::rejects_dimension_mismatch ... ok
+test embedded::tests::rewrite_between_scan_and_readback_never_returns_old_content ... ok
+test embedded::tests::search_batch_equals_individual_searches ... ok
+test embedded::tests::stats_keep_est_bytes_formula_and_add_memory ... ok
+test embedded::tests::swap_remove_across_segments_stays_consistent ... ok
+test embedded::tests::sync_load_matches_prepared_row_path_bitwise ... ok
+test embedded::tests::ties_are_broken_by_id ... ok
+test embedded::tests::top_k_matches_naive ... ok
+test embedded::tests::upsert_overwrite_and_search_fields ... ok
+test kernel::tests::simd_dot_matches_scalar_for_odd_lengths ... ok
+test milvus::tests::delete_is_batched_and_stats_parse ... ok
+test milvus::tests::empty_scope_sends_no_request_and_bad_blob_rejected ... ok
+test milvus::tests::ensure_creates_collections_indexes_and_loads ... ok
+test milvus::tests::existing_collection_only_loads ... ok
+test milvus::tests::f32_vectors_keep_f64_widened_text ... ok
+test milvus::tests::fit_field_boundaries ... ok
+test milvus::tests::path_body_bytes_match_old_json_construction ... ok
+test milvus::tests::search_body_matches_old_construction_with_and_without_scope ... ok
+test milvus::tests::search_builds_filter_and_parses_hits ... ok
+test milvus::tests::upsert_body_bytes_match_old_json_construction ... ok
+test milvus::tests::upsert_truncates_content_on_char_boundary ... ok
+test scan_queue::tests::panic_in_scan_fails_only_that_batch ... ok
+test table::tests::f16_rows_round_trip_across_segments_and_swap_remove ... ok
+test table::tests::f32_mode_rows_are_bit_identical ... ok
+test table::tests::heap_block_and_hash_table_model ... ok
+test table::tests::memory_stat_counts_effective_and_allocated_bytes ... ok
+test table::tests::q8_comes_from_f32_regardless_of_f16 ... ok
+test table::tests::resolve_blobs_cache_is_bounded ... ok
+test table::tests::resolve_blobs_cache_matches_uncached_and_invalidates ... ok
+test table::tests::resolve_blobs_cache_skips_overlong_names ... ok
+test tests::factory_applies_explicit_path_quant_switch ... ok
+test tests::factory_opens_embedded_and_creates_parent_dir ... ok
+test embedded::tests::perf_smoke_100k_x_1024 ... ok
+test embedded::tests::quiet_writes_checkpoint_truncates_wal ... ok
+[vec8] 回读延迟（4000 行 × 64 维，top-30，中位数，debug 构建）：仅回读 向量库 174 µs / 元数据库 148 µs；整次检索 向量库 4208 µs / 元数据库 4266 µs
+test embedded::content_tests::readback_latency_meta_vs_local ... ok
+
+test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.17s
+
+     Running tests/milvus_integration.rs (target/debug/build/oce-vector/f3f69930e04e6761/out/milvus_integration-f3f69930e04e6761)
+
+running 5 tests
+test search_batch_matches_single ... ok
+test stats_and_path_collection ... ok
+test large_scope_951_and_20000_blobs ... ok
+test scope_filters_empty_small_and_delete ... ok
+test upsert_overwrite_search_and_threshold ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/sqlite_idle_release.rs (target/debug/build/oce-vector/3cd7cebff3caa2cd/out/sqlite_idle_release-3cd7cebff3caa2cd)
+
+running 1 test
+test idle_release_returns_sqlite_cache_memory ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.71s
+
+   Doc-tests oce_alloc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_chunk
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_client
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_config
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_credentials
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_db
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_fake_model
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_intent
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_lexical
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_metrics
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_providers
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_queue
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_retrieval
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_vector
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+===== [test] exit=0 (128s)
