@@ -55,6 +55,14 @@ pub struct RetrievalSegments {
     /// 实际发起的查询嵌入里最慢一次的耗时（各次并发发起，近似本次检索等待嵌入的时间）；没有发起为 `None`。
     pub embed_ms: Option<i64>,
     pub exact: ExactRun,
+    /// exact 走的是大检索范围的受限模式（`exact_large_scope_blobs`），执行情况仍看 `exact`；完整模式与没有运行为 `false`。
+    pub exact_limited: bool,
+    /// exact 返回的候选数（完整模式是存储返回的条数，受限模式是截到上限后的条数）；没有查询存储时为 0。
+    pub exact_hits: usize,
+    /// 受限模式里因 scope 内定义数超过阈值（低选择性）被跳过的标识符数。
+    pub exact_dropped_identifiers: usize,
+    /// 受限模式里追加在语义融合结果之外的 exact 候选数（送重排的名单因此多出的条数）。
+    pub exact_appended: usize,
 }
 
 /// 一段重排输入的字符数与 token 粗估。
@@ -176,6 +184,13 @@ impl SegmentStats {
             })
             .collect();
         let count = |run: fn(&ExactRun) -> bool| recent.iter().filter(|s| run(&s.exact)).count();
+        let ran = |s: &&RetrievalSegments| matches!(s.exact, ExactRun::Ran { .. });
+        let full: Vec<&RetrievalSegments> =
+            recent.iter().filter(|s| !s.exact_limited).filter(ran).collect();
+        let limited: Vec<&RetrievalSegments> = recent.iter().filter(|s| s.exact_limited).collect();
+        let limited_ran: Vec<&RetrievalSegments> = limited.iter().copied().filter(ran).collect();
+        let limited_count =
+            |run: fn(&ExactRun) -> bool| limited.iter().filter(|s| run(&s.exact)).count();
         json!({
             "capacity": self.capacity,
             "samples": recent.len(),
@@ -206,6 +221,23 @@ impl SegmentStats {
                 "failed": count(|e| *e == ExactRun::Failed),
                 "not_run": count(|e| *e == ExactRun::NotRun),
                 "ms": percentiles(exact_ms),
+                // 以下按模式拆分（上面的 ran/ms 两种模式都算在内）：完整模式 = scope 不超过 exact_max_scope_blobs，
+                // 受限模式 = 大检索范围（exact_large_scope_blobs）。
+                "full": {
+                    "ran": full.len(),
+                    "hits": usize_of(&full, |s| s.exact_hits),
+                    "hits_total": full.iter().map(|s| s.exact_hits).sum::<usize>(),
+                },
+                "limited": {
+                    "ran": limited_ran.len(),
+                    "timed_out": limited_count(|e| *e == ExactRun::TimedOut),
+                    "failed": limited_count(|e| *e == ExactRun::Failed),
+                    "hits": usize_of(&limited_ran, |s| s.exact_hits),
+                    "hits_total": limited_ran.iter().map(|s| s.exact_hits).sum::<usize>(),
+                    "dropped_identifiers_total": limited.iter().map(|s| s.exact_dropped_identifiers).sum::<usize>(),
+                    "appended": usize_of(&limited_ran, |s| s.exact_appended),
+                    "appended_total": limited_ran.iter().map(|s| s.exact_appended).sum::<usize>(),
+                },
             },
         })
     }
@@ -301,6 +333,49 @@ mod tests {
         assert_eq!(snap["exact"]["skipped_scope"], 1);
         assert_eq!(snap["exact"]["not_run"], 1);
         assert_eq!(snap["exact"]["ms"], json!({"p50": 3, "p95": 3}));
+    }
+
+    #[test]
+    fn snapshot_splits_exact_by_mode() {
+        let stats = SegmentStats::new(16);
+        stats.record(RetrievalSegments {
+            exact: ExactRun::Ran { ms: 2 },
+            exact_hits: 30,
+            ..Default::default()
+        });
+        stats.record(RetrievalSegments {
+            exact: ExactRun::Ran { ms: 5 },
+            exact_limited: true,
+            exact_hits: 2,
+            exact_dropped_identifiers: 1,
+            exact_appended: 1,
+            ..Default::default()
+        });
+        stats.record(RetrievalSegments {
+            exact: ExactRun::TimedOut,
+            exact_limited: true,
+            ..Default::default()
+        });
+        stats.record(RetrievalSegments {
+            exact: ExactRun::SkippedScope,
+            ..Default::default()
+        });
+        let exact = &stats.snapshot()["exact"];
+        // 原有字段口径不变：两种模式的执行都计入 ran。
+        assert_eq!(exact["ran"], 2);
+        assert_eq!(exact["timed_out"], 1);
+        assert_eq!(exact["skipped_scope"], 1);
+        assert_eq!(exact["full"]["ran"], 1);
+        assert_eq!(exact["full"]["hits"], json!({"p50": 30, "p95": 30}));
+        assert_eq!(exact["full"]["hits_total"], 30);
+        assert_eq!(exact["limited"]["ran"], 1);
+        assert_eq!(exact["limited"]["timed_out"], 1);
+        assert_eq!(exact["limited"]["failed"], 0);
+        assert_eq!(exact["limited"]["hits"], json!({"p50": 2, "p95": 2}));
+        assert_eq!(exact["limited"]["hits_total"], 2);
+        assert_eq!(exact["limited"]["dropped_identifiers_total"], 1);
+        assert_eq!(exact["limited"]["appended"], json!({"p50": 1, "p95": 1}));
+        assert_eq!(exact["limited"]["appended_total"], 1);
     }
 
     #[test]

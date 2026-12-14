@@ -115,6 +115,28 @@ enum SplitOutcome {
     Unavailable,
 }
 
+/// 一次 exact 召回的候选与执行情况（分段观测用）。默认值 = 没有查询存储。
+#[derive(Default)]
+struct ExactRecall {
+    hits: Vec<SearchHit>,
+    run: ExactRun,
+    /// 走的是大检索范围的受限模式：候选作为一路参与加权 RRF，只追加在语义融合结果之后。
+    limited: bool,
+    /// 受限模式里因低选择性被跳过的标识符数。
+    dropped_identifiers: usize,
+}
+
+impl ExactRecall {
+    /// 完整模式（或被跳过）的结果。
+    fn ran(hits: Vec<SearchHit>, run: ExactRun) -> Self {
+        Self {
+            hits,
+            run,
+            ..Self::default()
+        }
+    }
+}
+
 /// 标识符保底的结果，另带 `top_n` 分组里已入选、已计入目标的成员：拆分时的子问题插入不能挤掉它们
 /// （它们不算新补入，不占共享的插入预算）。
 struct IdentReserve {
@@ -570,16 +592,19 @@ impl RetrievalPipeline {
         };
         let (
             (dense_result, dense_ms),
-            ((exact_hits, exact_run), exact_ms),
+            (exact_recall, exact_ms),
             (lexical_hits, lexical_ms),
             (ident_recall, ident_ms),
         ) = futures::join!(dense, exact, lexical, ident);
         audit.add_stage("dense", dense_ms);
         audit.add_stage("exact", exact_ms);
-        audit.segments.exact = match exact_run {
+        audit.segments.exact = match exact_recall.run {
             ExactRun::Ran { .. } => ExactRun::Ran { ms: exact_ms },
             other => other,
         };
+        audit.segments.exact_limited = exact_recall.limited;
+        audit.segments.exact_hits = exact_recall.hits.len();
+        audit.segments.exact_dropped_identifiers = exact_recall.dropped_identifiers;
         if self.lexical_active() {
             audit.add_stage("lexical", lexical_ms);
         }
@@ -591,7 +616,7 @@ impl RetrievalPipeline {
         Self::note_ident_pending(&ident_recall, audit);
         let result_lists = dense_result?;
         if result_lists.is_empty()
-            && exact_hits.is_empty()
+            && exact_recall.hits.is_empty()
             && lexical_hits.is_empty()
             && ident_recall.hits.is_empty()
         {
@@ -600,8 +625,19 @@ impl RetrievalPipeline {
 
         let t = Instant::now();
         let reserve = ident_recall.reserved.clone();
-        let fused = self.fuse_channels(result_lists, lexical_hits, ident_recall);
-        let hits = self.merge_exact_hits(exact_hits, fused, detected);
+        let hits = if exact_recall.limited {
+            let (hits, appended) = self.fuse_with_limited_exact(
+                result_lists,
+                lexical_hits,
+                ident_recall,
+                exact_recall.hits,
+            );
+            audit.segments.exact_appended = appended;
+            hits
+        } else {
+            let fused = self.fuse_channels(result_lists, lexical_hits, ident_recall);
+            self.merge_exact_hits(exact_recall.hits, fused, detected)
+        };
         audit.add_stage("fuse", elapsed_ms(t));
 
         self.finish(
@@ -1261,50 +1297,115 @@ impl RetrievalPipeline {
         }
     }
 
-    /// 精确标识符召回：超出 scope 上限跳过，超时或失败都降级为空（不影响语义召回）。
-    /// 另返回执行情况供分段观测（`Ran` 的耗时由调用处按墙钟填）。
-    async fn recall_exact(&self, query: &str, scope: &[String]) -> (Vec<SearchHit>, ExactRun) {
+    /// 精确标识符召回：超出 scope 上限跳过（开启大范围受限模式且不超过它的上限时改走受限 exact），
+    /// 超时或失败都降级为空（不影响语义召回）。另返回执行情况供分段观测（`Ran` 的耗时由调用处按墙钟填）。
+    async fn recall_exact(&self, query: &str, scope: &[String]) -> ExactRecall {
         let Some(store) = &self.deps.exact_store else {
-            return (Vec::new(), ExactRun::NotRun);
+            return ExactRecall::default();
         };
         let limit = self.settings.exact_max_scope_blobs;
         if limit == 0 {
-            return (Vec::new(), ExactRun::NotRun);
+            return ExactRecall::default();
         }
         if scope.len() > limit {
+            if self.large_scope_exact_applies(scope.len()) {
+                return self
+                    .recall_exact_limited(store.as_ref(), query, scope)
+                    .await;
+            }
             debug!(
                 "Skipping exact recall for scope size {} (limit {})",
                 scope.len(),
                 limit
             );
-            return (Vec::new(), ExactRun::SkippedScope);
+            return ExactRecall::ran(Vec::new(), ExactRun::SkippedScope);
         }
         let identifiers = (self.symbol_extractor)(query);
         if identifiers.is_empty() {
-            return (Vec::new(), ExactRun::NotRun);
+            return ExactRecall::default();
         }
         let call = store.search_exact(&identifiers, Some(scope), self.settings.default_top_k);
-        let outcome = if self.settings.exact_timeout_seconds > 0.0 {
-            match tokio::time::timeout(
+        let Some(outcome) = self.within_exact_timeout(call).await else {
+            warn!("Exact identifier recall timed out; using semantic candidates");
+            return ExactRecall::ran(Vec::new(), ExactRun::TimedOut);
+        };
+        match outcome {
+            Ok(hits) => ExactRecall::ran(hits, ExactRun::Ran { ms: 0 }),
+            Err(error) => {
+                warn!("Exact identifier recall failed; using semantic candidates: {error}");
+                ExactRecall::ran(Vec::new(), ExactRun::Failed)
+            }
+        }
+    }
+
+    /// scope 超过 `exact_max_scope_blobs` 时是否改走大范围受限 exact：`exact_large_scope_blobs` 比完整模式上限大、
+    /// 且 scope 不超过它。默认 0 = 不走，与此前逐位一致。
+    fn large_scope_exact_applies(&self, scope_len: usize) -> bool {
+        let large = self.settings.exact_large_scope_blobs;
+        large > self.settings.exact_max_scope_blobs && scope_len <= large
+    }
+
+    /// 按 `exact_timeout_seconds` 计时（大于 0 时）；超时返回 `None`。
+    async fn within_exact_timeout<T>(&self, call: impl std::future::Future<Output = T>) -> Option<T> {
+        if self.settings.exact_timeout_seconds > 0.0 {
+            tokio::time::timeout(
                 Duration::from_secs_f64(self.settings.exact_timeout_seconds),
                 call,
             )
             .await
-            {
-                Ok(result) => result,
-                Err(_) => {
-                    warn!("Exact identifier recall timed out; using semantic candidates");
-                    return (Vec::new(), ExactRun::TimedOut);
-                }
-            }
+            .ok()
         } else {
-            call.await
+            Some(call.await)
+        }
+    }
+
+    /// 大检索范围的受限 exact（openidea 9103 个文件那类仓库）：只用 scope 内定义数不超过
+    /// `exact_large_scope_max_definitions` 的高选择性标识符，至多 `exact_large_scope_max_hits` 条。
+    /// 不做选择性过滤时，`SSH`、`TODO` 这类缩写会连同小写变体命中几十处 `let ssh = …`、`const todo = …`，
+    /// 以固定高分占满送重排的名额（第六轮 openidea Q03、Q24 退化的原因）。
+    async fn recall_exact_limited(
+        &self,
+        store: &dyn ExactSearchStore,
+        query: &str,
+        scope: &[String],
+    ) -> ExactRecall {
+        let identifiers = (self.symbol_extractor)(query);
+        if identifiers.is_empty() {
+            return ExactRecall::default();
+        }
+        let max_hits = self.settings.exact_large_scope_max_hits;
+        let call = store.search_exact_selective(
+            &identifiers,
+            scope,
+            self.settings.exact_large_scope_max_definitions,
+            max_hits,
+        );
+        let limited = |hits: Vec<SearchHit>, run: ExactRun, dropped: usize| ExactRecall {
+            hits,
+            run,
+            limited: true,
+            dropped_identifiers: dropped,
         };
-        match outcome {
-            Ok(hits) => (hits, ExactRun::Ran { ms: 0 }),
-            Err(error) => {
-                warn!("Exact identifier recall failed; using semantic candidates: {error}");
-                (Vec::new(), ExactRun::Failed)
+        match self.within_exact_timeout(call).await {
+            None => {
+                warn!("Large-scope exact recall timed out; using semantic candidates");
+                limited(Vec::new(), ExactRun::TimedOut, 0)
+            }
+            Some(Err(error)) => {
+                warn!("Large-scope exact recall failed; using semantic candidates: {error}");
+                limited(Vec::new(), ExactRun::Failed, 0)
+            }
+            Some(Ok(found)) => {
+                debug!(
+                    used = found.used_identifiers,
+                    dropped = found.dropped_identifiers,
+                    hits = found.hits.len(),
+                    "大范围受限 exact"
+                );
+                // 候选数硬上限由管线再保证一次（存储实现不守约时也不会多占名额）。
+                let mut hits = found.hits;
+                hits.truncate(max_hits);
+                limited(hits, ExactRun::Ran { ms: 0 }, found.dropped_identifiers)
             }
         }
     }
@@ -1501,10 +1602,28 @@ impl RetrievalPipeline {
     /// dense 各路 + 词面一路 + 标识符出现位置一路统一进加权 RRF；后两路都没有命中时与原行为完全一致。
     fn fuse_channels(
         &self,
-        mut dense_lists: Vec<Vec<SearchHit>>,
+        dense_lists: Vec<Vec<SearchHit>>,
         lexical_hits: Vec<SearchHit>,
         ident: IdentRecall,
     ) -> Vec<SearchHit> {
+        let (lists, tail_weights) = self.channel_lists(dense_lists, lexical_hits, ident);
+        if tail_weights.is_empty() {
+            return if lists.is_empty() {
+                Vec::new()
+            } else {
+                self.fuse(lists)
+            };
+        }
+        self.fuse_weighted(lists, &tail_weights)
+    }
+
+    /// 参与融合的各路与词面/标识符两路的权重（没有命中的通道不参与）。
+    fn channel_lists(
+        &self,
+        mut dense_lists: Vec<Vec<SearchHit>>,
+        lexical_hits: Vec<SearchHit>,
+        ident: IdentRecall,
+    ) -> (Vec<Vec<SearchHit>>, Vec<f64>) {
         let mut tail_weights: Vec<f64> = Vec::new();
         if !lexical_hits.is_empty() {
             dense_lists.push(lexical_hits);
@@ -1515,14 +1634,49 @@ impl RetrievalPipeline {
             // 常见词（命中文件占比高）按选择性降权。
             tail_weights.push(self.settings.ident_weight * ident.weight_scale.clamp(0.0, 1.0));
         }
-        if tail_weights.is_empty() {
-            return if dense_lists.is_empty() {
-                Vec::new()
-            } else {
-                self.fuse(dense_lists)
-            };
+        (dense_lists, tail_weights)
+    }
+
+    /// 大检索范围的受限 exact 参与融合：exact 作为一路按 `exact_large_scope_weight` 参与加权 RRF，只决定顺序；
+    /// 送重排的名单 = 不含 exact 时的融合结果（`fuse_channels` 原样的 top_k，语义候选一个不少）
+    /// + 只由 exact 召回、不在其中的候选（至多 `exact_large_scope_max_hits` 条，占用 top_k 之外的追加名额）。
+    /// exact 候选已在名单里时只按 RRF 提前，不重复计数。返回 `(名单, 追加条数)`。
+    ///
+    /// 不用固定高分（endpoint 1.0 / definition 0.95）与语义候选比较：那样几十个低价值定义会整体排在前面，
+    /// 把正确文件挤出 top_k（第六轮 openidea Q03、Q24）。
+    fn fuse_with_limited_exact(
+        &self,
+        dense_lists: Vec<Vec<SearchHit>>,
+        lexical_hits: Vec<SearchHit>,
+        ident: IdentRecall,
+        exact_hits: Vec<SearchHit>,
+    ) -> (Vec<SearchHit>, usize) {
+        if exact_hits.is_empty() {
+            return (self.fuse_channels(dense_lists, lexical_hits, ident), 0);
         }
-        self.fuse_weighted(dense_lists, &tail_weights)
+        let semantic = self.fuse_channels(dense_lists.clone(), lexical_hits.clone(), ident.clone());
+        let protected: HashSet<HitKey> = semantic.iter().map(search_hit_key).collect();
+        let exact_keys: HashSet<HitKey> = exact_hits.iter().map(search_hit_key).collect();
+        let (mut lists, mut tail_weights) = self.channel_lists(dense_lists, lexical_hits, ident);
+        lists.push(exact_hits);
+        tail_weights.push(self.settings.exact_large_scope_weight);
+        let mut appended = 0;
+        let merged: Vec<SearchHit> = self
+            .fuse_weighted_limit(lists, &tail_weights, usize::MAX)
+            .into_iter()
+            .filter(|h| {
+                let key = search_hit_key(h);
+                if protected.contains(&key) {
+                    true
+                } else if exact_keys.contains(&key) {
+                    appended += 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect();
+        (merged, appended)
     }
 
     fn fuse(&self, result_lists: Vec<Vec<SearchHit>>) -> Vec<SearchHit> {
@@ -1533,8 +1687,18 @@ impl RetrievalPipeline {
     /// `tail_weights` 非空时，最后 `tail_weights.len()` 路是词面/标识符召回，依次用这些权重；其余路按原规则。
     fn fuse_weighted(
         &self,
+        result_lists: Vec<Vec<SearchHit>>,
+        tail_weights: &[f64],
+    ) -> Vec<SearchHit> {
+        self.fuse_weighted_limit(result_lists, tail_weights, self.settings.default_top_k)
+    }
+
+    /// 同 `fuse_weighted`，融合后截取前 `limit` 条（只有一路时原样返回）。
+    fn fuse_weighted_limit(
+        &self,
         mut result_lists: Vec<Vec<SearchHit>>,
         tail_weights: &[f64],
+        limit: usize,
     ) -> Vec<SearchHit> {
         if result_lists.len() == 1 {
             return result_lists.swap_remove(0);
@@ -1573,7 +1737,7 @@ impl RetrievalPipeline {
             })
             .collect();
         sort_by_score_desc(&mut fused);
-        fused.truncate(self.settings.default_top_k);
+        fused.truncate(limit);
         fused
     }
 
