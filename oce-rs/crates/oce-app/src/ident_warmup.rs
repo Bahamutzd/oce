@@ -15,8 +15,8 @@
 //!
 //! 预热与跟随期间查询照常走 `ensure_fresh` 与召回（同一个单飞同步），结果与行为不变。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use oce_store::SqlIdentSearchStore;
@@ -78,8 +78,9 @@ pub struct IdentWarmup {
     status: std::sync::Mutex<IdentWarmupStatus>,
     /// 预热结束（无论成败；未开启预热时启动即结束）后置 true，回填等后续任务据此排在预热之后。
     finished: watch::Sender<bool>,
-    stop: AtomicBool,
-    stop_notify: Notify,
+    /// 停止标记与通知：后台任务在两次跟随之间只持有这两个（不持有 `Self`），见 [`Self::start`]。
+    stop: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
     task: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -98,8 +99,8 @@ impl IdentWarmup {
                 ..IdentWarmupStatus::default()
             }),
             finished,
-            stop: AtomicBool::new(false),
-            stop_notify: Notify::new(),
+            stop: Arc::new(AtomicBool::new(false)),
+            stop_notify: Arc::new(Notify::new()),
             task: std::sync::Mutex::new(None),
         })
     }
@@ -116,19 +117,30 @@ impl IdentWarmup {
     }
 
     /// 拉起后台任务（立即返回，不阻塞监听）。重复调用无效。
+    ///
+    /// 任务只持有弱引用：预热（一次性、有界的只读语句）与每次跟随探测期间临时升级为强引用，两次跟随之间的
+    /// 等待不持有 `Self`。没有经 [`Self::shutdown`] 就释放全部句柄时（嵌入使用、测试），`Drop` 中止任务，
+    /// 不会留下一个每隔几秒访问数据库、拖住连接池的孤儿任务。
     pub fn start(self: &Arc<Self>) {
         let mut task = self.task.lock().unwrap_or_else(|p| p.into_inner());
         if task.is_some() {
             return;
         }
-        let this = self.clone();
+        let weak = Arc::downgrade(self);
+        let (stop, stop_notify) = (self.stop.clone(), self.stop_notify.clone());
         *task = Some(tokio::spawn(async move {
-            if this.warm {
-                this.warm_once().await;
-            }
-            this.finished.send_replace(true);
-            if let Some(period) = this.follow {
-                this.follow_loop(period).await;
+            let follow = {
+                let Some(this) = weak.upgrade() else {
+                    return;
+                };
+                if this.warm {
+                    this.warm_once().await;
+                }
+                this.finished.send_replace(true);
+                this.follow
+            };
+            if let Some(period) = follow {
+                Self::follow_loop(&weak, &stop, &stop_notify, period).await;
             }
         }));
     }
@@ -202,66 +214,73 @@ impl IdentWarmup {
     }
 
     /// 定期探测签名是否落后；新写入静默一个周期（指纹两次相同）或等满 [`FOLLOW_MAX_DELAY`] 后补齐。
-    async fn follow_loop(&self, period: Duration) {
+    /// 等待期间不持有 `Self`；每次探测前升级弱引用，失败（已全部释放）即退出。
+    async fn follow_loop(
+        weak: &Weak<Self>,
+        stop: &AtomicBool,
+        stop_notify: &Notify,
+        period: Duration,
+    ) {
         let mut seen: Option<i64> = None;
         let mut since: Option<Instant> = None;
-        while self.pause_for(period).await {
-            match self.store.pending_fingerprint().await {
-                Ok(None) => {
-                    seen = None;
-                    since = None;
-                }
-                Ok(Some(fp)) => {
-                    let first_seen = *since.get_or_insert_with(Instant::now);
-                    let quiet = seen == Some(fp);
-                    seen = Some(fp);
-                    if !quiet && first_seen.elapsed() < FOLLOW_MAX_DELAY {
-                        continue;
-                    }
-                    let t = Instant::now();
-                    match self.store.sync_now().await {
-                        Ok(added) => {
-                            debug!(
-                                added,
-                                elapsed_ms = ms(t.elapsed()),
-                                "签名跟随：已补齐新写入"
-                            );
-                            self.update(|s| {
-                                s.follow_syncs += 1;
-                                s.follow_signatures_added +=
-                                    i64::try_from(added).unwrap_or(i64::MAX);
-                                s.last_follow_sync_unix_ms = Some(unix_ms());
-                            });
-                            seen = None;
-                            since = None;
-                        }
-                        Err(error) => {
-                            debug!("签名跟随同步失败（查询时会再补）: {error}");
-                            self.update(|s| s.last_error = Some(format!("跟随同步失败: {error}")));
-                        }
-                    }
-                }
-                Err(error) => debug!("签名跟随探测失败: {error}"),
-            }
+        while pause_for(stop, stop_notify, period).await {
+            let Some(this) = weak.upgrade() else {
+                return;
+            };
+            this.follow_once(&mut seen, &mut since).await;
         }
     }
 
-    /// 停顿 `d`；收到停止信号返回 `false`。
-    async fn pause_for(&self, d: Duration) -> bool {
-        let notified = self.stop_notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if self.stop.load(Ordering::Acquire) {
-            return false;
+    /// 跟随的一次探测与（必要时的）补齐。
+    async fn follow_once(&self, seen: &mut Option<i64>, since: &mut Option<Instant>) {
+        match self.store.pending_fingerprint().await {
+            Ok(None) => {
+                *seen = None;
+                *since = None;
+            }
+            Ok(Some(fp)) => {
+                let first_seen = *since.get_or_insert_with(Instant::now);
+                let quiet = *seen == Some(fp);
+                *seen = Some(fp);
+                if !quiet && first_seen.elapsed() < FOLLOW_MAX_DELAY {
+                    return;
+                }
+                let t = Instant::now();
+                match self.store.sync_now().await {
+                    Ok(added) => {
+                        debug!(
+                            added,
+                            elapsed_ms = ms(t.elapsed()),
+                            "签名跟随：已补齐新写入"
+                        );
+                        self.update(|s| {
+                            s.follow_syncs += 1;
+                            s.follow_signatures_added +=
+                                i64::try_from(added).unwrap_or(i64::MAX);
+                            s.last_follow_sync_unix_ms = Some(unix_ms());
+                        });
+                        *seen = None;
+                        *since = None;
+                    }
+                    Err(error) => {
+                        debug!("签名跟随同步失败（查询时会再补）: {error}");
+                        self.update(|s| s.last_error = Some(format!("跟随同步失败: {error}")));
+                    }
+                }
+            }
+            Err(error) => debug!("签名跟随探测失败: {error}"),
         }
-        let _ = tokio::time::timeout(d, notified).await;
-        !self.stop.load(Ordering::Acquire)
+    }
+
+    /// 通知停下（不等待）：跟随循环在下一次等待时退出。
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
     }
 
     /// 停机：跟随循环立即退出；预热中的语句最多等 [`SHUTDOWN_WAIT`]，超时中止（只读，无副作用）。
     pub async fn shutdown(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.stop_notify.notify_waiters();
+        self.request_stop();
         let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(mut handle) = handle {
             if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle)
@@ -272,4 +291,31 @@ impl IdentWarmup {
             }
         }
     }
+}
+
+impl Drop for IdentWarmup {
+    fn drop(&mut self) {
+        // 没有经 `shutdown` 就被释放：停掉后台任务（等待中的任务不持有 `Self`，这里一定能走到）。
+        self.stop.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+        let task = match self.task.get_mut() {
+            Ok(task) => task.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(handle) = task {
+            handle.abort();
+        }
+    }
+}
+
+/// 停顿 `d`；收到停止信号返回 `false`。
+async fn pause_for(stop: &AtomicBool, stop_notify: &Notify, d: Duration) -> bool {
+    let notified = stop_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
+    let _ = tokio::time::timeout(d, notified).await;
+    !stop.load(Ordering::Acquire)
 }
