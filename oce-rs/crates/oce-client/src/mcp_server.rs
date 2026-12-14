@@ -45,6 +45,7 @@ use crate::runtime::{
     iter_runtime_patterns,
 };
 use crate::state::{META_WORKSPACE_ROOT, SQLiteStateStore};
+use crate::util::strip_path_prefix;
 
 /// 工具名。
 pub const TOOL_NAME: &str = "codebase-retrieval";
@@ -654,7 +655,8 @@ fn localize_payload(
 ///
 /// 只改路径行：服务端（Rust 与 Python 版相同）的格式是标题行之后若干片段，每段以 `Path: <路径>` 开头、紧跟
 /// `Lines: <起>-<止>`，正文每行都以右对齐的行号加制表符开头——所以「以 `Path: ` 开头且下一行以 `Lines: ` 开头」
-/// 的行只能是路径行，正文里出现的同样文字不会被改。路径按组件匹配前缀（`windows` 时不分大小写、`\` 也算分隔符），
+/// 的行只能是路径行，正文里出现的同样文字不会被改。路径按组件匹配前缀（[`strip_path_prefix`]：按路径里实际的分隔符
+/// 切组件、按组件边界裁剪；`windows` 时不分大小写、`\` 也算分隔符，与子集链成员的筛选规则一致），
 /// 不匹配的路径原样保留。其余字节（含换行）原样保留。
 pub fn strip_subset_paths(text: &str, prefix: &str, windows: bool) -> String {
     const PATH_LINE: &str = "Path: ";
@@ -682,29 +684,6 @@ pub fn strip_subset_paths(text: &str, prefix: &str, windows: bool) -> String {
         }
     }
     out
-}
-
-/// `path` 以前缀 `prefix` 的各级目录开头时返回其余部分（非空）；否则 `None`。
-fn strip_path_prefix<'a>(path: &'a str, prefix: &str, windows: bool) -> Option<&'a str> {
-    let mut rest = path;
-    for part in prefix.split('/').filter(|part| !part.is_empty()) {
-        let head = rest.get(..part.len())?;
-        let same = if windows {
-            head.to_lowercase() == part.to_lowercase()
-        } else {
-            head == part
-        };
-        if !same {
-            return None;
-        }
-        let after = &rest[part.len()..];
-        rest = match after.strip_prefix('/') {
-            Some(next) => next,
-            None if windows => after.strip_prefix('\\')?,
-            None => return None,
-        };
-    }
-    (!rest.is_empty() && rest.len() < path.len()).then_some(rest)
 }
 
 /// `path` 位于祖先 `root` 之下时，返回它相对 `root` 的 posix 前缀（`dtp_web/src`）；等于 `root` 或不在其下时为 `None`。

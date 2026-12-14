@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::error::{ClientError, ClientResult};
 use crate::models::{FileRecord, FileStatus, SourceKind, WorkspaceSnapshot};
+use crate::util::strip_path_prefix;
 
 impl From<rusqlite::Error> for ClientError {
     fn from(error: rusqlite::Error) -> Self {
@@ -370,7 +371,8 @@ impl SQLiteStateStore {
 
     /// 路径位于 `prefix/` 之下的已提交 blob 名（去重、按字节序排序），即本工作区 checkpoint 链里属于该子目录的成员。
     /// 用已提交名而不是当前名：同步对账到一半时当前名可能还没上传，已提交名与链始终一致。
-    /// `case_insensitive`（Windows）时按小写比较前缀，只能全表过滤；否则走主键范围扫描。
+    /// `case_insensitive`（Windows）时按组件不分大小写比较（[`strip_path_prefix`]，与结果路径的前缀裁剪同一规则），
+    /// 只能全表过滤；否则走主键范围扫描。
     pub fn committed_blob_names_under(
         &self,
         prefix: &str,
@@ -379,7 +381,6 @@ impl SQLiteStateStore {
         let prefix = prefix.trim_end_matches('/');
         let conn = self.lock();
         let mut names: Vec<String> = if case_insensitive {
-            let wanted = format!("{}/", prefix.to_lowercase());
             let mut stmt = conn.prepare_cached(
                 "SELECT path, committed_blob_name FROM files \
                  WHERE committed_blob_name IS NOT NULL AND committed_blob_name != ''",
@@ -388,7 +389,7 @@ impl SQLiteStateStore {
             let mut names = Vec::new();
             while let Some(row) = rows.next()? {
                 let path: String = row.get(0)?;
-                if path.to_lowercase().starts_with(&wanted) {
+                if strip_path_prefix(&path, prefix, true).is_some() {
                     names.push(row.get(1)?);
                 }
             }
@@ -927,6 +928,40 @@ mod tests {
         assert_eq!(
             store.committed_blob_names_under("DTP_WEB", true).unwrap(),
             vec!["n-a", "n-b", "n-e"]
+        );
+    }
+
+    /// 不区分大小写时按组件比较：大小写两种写法字节数不同的 Unicode 目录名（`Ⱥ` 2 字节、`ⱥ` 3 字节）也能选中，
+    /// 与 MCP 结果路径的前缀裁剪同一规则。
+    #[test]
+    fn committed_names_under_prefix_match_unicode_case_by_component() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SQLiteStateStore::new(dir.path().join("state.sqlite3")).unwrap();
+        store
+            .apply_file_changes(
+                &[
+                    record("ⱥ/src/a.rs", "n-lower", "filesystem", 1),
+                    record("Ⱥ/b.rs", "n-upper", "filesystem", 1),
+                    record("ⱥx/c.rs", "n-sibling", "filesystem", 1),
+                    record("other/d.rs", "n-other", "filesystem", 1),
+                ],
+                &[],
+                1,
+            )
+            .unwrap();
+        store.commit_sync("chain:1", &[], 1).unwrap();
+        assert_eq!(
+            store.committed_blob_names_under("Ⱥ", true).unwrap(),
+            vec!["n-lower", "n-upper"]
+        );
+        assert_eq!(
+            store.committed_blob_names_under("ⱥ/src", true).unwrap(),
+            vec!["n-lower"]
+        );
+        // 区分大小写时只认原样的前缀。
+        assert_eq!(
+            store.committed_blob_names_under("Ⱥ", false).unwrap(),
+            vec!["n-upper"]
         );
     }
 
