@@ -1,8 +1,8 @@
-sha=039c73dcde69a9fd34e9479066d2699eabfbb9fb
-run_id=49254973274
-scope=oce-client
-ok=0
-fmt=1
+sha=a4dd29c04fee48dc40af787e85586a2f29bfdd87
+run_id=49255445203
+scope=workspace
+ok=1
+fmt=0
 clippy=0
 test=0
-finished=2026-12-14T09:32:35Z
+finished=2026-12-14T09:37:49Z
