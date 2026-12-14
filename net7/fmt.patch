@@ -1,0 +1,118 @@
+diff --git a/oce-rs/crates/oce-app/src/warmup.rs b/oce-rs/crates/oce-app/src/warmup.rs
+index 2e09a66..6d6eca1 100644
+--- a/oce-rs/crates/oce-app/src/warmup.rs
++++ b/oce-rs/crates/oce-app/src/warmup.rs
+@@ -128,7 +128,10 @@ mod tests {
+         let idle = Duration::from_secs(45);
+         let s = Duration::from_secs;
+         assert!(warm_due(None, None, idle), "启动时先探一次");
+-        assert!(warm_due(None, Some(s(1)), idle), "启动时即使刚有查询也探（顺带构造委托）");
++        assert!(
++            warm_due(None, Some(s(1)), idle),
++            "启动时即使刚有查询也探（顺带构造委托）"
++        );
+         assert!(!warm_due(Some(s(10)), None, idle), "刚探过");
+         assert!(warm_due(Some(s(45)), None, idle), "一直没有查询");
+         assert!(!warm_due(Some(s(60)), Some(s(5)), idle), "查询刚用过连接");
+diff --git a/oce-rs/crates/oce-providers/src/credential.rs b/oce-rs/crates/oce-providers/src/credential.rs
+index c9ba957..bcc4772 100644
+--- a/oce-rs/crates/oce-providers/src/credential.rs
++++ b/oce-rs/crates/oce-providers/src/credential.rs
+@@ -602,10 +602,7 @@ impl CredentialConfiguredReranker {
+         } else {
+             let key = non_empty(&fb.api_key).or_else(|| non_empty(&self.fallback_embedding_key));
+             let Some(key) = key else {
+-                return Ok(RerankerDelegate::single(
+-                    Arc::new(NoopReranker),
+-                    Vec::new(),
+-                ));
++                return Ok(RerankerDelegate::single(Arc::new(NoopReranker), Vec::new()));
+             };
+             let mut config =
+                 RerankerConfig::new(fb.endpoint.clone(), key.to_owned(), fb.model.clone());
+@@ -619,7 +616,10 @@ impl CredentialConfiguredReranker {
+         let warm = rerank_warm_target(&config.endpoint, &config.api_key)?;
+         let reranker: Arc<dyn Reranker> =
+             Arc::new(OpenAIReranker::new(config, self.metrics.clone())?);
+-        Ok(RerankerDelegate::single(reranker, warm.into_iter().collect()))
++        Ok(RerankerDelegate::single(
++            reranker,
++            warm.into_iter().collect(),
++        ))
+     }
+ 
+     /// 准备阶段：重新解析凭据并构造替换委托，不改变当前生效状态；失败时旧委托不受影响。
+diff --git a/oce-rs/crates/oce-providers/src/embedder.rs b/oce-rs/crates/oce-providers/src/embedder.rs
+index 58bf66f..f4ef4ce 100644
+--- a/oce-rs/crates/oce-providers/src/embedder.rs
++++ b/oce-rs/crates/oce-providers/src/embedder.rs
+@@ -19,9 +19,7 @@ use serde_json::Value;
+ use tokio::sync::{Semaphore, watch};
+ 
+ use crate::embed_throttle::{BatchGate, EmbedThrottle, ThrottleConfig};
+-use crate::http::{
+-    AttemptGate, RetryPolicy, WarmTarget, client_for_proxy, send_with_retry_gated,
+-};
++use crate::http::{AttemptGate, RetryPolicy, WarmTarget, client_for_proxy, send_with_retry_gated};
+ use crate::usage::UsageReporter;
+ 
+ #[derive(Debug, Clone)]
+diff --git a/oce-rs/crates/oce-providers/src/http.rs b/oce-rs/crates/oce-providers/src/http.rs
+index 732d6c0..d9ac795 100644
+--- a/oce-rs/crates/oce-providers/src/http.rs
++++ b/oce-rs/crates/oce-providers/src/http.rs
+@@ -192,7 +192,12 @@ impl std::fmt::Debug for WarmTarget {
+ impl WarmTarget {
+     /// `endpoint` 是渠道的完整调用地址（如 `https://api.example.com/v1/embeddings`），探针打同目录下的
+     /// `models`（`https://api.example.com/v1/models`）。`proxied` = 该 client 走代理（独立连接池）。
+-    pub(crate) fn new(client: Client, endpoint: &str, api_key: &str, proxied: bool) -> Option<Self> {
++    pub(crate) fn new(
++        client: Client,
++        endpoint: &str,
++        api_key: &str,
++        proxied: bool,
++    ) -> Option<Self> {
+         let url = models_url(endpoint)?;
+         let pool_key = (!proxied).then(|| url.origin().ascii_serialization());
+         Some(Self {
+@@ -240,7 +245,11 @@ pub async fn warm_up(targets: Vec<WarmTarget>) -> Vec<WarmOutcome> {
+     let mut seen: HashSet<String> = HashSet::new();
+     let unique: Vec<WarmTarget> = targets
+         .into_iter()
+-        .filter(|t| t.pool_key.as_ref().is_none_or(|key| seen.insert(key.clone())))
++        .filter(|t| {
++            t.pool_key
++                .as_ref()
++                .is_none_or(|key| seen.insert(key.clone()))
++        })
+         .collect();
+     futures::future::join_all(unique.iter().map(probe)).await
+ }
+diff --git a/oce-rs/crates/oce-providers/src/pool_tests.rs b/oce-rs/crates/oce-providers/src/pool_tests.rs
+index 47c4716..a29cf87 100644
+--- a/oce-rs/crates/oce-providers/src/pool_tests.rs
++++ b/oce-rs/crates/oce-providers/src/pool_tests.rs
+@@ -23,10 +23,10 @@ use crate::channel_pool::PoolPolicy;
+ use crate::credential::{CredentialConfiguredEmbedder, CredentialConfiguredReranker};
+ use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
+ use crate::embedder::{EmbedderConfig, OpenAIEmbedder};
++use crate::http::warm_up;
+ use crate::rate_limiter::estimate_tokens;
+ use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
+ use crate::reranker::{OpenAIReranker, RerankerConfig};
+-use crate::http::warm_up;
+ use crate::test_util::spawn;
+ 
+ // ---------------------------------------------------------------------------
+@@ -2232,10 +2232,7 @@ async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
+     assert_eq!(e.channel_stats().len(), 1);
+     assert_eq!(r.channel_stats().len(), 2);
+     warm_up(targets).await;
+-    assert_eq!(
+-        (a.warm_calls(), b.warm_calls(), c.warm_calls()),
+-        (1, 1, 0)
+-    );
++    assert_eq!((a.warm_calls(), b.warm_calls(), c.warm_calls()), (1, 1, 0));
+     assert_eq!(a.calls() + b.calls() + c.calls(), 0);
+     assert!(
+         e.channel_stats()
