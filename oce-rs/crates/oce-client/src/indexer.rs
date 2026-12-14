@@ -7,7 +7,7 @@
 //! 为了可测试，运行时、文件监听、忽略规则三者都经 trait/工厂注入（对应 Python 的 `runtime_factory`）：
 //! 生产实现见 [`IndexerBackend::real`]，测试用替身。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::context::{RetrievalLease, RetrievalScope};
+use crate::context::{RetrievalLease, RetrievalScope, SubsetChain};
 use crate::error::{ClientError, ClientResult};
 use crate::ignore::LayeredIgnoreMatcher;
 use crate::models::RetrievalResult;
@@ -50,6 +50,17 @@ pub trait IndexerRuntime: Send {
     ) -> ClientResult<RetrievalResult> {
         let _ = lost_checkpoint_id;
         self.retrieve(query)
+    }
+    /// 能否按子集链检索（子目录复用祖先索引）：要求 [`IndexerRuntime::retrieval_lease`] 返回租约。
+    /// 默认 `false`（替身运行时），MCP 不会把子目录绑定到这样的工作区上。
+    fn supports_subsets(&self) -> bool {
+        false
+    }
+    /// 子集检索发现本工作区的链在服务端已不存在后的恢复（见
+    /// [`crate::context::WorkspaceContext::recover_lost_checkpoint`]）；默认什么都不做。
+    fn recover_lost_checkpoint(&mut self, lost_checkpoint_id: &str) -> ClientResult<()> {
+        let _ = lost_checkpoint_id;
+        Ok(())
     }
 }
 
@@ -93,6 +104,14 @@ impl IndexerRuntime for ClientRuntime {
     ) -> ClientResult<RetrievalResult> {
         self.context()?
             .retrieve_after_lost(query, RetrievalScope::Workspace, lost_checkpoint_id)
+    }
+
+    fn supports_subsets(&self) -> bool {
+        true
+    }
+
+    fn recover_lost_checkpoint(&mut self, lost_checkpoint_id: &str) -> ClientResult<()> {
+        self.context()?.recover_lost_checkpoint(lost_checkpoint_id)
     }
 }
 
@@ -250,6 +269,17 @@ pub struct IndexerStatus {
     pub error: Option<String>,
 }
 
+/// 每个工作区最多保留的子集链（子目录复用祖先索引时每个被检索的子目录一条）；超出时丢掉最久未用的
+/// （服务端那条链留给清理任务，再用到时重新建链）。
+pub const MAX_SUBSET_CHAINS: usize = 16;
+
+/// 本工作区上各子目录的子集链，键为前缀（不区分大小写的平台上转小写）。
+#[derive(Default)]
+struct SubsetTable {
+    chains: HashMap<String, (Arc<Mutex<SubsetChain>>, u64)>,
+    tick: u64,
+}
+
 /// `pending_paths` 的上限：超出后改为全量重扫（按每条约 150 字节估算，约 3 MB）。
 pub const MAX_PENDING_PATHS: usize = 20_000;
 
@@ -332,6 +362,9 @@ struct Shared {
     matcher: Mutex<Option<Arc<dyn IgnoreMatcher>>>,
     matcher_factory: MatcherFactory,
     watch_factory: WatchFactory,
+    /// 运行时支持子集检索（构造时问一次：之后运行时被同步线程长时间占用，不能为此去拿运行时锁）。
+    subsets_supported: bool,
+    subsets: Mutex<SubsetTable>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -362,6 +395,7 @@ impl WorkspaceIndexer {
             .as_deref()
             .map(state_file_paths)
             .unwrap_or_default();
+        let subsets_supported = backend.runtime.supports_subsets();
         Self {
             shared: Arc::new(Shared {
                 settings,
@@ -374,6 +408,8 @@ impl WorkspaceIndexer {
                 matcher: Mutex::new(None),
                 matcher_factory: backend.matcher_factory,
                 watch_factory: backend.watch_factory,
+                subsets_supported,
+                subsets: Mutex::new(SubsetTable::default()),
             }),
         }
     }
@@ -660,6 +696,154 @@ impl WorkspaceIndexer {
         }
     }
 
+    /// 运行时能否按子集链检索（子目录复用祖先索引的前提）。
+    pub fn supports_subsets(&self) -> bool {
+        self.shared.subsets_supported
+    }
+
+    /// 已建立的子集链数（供测试与诊断）。
+    pub fn subset_chain_count(&self) -> usize {
+        lock(&self.shared.subsets).chains.len()
+    }
+
+    /// 子目录 `prefix`（相对本工作区根的 posix 路径）的子集链快照（还没检索过时为 `None`；供测试与诊断）。
+    pub fn subset_chain(&self, prefix: &str) -> Option<SubsetChain> {
+        let key = subset_key(prefix);
+        let table = lock(&self.shared.subsets);
+        table
+            .chains
+            .get(&key)
+            .map(|(chain, _)| lock(chain).clone())
+    }
+
+    /// 子目录复用祖先索引：在本工作区（祖先）的索引里只检索 `prefix/` 之下的文件，返回的载荷与
+    /// [`WorkspaceIndexer::retrieve_until`] 同形（`workspace_folder` 是本工作区根，结果里的路径相对它）。
+    /// 就绪等待、错误态重试与 [`WorkspaceIndexer::retrieve_until`] 相同；检索全程持有运行时锁（串行）。
+    pub fn retrieve_subset_until(
+        &self,
+        query: &str,
+        prefix: &str,
+        deadline: Option<Instant>,
+    ) -> ClientResult<RetrievalPayload> {
+        self.retrieve_subset_inner(query, prefix, deadline, false)
+    }
+
+    /// [`WorkspaceIndexer::retrieve_subset_until`] 的读读并发版本（与 [`WorkspaceIndexer::retrieve_snapshot_until`]
+    /// 相同的约束：调用方必须已持有该工作区的并发名额）。
+    pub(crate) fn retrieve_subset_snapshot_until(
+        &self,
+        query: &str,
+        prefix: &str,
+        deadline: Option<Instant>,
+    ) -> ClientResult<RetrievalPayload> {
+        self.retrieve_subset_inner(query, prefix, deadline, true)
+    }
+
+    /// 取（或新建）`prefix` 的子集链；超过 [`MAX_SUBSET_CHAINS`] 时丢掉最久未用的。
+    fn subset_handle(&self, prefix: &str) -> Arc<Mutex<SubsetChain>> {
+        let key = subset_key(prefix);
+        let mut table = lock(&self.shared.subsets);
+        table.tick += 1;
+        let tick = table.tick;
+        if let Some((chain, last_used)) = table.chains.get_mut(&key) {
+            *last_used = tick;
+            return Arc::clone(chain);
+        }
+        while table.chains.len() >= MAX_SUBSET_CHAINS {
+            let oldest = table
+                .chains
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(oldest) => {
+                    table.chains.remove(&oldest);
+                }
+                None => break,
+            }
+        }
+        let chain = Arc::new(Mutex::new(SubsetChain::new(prefix, cfg!(windows))));
+        table.chains.insert(key, (Arc::clone(&chain), tick));
+        chain
+    }
+
+    fn retrieve_subset_inner(
+        &self,
+        query: &str,
+        prefix: &str,
+        deadline: Option<Instant>,
+        snapshot: bool,
+    ) -> ClientResult<RetrievalPayload> {
+        let shared = &self.shared;
+        self.start(true)?;
+        {
+            let mut st = lock(&shared.state);
+            if st.state == IndexState::Error && !st.has_pending() {
+                st.request_full();
+                shared.cond.notify_all();
+            }
+        }
+        let root = shared.root.display().to_string();
+        let subset = self.subset_handle(prefix);
+        let started = Instant::now();
+        let mut recovered = false;
+        loop {
+            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            let status = shared.wait_until_ready(remaining)?;
+            if status != WaitStatus::Ready {
+                return Ok(self.unready_payload(status));
+            }
+            let mut runtime = lock(&shared.runtime);
+            if !lock(&shared.state).ready() {
+                continue;
+            }
+            let lease = match runtime.retrieval_lease() {
+                Ok(Some(lease)) => lease,
+                // 不支持租约就无法限定范围：不能退回整个工作区的检索（结果会超出请求的子目录）。
+                Ok(None) => {
+                    return Ok(retrieval_payload(
+                        root,
+                        Err(ClientError::State(
+                            "workspace does not support subset retrieval".to_string(),
+                        )),
+                    ));
+                }
+                Err(err) => return Ok(retrieval_payload(root, Err(err))),
+            };
+            // 读读并发：快照已取得就放开运行时锁；串行模式全程持有。
+            let held = if snapshot {
+                drop(runtime);
+                None
+            } else {
+                Some(runtime)
+            };
+            let waited = started.elapsed();
+            let outcome = lease.retrieve_subset(query, &subset);
+            if let Err(ClientError::CheckpointResetRequired(_)) = &outcome
+                && !recovered
+                && let Some(lost) = lease.checkpoint_id().map(str::to_string)
+            {
+                // 祖先自己的链在服务端没了：先注销租约（重建要等在途租约），重建祖先后重新取租约、重建子集链。
+                recovered = true;
+                drop(lease);
+                let mut runtime = match held {
+                    Some(runtime) => runtime,
+                    None => lock(&shared.runtime),
+                };
+                if lock(&shared.state).runtime_closed {
+                    return Ok(retrieval_payload(root, outcome));
+                }
+                if let Err(err) = runtime.recover_lost_checkpoint(&lost) {
+                    return Ok(retrieval_payload(root, Err(err)));
+                }
+                lock(&subset).reset();
+                continue;
+            }
+            log_timing(&root, waited, &outcome);
+            return Ok(retrieval_payload(root, outcome));
+        }
+    }
+
     /// 当前逐路径记录的待处理路径数（有界，不超过 [`MAX_PENDING_PATHS`]；供测试与诊断）。
     pub fn pending_path_count(&self) -> usize {
         lock(&self.shared.state).pending_paths.len()
@@ -883,6 +1067,16 @@ fn log_timing(root: &str, waited: Duration, outcome: &ClientResult<RetrievalResu
             request_ms = result.elapsed_ms,
             "检索完成"
         );
+    }
+}
+
+/// 子集链表的键：去掉首尾 `/`，不区分大小写的平台（Windows）上转小写。
+fn subset_key(prefix: &str) -> String {
+    let trimmed = prefix.trim_matches('/');
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
     }
 }
 

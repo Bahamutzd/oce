@@ -11,6 +11,9 @@
 //!
 //! 检索另有租约入口（[`WorkspaceContext::retrieval_lease`]）：只在操作锁内取一致的 checkpoint 快照，
 //! 远程检索在锁外进行，同一工作区的多个检索可以同时在途；同步推进同一条 checkpoint 链时等在途检索结束（见 `ChainGate`）。
+//!
+//! 子目录复用祖先索引（MCP 的 `OCE_MCP_REUSE_ANCESTOR`）：租约还能按 [`SubsetChain`] 检索——服务端另建一条只含
+//! 某个子目录下已提交 blob 的 checkpoint 链，祖先的链推进后按差集跟进；blob 都已就绪，不会触发嵌入。
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -251,6 +254,179 @@ impl RetrievalLease {
     }
 }
 
+/// 祖先工作区里一个子目录的检索子集链：服务端的一条 checkpoint 链，成员是祖先工作区里路径位于 `prefix/` 之下的
+/// 已提交 blob（与祖先的链共用同一批 blob，建链与推进都不触发嵌入）。只保存在内存里：进程重启后第一次检索重新建链，
+/// 旧链留给服务端的清理任务。
+#[derive(Debug, Clone)]
+pub struct SubsetChain {
+    /// 相对祖先根的 posix 前缀（不带首尾 `/`）。
+    prefix: String,
+    /// 前缀比较不区分大小写（Windows）。
+    case_insensitive: bool,
+    /// 子集链当前的 checkpoint；`None` 表示还没建链（或服务端已没有这条链）。
+    checkpoint_id: Option<String>,
+    /// 子集链当前的成员（已排序去重），推进时据此算差集。
+    members: Vec<String>,
+    /// 这些成员对应的祖先 checkpoint：与租约快照里的相同就不必再读状态库。
+    base_checkpoint_id: Option<String>,
+}
+
+impl SubsetChain {
+    pub fn new(prefix: &str, case_insensitive: bool) -> Self {
+        Self {
+            prefix: prefix.trim_matches('/').to_string(),
+            case_insensitive,
+            checkpoint_id: None,
+            members: Vec::new(),
+            base_checkpoint_id: None,
+        }
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// 子集链当前的 checkpoint（还没建链时为 `None`）。
+    pub fn checkpoint_id(&self) -> Option<&str> {
+        self.checkpoint_id.as_deref()
+    }
+
+    /// 子集链当前的成员数。
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+
+    /// 忘掉服务端的链（链已不存在）：下次检索整条重建。
+    pub fn reset(&mut self) {
+        self.checkpoint_id = None;
+        self.members = Vec::new();
+        self.base_checkpoint_id = None;
+    }
+}
+
+fn lock_subset(subset: &Mutex<SubsetChain>) -> MutexGuard<'_, SubsetChain> {
+    subset.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 两个已排序去重的名单之差：`(新增, 删除)`。
+fn sorted_difference(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut added, mut deleted) = (Vec::new(), Vec::new());
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < new.len() {
+        match (old.get(i), new.get(j)) {
+            (Some(a), Some(b)) if a == b => {
+                i += 1;
+                j += 1;
+            }
+            (Some(a), Some(b)) if a < b => {
+                deleted.push(a.clone());
+                i += 1;
+            }
+            (Some(_), Some(b)) | (None, Some(b)) => {
+                added.push(b.clone());
+                j += 1;
+            }
+            (Some(a), None) => {
+                deleted.push(a.clone());
+                i += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    (added, deleted)
+}
+
+impl RetrievalLease {
+    /// 按子集链检索（祖先工作区复用，见 [`SubsetChain`]）：先让子集链跟上快照里的祖先 checkpoint，再只带子集链的
+    /// checkpoint 发检索请求。子集链在服务端不见了（清理或重置）时重建一次再检索。
+    ///
+    /// 祖先自己的链在服务端也没了（重建子集链前会先确认）时返回 [`ClientError::CheckpointResetRequired`]：
+    /// 调用方释放租约后经 [`WorkspaceContext::recover_lost_checkpoint`] 重建祖先，再重新取租约检索——
+    /// 不能拿状态库里的名字去建一条成员在服务端并不存在的链，那样检索只会静默地什么都找不到。
+    pub fn retrieve_subset(
+        &self,
+        query: &str,
+        subset: &Mutex<SubsetChain>,
+    ) -> ClientResult<RetrievalResult> {
+        let mut rebuilt = false;
+        loop {
+            // 子集链的更新在它自己的锁内串行：同一子目录的并发检索只有一个去推进，其余复用结果。
+            let token = {
+                let mut chain = lock_subset(subset);
+                match self.sync_subset(&mut chain) {
+                    Err(error) if error.status_code() == Some(404) && !rebuilt => {
+                        rebuilt = true;
+                        chain.reset();
+                        continue;
+                    }
+                    other => other?,
+                }
+            };
+            match self.core.api.retrieve(query, Some(token.as_str()), &[], &[]) {
+                Err(error) if error.status_code() == Some(404) && !rebuilt => {
+                    rebuilt = true;
+                    let mut chain = lock_subset(subset);
+                    // 别的检索可能已经重建过：只丢弃这次失败的那条链。
+                    if chain.checkpoint_id() == Some(token.as_str()) {
+                        chain.reset();
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// 让子集链跟上租约快照里的祖先 checkpoint，返回子集链的 checkpoint。推进得到 404 时原样返回错误（由调用方重建）。
+    fn sync_subset(&self, subset: &mut SubsetChain) -> ClientResult<String> {
+        let Some(base) = self.checkpoint_id.as_deref() else {
+            // 同步成功后总有 checkpoint；没有时不能退回整个祖先的名单检索（范围会超出子目录）。
+            return Err(ClientError::State(
+                "ancestor workspace has no checkpoint".into(),
+            ));
+        };
+        if let Some(token) = subset.checkpoint_id.as_deref()
+            && subset.base_checkpoint_id.as_deref() == Some(base)
+        {
+            return Ok(token.to_string());
+        }
+        // 租约存活期间祖先的链不会被推进（`ChainGate`），已提交名与快照里的 checkpoint 一致。
+        let names = self
+            .core
+            .state
+            .committed_blob_names_under(&subset.prefix, subset.case_insensitive)?;
+        let token = match subset.checkpoint_id.as_deref() {
+            Some(token) => {
+                let (added, deleted) = sorted_difference(&subset.members, &names);
+                if added.is_empty() && deleted.is_empty() {
+                    token.to_string()
+                } else {
+                    self.core
+                        .api
+                        .checkpoint(Some(token), &added, &deleted)?
+                        .new_checkpoint_id
+                }
+            }
+            None => {
+                // 新建前确认祖先的链还在：服务端被重置时状态库里的名字在服务端并不存在。
+                if self.core.checkpoint_missing(base)? {
+                    return Err(ClientError::CheckpointResetRequired(
+                        "ancestor checkpoint no longer exists on the server".into(),
+                    ));
+                }
+                self.core.api.checkpoint(None, &names, &[])?.new_checkpoint_id
+            }
+        };
+        subset.checkpoint_id = Some(token.clone());
+        subset.members = names;
+        subset.base_checkpoint_id = Some(base.to_string());
+        Ok(token)
+    }
+}
+
 impl Drop for RetrievalLease {
     fn drop(&mut self) {
         self.core.chain_gate.release_read();
@@ -440,6 +616,18 @@ impl WorkspaceContext {
         let _guard = self.core.lock_ops();
         self.core
             .retrieve_after_lost(query, scope, lost_checkpoint_id)
+    }
+
+    /// 祖先的链在服务端已不存在（子集检索时发现）后的恢复：本地仍是这条链时清掉 token 并整体重建，
+    /// 已被别的检索或同步换成新链时什么都不做。与 [`WorkspaceContext::retrieve_after_lost`] 相同，只是不检索。
+    /// 调用前必须先释放租约（重建要等在途租约结束）。
+    pub fn recover_lost_checkpoint(&mut self, lost_checkpoint_id: &str) -> ClientResult<()> {
+        let _guard = self.core.lock_ops();
+        if self.core.state.get_meta("checkpoint_id")?.as_deref() == Some(lost_checkpoint_id) {
+            self.core.state.set_meta("checkpoint_id", None)?;
+            self.core.sync()?;
+        }
+        Ok(())
     }
 
     /// Python `start_watching`：启动后台监听，文件变化后在监听线程里按变更路径同步。
@@ -1317,5 +1505,41 @@ impl Core {
                 other => return other,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn sorted_difference_splits_added_and_deleted() {
+        let (added, deleted) = sorted_difference(&names(&["a", "c", "e"]), &names(&["b", "c", "f"]));
+        assert_eq!(added, names(&["b", "f"]));
+        assert_eq!(deleted, names(&["a", "e"]));
+        let (added, deleted) = sorted_difference(&[], &names(&["x"]));
+        assert_eq!((added, deleted), (names(&["x"]), Vec::new()));
+        let (added, deleted) = sorted_difference(&names(&["x", "y"]), &[]);
+        assert_eq!((added, deleted), (Vec::new(), names(&["x", "y"])));
+        let same = names(&["a", "b"]);
+        assert_eq!(sorted_difference(&same, &same), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn subset_chain_normalizes_prefix_and_resets() {
+        let mut chain = SubsetChain::new("/dtp_web/src/", false);
+        assert_eq!(chain.prefix(), "dtp_web/src");
+        assert!(chain.checkpoint_id().is_none() && chain.is_empty());
+        chain.checkpoint_id = Some("c:1".into());
+        chain.members = names(&["n"]);
+        chain.base_checkpoint_id = Some("r:1".into());
+        assert_eq!(chain.len(), 1);
+        chain.reset();
+        assert!(chain.checkpoint_id().is_none() && chain.is_empty());
+        assert!(chain.base_checkpoint_id.is_none());
     }
 }

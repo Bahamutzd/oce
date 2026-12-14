@@ -5,13 +5,18 @@
 //! `<workspace>/.oce-client/state.sqlite3`。与 Python 的差别只有一处：Rust 版不再把磁盘文件的全文写进
 //! `files.content`（Python 在 reconcile 后到 sync 提交前暂存、提交时清空）。`content` 仍用于 `source='explicit'`
 //! 的编辑器暂存内容；读到 Python 写入的旧内容时照常使用。
+//!
+//! Rust 版只在一处额外写 meta：MCP 把某个工作区当作子目录检索的祖先复用时，在它的状态库里记下
+//! [`META_WORKSPACE_ROOT`]（Python 版只读自己认识的键，多出的键不影响它）。
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde_json::Value;
 
 use crate::error::{ClientError, ClientResult};
@@ -160,6 +165,10 @@ const RECORD_COLUMNS: &str = "path, blob_name, committed_blob_name, status, \
      CASE WHEN source = 'explicit' THEN content ELSE NULL END AS content, \
      size, mtime_ns, source, generation, skip_reason";
 
+/// 状态库所属工作区根（已解析的绝对路径）的 meta 键：子目录复用祖先索引时据此核对状态库的身份。
+/// 只由 Rust 版 MCP 在第一次把该工作区当祖先复用时写入，之前建的状态库没有这个键。
+pub const META_WORKSPACE_ROOT: &str = "workspace_root";
+
 const META_UPSERT: &str = "INSERT INTO meta(key,value) VALUES(?,?) \
      ON CONFLICT(key) DO UPDATE SET value=excluded.value";
 
@@ -185,6 +194,21 @@ impl SQLiteStateStore {
         };
         store.init_schema()?;
         Ok(store)
+    }
+
+    /// 打开一个已存在的状态库，只用于核对（子目录复用祖先索引前读祖先的 meta）：不建目录、不建表、不改日志模式，
+    /// 文件不存在或不是 SQLite 库时报错；忙等上限 `busy_timeout`（祖先可能正被别的进程同步）。
+    pub fn open_existing(path: impl AsRef<Path>, busy_timeout: Duration) -> ClientResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(busy_timeout)?;
+        Ok(Self {
+            path,
+            conn: Mutex::new(conn),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -342,6 +366,46 @@ impl SQLiteStateStore {
         let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 路径位于 `prefix/` 之下的已提交 blob 名（去重、按字节序排序），即本工作区 checkpoint 链里属于该子目录的成员。
+    /// 用已提交名而不是当前名：同步对账到一半时当前名可能还没上传，已提交名与链始终一致。
+    /// `case_insensitive`（Windows）时按小写比较前缀，只能全表过滤；否则走主键范围扫描。
+    pub fn committed_blob_names_under(
+        &self,
+        prefix: &str,
+        case_insensitive: bool,
+    ) -> ClientResult<Vec<String>> {
+        let prefix = prefix.trim_end_matches('/');
+        let conn = self.lock();
+        let mut names: Vec<String> = if case_insensitive {
+            let wanted = format!("{}/", prefix.to_lowercase());
+            let mut stmt = conn.prepare_cached(
+                "SELECT path, committed_blob_name FROM files \
+                 WHERE committed_blob_name IS NOT NULL AND committed_blob_name != ''",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut names = Vec::new();
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                if path.to_lowercase().starts_with(&wanted) {
+                    names.push(row.get(1)?);
+                }
+            }
+            names
+        } else {
+            // 与 `load_prefix_sources` 相同：[`prefix/`, `prefix0`) 恰好是以 `prefix/` 开头的全部字符串。
+            let mut stmt = conn.prepare_cached(
+                "SELECT committed_blob_name FROM files WHERE path >= ?1 AND path < ?2 \
+                 AND committed_blob_name IS NOT NULL AND committed_blob_name != ''",
+            )?;
+            let (lower, upper) = (format!("{prefix}/"), format!("{prefix}0"));
+            let rows = stmt.query_map([&lower, &upper], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        names.sort_unstable();
+        names.dedup();
+        Ok(names)
     }
 
     /// `wanted` 里每个 blob 名对应的 `(path, size)`（present 行；同名时取 path 最大者，与按 path 顺序覆盖一致）。
@@ -813,6 +877,83 @@ mod tests {
         let second = store.add_outbox("sync", &serde_json::json!({})).unwrap();
         store.update_outbox(second, "complete", None).unwrap();
         assert_eq!(store.pending_outbox().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn committed_names_under_prefix_follow_the_committed_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SQLiteStateStore::new(dir.path().join("state.sqlite3")).unwrap();
+        store
+            .apply_file_changes(
+                &[
+                    record("dtp_web/src/a.js", "n-a", "filesystem", 1),
+                    record("dtp_web/b.js", "n-b", "filesystem", 1),
+                    record("dtp_web0/c.js", "n-c", "filesystem", 1),
+                    record("dtp_webx/d.js", "n-d", "filesystem", 1),
+                    record("Dtp_Web/e.js", "n-e", "filesystem", 1),
+                    record("other.js", "n-o", "filesystem", 1),
+                ],
+                &[],
+                1,
+            )
+            .unwrap();
+        // 尚未提交：子集为空（链里还没有这些 blob）。
+        assert!(
+            store
+                .committed_blob_names_under("dtp_web", false)
+                .unwrap()
+                .is_empty()
+        );
+        store.commit_sync("chain:1", &[], 1).unwrap();
+        // 对账改了当前名但还没提交：子集仍是已提交名。
+        store
+            .apply_file_changes(&[record("dtp_web/b.js", "n-b2", "filesystem", 2)], &[], 2)
+            .unwrap();
+        assert_eq!(
+            store.committed_blob_names_under("dtp_web", false).unwrap(),
+            vec!["n-a", "n-b"]
+        );
+        assert_eq!(
+            store.committed_blob_names_under("dtp_web/", false).unwrap(),
+            vec!["n-a", "n-b"]
+        );
+        assert_eq!(
+            store.committed_blob_names_under("dtp_web/src", false).unwrap(),
+            vec!["n-a"]
+        );
+        // 不区分大小写（Windows）：`Dtp_Web/` 也算，`dtp_web0/`、`dtp_webx/` 仍不算。
+        assert_eq!(
+            store.committed_blob_names_under("DTP_WEB", true).unwrap(),
+            vec!["n-a", "n-b", "n-e"]
+        );
+    }
+
+    #[test]
+    fn open_existing_does_not_create_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sqlite3");
+        assert!(SQLiteStateStore::open_existing(&missing, Duration::from_millis(10)).is_err());
+        assert!(!missing.exists());
+        let path = dir.path().join("state.sqlite3");
+        SQLiteStateStore::new(&path)
+            .unwrap()
+            .set_meta("checkpoint_id", Some("chain:1"))
+            .unwrap();
+        let store = SQLiteStateStore::open_existing(&path, Duration::from_millis(10)).unwrap();
+        assert_eq!(
+            store.get_meta("checkpoint_id").unwrap().as_deref(),
+            Some("chain:1")
+        );
+        store.set_meta(META_WORKSPACE_ROOT, Some("/w/web")).unwrap();
+        assert_eq!(
+            store.get_meta(META_WORKSPACE_ROOT).unwrap().as_deref(),
+            Some("/w/web")
+        );
+        // 不是 SQLite 库的文件：读 meta 时报错，不会被改写。
+        let bogus = dir.path().join("bogus.sqlite3");
+        std::fs::write(&bogus, "not a database at all, just text padding....").unwrap();
+        let store = SQLiteStateStore::open_existing(&bogus, Duration::from_millis(10));
+        assert!(store.is_err() || store.unwrap().get_meta("checkpoint_id").is_err());
     }
 
     #[test]
