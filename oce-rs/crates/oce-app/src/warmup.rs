@@ -123,10 +123,7 @@ fn report(outcomes: &[WarmOutcome], first: bool) {
         match (outcome.status, outcome.error.as_deref(), first) {
             (Some(status), _, _) if paused_secs.is_some() => info!(
                 origin,
-                channel,
-                status,
-                paused_secs,
-                "模型连接预热被限流，暂停对该来源预热"
+                channel, status, paused_secs, "模型连接预热被限流，暂停对该来源预热"
             ),
             (Some(status), _, true) => {
                 info!(origin, channel, status, elapsed_ms, "模型连接预热完成")
@@ -140,7 +137,10 @@ fn report(outcomes: &[WarmOutcome], first: bool) {
             (None, Some(error), false) => {
                 debug!(origin, channel, error, elapsed_ms, "模型连接预热失败")
             }
-            (None, None, _) => debug!(origin, channel, paused_secs, "该来源仍在限流暂停期，跳过预热"),
+            (None, None, _) => debug!(
+                origin,
+                channel, paused_secs, "该来源仍在限流暂停期，跳过预热"
+            ),
         }
     }
 }
@@ -229,7 +229,11 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), warmup.shutdown())
             .await
             .expect("shutdown 被进行中的探针拖住");
-        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -246,7 +250,11 @@ mod tests {
         }
         drop(warmup);
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(fixed.calls.load(Ordering::SeqCst), 1, "释放后后台任务仍在运行");
+        assert_eq!(
+            fixed.calls.load(Ordering::SeqCst),
+            1,
+            "释放后后台任务仍在运行"
+        );
         drop(as_source);
     }
 

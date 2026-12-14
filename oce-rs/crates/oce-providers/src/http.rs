@@ -291,7 +291,9 @@ impl WarmProber {
         let now = Instant::now();
         for (mut outcome, retry_after) in probed {
             match outcome.status {
-                Some(429) => outcome.paused_for = Some(self.pause(&outcome.origin, retry_after, now)),
+                Some(429) => {
+                    outcome.paused_for = Some(self.pause(&outcome.origin, retry_after, now))
+                }
                 // 收到别的状态：该来源恢复正常。传输层失败不改变暂停状态。
                 Some(_) => {
                     self.paused.remove(&outcome.origin);
@@ -931,7 +933,8 @@ mod tests {
         );
         // 探针不带凭据：userinfo 与 query 去掉（路径原样保留，只用于发请求、不进日志）。
         assert_eq!(
-            url("https://user:s3cret@gw.example:8443/t0ken-123/v1/embeddings?api_key=q#f").as_deref(),
+            url("https://user:s3cret@gw.example:8443/t0ken-123/v1/embeddings?api_key=q#f")
+                .as_deref(),
             Some("https://gw.example:8443/t0ken-123/v1/models")
         );
         assert_eq!(url("ftp://h.example/v1/x"), None);
@@ -939,7 +942,9 @@ mod tests {
     }
 
     /// 每个连接回同一份 `reply`，并记下收到的请求头（检查探针带了什么）。
-    async fn recording_server(reply: &'static [u8]) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    async fn recording_server(
+        reply: &'static [u8],
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let heads: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -991,7 +996,11 @@ mod tests {
         // 401 也说明连接已建好：算成功，不暂停。
         let reached: Vec<_> = outcomes.iter().filter(|o| o.status == Some(401)).collect();
         assert_eq!(reached.len(), 2, "{outcomes:?}");
-        assert!(reached.iter().all(|o| o.origin == base && o.paused_for.is_none()));
+        assert!(
+            reached
+                .iter()
+                .all(|o| o.origin == base && o.paused_for.is_none())
+        );
         assert_eq!(
             reached.iter().map(|o| o.channel).collect::<Vec<_>>(),
             vec![1, 3]
@@ -1027,12 +1036,18 @@ mod tests {
         for secret in ["alice", "s3cret", "t0ken", "api_key", "q-secret", "/v1"] {
             assert!(!shown.contains(secret), "{secret} 出现在 {shown}");
         }
-        assert!(shown.contains(&origin) && shown.contains("https://127.0.0.1:9"), "{shown}");
+        assert!(
+            shown.contains(&origin) && shown.contains("https://127.0.0.1:9"),
+            "{shown}"
+        );
         // 探针本身也不带任何凭据：没有 Authorization（URL 里的 userinfo 不会被转成 Basic 认证），也没有 query。
         let heads = heads.lock().unwrap();
         assert_eq!(heads.len(), 1);
         let head = heads[0].to_ascii_lowercase();
-        assert!(head.starts_with("get /t0ken-123/v1/models http/1.1\r\n"), "{head}");
+        assert!(
+            head.starts_with("get /t0ken-123/v1/models http/1.1\r\n"),
+            "{head}"
+        );
         assert!(!head.contains("authorization"), "{head}");
         assert!(!head.contains("q-secret"), "{head}");
     }
@@ -1041,8 +1056,8 @@ mod tests {
     async fn warm_probe_pauses_origin_after_429() {
         // Retry-After：按它暂停，暂停期内不再发探针。
         let (addr, heads) = recording_server(TOO_MANY).await;
-        let target = WarmTarget::new(Client::new(), &format!("http://{addr}/v1/rerank"), 1, false)
-            .unwrap();
+        let target =
+            WarmTarget::new(Client::new(), &format!("http://{addr}/v1/rerank"), 1, false).unwrap();
         let mut prober = WarmProber::new();
         let first = prober.warm(vec![target.clone()]).await;
         assert_eq!(first[0].status, Some(429));
@@ -1051,11 +1066,14 @@ mod tests {
         assert_eq!(heads.lock().unwrap().len(), 1, "暂停期内又发了探针");
         assert_eq!((second[0].status, second[0].error.as_deref()), (None, None));
         let left = second[0].paused_for.expect("仍在暂停");
-        assert!(left > Duration::from_secs(110) && left <= Duration::from_secs(120), "{left:?}");
+        assert!(
+            left > Duration::from_secs(110) && left <= Duration::from_secs(120),
+            "{left:?}"
+        );
         // 没有 Retry-After：指数退避（60 s 起）。别的来源不受影响。
         let (bare, bare_heads) = recording_server(TOO_MANY_BARE).await;
-        let other = WarmTarget::new(Client::new(), &format!("http://{bare}/v1/rerank"), 2, false)
-            .unwrap();
+        let other =
+            WarmTarget::new(Client::new(), &format!("http://{bare}/v1/rerank"), 2, false).unwrap();
         let outcomes = prober.warm(vec![target, other]).await;
         assert_eq!(bare_heads.lock().unwrap().len(), 1);
         let other = outcomes.iter().find(|o| o.channel == 2).unwrap();
@@ -1074,8 +1092,14 @@ mod tests {
             prober.pause(o, None, now);
         }
         assert_eq!(prober.pause(o, None, now), WARM_BACKOFF_MAX);
-        assert_eq!(prober.pause(o, Some(Duration::from_secs(7200)), now), WARM_BACKOFF_MAX);
-        assert_eq!(prober.pause(o, Some(Duration::ZERO), now), Duration::from_secs(1));
+        assert_eq!(
+            prober.pause(o, Some(Duration::from_secs(7200)), now),
+            WARM_BACKOFF_MAX
+        );
+        assert_eq!(
+            prober.pause(o, Some(Duration::ZERO), now),
+            Duration::from_secs(1)
+        );
         assert_eq!(prober.remaining(o, now), Some(Duration::from_secs(1)));
         assert_eq!(prober.remaining(o, now + Duration::from_secs(1)), None);
         assert_eq!(prober.remaining("https://other.example", now), None);

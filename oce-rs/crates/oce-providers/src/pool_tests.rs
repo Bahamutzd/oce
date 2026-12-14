@@ -2186,7 +2186,10 @@ async fn warm_up_hits_query_primary_and_stays_out_of_business_stats() {
     let targets = pool.warm_targets();
     assert_eq!(targets.len(), 1, "{targets:?}");
     assert_eq!(targets[0].probe_url(), format!("{base_b}/v1/models"));
-    assert_eq!((targets[0].origin(), targets[0].channel()), (base_b.as_str(), 2));
+    assert_eq!(
+        (targets[0].origin(), targets[0].channel()),
+        (base_b.as_str(), 2)
+    );
     let outcomes = WarmProber::new().warm(targets).await;
     assert_eq!(outcomes[0].status, Some(200), "{outcomes:?}");
     assert_eq!((a.warm_calls(), b.warm_calls()), (0, 1));
@@ -2301,8 +2304,7 @@ async fn stalling_error_body_server(status: &'static str) -> String {
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let _ = socket.read(&mut buf).await;
-                let head =
-                    format!("HTTP/1.1 {status}\r\nContent-Length: 100000\r\n\r\npartial");
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: 100000\r\n\r\npartial");
                 let _ = socket.write_all(head.as_bytes()).await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
             });
