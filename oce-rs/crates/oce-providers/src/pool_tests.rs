@@ -71,6 +71,8 @@ struct Mock {
     warm_auth: Mutex<Vec<String>>,
     /// 嵌入向量第 3 维写入的标记（默认 0）：对冲测试据此看出结果来自哪个渠道。
     tag: AtomicUsize,
+    /// 运行中改延迟（毫秒，0 = 用构造时的 `latency`）。
+    latency_override_ms: AtomicUsize,
 }
 
 impl Mock {
@@ -90,7 +92,12 @@ impl Mock {
             warm_calls: AtomicUsize::new(0),
             warm_auth: Mutex::new(Vec::new()),
             tag: AtomicUsize::new(0),
+            latency_override_ms: AtomicUsize::new(0),
         })
+    }
+
+    fn set_latency_ms(&self, ms: usize) {
+        self.latency_override_ms.store(ms, Ordering::SeqCst);
     }
 
     fn tagged(latency_ms: u64, tag: usize) -> Arc<Self> {
@@ -187,7 +194,11 @@ async fn enter(
     }
     let cur = mock.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
     mock.max_in_flight.fetch_max(cur, Ordering::SeqCst);
-    tokio::time::sleep(mock.latency).await;
+    let latency = match mock.latency_override_ms.load(Ordering::SeqCst) {
+        0 => mock.latency,
+        ms => Duration::from_millis(ms as u64),
+    };
+    tokio::time::sleep(latency).await;
     mock.in_flight.fetch_sub(1, Ordering::SeqCst);
     None
 }
@@ -2639,4 +2650,127 @@ async fn rerank_deadline_degrades_within_budget_in_both_modes() {
             started.elapsed()
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 对冲的精确计时（开启对冲但不触发时没有额外等待；被取消的一方不拖慢后续请求）
+// ---------------------------------------------------------------------------
+
+/// 线上拓扑：moark #1、#3（建索引 priority 100、检索 200，慢）与硅基流动 #6（建索引 200、检索 100，快）。
+async fn production_like(
+    hedge_ms: Option<u64>,
+) -> (Arc<Mock>, Arc<Mock>, Arc<Mock>, ChannelPoolEmbedder) {
+    let (m1, m3, sf) = (
+        Mock::tagged(800, 1),
+        Mock::tagged(800, 3),
+        Mock::tagged(100, 6),
+    );
+    let (b1, b3, b6) = (serve(&m1).await, serve(&m3).await, serve(&sf).await);
+    let mut c1 = embed_channel(1, 100, &b1, "m");
+    let mut c3 = embed_channel(3, 100, &b3, "m");
+    let mut c6 = embed_channel(6, 200, &b6, "m");
+    c1.query_priority = Some(200);
+    c3.query_priority = Some(200);
+    c6.query_priority = Some(100);
+    let pool = embed_pool(vec![c1, c3, c6]).with_query_hedge(hedge_ms.map(Duration::from_millis));
+    (m1, m3, sf, pool)
+}
+
+#[tokio::test]
+async fn hedge_enabled_but_not_triggered_adds_no_wait() {
+    // 主渠道 100 毫秒返回、对冲阈值 250 毫秒：开对冲时单次耗时必须 ≈100 毫秒（远小于 250），与关闭时相同。
+    for hedge in [None, Some(250)] {
+        let (m1, m3, sf, pool) = production_like(hedge).await;
+        for i in 0..8 {
+            let started = Instant::now();
+            let v = pool.embed_query(&format!("q{i}")).await.unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(v[2], 6.0, "结果来自硅基流动");
+            assert!(
+                elapsed >= Duration::from_millis(95) && elapsed < Duration::from_millis(200),
+                "hedge={hedge:?} 第 {i} 次 {elapsed:?}"
+            );
+        }
+        // 并发子问题（检索的拆分 / 改写会同时算几条查询向量）：每条同样 ≈100 毫秒。
+        for round in 0..3 {
+            let started = Instant::now();
+            let texts: Vec<String> = (0..4).map(|i| format!("r{round}-{i}")).collect();
+            let all = futures::future::join_all(texts.iter().map(|t| pool.embed_query(t))).await;
+            let elapsed = started.elapsed();
+            assert!(all.iter().all(|v| v.as_ref().unwrap()[2] == 6.0));
+            assert!(
+                elapsed < Duration::from_millis(200),
+                "hedge={hedge:?} 第 {round} 轮并发 {elapsed:?}"
+            );
+        }
+        assert_eq!((m1.calls(), m3.calls(), sf.calls()), (0, 0, 20));
+        assert!(no_hedge(&pool));
+    }
+}
+
+#[tokio::test]
+async fn cancelled_hedge_does_not_slow_later_requests() {
+    // 对冲方输掉被取消：之后的请求照常 ≈100 毫秒，被取消的一方名额已释放、没有失败与冷却。
+    let (m1, m3, sf, pool) = production_like(Some(250)).await;
+    sf.set_latency_ms(600);
+    let started = Instant::now();
+    let v = pool.embed_query("slow").await.unwrap();
+    assert_eq!(v[2], 6.0, "主请求 600 毫秒先于 moark（250 + 800 毫秒）返回");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(590) && elapsed < Duration::from_millis(800),
+        "{elapsed:?}"
+    );
+    assert_eq!(m1.calls() + m3.calls(), 1, "只对冲一次");
+    sf.set_latency_ms(0);
+    for i in 0..6 {
+        let started = Instant::now();
+        pool.embed_query(&format!("after{i}")).await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(95) && elapsed < Duration::from_millis(200),
+            "第 {i} 次 {elapsed:?}"
+        );
+    }
+    assert_eq!(m1.calls() + m3.calls(), 1, "之后的请求不再对冲");
+    for s in pool.channel_stats() {
+        assert_eq!((s.in_flight, s.failures), (0, 0), "{s:?}");
+        assert_eq!(s.cooldown_seconds, 0.0, "{s:?}");
+    }
+    let h = hedge_counts(&pool);
+    assert_eq!((h[2].triggered, h[2].primary_won), (1, 1));
+    assert_eq!(h[0].sent + h[1].sent, 1);
+}
+
+#[tokio::test]
+async fn cancelled_primary_releases_its_only_slot() {
+    // 主渠道只允许 1 个在途：对冲方胜出、主请求被取消后，名额立刻释放，下一条查询仍走主渠道且不慢，
+    // 不会因为名额被占而借用备用渠道。
+    let (a, b) = (Mock::tagged(1000, 1), Mock::tagged(50, 2));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 1, &base_a, "m");
+    ca.max_concurrency = 1;
+    let pool = embed_pool(vec![ca, embed_channel(2, 2, &base_b, "m")])
+        .with_query_hedge(Some(Duration::from_millis(100)));
+    let started = Instant::now();
+    let v = pool.embed_query("slow").await.unwrap();
+    assert_eq!(v[2], 2.0, "对冲方胜出");
+    assert!(started.elapsed() < Duration::from_millis(400));
+    assert_eq!(
+        pool.channel_stats()[0].in_flight,
+        0,
+        "被取消的主请求已释放名额"
+    );
+    a.set_latency_ms(30);
+    for i in 0..4 {
+        let started = Instant::now();
+        let v = pool.embed_query(&format!("next{i}")).await.unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(v[2], 1.0, "第 {i} 次仍走主渠道");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "第 {i} 次 {elapsed:?}"
+        );
+    }
+    assert_eq!((a.calls(), b.calls()), (5, 1));
 }
