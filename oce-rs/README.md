@@ -219,6 +219,40 @@ docker compose up -d --build
   `recent_segments` 给出最近 512 次检索送重排的候选数与输入量、拆分子问题数与最慢一路、查询嵌入、exact 执行情况的 p50/p95；
   `/admin/reports/storage` 给出进程内存、glibc 堆（在用 / 空闲 / 可归还）、SQLite 内存与两张向量表的分项内存。
 
+### 索引清理（GC）
+
+**默认每天自动清理一次 30 天没被使用的索引**（服务启动 10 分钟后跑第一轮）。「使用」指同步（客户端推进 checkpoint 链）
+或检索（检索请求带 checkpoint 时刷新这条链的 `last_used_at`，同一条链约 10 分钟最多写一次，后台写、不阻塞检索）。
+
+- 链：`max(最后同步, 最后检索使用)` 早于 TTL 的链被删除（只删工作集记录，不影响其它链）。
+- blob（文件的切块、符号与向量）：`last_seen`（最后上传或随所在链同步的时间）早于 TTL，**且不被任何存活链引用**时才删除。
+  只检索、长期不同步的工作区，链本身存活，它的文件一个都不会删；多条链共享的文件只要还有一条链存活就保留。
+  队列里正在嵌入的 blob 跳过。删除分批（每批一个短写事务，批间暂停让出写锁），删前在同一事务里复核引用与 `last_seen`。
+- 被清理的工作区再次使用时服务端对旧 checkpoint 返回 404，oce-client 会自动重建链、只补传服务端缺失的文件。
+- 升级宽限：迁移 0008 把已有链的 `last_used_at` 回填为迁移时间（迁移前没有检索使用记录），升级后头 `GC_TTL_DAYS`
+  天自动清理不会删任何已有链；确定不要的旧链用下面的按链删除立即清理。
+
+| 环境变量 | 默认 | 说明 |
+|---|---|---|
+| `GC_AUTO_INTERVAL_HOURS` | 24 | 自动清理间隔小时数；0 = 关闭自动清理 |
+| `GC_TTL_DAYS` | 30 | 多少天没被使用算过期；0 = 关闭自动清理 |
+| `GC_AUTO_INITIAL_DELAY_SECONDS` | 600 | 启动后首次自动清理前等待的秒数 |
+| `GC_BATCH_SIZE` | 500 | 每批（一个写事务）最多删除的 blob 数（手动 GC 与按链删除同样适用） |
+
+运维接口（运维 key）：
+
+- `POST /admin/gc` `{"ttl_days":30,"dry_run":true,"limit":1000}`：手动清理，规则同上；`dry_run` 默认 true，`limit` 为本次最多检查的过期 blob 数。
+  响应在原有字段外新增 `deletable_vectors` / `deleted_vectors`（片段向量条数，按切块关联行计）、`batches`、`elapsed_ms`。
+- `GET /admin/chains`：列出全部链（`chain_id`、`version`、`total_blobs` 成员数、`created_at`、`updated_at` 最后同步、
+  `last_used_at` 最后检索使用、`last_active_at`、自动清理开启时的 `expires_at`）。
+- `POST /admin/chains/delete` `{"chain_ids":["<chain_id 或 checkpoint 令牌>"],"dry_run":true}`：删除指定链（一次最多 100 条），
+  再删只属于这些链的 blob（仍被其它链引用的不删）；返回找到 / 删除的链数、不存在的链 ID、可删 / 已删的 blob 与向量数。
+  `dry_run` 默认 true，先看结果再带 `"dry_run":false` 执行。
+- `GET /admin/reports/index-inventory` 新增 `gc` 字段：自动清理是否开启、间隔、TTL、是否正在运行、下次运行时间与最近一次自动清理的结果
+  （只在内存里，重启清零）；每轮结果同时写 info 日志「索引自动清理完成」。
+
+会删数据的清理（手动 GC、按链删除、自动清理）同一时刻只有一个，冲突时手动接口返回 409、自动清理跳过本轮；dry_run 不受限。
+
 与 Python 版行为不同之处：
 
 - **个人模式向量库**：用嵌入式向量文件 `oce_vectors.db` 替代 Milvus Lite（Python 版同进程累积占用大量内存）。
@@ -227,6 +261,8 @@ docker compose up -d --build
 - **修正的 Python 版已知问题**（方案 §5.4）：checkpoint 版本条件更新、LLM 重排候选不再被提前截到 10 条、
   路径索引校验 blob_name 且空 scope 返回空、始终校验 LLM 证书、同一查询请求内 embedding 缓存且 dense/exact 并发召回、
   符号只在切块后提取一次、`MONITORING_FLUSH_MAX_BUFFER` 按文档语义实现。
+- **GC 不再误删在用的索引**：Python 版链只按最后同步时间过期、blob 只看 `last_seen`，只检索不同步满 30 天的工作区会被整个删掉；
+  这里链按同步与检索使用中较晚者过期，blob 必须不被任何存活链引用才删（迁移 0008 新增 `chains.last_used_at`）。
 
 ## 测试
 
