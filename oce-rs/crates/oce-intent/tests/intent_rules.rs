@@ -189,6 +189,23 @@ fn symbol_extraction_rules() {
     assert!(extract_symbols("Where is 1parse_config defined?").is_empty());
 }
 
+/// 第六轮 openidea Q03 / Q24 的诊断样例：问句里有「实现」这类符号动作词时，全大写缩写（SSH、SFTP、TODO）按驼峰规则
+/// 被当作代码标识符，意图判为 Symbol（走内容分支、不走路径分支）；exact 再连同小写变体去查 `ssh`、`sftp`、`todo`。
+#[test]
+fn uppercase_acronyms_become_exact_identifiers() {
+    let q03 = "SSH 连接里 SFTP 文件传输的实现在哪个文件？";
+    assert_eq!(extract_symbols(q03), ["SSH", "SFTP"]);
+    assert_eq!(intent(q03), Q::Symbol);
+    assert!(!should_use_path_index(q03));
+    let q24 = "前端 TODO 工具窗口在哪里实现？";
+    assert_eq!(extract_symbols(q24), ["TODO"]);
+    assert_eq!(intent(q24), Q::Symbol);
+    // 同一批里的 Q30 也一样（`Shell` 只有一个大写字母，不算驼峰）。
+    assert_eq!(extract_symbols("SSH 会话中远程 Shell 的实现在哪里？"), ["SSH"]);
+    // 没有符号动作词时不扫裸驼峰（Q01 的 PAC、HTTP）。
+    assert!(extract_symbols("HTTP 客户端里 PAC 代理自动配置脚本是怎么解析的？").is_empty());
+}
+
 #[test]
 fn symbols_adjacent_to_chinese() {
     let cases = [
