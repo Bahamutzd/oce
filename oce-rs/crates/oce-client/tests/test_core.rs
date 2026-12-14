@@ -965,3 +965,85 @@ fn rescan_signal_works_when_gitignore_is_symlink_outside_workspace() {
         "溢出重扫后新增文件必须被跟踪"
     );
 }
+
+/// 缺失成员超过一次响应上限（`missing_has_more`）：客户端补传并等就绪后再发 checkpoint 取下一批，
+/// 直到全部就绪才提交本地同步结果。
+#[test]
+fn checkpoint_missing_members_are_paged_until_all_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..6 {
+        fs::write(dir.path().join(format!("f{i}.py")), format!("content-{i}-{i}")).unwrap();
+    }
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.sync().unwrap();
+    let names: Vec<String> = current_blob_names(&context).into_iter().collect();
+    {
+        let mut state = api.state.lock().unwrap();
+        for n in &names[..4] {
+            state.known.remove(n);
+        }
+        state.report_missing = true;
+        state.report_limit = Some(2);
+    }
+    fs::write(dir.path().join("new.py"), "brand-new-content").unwrap();
+    let calls_before = api.state.lock().unwrap().checkpoint_calls.len();
+    let result = context.sync().unwrap();
+    let all = current_blob_names(&context);
+    let state = api.state.lock().unwrap();
+    assert_eq!(state.known, all, "4 个缺失成员分两批全部补传");
+    assert!(
+        state.checkpoint_calls.len() >= calls_before + 3,
+        "推进 + 至少两次重新核验: {}",
+        state.checkpoint_calls.len()
+    );
+    assert!(result.uploaded_blob_names.len() >= 5);
+    drop(state);
+    assert_eq!(
+        context.snapshot().unwrap().checkpoint_id,
+        result.checkpoint_id
+    );
+}
+
+/// 增量推进成功后补传失败：本地 checkpoint 持久失效，之后文件改回旧状态也不会沿用旧 token（服务端已是新名单），
+/// 下次同步按全量名单重建链。
+#[test]
+fn failed_repair_after_advance_invalidates_local_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_files(dir.path());
+    let api = FakeApi::default();
+    let mut context = open(dir.path(), &api, options());
+    context.sync().unwrap();
+    let names = current_blob_names(&context);
+    let lost = names.iter().next().unwrap().clone();
+    {
+        let mut state = api.state.lock().unwrap();
+        state.known.remove(&lost);
+        state.report_missing = true;
+        // 新文件 c.py 的上传是下一次调用，补传 `lost` 是再下一次：让补传失败。
+        state.fail_upload_on_call = Some(state.upload_counter + 1);
+    }
+    fs::write(dir.path().join("c.py"), "ccc-ccc-ccc").unwrap();
+    assert!(context.sync().is_err(), "补传失败");
+    assert_eq!(
+        context.snapshot().unwrap().checkpoint_id,
+        None,
+        "本地 checkpoint 已失效"
+    );
+    // 文件改回旧状态：差集为空也不能沿用旧 token。
+    fs::remove_file(dir.path().join("c.py")).unwrap();
+    {
+        let mut state = api.state.lock().unwrap();
+        state.fail_upload_on_call = None;
+        state.report_missing = false;
+    }
+    let calls_before = api.state.lock().unwrap().checkpoint_calls.len();
+    let result = context.sync().unwrap();
+    assert!(result.checkpoint_id.is_some());
+    let state = api.state.lock().unwrap();
+    let rebuild = &state.checkpoint_calls[calls_before];
+    assert!(rebuild.0.is_none(), "按全量名单新建链: {rebuild:?}");
+    let current = current_blob_names(&context);
+    assert!(state.checkpoint_members.is_superset(&current));
+    assert!(state.known.is_superset(&current), "缺失的 blob 在重建时重新上传");
+}

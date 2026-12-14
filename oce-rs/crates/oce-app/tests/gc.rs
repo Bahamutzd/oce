@@ -494,3 +494,22 @@ async fn find_missing_hit_protects_blob_until_checkpoint() {
         .unwrap();
     assert!(next.missing_blob_names.is_empty());
 }
+
+/// 缺失成员超过一次响应的上限（5000）时带 `missing_has_more`，只列前 5000 个（按名字升序）。
+#[tokio::test]
+async fn checkpoint_reports_has_more_beyond_limit() {
+    let env = Env::new(|_| {}).await;
+    let names: Vec<String> = (0..5001).map(|i| format!("{i:064x}")).collect();
+    let done = env.api().checkpoint(None, names.clone(), vec![]).await.unwrap();
+    assert_eq!(done.missing_blob_names.len(), 5000);
+    assert!(done.missing_has_more);
+    assert_eq!(done.missing_blob_names[0], names[0]);
+    // 恰好 5000 个时没有更多。
+    let done = env
+        .api()
+        .checkpoint(None, names[..5000].to_vec(), vec![])
+        .await
+        .unwrap();
+    assert_eq!(done.missing_blob_names.len(), 5000);
+    assert!(!done.missing_has_more);
+}

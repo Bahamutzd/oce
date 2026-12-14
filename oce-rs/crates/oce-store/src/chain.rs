@@ -322,13 +322,15 @@ impl ChainRepository for SqlChainRepository {
         Ok(Some(members))
     }
 
-    /// 走 `chain_members` 主键（chain_id 前缀）与 `blobs` 主键逐行探测，只读；4.5 万成员的链约几十毫秒，
-    /// 远小于同一事务里 `touch_members` 的整链 UPDATE。
+    /// 需要客户端处理的成员：blobs 表里没有的，以及虽已登记但状态不是 `ready` 的（`pending` / `error`：
+    /// 例如查缺之后被清理、又被别的上传请求重新登记却没嵌入成功）。走 `chain_members` 主键（chain_id 前缀）与
+    /// `blobs` 主键逐行探测，只读；4.5 万成员的链约几十毫秒，远小于同一事务里 `touch_members` 的整链 UPDATE。
     async fn missing_members(&self, chain_id: &str, limit: i64) -> OceResult<Vec<String>> {
         acquire!(self.shared, conn);
         on!(&mut conn, |c, Db| {
             let rows = qb!(Db; "SELECT cm.blob_name FROM chain_members cm WHERE cm.chain_id = {} \
-                                AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.blob_name = cm.blob_name) \
+                                AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.blob_name = cm.blob_name \
+                                AND b.status = 'ready') \
                                 ORDER BY cm.blob_name LIMIT {}"; chain_id, limit)
             .build()
             .fetch_all(&mut *c)

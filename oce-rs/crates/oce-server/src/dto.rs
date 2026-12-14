@@ -126,6 +126,9 @@ pub struct CheckpointBlobsResponse {
     /// 为空时不输出，响应与原来逐字相同（旧客户端忽略这个字段）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_blob_names: Vec<String>,
+    /// 需要处理的成员还有更多（超出一次响应的上限）：为假时不输出。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub missing_has_more: bool,
 }
 
 #[derive(Debug, Serialize)]

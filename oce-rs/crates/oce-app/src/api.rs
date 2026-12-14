@@ -65,6 +65,9 @@ pub struct CheckpointResult {
     /// 链里登记了、服务端却没有的 blob（例如查缺之后、checkpoint 之前被清理掉），按名字升序、有上限。
     /// 客户端应补传这些文件（名字已在链里，上传后即可检索）；通常为空，HTTP 响应里为空时不出现。
     pub missing_blob_names: Vec<String>,
+    /// 需要处理的成员超过一次响应的上限（`missing_blob_names` 只是前一部分）：客户端补传并等就绪后应再发一次
+    /// checkpoint 取下一批，直到为空且无更多。
+    pub missing_has_more: bool,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -34,6 +34,7 @@ const SYNC_EMBED_BLOB_BATCH: usize = 32;
 const SEEN_REFRESH_AFTER_SECS: i64 = 3600;
 /// checkpoint 响应里最多列出多少个缺失成员（客户端补传后，下一次 checkpoint 会列出其余的）。
 const MISSING_MEMBERS_LIMIT: i64 = 5000;
+// 超出上限时响应带 `missing_has_more`，客户端补传并等就绪后再发一次 checkpoint 取下一批。
 
 /// 与 ACE 客户端一致的内容地址：`sha256(path + content)` 小写 hex。
 pub fn compute_blob_name(path: &str, content: &str) -> String {
@@ -202,7 +203,7 @@ impl RetrievalService {
         checkpoint_id: Option<&str>,
         added: &[String],
         deleted: &[String],
-    ) -> OceResult<(String, Vec<String>)> {
+    ) -> OceResult<(String, Vec<String>, bool)> {
         let uow = self.uow_factory.begin().await?;
         let (chain_id, version) = match checkpoint_id.filter(|c| !c.is_empty()) {
             None => {
@@ -233,12 +234,15 @@ impl RetrievalService {
             }
         };
         uow.chains().touch_members(&chain_id).await?;
-        let missing = uow
+        // 多取一个判断是否还有更多：超出上限的部分由客户端补传后再发 checkpoint 取下一批。
+        let mut missing = uow
             .chains()
-            .missing_members(&chain_id, MISSING_MEMBERS_LIMIT)
+            .missing_members(&chain_id, MISSING_MEMBERS_LIMIT + 1)
             .await?;
+        let has_more = missing.len() as i64 > MISSING_MEMBERS_LIMIT;
+        missing.truncate(MISSING_MEMBERS_LIMIT as usize);
         uow.commit().await?;
-        Ok((format!("{chain_id}:{version}"), missing))
+        Ok((format!("{chain_id}:{version}"), missing, has_more))
     }
 
     /// 查缺命中（返回「已存在」）的 ready blob 刷新 `last_seen`：客户端据此不再上传它们，接着要等别的文件
@@ -503,12 +507,13 @@ impl RetrievalApi for RetrievalService {
         added_blobs: Vec<String>,
         deleted_blobs: Vec<String>,
     ) -> OceResult<CheckpointResult> {
-        let (new_checkpoint_id, missing_blob_names) = self
+        let (new_checkpoint_id, missing_blob_names, missing_has_more) = self
             .apply_checkpoint(checkpoint_id.as_deref(), &added_blobs, &deleted_blobs)
             .await?;
         Ok(CheckpointResult {
             new_checkpoint_id,
             missing_blob_names,
+            missing_has_more,
         })
     }
 

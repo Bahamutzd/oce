@@ -135,6 +135,8 @@ pub struct CheckpointResult {
     /// 服务端（Rust 版）在链里登记了、却已不存在的 blob（例如查缺之后、checkpoint 之前被清理掉）。
     /// 客户端补传这些文件即可；旧服务端与 Python 版不返回这个字段（为空）。
     pub missing_blob_names: Vec<String>,
+    /// 还有更多需要处理的成员（响应只列了前一部分）：补传并等就绪后再发一次 checkpoint 取下一批。
+    pub missing_has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

@@ -232,8 +232,9 @@ pub trait ChainRepository: Send + Sync {
         gc_unsupported()
     }
 
-    /// 链里已登记的成员中，在 blobs 表里不存在的名字（按名字升序，最多 `limit` 个）。checkpoint 提交时用：
-    /// 查缺之后、checkpoint 之前被清理掉的 blob 会作为 `missing_blob_names` 返回给客户端补传。
+    /// 链里已登记的成员中，在 blobs 表里不存在、或状态不是 `ready`（`pending` / `error`）的名字
+    /// （按名字升序，最多 `limit` 个）。checkpoint 提交时用：查缺之后、checkpoint 之前被清理掉（或被重新登记却没嵌入成功）
+    /// 的 blob 会作为 `missing_blob_names` 返回给客户端补传并等就绪。
     /// 默认不检查（返回空）。
     async fn missing_members(&self, _chain_id: &str, _limit: i64) -> OceResult<Vec<String>> {
         Ok(Vec::new())

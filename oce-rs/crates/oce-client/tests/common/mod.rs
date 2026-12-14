@@ -158,6 +158,8 @@ pub struct FakeState {
     pub retrieve_calls: Vec<Option<String>>,
     /// 像 Rust 服务端那样在 checkpoint 响应里列出链里有、服务端却没有的 blob（`missing_blob_names`）。
     pub report_missing: bool,
+    /// 缺失成员一次最多列出这么多个（超出时置 `missing_has_more`）；`None` = 不限。
+    pub report_limit: Option<usize>,
 }
 
 #[derive(Default, Clone)]
@@ -282,7 +284,7 @@ impl BlobApi for FakeApi {
             format!("{prefix}:2")
         };
         state.checkpoint_id = Some(next.clone());
-        let missing_blob_names = if state.report_missing {
+        let mut missing_blob_names: Vec<String> = if state.report_missing {
             state
                 .checkpoint_members
                 .iter()
@@ -292,9 +294,17 @@ impl BlobApi for FakeApi {
         } else {
             Vec::new()
         };
+        let mut missing_has_more = false;
+        if let Some(limit) = state.report_limit
+            && missing_blob_names.len() > limit
+        {
+            missing_blob_names.truncate(limit);
+            missing_has_more = true;
+        }
         Ok(CheckpointResult {
             new_checkpoint_id: next,
             missing_blob_names,
+            missing_has_more,
         })
     }
 

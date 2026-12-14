@@ -427,3 +427,42 @@ async fn missing_members_lists_unregistered_names() {
     );
     uow.commit().await.unwrap();
 }
+
+/// 已登记但状态不是 `ready`（`pending` / `error`）的成员也要列出：客户端据此补传并等就绪。
+#[tokio::test]
+async fn missing_members_include_non_ready_blobs() {
+    let pool = sqlite_pool().await;
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    save_blobs(&*uow, &[(1, Utc::now()), (2, Utc::now()), (3, Utc::now())]).await;
+    let a = uow
+        .chains()
+        .create(&[bname(1), bname(2), bname(3)])
+        .await
+        .unwrap();
+    uow.commit().await.unwrap();
+    let DbPool::Sqlite(sp) = &pool else {
+        unreachable!()
+    };
+    sqlx::query("UPDATE blobs SET status = 'pending' WHERE blob_name = ?")
+        .bind(bname(2))
+        .execute(sp)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE blobs SET status = 'error' WHERE blob_name = ?")
+        .bind(bname(3))
+        .execute(sp)
+        .await
+        .unwrap();
+    let uow = factory.begin().await.unwrap();
+    let mut want = vec![bname(2), bname(3)];
+    want.sort();
+    assert_eq!(
+        uow.chains()
+            .missing_members(&a.chain_id, 100)
+            .await
+            .unwrap(),
+        want
+    );
+    uow.commit().await.unwrap();
+}

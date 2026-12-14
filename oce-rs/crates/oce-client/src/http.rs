@@ -275,6 +275,7 @@ impl BlobApi for OceHttpClient {
             Some(new_checkpoint_id) => Ok(CheckpointResult {
                 new_checkpoint_id,
                 missing_blob_names: string_list(&mut data, "missing_blob_names"),
+                missing_has_more: data.get("missing_has_more").is_some_and(python_truthy),
             }),
             None => Err(ClientError::Value(
                 "'new_checkpoint_id' missing from checkpoint-blobs response".to_string(),

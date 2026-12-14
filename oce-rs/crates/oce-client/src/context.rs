@@ -116,6 +116,8 @@ fn is_pending_removal_row(row: &ReconcileRow, synced_generation: i64) -> bool {
 /// 单文件增量对账时串行与并行无可测差别，小批量走串行只是省去建线程。
 const HASH_WORKERS_MAX: usize = 8;
 const HASH_SERIAL_BELOW: usize = 4;
+/// checkpoint 缺失成员的「补传 → 重新核验」最多循环这么多轮（每轮至多 5000 个成员），超过则报错、本地 checkpoint 失效。
+const MAX_REPAIR_ROUNDS: usize = 64;
 
 fn hash_worker_count(files: usize) -> usize {
     if files < HASH_SERIAL_BELOW {
@@ -408,8 +410,13 @@ impl RetrievalLease {
                 if added.is_empty() && deleted.is_empty() {
                     token.to_string()
                 } else {
-                    match self.core.api.checkpoint(Some(token), &added, &deleted) {
-                        Ok(result) => result.new_checkpoint_id,
+                    match self
+                        .core
+                        .api
+                        .checkpoint(Some(token), &added, &deleted)
+                        .and_then(|result| self.core.settle_checkpoint(result, false))
+                    {
+                        Ok((checkpoint_id, _)) => checkpoint_id,
                         Err(error) => {
                             // 推进失败时提交结果不确定（超时、连接断开、5xx：服务端可能已经推进了链，只是响应丢了）。
                             // 本地若仍记着旧成员与旧 token，祖先之后回到旧名单时差集为空、继续用这个 token，
@@ -428,10 +435,9 @@ impl RetrievalLease {
                         "ancestor checkpoint no longer exists on the server".into(),
                     ));
                 }
-                self.core
-                    .api
-                    .checkpoint(None, &names, &[])?
-                    .new_checkpoint_id
+                let result = self.core.api.checkpoint(None, &names, &[])?;
+                // 新链还没记进 `subset`：补传失败时下次本来就会重建。
+                self.core.settle_checkpoint(result, false)?.0
             }
         };
         subset.checkpoint_id = Some(token.clone());
@@ -1293,6 +1299,10 @@ impl Core {
         let to_upload_sorted: Vec<String> = to_upload.iter().cloned().collect();
         self.wait_ready(&to_upload_sorted, None)?;
 
+        // 增量推进已有链：之后任何一步失败（补传、等就绪、再核验）都要让本地 checkpoint 持久失效。
+        // 服务端这时已经是新名单，本地却还记着旧名单与旧 token；之后文件改回旧状态时差集为空、继续用旧 token，
+        // 而服务端不看 token 版本，实际检索的是已推进的新名单。失效后下次同步按全量名单重建链。
+        let mut advanced = false;
         let committed = if rebuild {
             self.api.checkpoint(None, &current_names, &[])?
         } else {
@@ -1308,11 +1318,18 @@ impl Core {
                         &plan.delta.added_blobs,
                         &plan.delta.deleted_blobs,
                     ) {
-                        Ok(result) => result,
+                        Ok(result) => {
+                            advanced = true;
+                            result
+                        }
                         Err(error) if error.status_code() == Some(404) => {
                             return Ok(Pushed::ChainLost { uploaded });
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            // 提交结果不确定（超时、连接断开、5xx：服务端可能已经推进、只是响应丢了），同样让本地失效。
+                            let _ = self.state.set_meta("checkpoint_id", None);
+                            return Err(error);
+                        }
                     }
                 }
                 Some(id) => CheckpointResult {
@@ -1325,22 +1342,72 @@ impl Core {
                 }
             }
         };
-        // 链里登记了、服务端却已没有的 blob（查缺之后、checkpoint 之前被服务端清理掉）：名字已在链里，
-        // 补传本地还有的这些文件并等就绪即可，不必再推进链。本地已没有记录的名字跳过（下一次同步会按删除处理）。
-        if !committed.missing_blob_names.is_empty() {
-            let missing: BTreeSet<String> = committed.missing_blob_names.iter().cloned().collect();
-            let batches = self.plan_upload_batches(&missing, false)?;
-            let repaired = self.upload_batches(&batches)?;
-            let repaired_sorted: Vec<String> = repaired.iter().cloned().collect();
-            self.wait_ready(&repaired_sorted, None)?;
-            uploaded.extend(repaired_sorted);
-            uploaded.sort_unstable();
-            uploaded.dedup();
+        // 链里登记了、服务端却没有（或没就绪）的成员（查缺之后、checkpoint 之前被服务端清理掉，或被重新登记却没嵌入成功）：
+        // 补传本地还有的文件、等就绪，再发 checkpoint 重新核验，直到本次全部成员都就绪才算完成。
+        match self.settle_checkpoint(committed, true) {
+            Ok((checkpoint_id, repaired)) => {
+                uploaded.extend(repaired);
+                uploaded.sort_unstable();
+                uploaded.dedup();
+                Ok(Pushed::Done {
+                    uploaded,
+                    checkpoint_id,
+                })
+            }
+            Err(error) => {
+                if advanced {
+                    let _ = self.state.set_meta("checkpoint_id", None);
+                }
+                Err(error)
+            }
         }
-        Ok(Pushed::Done {
-            uploaded,
-            checkpoint_id: committed.new_checkpoint_id,
-        })
+    }
+
+    /// 处理 checkpoint 响应里的缺失成员（服务端没有、或状态不是 ready）并循环核验：补传本地还有记录的文件、等就绪，
+    /// 再对同一条链发一次不带变更的 checkpoint 取下一批（响应只列前 5000 个，`missing_has_more` 表示还有），
+    /// 直到响应里没有缺失成员且没有更多为止。本地已没有记录的名字跳过（下一次同步会按删除处理）；
+    /// 但它们占满一页且还有更多时，把它们从链里删掉，保证分页向前推进。返回最终的 checkpoint 与补传过的名字。
+    /// `gate`：每次推进是否取 `ChainGate` 写闸。超过 [`MAX_REPAIR_ROUNDS`] 轮仍不收敛时报错（调用方让本地 checkpoint 失效、下次重建）。
+    fn settle_checkpoint(
+        &self,
+        first: CheckpointResult,
+        gate: bool,
+    ) -> ClientResult<(String, BTreeSet<String>)> {
+        let mut repaired_all: BTreeSet<String> = BTreeSet::new();
+        let mut current = first;
+        for _ in 0..MAX_REPAIR_ROUNDS {
+            if current.missing_blob_names.is_empty() && !current.missing_has_more {
+                return Ok((current.new_checkpoint_id, repaired_all));
+            }
+            let missing: BTreeSet<String> = current.missing_blob_names.iter().cloned().collect();
+            let local = self.state.present_blob_entries(&missing)?;
+            let unrepairable: Vec<String> = missing
+                .iter()
+                .filter(|n| !local.contains_key(n.as_str()))
+                .cloned()
+                .collect();
+            let repairable = missing.len() - unrepairable.len();
+            if repairable == 0 && !current.missing_has_more {
+                // 剩下的都是本地没有记录的名字：保持原有行为（跳过）。
+                return Ok((current.new_checkpoint_id, repaired_all));
+            }
+            if repairable > 0 {
+                let batches = self.plan_upload_batches(&missing, false)?;
+                let repaired = self.upload_batches(&batches)?;
+                let repaired_sorted: Vec<String> = repaired.iter().cloned().collect();
+                self.wait_ready(&repaired_sorted, None)?;
+                repaired_all.extend(repaired);
+            }
+            let deleted: &[String] = if repairable == 0 { &unrepairable } else { &[] };
+            // 推进已有链期间等在途检索租约结束（见 `ChainGate`）；子集链在检索租约（读）内推进、不能再取写闸。
+            let _writer = gate.then(|| self.chain_gate.write());
+            current = self
+                .api
+                .checkpoint(Some(&current.new_checkpoint_id), &[], deleted)?;
+        }
+        Err(ClientError::State(
+            "checkpoint missing members did not converge".into(),
+        ))
     }
 
     /// 按 Python 的规则把要上传的 blob 切批（≤max_upload_blobs 个、≤max_upload_bytes 字节），
