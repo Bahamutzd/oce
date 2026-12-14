@@ -276,6 +276,32 @@ async fn downgrade_inspects_vector_file_for_real() {
     assert!(err.to_string().contains("找不到向量库文件"), "{err}");
     std::fs::rename(&moved, &file).unwrap();
 
+    // 配错向量库路径：正常启动会建出一个空向量库（状态 local、没有空正文行），旧版本启动后 dense 索引为空。
+    // 必须拒绝（元数据库有就绪切块的 blob，向量库里没有对应向量）。
+    std::fs::rename(&file, &moved).unwrap();
+    let url = format!("sqlite+aiosqlite:///{}", file.display());
+    let pool = oce_db::connect(&url, 1, 0).await.unwrap();
+    let DbPool::Sqlite(sqlite) = &pool else {
+        panic!()
+    };
+    sqlx::query("CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, blob_name TEXT NOT NULL, content TEXT NOT NULL)")
+        .execute(sqlite)
+        .await
+        .unwrap();
+    pool.close().await;
+    let plan = downgrade(&s, false).await.unwrap();
+    assert!(
+        plan.blocker.as_deref().unwrap_or("").contains("覆盖率"),
+        "{:?}",
+        plan.blocker
+    );
+    let err = downgrade(&s, true).await.unwrap_err();
+    assert!(err.to_string().contains("覆盖率"), "{err}");
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", file.display()));
+    }
+    std::fs::rename(&moved, &file).unwrap();
+
     // 记录的状态是 local，但有空正文行（历史错误状态）：同样拒绝，且不改元数据库。
     let url = format!("sqlite+aiosqlite:///{}", file.display());
     let pool = oce_db::connect(&url, 1, 0).await.unwrap();

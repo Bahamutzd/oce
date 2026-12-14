@@ -94,6 +94,13 @@ pub async fn downgrade(settings: &Settings, apply: bool) -> OceResult<DowngradeO
                 }
             }
         }
+        // 向量库必须确实是这个元数据库的向量：身份不符、空库 / 缺表、或就绪 blob 的向量覆盖率不足都拒绝。
+        if check.is_some()
+            && let Ok(DbTarget::Sqlite(Some(meta))) = parse_db_url(&settings.database.url)
+            && let Some(why) = oce_vector::verify_vector_matches_meta(&file, &meta)?
+        {
+            reasons.push(why);
+        }
         let blocker = (!reasons.is_empty()).then(|| reasons.join("；"));
         (Some(file), state, blocker)
     };

@@ -403,6 +403,11 @@ pub struct VectorContentStat {
     pub missing_rows: i64,
     /// 本进程补回正文时删掉的孤儿行（blob 已不在元数据库里，例如清理时元数据删了、向量没删成）。
     pub orphan_rows_deleted: i64,
+    /// 首次绑定元数据库没有通过（向量库与当前元数据库关联核验不过、元数据库身份写不进去等）时的原因；
+    /// 此时保持 `local`、不去正文、不清孤儿，服务照常启动。
+    pub bind_blocked: Option<String>,
+    /// 启动时没有做孤儿清理的原因（身份未确认、孤儿比例超过安全阈值、出错等）；做了清理或无需清理时为 null。
+    pub sweep_skipped: Option<String>,
 }
 
 /// 进程内存分项（Linux `/proc/self/status`，字节）。

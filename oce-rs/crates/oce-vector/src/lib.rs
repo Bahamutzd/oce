@@ -17,7 +17,9 @@ use oce_config::MilvusSettings;
 use oce_core::OceResult;
 use oce_core::ports::{PathSearchStore, SearchStore, VectorIndex};
 
-pub use content_state::{VectorDowngradeCheck, inspect_for_downgrade, read_content_state};
+pub use content_state::{
+    VectorDowngradeCheck, inspect_for_downgrade, read_content_state, verify_vector_matches_meta,
+};
 pub use embedded::{ContentOptions, EmbeddedVectorStore, VacuumGate};
 pub use milvus::MilvusRestStore;
 

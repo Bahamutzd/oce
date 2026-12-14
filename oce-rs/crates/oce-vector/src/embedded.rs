@@ -87,12 +87,21 @@ const CONTENT_SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 pub(crate) const META_STATE: &str = "content_state";
 const META_CURSOR: &str = "content_cursor";
 const META_VACUUM: &str = "content_vacuum";
-/// 补回正文这一遍累计遇到的「元数据库里找不到正文、blob 却仍登记在元数据库里」的行数（与游标同事务更新）。
+/// 旧版本留下的「补回时累计缺正文行数」键：现在以事务内实际剩余的空正文行数为准、不再累计，这里只负责清理旧键。
 const META_REFILL_MISSING: &str = "content_refill_missing";
 /// 向量库记录的去掉正文时所用元数据库的身份（见 [`meta_identity`]）：之后换成别的库、或新建的空库时拒绝继续。
-const META_DB_IDENTITY: &str = "meta_db_identity";
+pub(crate) const META_DB_IDENTITY: &str = "meta_db_identity";
+/// 首次绑定（向量库没有身份记录且非空）时的关联核验：从向量库按 blob 抽样的上限条数。
+pub(crate) const ASSOC_SAMPLE_MAX: usize = 2000;
+/// 关联核验的通过比例：抽样 blob 在当前元数据库 `blobs` 里存在的比例至少这么高才确认两库配对。
+/// 取 95% 的理由：真正配对的两库只会因为 GC 删了元数据而向量尚未删成、或上传竞态留下极少量孤儿（远低于 5%）；
+/// 配错库（新建的空库、别的实例）比例接近 0 或随机，离 95% 很远，留 5% 余量避免合法库被误拒。
+pub(crate) const ASSOC_MIN_RATIO: f64 = 0.95;
+/// 启动孤儿清理的安全阈值：孤儿行占向量库总行数超过这个比例就判定为疑似配置错误（`DB_URL` / 向量库路径指错、
+/// 元数据库被回滚等），拒绝清理并告警。正常 GC 留下的孤儿远低于 20%。
+const SWEEP_MAX_ORPHAN_RATIO: f64 = 0.20;
 /// 元数据库自己 `oce_meta` 表里的稳定实例标识（随机 UUID 形式，见 [`meta_identity`]）。
-const META_INSTANCE_ID: &str = "instance_id";
+pub(crate) const META_INSTANCE_ID: &str = "instance_id";
 
 /// 只读回读语句：按 `CONTENT_IN_BUCKETS` 的档位预先拼好（不足的用最后一个参数补齐），语句形状固定、
 /// 连接上的预编译缓存全部命中。最大档同时是单条语句的参数上限。
@@ -1062,6 +1071,8 @@ struct ContentProgress {
     /// 本进程补回正文时遇到的缺正文有效行 / 删掉的孤儿行。
     missing_rows: i64,
     orphan_rows: i64,
+    /// 本次启动没有做孤儿清理的原因（身份未确认、孤儿比例超过安全阈值、清理出错等）。
+    sweep_skipped: Option<String>,
 }
 
 /// 正文存放的运行时控制：当前状态、元数据库回读池与进度。
@@ -1075,6 +1086,8 @@ struct ContentCtl {
     vacuum_quiet: Duration,
     /// 向量库记录的元数据库身份与当前元数据库一致（或本次刚记录）：只有这时才允许删孤儿行等破坏性清理。
     identity_confirmed: bool,
+    /// 首次绑定没有通过（关联核验不过、元数据库身份写不进去等）时的原因：此时保持 `local`、不去正文、不清孤儿。
+    bind_blocked: Option<String>,
     progress: Mutex<ContentProgress>,
 }
 
@@ -1084,10 +1097,12 @@ impl ContentCtl {
         state: ContentState,
         opts: &ContentOptions,
         identity_confirmed: bool,
+        bind_blocked: Option<String>,
     ) -> Self {
         Self {
             meta,
             identity_confirmed,
+            bind_blocked,
             state: AtomicU8::new(state as u8),
             dedup: opts.dedup,
             vacuum: opts.vacuum,
@@ -1116,11 +1131,6 @@ impl ContentCtl {
 
     fn writes_content(&self) -> bool {
         self.state().writes_content()
-    }
-
-    /// 是否要做孤儿清理：正文已依赖元数据库、且元数据库身份已确认（身份未知一律不做破坏性清理）。
-    fn sweep_due(&self) -> bool {
-        self.identity_confirmed && self.meta.is_some() && self.state() != ContentState::Local
     }
 
     fn progress(&self) -> std::sync::MutexGuard<'_, ContentProgress> {
@@ -1159,6 +1169,8 @@ impl ContentCtl {
             last_error: p.last_error.clone(),
             missing_rows: p.missing_rows,
             orphan_rows_deleted: p.orphan_rows,
+            bind_blocked: self.bind_blocked.clone(),
+            sweep_skipped: p.sweep_skipped.clone(),
         }
     }
 }
@@ -1220,7 +1232,7 @@ struct BatchResult {
 
 /// 迁移一批：rowid 在 `(lo, hi]` 的行，一个写事务。去掉正文只动「元数据库里同 hash 的正文与本行逐字相同」的行
 /// （其余行保留本行正文，回读时作为退路）；补回只动元数据库里有的行，找不到正文的空正文行计入缺失（与游标同事务累计；
-/// 孤儿行不在这里删，见 `sweep_orphans`）。`last` 时同一事务里写下完成状态——补回且累计缺失大于 0 时
+/// 孤儿行不在这里删，见 `sweep_orphans`）。`last` 时同一事务里写下完成状态——补回且事务内实际还有空正文行时
 /// 不写完成，而是游标归零、保持 `refilling`：绝不在还有有效行缺正文时宣布回到 `local`。
 fn migrate_batch(
     conn: &mut rusqlite::Connection,
@@ -1304,28 +1316,19 @@ fn migrate_batch(
     }
     let mut done = last;
     let mut stalled = None;
-    if from == ContentState::Refilling {
-        let prior = kv_get(&tx, META_REFILL_MISSING)
-            .map_err(db)?
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        let mut total = prior + missing;
-        if last && total == 0 {
-            // 宣布回到 local 之前做一次全表完整性核验：不论游标之前怎么走的（例如旧版本跳过了缺失正文、
-            // 留下非零游标后升级），只要还有空正文行就不能完成——保持 refilling、游标归零重补一遍。
-            total = tx
-                .query_row("SELECT COUNT(*) FROM chunks WHERE content = ''", [], |r| {
-                    r.get(0)
-                })
-                .map_err(db)?;
-        }
-        if last && total > 0 {
+    if from == ContentState::Refilling && last {
+        // 宣布回到 local 之前以事务内实际剩余的空正文行数为准（不看累计值：补回期间 GC 可能已把缺正文的行删了，
+        // 累计的缺失数会过时；也不论游标之前怎么走的）。还有空正文行就保持 refilling、游标归零、下次启动重补。
+        let remaining: i64 = tx
+            .query_row("SELECT COUNT(*) FROM chunks WHERE content = ''", [], |r| {
+                r.get(0)
+            })
+            .map_err(db)?;
+        if remaining > 0 {
             done = false;
-            stalled = Some(total);
+            stalled = Some(remaining);
             kv_set(&tx, META_CURSOR, Some("0")).map_err(db)?;
             kv_set(&tx, META_REFILL_MISSING, None).map_err(db)?;
-        } else if !last && total > 0 {
-            kv_set(&tx, META_REFILL_MISSING, Some(&total.to_string())).map_err(db)?;
         }
     }
     if done {
@@ -1354,14 +1357,16 @@ fn migrate_batch(
 
 /// 孤儿清理一批：`table` 里 rowid 大于 `after` 的至多 `MIGRATE_BATCH_ROWS` 行，把 blob 没有登记在元数据库
 /// `blobs` 里的整个 blob 的行删掉（一个写事务），提交后（仍在写闸内）同步移出内存向量表。
-/// 返回 `(下一批的起点, 本批删掉的行数)`，没有下一批时起点为 `None`；元数据库没有 `blobs` 表（无从判断）时什么也不删、直接结束。
+/// 返回 `(下一批的起点, 本批孤儿行数（`dry` 时只数不删）, 本批扫描的行数)`，没有下一批时起点为 `None`；
+/// 元数据库没有 `blobs` 表（无从判断）时什么也不删、直接结束。
 fn sweep_batch(
     conn: &mut rusqlite::Connection,
     meta: &ReaderPool,
     mem: &RwLock<State>,
     table: &str,
     after: i64,
-) -> OceResult<(Option<i64>, i64)> {
+    dry: bool,
+) -> OceResult<(Option<i64>, i64, i64)> {
     let db = |e: rusqlite::Error| infra("清理向量库孤儿行失败", e);
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1378,13 +1383,14 @@ fn sweep_batch(
             .map_err(db)?
     };
     let Some(&(next, _)) = rows.last() else {
-        return Ok((None, 0));
+        return Ok((None, 0, 0));
     };
+    let scanned = rows.len() as i64;
     let mut names: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
     names.sort_unstable();
     names.dedup();
     let Some(present) = meta.meta_blobs(&names)? else {
-        return Ok((None, 0));
+        return Ok((None, 0, 0));
     };
     let orphans: Vec<String> = names
         .iter()
@@ -1392,6 +1398,19 @@ fn sweep_batch(
         .map(|n| (*n).to_owned())
         .collect();
     let mut deleted = 0i64;
+    if dry {
+        // 只数孤儿行（按整个 blob 计，与真正删除的口径一致），不写库。
+        let mut count = tx
+            .prepare_cached(&format!("SELECT COUNT(*) FROM {table} WHERE blob_name = ?1"))
+            .map_err(db)?;
+        for name in &orphans {
+            deleted += count.query_row([name], |r| r.get::<_, i64>(0)).map_err(db)?;
+        }
+        drop(count);
+        drop(tx);
+        let more = rows.len() as i64 >= MIGRATE_BATCH_ROWS;
+        return Ok((more.then_some(next), deleted, scanned));
+    }
     if !orphans.is_empty() {
         let mut delete = tx
             .prepare_cached(&format!("DELETE FROM {table} WHERE blob_name = ?1"))
@@ -1417,7 +1436,7 @@ fn sweep_batch(
         );
     }
     let more = rows.len() as i64 >= MIGRATE_BATCH_ROWS;
-    Ok((more.then_some(next), deleted))
+    Ok((more.then_some(next), deleted, scanned))
 }
 
 /// VACUUM 之前要等的外部条件（装配层给出，例如等启动时的符号回填跑完），见
@@ -1430,6 +1449,8 @@ struct ContentTask {
     handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// 已经拉起过（只拉起一次）。
     started: AtomicBool,
+    /// 启动孤儿清理已执行过（只执行一次）。
+    swept: AtomicBool,
     stop: AtomicBool,
     wake: tokio::sync::Notify,
     /// 正在 VACUUM 的连接的中断句柄：停机时中断（事务回滚，库里仍记着欠一次，下次启动再做）。
@@ -1493,20 +1514,6 @@ impl MigrationJob {
     /// 门控 future 只要求 `Send`，放进结构体会让 `&self` 跨 await 不再 `Send`）。
     async fn run(self, vacuum_gate: Option<VacuumGate>) {
         let state = self.ctl.state();
-        if self.ctl.sweep_due() {
-            match self.sweep_orphans().await {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(error) => {
-                    tracing::warn!("向量库孤儿清理暂停（下次启动继续）: {error}");
-                    self.ctl.progress().last_error = Some(error.to_string());
-                    if matches!(state, ContentState::Refilling) {
-                        // 孤儿没清掉就补回会把它们当成缺正文，等下次启动。
-                        return;
-                    }
-                }
-            }
-        }
         if matches!(state, ContentState::Stripping | ContentState::Refilling) {
             let migrated = self.migrate(state).await;
             *self
@@ -1547,11 +1554,14 @@ impl MigrationJob {
     }
 
     /// 孤儿清理：按 blob 在元数据库 `blobs` 里是否登记过，逐表分批删掉向量库里已没有对应 blob 的行
-    /// （例如 GC 删了元数据、向量没删成就崩溃）。每批一个写事务、持写闸，并在放闸之前同步维护内存向量表
-    /// （与正常删除同一把闸，路径向量一并清理）。返回 `Ok(false)` = 存储已释放或停机、中途退出。
-    async fn sweep_orphans(&self) -> OceResult<bool> {
+    /// （例如 GC 删了元数据、向量没删成就崩溃）。**只能在开始监听之前、没有并发 ingest / 嵌入时调用**
+    /// （[`EmbeddedVectorStore::sweep_orphans_before_serving`]）：它绕过按 blob 的嵌入闸，并发运行会与旧嵌入完成、
+    /// 重新上传形成代次错误。先只读地数一遍孤儿行占比，超过 [`SWEEP_MAX_ORPHAN_RATIO`] 判定为疑似配置错误，
+    /// 拒绝清理（`Ok(Some(原因))`）。每批一个写事务、持写闸，放闸前同步维护内存向量表。
+    /// 返回 `Ok(None)` = 已清理（或无需清理）；`Ok(Some(原因))` = 没有清理。
+    async fn sweep_orphans(&self) -> OceResult<Option<String>> {
         let Some(meta) = self.ctl.meta.clone() else {
-            return Ok(true);
+            return Ok(None);
         };
         let path = self.path.clone();
         let mut conn = Some(
@@ -1560,42 +1570,65 @@ impl MigrationJob {
                 .map_err(|e| infra("清理向量库孤儿行失败", e))?
                 .map_err(|e| infra("清理向量库孤儿行失败", e))?,
         );
-        for table in [CHUNKS_TABLE, PATHS_TABLE] {
-            let mut after = 0i64;
-            loop {
-                if self.task.stopping() {
-                    return Ok(false);
+        // 第一遍只读：数总行数与孤儿行数。第二遍才真的删。
+        let (mut total, mut orphans) = (0i64, 0i64);
+        for dry in [true, false] {
+            if !dry {
+                if total > 0 && orphans as f64 > total as f64 * SWEEP_MAX_ORPHAN_RATIO {
+                    return Ok(Some(format!(
+                        "孤儿行 {orphans} / {total}（{:.1}%）超过 {:.0}% 的安全阈值，疑似 DB_URL / 向量库路径配置错误或\
+                         元数据库被回滚，拒绝清理（向量不删）",
+                        orphans as f64 * 100.0 / total as f64,
+                        SWEEP_MAX_ORPHAN_RATIO * 100.0
+                    )));
                 }
-                let Some(alive) = self.alive.upgrade() else {
-                    return Ok(false);
-                };
-                let gate = self.gate.clone().lock_owned().await;
-                let (mut c, meta, mem) = (
-                    conn.take().expect("清理连接"),
-                    meta.clone(),
-                    self.mem.clone(),
-                );
-                let (c, result) = tokio::task::spawn_blocking(move || {
-                    let result = sweep_batch(&mut c, &meta, &mem, table, after);
-                    drop(gate);
-                    (c, result)
-                })
-                .await
-                .map_err(|e| infra("清理向量库孤儿行失败", e))?;
-                conn = Some(c);
-                drop(alive);
-                let (next, deleted) = result?;
-                if deleted > 0 && table == CHUNKS_TABLE {
-                    self.ctl.progress().orphan_rows += deleted;
+                if orphans == 0 {
+                    return Ok(None);
                 }
-                match next {
-                    Some(n) => after = n,
-                    None => break,
+            }
+            for table in [CHUNKS_TABLE, PATHS_TABLE] {
+                let mut after = 0i64;
+                loop {
+                    if self.task.stopping() {
+                        return Ok(Some("停机中断".to_owned()));
+                    }
+                    let Some(alive) = self.alive.upgrade() else {
+                        return Ok(Some("存储已释放".to_owned()));
+                    };
+                    let gate = self.gate.clone().lock_owned().await;
+                    // 取得写闸后再查一次停机标志。
+                    if self.task.stopping() {
+                        return Ok(Some("停机中断".to_owned()));
+                    }
+                    let (mut c, meta, mem) = (
+                        conn.take().expect("清理连接"),
+                        meta.clone(),
+                        self.mem.clone(),
+                    );
+                    let (c, result) = tokio::task::spawn_blocking(move || {
+                        let result = sweep_batch(&mut c, &meta, &mem, table, after, dry);
+                        drop(gate);
+                        (c, result)
+                    })
+                    .await
+                    .map_err(|e| infra("清理向量库孤儿行失败", e))?;
+                    conn = Some(c);
+                    drop(alive);
+                    let (next, found, scanned) = result?;
+                    if dry {
+                        total += scanned;
+                        orphans += found;
+                    } else if found > 0 && table == CHUNKS_TABLE {
+                        self.ctl.progress().orphan_rows += found;
+                    }
+                    match next {
+                        Some(n) => after = n,
+                        None => break,
+                    }
                 }
-                tokio::time::sleep(MIGRATE_PAUSE).await;
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
     /// 返回 `Ok(true)` = 迁移完成，`Ok(false)` = 存储已释放或停机、中途退出。
@@ -1672,11 +1705,12 @@ impl MigrationJob {
                         p.vacuum = "pending";
                     }
                     if let Some(total) = batch.stalled {
+                        p.missing_rows = total;
                         p.cursor = None;
                         p.cursor_end = None;
                         let message = format!(
                             "补回正文没有完成：{total} 行在元数据库里找不到正文，\
-                             保持 refilling，下次启动重新补一遍（其中的孤儿向量在元数据库身份确认后会先被清理）。请确认 DB_URL 指向原来的元数据库，\
+                             保持 refilling，下次启动重新补一遍（其中的孤儿向量在启动时身份确认、关联核验通过且孤儿比例不超阈值才会被清理）。请确认 DB_URL 指向原来的元数据库，\
                              或重新上传这些文件后再试"
                         );
                         p.last_error = Some(message.clone());
@@ -1948,12 +1982,100 @@ fn meta_chunks_empty(path: &Path) -> OceResult<bool> {
     Ok(any.is_none())
 }
 
+/// `98b77ac` 把迁移 1 的 `installed_on` 时间戳（形如 `2026-12-13 12:34:56`）记成了身份；本版本的身份是
+/// `xxxxxxxx-xxxx-...` 的十六进制 UUID，首段 8 位，不会与「四位年份开头」混淆。
+pub(crate) fn is_legacy_identity(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() >= 10
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// 向量库里每张表的不同 blob 名按序均匀抽样（至多 `max` 个，分布在全表）；`chunks` 空时抽 `paths`。
+/// 走 `blob_name` 索引，不读正文。
+async fn sample_blobs(pool: &SqlitePool, max: usize) -> OceResult<Vec<String>> {
+    let db = |e: sqlx::Error| infra("抽样向量库 blob 失败", e);
+    for table in [CHUNKS_TABLE, PATHS_TABLE] {
+        let names: Vec<String> =
+            sqlx::query_scalar(&format!("SELECT blob_name FROM {table} GROUP BY blob_name"))
+                .fetch_all(pool)
+                .await
+                .map_err(db)?;
+        if names.is_empty() {
+            continue;
+        }
+        let step = names.len().div_ceil(max).max(1);
+        return Ok(names.into_iter().step_by(step).collect());
+    }
+    Ok(Vec::new())
+}
+
+/// 首次绑定：向量库没有可信的元数据库身份记录时，确认两库配对并记录当前元数据库的身份。
+/// 外层 `Err` 是基础设施错误；内层 `Err(原因)` = 没有通过（调用方保持 local / 不确认身份、服务照常启动）。
+/// - 向量库为空（新装）：直接绑定；
+/// - 非空：抽样 blob 在当前元数据库 `blobs` 里存在的比例必须 ≥ [`ASSOC_MIN_RATIO`]；
+/// - 元数据库身份生成 / 写入失败、记录身份失败：都不算绑定成功。
+async fn bind_identity(pool: &SqlitePool, meta: &Path) -> OceResult<Result<(), String>> {
+    let sample = sample_blobs(pool, ASSOC_SAMPLE_MAX).await?;
+    if !sample.is_empty() {
+        let reader = ReaderPool::new(meta.to_path_buf());
+        let names: Vec<&str> = sample.iter().map(String::as_str).collect();
+        let Some(present) = reader.meta_blobs(&names)? else {
+            return Ok(Err(format!(
+                "当前元数据库 {} 没有 blobs 表，无法核验它与非空向量库是否配对",
+                meta.display()
+            )));
+        };
+        let hit = sample.iter().filter(|n| present.contains(n.as_str())).count();
+        let ratio = hit as f64 / sample.len() as f64;
+        if ratio < ASSOC_MIN_RATIO {
+            return Ok(Err(format!(
+                "向量库非空且没有可信的元数据库身份记录，但抽样的 {} 个 blob 里只有 {hit} 个（{:.1}%）登记在当前元数据库 {} 里，\
+                 低于 {:.0}% 的配对阈值——像是 DB_URL / MILVUS_ENDPOINT 指错了库；请核对路径后重启",
+                sample.len(),
+                ratio * 100.0,
+                meta.display(),
+                ASSOC_MIN_RATIO * 100.0
+            )));
+        }
+    }
+    let meta_path = meta.to_path_buf();
+    let current = tokio::task::spawn_blocking(move || meta_identity(&meta_path, true))
+        .await
+        .map_err(|e| infra("读取元数据库身份失败", e))?;
+    let current = match current {
+        Ok(current) => current,
+        Err(e) => return Ok(Err(format!("读取 / 写入元数据库身份失败: {e}"))),
+    };
+    let Some(current) = current else {
+        return Ok(Err(format!(
+            "无法取得或写入元数据库 {} 的身份标识（不是 OCE 的元数据库、只读或写入失败）",
+            meta.display()
+        )));
+    };
+    let recorded = sqlx::query("INSERT OR REPLACE INTO oce_meta (key, value) VALUES (?, ?)")
+        .bind(META_DB_IDENTITY)
+        .bind(&current)
+        .execute(pool)
+        .await;
+    Ok(match recorded {
+        Ok(_) => {
+            tracing::info!(identity = %current, sampled = sample.len(), "向量库已绑定元数据库身份");
+            Ok(())
+        }
+        Err(e) => Err(format!("记录元数据库身份失败: {e}")),
+    })
+}
+
 /// 正文已经（部分）迁到元数据库时，确认现在配置的元数据库还是原来那个。返回身份是否已被确认
 /// （向量库记录的身份与当前元数据库的身份一致）——只有确认过才允许任何破坏性清理（删孤儿行）：
 /// - 记录过身份而现在不同：拒绝打开；
 /// - 记录了身份且完全一致：放行，即使元数据库 chunks 为空（GC 清空后崩溃留下的合法空库）；
 /// - 没有记录过身份（旧版本建的库）：向量库有行而元数据库 chunks 是空的拒绝打开（像是 `DB_URL` 指错、
-///   新建出空库）；否则可以打开，但身份未确认，不做任何破坏性清理，日志要求人工确认。
+///   新建出空库）；否则可以打开，返回未确认，由调用方做关联核验（[`bind_identity`]）后才确认。
 async fn check_meta_db(
     pool: &SqlitePool,
     meta: &Path,
@@ -1996,9 +2118,8 @@ async fn check_meta_db(
     tracing::warn!(
         meta = %meta.display(),
         current = current.unwrap_or("无"),
-        "向量库的正文已迁到元数据库，但没有记录元数据库的身份（旧版本建的库）：本次不做任何破坏性清理（孤儿向量 \
-         不会被删）。确认当前元数据库就是原来的那个后，在向量库的 oce_meta 表里写入 \
-         key='meta_db_identity'、value=<当前元数据库身份> 即可启用清理"
+        "向量库的正文已迁到元数据库，但没有可信的元数据库身份记录（旧版本建的库）：先做关联核验，\
+         通过才绑定并允许孤儿清理，否则身份保持未确认（不做破坏性清理）"
     );
     Ok(false)
 }
@@ -2025,7 +2146,7 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
         }
         ok
     });
-    let state = stored.next(opts.dedup && meta_path.is_some());
+    let mut state = stored.next(opts.dedup && meta_path.is_some());
     if state != ContentState::Local && meta_path.is_none() {
         return Err(infra(
             "打开向量库失败",
@@ -2037,27 +2158,52 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
         ));
     }
     let mut confirmed = false;
+    let mut bind_blocked: Option<String> = None;
     if let (Some(meta), true) = (&meta_path, state != ContentState::Local) {
-        let recorded = get(META_DB_IDENTITY).await.map_err(db)?;
-        // 没有记录过身份时才需要（生成并）写入元数据库的标识；已有记录只读。
-        let current = meta_identity(meta, recorded.is_none())?;
-        let record = |id: String| async move {
-            sqlx::query("INSERT OR REPLACE INTO oce_meta (key, value) VALUES (?, ?)")
-                .bind(META_DB_IDENTITY)
-                .bind(id)
-                .execute(pool)
-                .await
-                .map_err(db)
-        };
+        let recorded_raw = get(META_DB_IDENTITY).await.map_err(db)?;
+        // 98b77ac 记录的是迁移时间戳（`installed_on`）：不是本版本的 UUID 身份，视为「未知身份」，重新核验后绑定。
+        let recorded = recorded_raw.filter(|r| {
+            let legacy = is_legacy_identity(r);
+            if legacy {
+                tracing::warn!(recorded = %r, "向量库记录的是旧格式（迁移时间戳）的元数据库身份，按未知身份重新核验关联");
+            }
+            !legacy
+        });
+        let current = meta_identity(meta, false)?;
         if stored != ContentState::Local {
+            // 正文已（部分）在元数据库：身份不符 / 空库一律按原逻辑拒绝；没有可信身份记录时再尝试关联核验后绑定。
             confirmed =
                 check_meta_db(pool, meta, stored, recorded.as_deref(), current.as_deref()).await?;
-        } else if let Some(current) = current {
-            // 正文还都在向量库（local）：先记录（或更新）身份、再开始去掉正文——之后才可能依赖元数据库。
-            if recorded.as_deref() != Some(current.as_str()) {
-                record(current).await?;
+            if recorded.is_none() {
+                match bind_identity(pool, meta).await? {
+                    Ok(()) => confirmed = true,
+                    Err(why) => {
+                        tracing::error!("向量库与元数据库的关联核验没有通过，身份保持未确认（不做破坏性清理）: {why}");
+                        bind_blocked = Some(why);
+                    }
+                }
             }
-            confirmed = true;
+        } else {
+            // 正文还都在向量库（local）：要去掉正文之前必须确认两库配对；确认不了就保持 local（检索照常，不去正文）。
+            let verdict = match recorded.as_deref() {
+                Some(r) if current.as_deref() == Some(r) => Ok(()),
+                Some(r) => Err(format!(
+                    "向量库记录的元数据库身份 {r} 与当前元数据库 {} 的身份 {} 不同，拒绝覆盖",
+                    meta.display(),
+                    current.as_deref().unwrap_or("未知")
+                )),
+                None => bind_identity(pool, meta).await?,
+            };
+            match verdict {
+                Ok(()) => confirmed = true,
+                Err(why) => {
+                    tracing::error!(
+                        "不去掉向量库 chunk 正文（保持 local，检索不受影响）、不清理孤儿向量: {why}"
+                    );
+                    bind_blocked = Some(why);
+                    state = ContentState::Local;
+                }
+            }
         }
     }
     if state != stored {
@@ -2088,6 +2234,7 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
         state,
         opts,
         confirmed,
+        bind_blocked,
     );
     ctl.progress().vacuum = match vacuum.as_deref() {
         Some("pending") => "pending",
@@ -2335,9 +2482,56 @@ impl EmbeddedVectorStore {
         checkpoint_truncate(&store.pool).await;
         store.idle.spawn();
         if !content.defer_start {
+            store.sweep_orphans_before_serving().await;
             store.start_content_migration(None);
         }
         Ok(store)
+    }
+
+    fn migration_job(&self) -> MigrationJob {
+        MigrationJob {
+            path: self.path.clone(),
+            ctl: self.content.clone(),
+            gate: self.write_gate.clone(),
+            alive: Arc::downgrade(&self._close),
+            task: self.content_task.clone(),
+            write_epoch: self.write_epoch.clone(),
+            vacuum_quiet: self.content.vacuum_quiet,
+            mem: self.state.clone(),
+        }
+    }
+
+    /// 启动孤儿清理：删掉向量库里 blob 已不在元数据库的行（并同步内存向量表）。**必须在开始监听之前、
+    /// 没有任何并发 ingest / 嵌入时调用并等它做完**（容器 `start()` 的第一步）：它绕过按 blob 的嵌入闸，
+    /// 普通运行期间不再有这条删除路径（运行期间的孤儿由 GC 的 `delete_vectors_if_gone` 处理）。
+    /// 只在元数据库身份已确认（匹配或首次绑定的关联核验通过）且正文已依赖元数据库时执行；孤儿行占比超过
+    /// [`SWEEP_MAX_ORPHAN_RATIO`] 视为疑似配置错误、拒绝清理。任何不清理 / 出错都只记日志与报表
+    /// （`vector.content.sweep_skipped`），不影响启动与检索。每个存储只执行一次。
+    pub async fn sweep_orphans_before_serving(&self) {
+        if self.content_task.swept.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.content.meta.is_none() || self.content.state() == ContentState::Local {
+            return;
+        }
+        let skipped = if !self.content.identity_confirmed {
+            Some(
+                self.content
+                    .bind_blocked
+                    .clone()
+                    .unwrap_or_else(|| "元数据库身份未确认".to_owned()),
+            )
+        } else {
+            match self.migration_job().sweep_orphans().await {
+                Ok(None) => None,
+                Ok(Some(why)) => Some(why),
+                Err(error) => Some(format!("孤儿清理出错（下次启动重试）: {error}")),
+            }
+        };
+        if let Some(why) = skipped {
+            tracing::error!("向量库孤儿清理已跳过: {why}");
+            self.content.progress().sweep_skipped = Some(why);
+        }
     }
 
     /// 有进行中的正文迁移，或去掉正文后欠着一次 VACUUM（且配置允许）时，拉起后台任务（只拉起一次）。
@@ -2348,23 +2542,13 @@ impl EmbeddedVectorStore {
         let vacuum_due = self.content.vacuum && self.content.progress().vacuum == "pending";
         if !matches!(state, ContentState::Stripping | ContentState::Refilling)
             && !(state == ContentState::Meta && vacuum_due)
-            && !self.content.sweep_due()
         {
             return;
         }
         if self.content_task.started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let job = MigrationJob {
-            path: self.path.clone(),
-            ctl: self.content.clone(),
-            gate: self.write_gate.clone(),
-            alive: Arc::downgrade(&self._close),
-            task: self.content_task.clone(),
-            write_epoch: self.write_epoch.clone(),
-            vacuum_quiet: self.content.vacuum_quiet,
-            mem: self.state.clone(),
-        };
+        let job = self.migration_job();
         let handle = tokio::spawn(job.run(vacuum_gate));
         *self
             .content_task

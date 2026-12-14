@@ -48,15 +48,24 @@ fn item(i: usize, blob_name: &str, dim: usize) -> VectorItem {
     }
 }
 
-/// 模拟元数据库：只建 `chunks(content_hash, content)`（向量库回读只用这两列），写入给定条目的正文。
+/// 模拟元数据库：建 sqlx 迁移表（有它才算 OCE 的库，身份由向量库首次绑定时生成）、`blobs` 与
+/// `chunks(content_hash, content)`，登记并写入给定条目的 blob 与正文。
 fn write_meta(path: &Path, items: &[VectorItem]) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS chunks (content_hash TEXT PRIMARY KEY, content TEXT NOT NULL, \
+        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (version BIGINT PRIMARY KEY, installed_on TEXT NOT NULL);\
+         INSERT OR IGNORE INTO _sqlx_migrations (version, installed_on) VALUES (1, 'x');\
+         CREATE TABLE IF NOT EXISTS blobs (blob_name TEXT PRIMARY KEY);\
+         CREATE TABLE IF NOT EXISTS chunks (content_hash TEXT PRIMARY KEY, content TEXT NOT NULL, \
          content_size INTEGER NOT NULL DEFAULT 0)",
     )
     .unwrap();
     for it in items {
+        conn.execute(
+            "INSERT OR IGNORE INTO blobs (blob_name) VALUES (?1)",
+            [&it.blob_name],
+        )
+        .unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO chunks (content_hash, content) VALUES (?1, ?2)",
             [&it.content_hash, &it.content],
@@ -767,10 +776,10 @@ async fn refill_with_missing_content_stays_refilling_until_complete() {
     let dir = tempfile::tempdir().unwrap();
     let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
     let dim = 4;
-    // 三个 blob：1 正常；2 的正文之后从元数据库丢失（blob 仍在）；3 是孤儿（blob 与正文都已不在元数据库）。
-    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 3), dim)).collect();
+    // 十个 blob：2 的正文之后从元数据库丢失（blob 仍在）；10 是孤儿（blob 与正文都已不在元数据库，占 10%，低于清理的安全阈值）；其余正常。
+    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 10), dim)).collect();
     write_meta(&meta, &items);
-    write_meta_blobs(&meta, &[blob(1), blob(2), blob(3)]);
+    write_meta_blobs(&meta, &(1..=10).map(blob).collect::<Vec<_>>());
     write_meta_identity(&meta, "id-a");
     {
         let s = open_content(&db, dim, false, dedup(&meta, false))
@@ -785,12 +794,15 @@ async fn refill_with_missing_content_stays_refilling_until_complete() {
         assert_eq!(s.content_stat().state, "meta");
         assert!(stored(&db).iter().all(|(_, c)| c.is_empty()));
     }
-    // 元数据库：blob 3 整个删掉（孤儿），blob 2 的 chunk 正文丢失。
+    // 元数据库：blob 10 整个删掉（孤儿），blob 2 的 chunk 正文丢失。
     {
         let conn = rusqlite::Connection::open(&meta).unwrap();
-        conn.execute("DELETE FROM blobs WHERE blob_name = ?1", [blob(3)])
+        conn.execute("DELETE FROM blobs WHERE blob_name = ?1", [blob(10)])
             .unwrap();
-        for it in items.iter().filter(|it| it.blob_name != blob(1)) {
+        for it in items
+            .iter()
+            .filter(|it| it.blob_name == blob(2) || it.blob_name == blob(10))
+        {
             conn.execute(
                 "DELETE FROM chunks WHERE content_hash = ?1",
                 [&it.content_hash],
@@ -809,12 +821,12 @@ async fn refill_with_missing_content_stays_refilling_until_complete() {
     let stat = s.content_stat();
     assert_eq!(stat.state, "refilling", "{stat:?}");
     assert_eq!(stat.read_from, "meta_db");
-    assert_eq!(stat.missing_rows, 10, "blob 2 的 10 行缺正文");
-    assert_eq!(stat.orphan_rows_deleted, 10, "blob 3 的 10 行是孤儿");
+    assert_eq!(stat.missing_rows, 3, "blob 2 的 3 行缺正文");
+    assert_eq!(stat.orphan_rows_deleted, 3, "blob 10 的 3 行是孤儿");
     assert!(stat.last_error.unwrap().contains("refilling"));
     let rows = stored(&db);
-    assert_eq!(rows.len(), 20, "孤儿行已删");
-    assert_eq!(rows.iter().filter(|(_, c)| c.is_empty()).count(), 10);
+    assert_eq!(rows.len(), 27, "孤儿行已删");
+    assert_eq!(rows.iter().filter(|(_, c)| c.is_empty()).count(), 3);
     drop(s);
     // 状态与游标都已落盘：重启仍是 refilling，不会把缺正文的库当成补完。
     {
@@ -844,7 +856,7 @@ async fn deduped_store_refuses_replaced_or_empty_meta_db() {
     let dim = 4;
     let items: Vec<VectorItem> = (0..10).map(|i| item(i, &blob(1), dim)).collect();
     write_meta(&meta, &items);
-    write_meta_identity(&meta, "2026-12-01 08:00:00");
+    write_meta_identity(&meta, "id-orig");
     {
         let s = open_content(&db, dim, false, dedup(&meta, false))
             .await
@@ -865,7 +877,7 @@ async fn deduped_store_refuses_replaced_or_empty_meta_db() {
     // 换成另一个库（身份不同），哪怕正文都在。
     let other = dir.path().join("other.db");
     write_meta(&other, &items);
-    write_meta_identity(&other, "2026-12-09 09:30:00");
+    write_meta_identity(&other, "id-other");
     for options in [
         dedup(&other, false),
         ContentOptions {
@@ -1053,16 +1065,16 @@ async fn unconfirmed_identity_never_deletes_orphans() {
     assert_eq!(kv_get(&conn, META_DB_IDENTITY).unwrap(), None, "不自动绑定");
 }
 
-/// 身份完全匹配时元数据库 chunks 为空也能启动（GC 清空后崩溃留下的合法空库）；启动后按 blob 存在性
-/// 清掉孤儿向量，并同步更新内存向量表（检索不再命中、统计行数归零）。
+/// 身份完全匹配时元数据库 chunks 为空也能启动（GC 清空后崩溃留下的合法空库），但孤儿占比 100% 超过安全阈值，
+/// 判定疑似配置错误：不清孤儿（宁可留着）、报表给出原因；孤儿占比低于阈值时才清理，并同步内存向量表。
 #[tokio::test]
-async fn matched_identity_allows_empty_meta_and_sweeps_orphans() {
+async fn matched_identity_sweeps_only_below_orphan_ratio_threshold() {
     let dir = tempfile::tempdir().unwrap();
     let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
     let dim = 4;
-    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 3), dim)).collect();
+    // 10 个 blob、每个 3 行。
+    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(1 + i % 10), dim)).collect();
     write_meta(&meta, &items);
-    write_meta_blobs(&meta, &[blob(1), blob(2), blob(3)]);
     write_meta_identity(&meta, "id-b");
     {
         let s = open_content(&db, dim, false, dedup(&meta, false))
@@ -1088,30 +1100,43 @@ async fn matched_identity_allows_empty_meta_and_sweeps_orphans() {
             .unwrap();
         settle(&s).await;
     }
-    // GC 删光全部元数据后崩溃：向量库还留着所有行。
+    // 元数据库里只剩 1 个 blob（孤儿 90%）：身份匹配、启动成功，但拒绝清理。
+    let all_blobs: Vec<String> = (1..=10).map(blob).collect();
     {
         let conn = rusqlite::Connection::open(&meta).unwrap();
-        conn.execute_batch("DELETE FROM chunks; DELETE FROM blobs")
+        conn.execute("DELETE FROM blobs WHERE blob_name <> ?1", [blob(1)])
             .unwrap();
     }
     let s = open_content(&db, dim, false, dedup(&meta, false))
         .await
-        .expect("身份匹配的合法空库应能启动");
-    for _ in 0..1000 {
-        if s.content_task_finished() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let stats = s.stats().await.unwrap();
+        .expect("身份匹配的库应能启动");
+    task_done(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.orphan_rows_deleted, 0);
     assert!(
-        stats.collections.iter().all(|c| c.rows == 0),
-        "内存表与磁盘都已清空: {stats:?}"
+        stat.sweep_skipped.as_deref().unwrap_or("").contains("安全阈值"),
+        "{stat:?}"
     );
-    assert!(stored(&db).is_empty());
-    assert_eq!(s.content_stat().orphan_rows_deleted, 30, "路径向量一并清理");
-    let hits = s.search("", &vecf(1, dim), None, 5, -2.0).await.unwrap();
-    assert!(hits.is_empty());
+    assert_eq!(stored(&db).len(), 30, "一行都没删");
+    assert_eq!(s.stats().await.unwrap().collections[0].rows, 30);
+    drop(s);
+
+    // 只丢 2 个 blob（孤儿 20% 以内，这里 6 行 = 20%，不超过）：清理，路径向量与内存表一并同步。
+    write_meta_blobs(&meta, &all_blobs[..8]);
+    let s = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .unwrap();
+    task_done(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.sweep_skipped, None, "{stat:?}");
+    assert_eq!(stat.orphan_rows_deleted, 6, "blob 9、10 各 3 行");
+    assert_eq!(stored(&db).len(), 24);
+    assert_eq!(s.stats().await.unwrap().collections[0].rows, 24);
+    let hits = s
+        .search("", &items[8].dense_vector, Some(&[blob(9)]), 5, -2.0)
+        .await
+        .unwrap();
+    assert!(hits.is_empty(), "内存表已同步");
 }
 
 /// 同样是空 chunks，但向量库没有身份记录（像是 DB_URL 指错）：仍然拒绝，不删任何东西。
@@ -1201,4 +1226,289 @@ async fn refill_final_check_catches_rows_behind_stale_cursor() {
     settle(&s).await;
     assert_eq!(s.content_stat().state, "local");
     assert!(stored(&db).iter().all(|(_, c)| !c.is_empty()));
+}
+
+/// 生产（`3e2e8da`）形态的向量库：schema 0、没有 `oce_meta`、各行都带正文。
+fn write_schema0_vector_db(db: &Path, items: &[VectorItem]) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         CREATE TABLE chunks (chunk_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, \
+         content TEXT NOT NULL, blob_name TEXT NOT NULL, path TEXT NOT NULL, \
+         start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, vector BLOB NOT NULL);
+         CREATE INDEX idx_chunks_blob ON chunks(blob_name);
+         CREATE TABLE paths (path_id TEXT PRIMARY KEY, blob_name TEXT NOT NULL, \
+         path TEXT NOT NULL, path_document TEXT NOT NULL, vector BLOB NOT NULL);
+         CREATE INDEX idx_paths_blob ON paths(blob_name);",
+    )
+    .unwrap();
+    for it in items {
+        conn.execute(
+            "INSERT INTO chunks (chunk_id, content_hash, content, blob_name, path, start_line, end_line, vector) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![
+                it.chunk_id,
+                it.content_hash,
+                it.content,
+                it.blob_name,
+                it.path,
+                it.start_line,
+                it.end_line,
+                encode_vector(&it.dense_vector)
+            ],
+        )
+        .unwrap();
+    }
+}
+
+fn recorded_identity(db: &Path) -> Option<String> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    kv_get(&conn, META_DB_IDENTITY).unwrap()
+}
+
+/// 真实生产路径：schema 0、正文在向量库、没有任何身份记录，配对正确的元数据库（blob 都登记、正文都在）：
+/// 关联核验通过 → 记录元数据库的 UUID 身份、去掉正文、检索结果与去重前逐位相同。
+#[tokio::test]
+async fn production_schema0_first_upgrade_binds_after_association_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..120).map(|i| item(i, &blob(i % 12), dim)).collect();
+    write_meta(&meta, &items);
+    write_schema0_vector_db(&db, &items);
+    let reference = {
+        let local = dir.path().join("ref.db");
+        std::fs::copy(&db, &local).unwrap();
+        let s = EmbeddedVectorStore::open_with_opts(&local, dim, false, false, false)
+            .await
+            .unwrap();
+        snapshot(&s, dim).await
+    };
+    let s = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .unwrap();
+    settle(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "meta", "{stat:?}");
+    assert_eq!(stat.bind_blocked, None);
+    assert_eq!(stat.sweep_skipped, None);
+    assert!(stored(&db).iter().all(|(_, c)| c.is_empty()));
+    assert_eq!(snapshot(&s, dim).await, reference);
+    let id = recorded_identity(&db).expect("已绑定");
+    assert_eq!(
+        meta_identity(&meta, false).unwrap().as_deref(),
+        Some(id.as_str())
+    );
+    assert!(!is_legacy_identity(&id));
+}
+
+/// 生产路径配错元数据库：配成新建的空库、或别的非空 OCE 库（blob 对不上）。关联核验不过：保持 local、
+/// 不记录身份、不去正文、不删任何向量，原因进报表，服务照常启动、检索不受影响；恢复正确的元数据库后正常升级。
+#[tokio::test]
+async fn production_schema0_wrong_meta_db_never_strips_or_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, good) = (dir.path().join("v.db"), dir.path().join("good.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..60).map(|i| item(i, &blob(i % 6), dim)).collect();
+    write_meta(&good, &items);
+    write_schema0_vector_db(&db, &items);
+
+    // 新建的空元数据库（DB_URL 指错时正常启动会建出来）。
+    let empty = dir.path().join("empty.db");
+    write_meta(&empty, &[]);
+    // 另一个非空库：只有 1 个与向量库相同的 blob，其余是别人的。
+    let other = dir.path().join("other.db");
+    let foreign: Vec<VectorItem> = (0..30)
+        .map(|i| item(1000 + i, &blob(100 + i % 5), dim))
+        .collect();
+    write_meta(&other, &foreign);
+    write_meta(&other, &items[..1]);
+
+    for wrong in [&empty, &other] {
+        let s = open_content(&db, dim, false, dedup(wrong, false))
+            .await
+            .unwrap();
+        task_done(&s).await;
+        let stat = s.content_stat();
+        assert_eq!(stat.state, "local", "{stat:?}");
+        assert!(stat.bind_blocked.is_some(), "{stat:?}");
+        assert_eq!(stat.orphan_rows_deleted, 0);
+        assert_eq!(stored(&db).len(), 60);
+        assert!(stored(&db).iter().all(|(_, c)| !c.is_empty()), "没去正文");
+        assert_eq!(recorded_identity(&db), None, "不记录身份");
+        let hits = s
+            .search("", &items[0].dense_vector, None, 3, -2.0)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].content, items[0].content, "检索不受影响");
+    }
+    // 恢复正确的元数据库：正常升级。
+    let s = open_content(&db, dim, false, dedup(&good, false))
+        .await
+        .unwrap();
+    settle(&s).await;
+    assert_eq!(s.content_stat().state, "meta");
+    assert!(recorded_identity(&db).is_some());
+}
+
+/// 元数据库身份写不进去（这里让 `oce_meta` 是个视图）：不得进入 stripping，新写入仍带正文。
+#[tokio::test]
+async fn meta_identity_write_failure_stays_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..20).map(|i| item(i, &blob(i % 4), dim)).collect();
+    write_meta(&meta, &items);
+    rusqlite::Connection::open(&meta)
+        .unwrap()
+        .execute_batch("CREATE VIEW oce_meta AS SELECT 'k' AS key, 'v' AS value")
+        .unwrap();
+    write_schema0_vector_db(&db, &items);
+    let s = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .unwrap();
+    task_done(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "local", "{stat:?}");
+    assert!(stat.bind_blocked.unwrap().contains("身份"));
+    let fresh = item(500, &blob(1), dim);
+    s.upsert(std::slice::from_ref(&fresh)).await.unwrap();
+    assert!(
+        stored(&db)
+            .iter()
+            .any(|(id, c)| id == &fresh.chunk_id && !c.is_empty()),
+        "新写入仍带正文"
+    );
+    assert_eq!(recorded_identity(&db), None);
+}
+
+/// 向量库已记录了不同的 UUID 身份、正文仍在向量库（补回过的库）：不静默覆盖，保持 local。
+#[tokio::test]
+async fn local_store_with_different_recorded_identity_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..20).map(|i| item(i, &blob(i % 4), dim)).collect();
+    write_meta(&meta, &items);
+    write_meta_identity(&meta, "id-new");
+    write_schema0_vector_db(&db, &items);
+    {
+        let s = EmbeddedVectorStore::open_with_opts(&db, dim, false, false, false)
+            .await
+            .unwrap();
+        drop(s);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        kv_set(&conn, META_DB_IDENTITY, Some("id-old")).unwrap();
+    }
+    let s = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .unwrap();
+    task_done(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "local");
+    assert!(stat.bind_blocked.unwrap().contains("拒绝覆盖"));
+    assert_eq!(recorded_identity(&db).as_deref(), Some("id-old"));
+    assert!(stored(&db).iter().all(|(_, c)| !c.is_empty()));
+}
+
+/// `98b77ac` 记录的是迁移时间戳身份：视为未知身份，正确的元数据库经关联核验后换成 UUID 身份、照常启动；
+/// 配错的元数据库则保持未确认（不清孤儿），而不是当成换库拒绝启动。
+#[tokio::test]
+async fn legacy_timestamp_identity_is_rebound_after_association_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..30).map(|i| item(i, &blob(i % 5), dim)).collect();
+    write_meta(&meta, &items);
+    {
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        drop(s);
+        let s = open_content(&db, dim, false, dedup(&meta, false))
+            .await
+            .unwrap();
+        settle(&s).await;
+        assert_eq!(s.content_stat().state, "meta");
+    }
+    let stamp = "2026-12-13 12:00:00";
+    assert!(is_legacy_identity(stamp));
+    assert!(!is_legacy_identity("0a1b2c3d-1111-2222-3333-444455556666"));
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        kv_set(&conn, META_DB_IDENTITY, Some(stamp)).unwrap();
+    }
+    // 配错的库（blob 对不上）：能打开、未确认、不换身份。
+    let wrong = dir.path().join("wrong.db");
+    let foreign: Vec<VectorItem> = (0..10)
+        .map(|i| item(2000 + i, &blob(50 + i), dim))
+        .collect();
+    write_meta(&wrong, &foreign);
+    let s = open_content(&db, dim, false, dedup(&wrong, false))
+        .await
+        .unwrap();
+    task_done(&s).await;
+    assert!(s.content_stat().sweep_skipped.is_some());
+    assert_eq!(recorded_identity(&db).as_deref(), Some(stamp));
+    drop(s);
+    // 正确的库：换成 UUID 身份、确认。
+    let s = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .unwrap();
+    task_done(&s).await;
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "meta");
+    assert_eq!(stat.bind_blocked, None);
+    assert_eq!(stat.sweep_skipped, None);
+    let id = recorded_identity(&db).unwrap();
+    assert_eq!(meta_identity(&meta, false).unwrap(), Some(id));
+}
+
+/// 补回遇到「行已消失」（累计缺失的行后来被 GC 删掉）不会卡住：完成与否以事务内实际剩余的空正文行为准。
+#[tokio::test]
+async fn refill_completes_when_missing_rows_vanished_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let items: Vec<VectorItem> = (0..2500).map(|i| item(i, &blob(i % 5), dim)).collect();
+    write_meta(&meta, &items);
+    // 向量库：全部空正文（已去重）、状态 refilling；元数据库缺前两行的正文（blob 仍登记）。
+    {
+        let s = EmbeddedVectorStore::open_with_opts(&db, dim, false, false, false)
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+        drop(s);
+        let conn = open_writer(&db).unwrap();
+        conn.execute("UPDATE chunks SET content = ''", []).unwrap();
+        kv_set(&conn, META_STATE, Some("refilling")).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&meta).unwrap();
+        for it in &items[..2] {
+            conn.execute(
+                "DELETE FROM chunks WHERE content_hash = ?1",
+                [&it.content_hash],
+            )
+            .unwrap();
+        }
+    }
+    let mut conn = open_writer(&db).unwrap();
+    let pool = ReaderPool::new(meta.clone());
+    // 第一批（非最后）遇到 2 行缺正文。
+    let first = migrate_batch(&mut conn, &pool, ContentState::Refilling, 0, 1000, false).unwrap();
+    assert_eq!(first.missing, 2);
+    // 这两行被 GC 删掉了。
+    conn.execute(
+        "DELETE FROM chunks WHERE chunk_id IN (?1, ?2)",
+        [&items[0].chunk_id, &items[1].chunk_id],
+    )
+    .unwrap();
+    let rest = migrate_batch(&mut conn, &pool, ContentState::Refilling, 1000, 2500, true).unwrap();
+    assert!(rest.done && rest.stalled.is_none(), "{rest:?}");
+    assert_eq!(
+        kv_get(&conn, META_STATE).unwrap().as_deref(),
+        Some("local")
+    );
 }

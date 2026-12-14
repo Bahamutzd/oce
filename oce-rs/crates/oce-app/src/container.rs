@@ -388,6 +388,11 @@ impl Container {
         let Some(life) = &self.lifecycle else {
             return Ok(());
         };
+        // 向量库孤儿清理：必须在开始监听、worker 与自动 GC 等一切后台写入之前同步做完
+        // （它绕过按 blob 的嵌入闸，只有此刻没有并发 ingest / 嵌入才安全）；没有清理条件时立即返回。
+        if let Some(vectors) = &life.vectors {
+            vectors.sweep_orphans_before_serving().await;
+        }
         if let Some(sink) = &life.sink {
             sink.start();
         }
