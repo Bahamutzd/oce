@@ -19,7 +19,7 @@ use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
 use crate::embed_throttle::{BatchGate, EmbedThrottle, ThrottleConfig};
-use crate::http::{AttemptGate, RetryPolicy, client_for_proxy, send_with_retry_gated};
+use crate::http::{AttemptGate, RetryPolicy, WarmTarget, client_for_proxy, send_with_retry_gated};
 use crate::usage::UsageReporter;
 
 #[derive(Debug, Clone)]
@@ -425,6 +425,21 @@ impl OpenAIEmbedder {
             throttle,
             flights: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 连接预热目标（`OCE_MODEL_WARMUP`）：查询与建索引共用的端点与 client。
+    pub(crate) fn warm_target(&self) -> Option<WarmTarget> {
+        let proxied = self
+            .config
+            .proxy
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        WarmTarget::new(
+            self.client.clone(),
+            &self.config.endpoint,
+            &self.config.api_key,
+            proxied,
+        )
     }
 
     /// 测试用：token 速率 controller 的统计（未启用返回 `None`）。

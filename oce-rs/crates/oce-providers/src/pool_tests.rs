@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use oce_config::settings::{EmbeddingSettings, RerankSettings};
 use oce_core::credentials::{ActiveCredential, ActiveGroup, CredentialResolver};
@@ -23,6 +23,7 @@ use crate::channel_pool::PoolPolicy;
 use crate::credential::{CredentialConfiguredEmbedder, CredentialConfiguredReranker};
 use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
 use crate::embedder::{EmbedderConfig, OpenAIEmbedder};
+use crate::http::warm_up;
 use crate::rate_limiter::estimate_tokens;
 use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
 use crate::reranker::{OpenAIReranker, RerankerConfig};
@@ -63,6 +64,9 @@ struct Mock {
     auth: Mutex<Vec<String>>,
     batch_sizes: Mutex<Vec<usize>>,
     bodies: Mutex<Vec<Value>>,
+    /// 预热探针（`GET /v1/models`）次数与鉴权头；不计入 `calls`。
+    warm_calls: AtomicUsize,
+    warm_auth: Mutex<Vec<String>>,
 }
 
 impl Mock {
@@ -79,6 +83,8 @@ impl Mock {
             auth: Mutex::new(Vec::new()),
             batch_sizes: Mutex::new(Vec::new()),
             bodies: Mutex::new(Vec::new()),
+            warm_calls: AtomicUsize::new(0),
+            warm_auth: Mutex::new(Vec::new()),
         })
     }
 
@@ -106,6 +112,23 @@ impl Mock {
     fn max_in_flight(&self) -> usize {
         self.max_in_flight.load(Ordering::SeqCst)
     }
+
+    fn warm_calls(&self) -> usize {
+        self.warm_calls.load(Ordering::SeqCst)
+    }
+}
+
+/// 模型列表（预热探针的目标）：只记次数与鉴权头，不走 `enter`（不算业务请求、不受故障模式影响）。
+async fn models_handler(State(mock): State<Arc<Mock>>, headers: HeaderMap) -> Json<Value> {
+    mock.warm_calls.fetch_add(1, Ordering::SeqCst);
+    mock.warm_auth.lock().unwrap().push(
+        headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned(),
+    );
+    Json(json!({"object": "list", "data": [{"id": "m"}]}))
 }
 
 fn status_response(code: u16, retry_after: Option<&'static str>) -> axum::response::Response {
@@ -242,6 +265,7 @@ async fn serve(mock: &Arc<Mock>) -> String {
     let app = Router::new()
         .route("/v1/embeddings", post(embed_handler))
         .route("/v1/rerank", post(rerank_handler))
+        .route("/v1/models", get(models_handler))
         .with_state(mock.clone());
     format!("http://{}", spawn(app).await)
 }
@@ -2133,4 +2157,104 @@ async fn rerank_runtime_reports_query_traffic_without_char_budget() {
     assert_eq!(o.traffic.query.requests, 3);
     assert_eq!(o.batch_end, ends(2, 0, 1, 0));
     assert_eq!((o.batch_items_sum, o.batch_chars_sum), (10, 0));
+}
+
+// ---------------------------------------------------------------------------
+// 连接预热（OCE_MODEL_WARMUP）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn warm_up_hits_query_primary_and_stays_out_of_business_stats() {
+    // 建索引首选 A、检索首选 B：预热只探检索路径首选层（B），用 B 的密钥。
+    let (a, b) = (Mock::with_mode(1, Mode::Status(500, None)), Mock::new(1));
+    let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+    let mut ca = embed_channel(1, 1, &base_a, "m");
+    let mut cb = embed_channel(2, 2, &base_b, "m");
+    ca.query_priority = Some(2);
+    cb.query_priority = Some(1);
+    let pool = embed_pool(vec![ca, cb]);
+    let targets = pool.warm_targets();
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(targets[0].url(), format!("{base_b}/v1/models"));
+    let outcomes = warm_up(targets).await;
+    assert_eq!(outcomes[0].status, Some(200), "{outcomes:?}");
+    assert_eq!((a.warm_calls(), b.warm_calls()), (0, 1));
+    assert_eq!(b.warm_auth.lock().unwrap()[0], "Bearer key-2");
+    // 不是业务请求：上游没收到嵌入请求，渠道请求数 / 失败 / 冷却 / 查询流量都不变。
+    assert_eq!(a.calls() + b.calls(), 0);
+    for report in pool.channel_runtime() {
+        assert_eq!(report.stats.requests, 0, "{report:?}");
+        assert_eq!(report.stats.failures, 0);
+        assert_eq!(report.stats.cooldown_seconds, 0.0);
+        assert_eq!(report.observation.traffic.query.requests, 0);
+        assert_eq!(report.observation.peak_in_flight, 0);
+    }
+    // 预热之后查询照常走 B。
+    pool.embed_query("hello").await.unwrap();
+    assert_eq!((a.calls(), b.calls()), (0, 1));
+}
+
+#[tokio::test]
+async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
+    let (a, b, c) = (Mock::new(1), Mock::new(1), Mock::new(1));
+    let (base_a, base_b, base_c) = (serve(&a).await, serve(&b).await, serve(&c).await);
+    let resolver = Arc::new(GroupResolver::default());
+    // 嵌入：单渠道分组（检索首选 = 唯一渠道 A）。
+    resolver.groups.lock().unwrap().insert(
+        "embed".into(),
+        group("embed", vec![channel_cred("embed", 1, &base_a, "m")]),
+    );
+    // 重排：priority 2（B）与 3（C）两层，预热只探首层 B。
+    let mut g = group(
+        "rerank",
+        vec![
+            channel_cred("rerank", 2, &base_b, "r"),
+            channel_cred("rerank", 3, &base_c, "r"),
+        ],
+    );
+    g.dimensions = None;
+    resolver.groups.lock().unwrap().insert("rerank".into(), g);
+    let e = CredentialConfiguredEmbedder::new(resolver.clone(), embed_settings(), 4, None);
+    let r = CredentialConfiguredReranker::new(
+        resolver.clone(),
+        RerankSettings {
+            enabled: true,
+            ..RerankSettings::default()
+        },
+        None,
+        None,
+    );
+    // 委托尚未构造：预热顺带完成凭据解析与构造（之后统计接口能看到渠道）。
+    assert!(e.channel_stats().is_empty() && r.channel_stats().is_empty());
+    let mut targets = e.warm_targets().await;
+    targets.extend(r.warm_targets().await);
+    assert_eq!(targets.len(), 2, "{targets:?}");
+    assert_eq!(e.channel_stats().len(), 1);
+    assert_eq!(r.channel_stats().len(), 2);
+    warm_up(targets).await;
+    assert_eq!((a.warm_calls(), b.warm_calls(), c.warm_calls()), (1, 1, 0));
+    assert_eq!(a.calls() + b.calls() + c.calls(), 0);
+    assert!(
+        e.channel_stats()
+            .iter()
+            .chain(r.channel_stats().iter())
+            .all(|s| s.requests == 0 && s.failures == 0)
+    );
+    // 单条凭据模式：探该凭据的端点；没有凭据（构造失败）时返回空而不是报错。
+    let single = Arc::new(GroupResolver::default());
+    single.singles.lock().unwrap().insert(
+        "embed".into(),
+        channel_cred("embed", 5, &base_c, "single-model"),
+    );
+    let e = CredentialConfiguredEmbedder::new(single, embed_settings(), 4, None);
+    let targets = e.warm_targets().await;
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].url(), format!("{base_c}/v1/models"));
+    let empty = CredentialConfiguredEmbedder::new(
+        Arc::new(GroupResolver::default()),
+        embed_settings(),
+        4,
+        None,
+    );
+    assert!(empty.warm_targets().await.is_empty());
 }

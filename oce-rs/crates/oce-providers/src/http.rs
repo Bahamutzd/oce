@@ -1,13 +1,14 @@
 //! 共享 HTTP client 与重试退避。
 
-use std::sync::Mutex;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use oce_config::settings::NetworkSettings;
 use oce_core::{OceError, OceResult};
-use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode};
+use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode, Url};
 
 /// 模型 client 的连接参数（`oce_config::NetworkSettings` 的有效值）。进程级：装配层在构造任何模型 client 之前
 /// 用 [`configure_http`] 设定；之后新建的 client 按它构造，已建好的 client（在途委托持有）不受影响。
@@ -15,26 +16,65 @@ use reqwest::{Client, ClientBuilder, RequestBuilder, Response, StatusCode};
 pub struct HttpOptions {
     /// 在 TLS ALPN 里提供 h2（服务端选择）；关闭时只提供 http/1.1，与开启 reqwest http2 特性之前逐位一致。
     pub http2: bool,
+    /// 连接池里空闲连接的保留时长（reqwest 默认 90 秒）。只管本地回收，挡不住服务端先关连接。
+    pub pool_idle_timeout: Duration,
+    /// TCP keepalive 的空闲探测起点（reqwest 默认 15 秒，间隔 15 秒、3 次）；`None` = 不开 SO_KEEPALIVE。
+    pub tcp_keepalive: Option<Duration>,
+    /// 建连（DNS + TCP + TLS，含代理隧道）的独立上限；`None` = 只受单次请求超时约束（reqwest 默认）。
+    pub connect_timeout: Option<Duration>,
+    /// HTTP/2 连接空闲时发 PING 的间隔（只在 `http2` 打开且协商出 h2 时生效）；`None` = 不发。
+    pub http2_keepalive: Option<Duration>,
 }
 
 impl HttpOptions {
-    /// 默认值 = 此前的行为（只协商 HTTP/1.1）。
-    pub const DEFAULT: Self = Self { http2: false };
+    /// 默认值：协议、连接池空闲时间与 TCP keepalive 都与此前（reqwest 0.12 默认）一致；
+    /// 唯一的新增是 10 秒独立建连上限——正常建连在百毫秒级，只有黑洞 / 卡住的建连会被它提前判为连接失败。
+    pub const DEFAULT: Self = Self {
+        http2: false,
+        pool_idle_timeout: Duration::from_secs(90),
+        tcp_keepalive: Some(Duration::from_secs(15)),
+        connect_timeout: Some(Duration::from_secs(10)),
+        http2_keepalive: None,
+    };
 
     pub fn from_settings(settings: &NetworkSettings) -> Self {
+        let connect = settings.http_connect_timeout_seconds;
         Self {
             http2: settings.http2,
+            pool_idle_timeout: Duration::from_secs(settings.http_pool_idle_secs.max(1)),
+            tcp_keepalive: (settings.http_tcp_keepalive_secs > 0)
+                .then(|| Duration::from_secs(settings.http_tcp_keepalive_secs)),
+            connect_timeout: (connect.is_finite() && connect > 0.0)
+                .then(|| Duration::from_secs_f64(connect.min(3600.0))),
+            http2_keepalive: (settings.http2_keepalive_secs > 0)
+                .then(|| Duration::from_secs(settings.http2_keepalive_secs)),
         }
     }
 
     /// 按选项配置一个 builder（代理由调用方另加）。
     fn builder(&self) -> ClientBuilder {
-        let builder = Client::builder();
-        if self.http2 {
-            builder
-        } else {
+        let mut builder = Client::builder().pool_idle_timeout(self.pool_idle_timeout);
+        builder = match self.tcp_keepalive {
+            // 只改探测起点，间隔与次数保持 reqwest 默认（15 秒、3 次）。
+            Some(idle) => builder.tcp_keepalive(idle),
+            // 三项都清空才是真正不开 SO_KEEPALIVE（只清起点时，间隔 / 次数仍会让 keepalive 生效）。
+            None => builder
+                .tcp_keepalive(None)
+                .tcp_keepalive_interval(None)
+                .tcp_keepalive_retries(None),
+        };
+        if let Some(limit) = self.connect_timeout {
+            builder = builder.connect_timeout(limit);
+        }
+        if !self.http2 {
             // 编译进 http2 特性后 reqwest 默认在 ALPN 里同时提供 h2：关闭时显式只用 HTTP/1.1。
-            builder.http1_only()
+            return builder.http1_only();
+        }
+        match self.http2_keepalive {
+            Some(interval) => builder
+                .http2_keep_alive_interval(interval)
+                .http2_keep_alive_while_idle(true),
+            None => builder,
         }
     }
 }
@@ -88,6 +128,162 @@ pub fn client_for_proxy(proxy: Option<&str>) -> OceResult<Client> {
                 .build()
                 .map_err(|e| OceError::infra(format!("failed to build proxy HTTP client: {e}")))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 连接预热（`OCE_MODEL_WARMUP`）
+// ---------------------------------------------------------------------------
+
+/// 进程内最近一次查询路径模型调用（查询嵌入 / 重排）的时刻：相对 [`activity_epoch`] 的毫秒数 + 1（0 = 从未）。
+static LAST_QUERY_ACTIVITY: AtomicU64 = AtomicU64::new(0);
+
+fn activity_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// 记一次查询路径的模型调用（预热循环据此判断连接是否空闲）。只是一次原子写，不影响调用本身。
+pub(crate) fn note_query_activity() {
+    let ms = u64::try_from(activity_epoch().elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+    LAST_QUERY_ACTIVITY.store(ms.saturating_add(1), Ordering::Relaxed);
+}
+
+/// 距最近一次查询路径模型调用过了多久；进程内还没有过返回 `None`。
+pub fn query_idle_for() -> Option<Duration> {
+    match LAST_QUERY_ACTIVITY.load(Ordering::Relaxed) {
+        0 => None,
+        stamp => {
+            let at = Duration::from_millis(stamp - 1);
+            Some(activity_epoch().elapsed().saturating_sub(at))
+        }
+    }
+}
+
+/// 预热探针的单次上限（含读完响应体）。
+const WARM_TIMEOUT: Duration = Duration::from_secs(10);
+/// 预热探针最多读的响应体字节数：读完才能让 HTTP/1.1 连接回到池里；超过就丢弃（连接随之关闭）。
+const WARM_BODY_LIMIT: usize = 256 * 1024;
+
+/// 一个预热目标：用渠道实际使用的 client，向渠道端点同一来源的 `GET …/models` 发一个探针。
+///
+/// 模型列表接口不做推理、不计费、不消耗 token；探针绕过渠道池（不占并发名额、不记请求数与失败、
+/// 不触发冷却），也不经用量记账。任何 HTTP 状态都算建连成功（401/404 一样留下了一条已完成
+/// TCP/TLS 与协议协商的连接），只有传输层错误算预热失败。
+#[derive(Clone)]
+pub struct WarmTarget {
+    client: Client,
+    url: Url,
+    api_key: String,
+    /// 去重键：共用连接池的目标（共享 client、同一来源）只探一次；走代理的 client 各有各的池，不去重。
+    pool_key: Option<String>,
+}
+
+impl std::fmt::Debug for WarmTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 不打印密钥。
+        f.debug_struct("WarmTarget")
+            .field("url", &self.url.as_str())
+            .field("pool_key", &self.pool_key)
+            .finish()
+    }
+}
+
+impl WarmTarget {
+    /// `endpoint` 是渠道的完整调用地址（如 `https://api.example.com/v1/embeddings`），探针打同目录下的
+    /// `models`（`https://api.example.com/v1/models`）。`proxied` = 该 client 走代理（独立连接池）。
+    pub(crate) fn new(
+        client: Client,
+        endpoint: &str,
+        api_key: &str,
+        proxied: bool,
+    ) -> Option<Self> {
+        let url = models_url(endpoint)?;
+        let pool_key = (!proxied).then(|| url.origin().ascii_serialization());
+        Some(Self {
+            client,
+            url,
+            api_key: api_key.to_owned(),
+            pool_key,
+        })
+    }
+
+    /// 探针地址。
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+}
+
+/// 渠道端点同目录下的 `models`；只接受 http / https。
+fn models_url(endpoint: &str) -> Option<Url> {
+    let mut url = Url::parse(endpoint.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return None;
+    }
+    let path = url.path().trim_end_matches('/').to_owned();
+    let dir = path.rfind('/').map_or("", |i| &path[..i]);
+    url.set_path(&format!("{dir}/models"));
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
+}
+
+/// 一次探针的结果（只用于日志）。
+#[derive(Debug, Clone)]
+pub struct WarmOutcome {
+    pub url: String,
+    /// 服务端返回的状态码；传输层失败时为 `None`。
+    pub status: Option<u16>,
+    /// 协商出的协议（`HTTP/1.1`、`HTTP/2.0`）。
+    pub version: Option<String>,
+    pub elapsed: Duration,
+    pub error: Option<String>,
+}
+
+/// 并发探一遍去重后的目标。不改变任何渠道状态，失败只体现在返回值里。
+pub async fn warm_up(targets: Vec<WarmTarget>) -> Vec<WarmOutcome> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let unique: Vec<WarmTarget> = targets
+        .into_iter()
+        .filter(|t| {
+            t.pool_key
+                .as_ref()
+                .is_none_or(|key| seen.insert(key.clone()))
+        })
+        .collect();
+    futures::future::join_all(unique.iter().map(probe)).await
+}
+
+async fn probe(target: &WarmTarget) -> WarmOutcome {
+    let started = Instant::now();
+    let attempt = async {
+        let mut request = target.client.get(target.url.clone()).timeout(WARM_TIMEOUT);
+        if !target.api_key.is_empty() {
+            request = request.bearer_auth(&target.api_key);
+        }
+        let mut response = request.send().await?;
+        let status = response.status().as_u16();
+        let version = format!("{:?}", response.version());
+        let mut seen = 0usize;
+        while let Some(chunk) = response.chunk().await? {
+            seen += chunk.len();
+            if seen > WARM_BODY_LIMIT {
+                break;
+            }
+        }
+        Ok::<_, reqwest::Error>((status, version))
+    }
+    .await;
+    let (status, version, error) = match attempt {
+        Ok((status, version)) => (Some(status), Some(version), None),
+        Err(error) => (None, None, Some(error.without_url().to_string())),
+    };
+    WarmOutcome {
+        url: target.url.to_string(),
+        status,
+        version,
+        elapsed: started.elapsed(),
+        error,
     }
 }
 
@@ -598,12 +794,94 @@ mod tests {
         let off = format!("{:?}", HttpOptions::DEFAULT.builder());
         assert!(off.contains("http1_only: true"), "{off}");
         // 打开：不限制版本，由 TLS ALPN 协商（h2 优先、http/1.1 回落），不是 prior knowledge。
-        let on = format!("{:?}", HttpOptions { http2: true }.builder());
+        let on = HttpOptions {
+            http2: true,
+            ..HttpOptions::DEFAULT
+        };
+        let on = format!("{:?}", on.builder());
         assert!(!on.contains("http1_only"), "{on}");
         assert!(!on.contains("http2_prior_knowledge"), "{on}");
-        let settings = NetworkSettings { http2: true };
+        let settings = NetworkSettings {
+            http2: true,
+            ..NetworkSettings::default()
+        };
         assert!(HttpOptions::from_settings(&settings).http2);
         assert_eq!(HttpOptions::default(), HttpOptions::DEFAULT);
+    }
+
+    #[test]
+    fn network_settings_defaults_match_previous_client() {
+        // 默认配置 = 默认选项：协议、池空闲 90 秒、TCP keepalive 15 秒与 reqwest 0.12 默认一致，另加 10 秒建连上限。
+        let options = HttpOptions::from_settings(&NetworkSettings::default());
+        assert_eq!(options, HttpOptions::DEFAULT);
+        assert_eq!(options.pool_idle_timeout, Duration::from_secs(90));
+        assert_eq!(options.tcp_keepalive, Some(Duration::from_secs(15)));
+        assert_eq!(options.connect_timeout, Some(Duration::from_secs(10)));
+        assert_eq!(options.http2_keepalive, None);
+        let debug = format!("{:?}", options.builder());
+        assert!(debug.contains("connect_timeout: 10s"), "{debug}");
+        // 0 = 关闭对应项。
+        let off = HttpOptions::from_settings(&NetworkSettings {
+            http_tcp_keepalive_secs: 0,
+            http_connect_timeout_seconds: 0.0,
+            http2_keepalive_secs: 0,
+            ..NetworkSettings::default()
+        });
+        assert_eq!((off.tcp_keepalive, off.connect_timeout), (None, None));
+        assert!(!format!("{:?}", off.builder()).contains("connect_timeout"));
+    }
+
+    #[test]
+    fn models_url_replaces_the_last_segment() {
+        let url = |e: &str| models_url(e).map(|u| u.to_string());
+        assert_eq!(
+            url("https://api.siliconflow.cn/v1/embeddings").as_deref(),
+            Some("https://api.siliconflow.cn/v1/models")
+        );
+        assert_eq!(
+            url("https://api.siliconflow.cn/v1/rerank/?x=1").as_deref(),
+            Some("https://api.siliconflow.cn/v1/models")
+        );
+        assert_eq!(
+            url("http://127.0.0.1:8994/v1/embeddings").as_deref(),
+            Some("http://127.0.0.1:8994/v1/models")
+        );
+        assert_eq!(
+            url("https://h.example/").as_deref(),
+            Some("https://h.example/models")
+        );
+        assert_eq!(url("ftp://h.example/v1/x"), None);
+        assert_eq!(url("not a url"), None);
+    }
+
+    #[tokio::test]
+    async fn warm_up_probes_each_shared_origin_once_and_reports_transport_errors() {
+        let (url, count) = raw_server(vec![ok("{\"data\":[]}")]).await;
+        let client = Client::new();
+        let a = WarmTarget::new(client.clone(), &format!("{url}/v1/embeddings"), "k", false);
+        let b = WarmTarget::new(client.clone(), &format!("{url}/v1/rerank"), "k", false);
+        // 走代理的 client 各有各的连接池：不与别的目标去重。
+        let c = WarmTarget::new(client.clone(), &format!("{url}/v1/rerank"), "k", true);
+        // 没有服务在监听的端口：传输层错误，只体现在结果里。
+        let dead = WarmTarget::new(client, "http://127.0.0.1:9/v1/embeddings", "", false);
+        let targets: Vec<WarmTarget> = [a, b, c, dead].into_iter().flatten().collect();
+        assert_eq!(targets.len(), 4);
+        let outcomes = warm_up(targets).await;
+        assert_eq!(outcomes.len(), 3, "同一来源的共享 client 只探一次");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        let ok: Vec<_> = outcomes.iter().filter(|o| o.status == Some(200)).collect();
+        assert_eq!(ok.len(), 2, "{outcomes:?}");
+        assert!(ok.iter().all(|o| o.url.ends_with("/v1/models")));
+        assert_eq!(ok[0].version.as_deref(), Some("HTTP/1.1"));
+        let failed = outcomes.iter().find(|o| o.status.is_none()).unwrap();
+        assert!(failed.error.is_some(), "{failed:?}");
+    }
+
+    #[test]
+    fn query_activity_clock_moves_forward() {
+        note_query_activity();
+        let idle = query_idle_for().expect("刚记过");
+        assert!(idle < Duration::from_secs(5), "{idle:?}");
     }
 
     #[test]
