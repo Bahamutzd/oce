@@ -743,7 +743,10 @@ fn uncertain_subset_advance_invalidates_local_subset() {
     assert_eq!(create["blobs"]["added_blobs"], json!(members));
     let rebuilt = subset_token().expect("已重建");
     assert_ne!(rebuilt, first);
-    assert_eq!(body(&requests[2])["blobs"]["checkpoint_id"], rebuilt.as_str());
+    assert_eq!(
+        body(&requests[2])["blobs"]["checkpoint_id"],
+        rebuilt.as_str()
+    );
     mcp.shutdown();
 }
 
