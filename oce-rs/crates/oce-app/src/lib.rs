@@ -6,6 +6,7 @@
 pub mod admin;
 pub mod api;
 pub mod container;
+mod gc;
 pub mod indexing;
 mod model_groups;
 pub mod retrieval_service;
