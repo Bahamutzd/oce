@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,27 @@ impl Chain {
         }
         Uuid::parse_str(chain_id).ok()?;
         Some((chain_id.to_owned(), version.parse().ok()?))
+    }
+}
+
+/// 运维视图里的一条链（不含成员）：`GET /admin/chains` 与 GC 用。
+#[derive(Debug, Clone, Serialize)]
+pub struct ChainSummary {
+    pub chain_id: String,
+    pub version: i64,
+    /// 成员数（含尚未上传的 blob 名）。
+    pub total_blobs: i64,
+    pub created_at: DateTime<Utc>,
+    /// 最后一次同步推进（checkpoint）的时间。
+    pub updated_at: DateTime<Utc>,
+    /// 最后一次被检索使用的时间（按链节流记录，约 10 分钟粒度）；迁移前的链回填为 `updated_at`。
+    pub last_used_at: DateTime<Utc>,
+}
+
+impl ChainSummary {
+    /// GC 判定链是否过期用的时间：`max(updated_at, last_used_at)`。
+    pub fn last_active_at(&self) -> DateTime<Utc> {
+        self.updated_at.max(self.last_used_at)
     }
 }
 

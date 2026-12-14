@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::blob::{Blob, BlobStatus};
-use crate::chain::Chain;
+use crate::chain::{Chain, ChainSummary};
 use crate::chunk::{Chunk, ChunkRef, LocatedChunk};
 use crate::errors::OceResult;
 use crate::reports::VectorStoreStat;
@@ -33,6 +33,12 @@ pub struct ChunkedBlobWrite {
     pub chunks: Vec<ChunkRef>,
     /// `(content_hash, occurrence)`。
     pub symbols: Vec<(String, SymbolOccurrence)>,
+}
+
+fn gc_unsupported<T>() -> OceResult<T> {
+    Err(crate::errors::OceError::infra(
+        "index gc is not supported by this repository",
+    ))
 }
 
 #[async_trait]
@@ -145,7 +151,20 @@ pub trait ChainRepository: Send + Sync {
     ) -> OceResult<Option<i32>>;
     async fn touch_members(&self, chain_id: &str) -> OceResult<()>;
     async fn delete(&self, chain_id: &str) -> OceResult<()>;
+    /// 过期链：`max(updated_at, last_used_at) < now - ttl_days`（同步推进与检索使用都算使用）。
     async fn find_expired(&self, ttl_days: i64) -> OceResult<Vec<String>>;
+
+    // ---- 以下为链使用时间新增（Python 无对应方法）
+
+    /// 记录链被检索使用（`last_used_at = now`）。默认不记录：不跟踪使用时间的实现只按 `updated_at` 判定过期。
+    async fn touch_last_used(&self, _chain_id: &str) -> OceResult<()> {
+        Ok(())
+    }
+
+    /// 全部链的摘要（不含成员），按创建时间升序。
+    async fn list_summaries(&self) -> OceResult<Vec<ChainSummary>> {
+        gc_unsupported()
+    }
 }
 
 #[async_trait]
