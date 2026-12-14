@@ -344,7 +344,7 @@ async fn probe(target: &WarmTarget) -> (WarmOutcome, Option<Duration>) {
         .send()
         .await;
     let (status, retry, error) = match sent {
-        Err(error) => (None, None, Some(error.without_url().to_string())),
+        Err(error) => (None, None, Some(error_chain(error))),
         Ok(mut response) => {
             // 收到响应头就记下状态码与 Retry-After：之后读体失败（断连、超时）也不丢 429 的退避要求。
             let status = response.status().as_u16();
@@ -367,6 +367,21 @@ async fn probe(target: &WarmTarget) -> (WarmOutcome, Option<Duration>) {
     (outcome, retry)
 }
 
+/// 预热失败的说明：去掉 URL 后连同错误链一起给出（如 `error sending request: client error (Connect):
+/// dns error: …` 或 `…: operation timed out`），分得清是 DNS、建连、TLS 还是等响应超时；
+/// 探针地址只有来源根路径，错误链里也不会出现路径、查询或凭据。
+fn error_chain(error: reqwest::Error) -> String {
+    let error = error.without_url();
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
 /// 把探针的响应体读到结束：只有读完的 HTTP/1.1 响应，hyper 才会把连接放回连接池；没读完就丢弃的响应会让
 /// 连接直接关闭，预热就白做了。超过字节上限（[`WARM_BODY_LIMIT`]）或时间上限（请求的 [`WARM_TIMEOUT`]）
 /// 才放弃这条连接，并在结果里说明。
@@ -384,7 +399,7 @@ async fn read_to_end(response: &mut Response) -> Result<(), String> {
                 }
             }
             Ok(None) => return Ok(()),
-            Err(error) => return Err(error.without_url().to_string()),
+            Err(error) => return Err(error_chain(error)),
         }
     }
 }
@@ -1041,7 +1056,10 @@ mod tests {
         );
         let failed = &outcomes[1];
         assert_eq!((failed.channel, failed.status), (4, None));
-        assert!(failed.error.is_some(), "{failed:?}");
+        // 错误链分得清是哪一步失败（这里是建连被拒），而不只是「error sending request」。
+        let error = failed.error.as_deref().unwrap_or_default();
+        assert!(error.starts_with("error sending request: "), "{error}");
+        assert!(error.to_ascii_lowercase().contains("connect"), "{error}");
     }
 
     /// HTTP/1.1 keep-alive 服务端：每个请求回 404 和一小段 JSON 错误体，统计 accept 次数与请求数。
