@@ -1,0 +1,427 @@
+diff --git a/oce-rs/crates/oce-providers/src/credential.rs b/oce-rs/crates/oce-providers/src/credential.rs
+index 9d3547f..7bd000a 100644
+--- a/oce-rs/crates/oce-providers/src/credential.rs
++++ b/oce-rs/crates/oce-providers/src/credential.rs
+@@ -1272,7 +1272,8 @@ mod tests {
+             ..RerankSettings::default()
+         };
+         // 默认 chars 模式：32000 字符预算，1.2 万字符的候选原样发送。
+-        let chars = CredentialConfiguredReranker::new(resolver.clone(), settings.clone(), None, None);
++        let chars =
++            CredentialConfiguredReranker::new(resolver.clone(), settings.clone(), None, None);
+         let full = crate::reranker::document_text(&long).chars().count();
+         assert_eq!(chars.input_cost("q", one).await.map(|c| c.0), Some(full));
+         let small = RerankSettings {
+diff --git a/oce-rs/crates/oce-providers/src/pool_tests.rs b/oce-rs/crates/oce-providers/src/pool_tests.rs
+index da3fe77..65bbe06 100644
+--- a/oce-rs/crates/oce-providers/src/pool_tests.rs
++++ b/oce-rs/crates/oce-providers/src/pool_tests.rs
+@@ -1024,7 +1024,10 @@ async fn rerank_evidence_mode_trims_before_splitting() {
+     assert_eq!(got, expected);
+     // 返回的是完整正文。
+     for h in &got {
+-        let original = candidates.iter().find(|c| c.blob_name == h.blob_name).unwrap();
++        let original = candidates
++            .iter()
++            .find(|c| c.blob_name == h.blob_name)
++            .unwrap();
+         assert_eq!(h.content, original.content);
+     }
+     let docs = |m: &Mock| -> Vec<String> {
+@@ -1047,7 +1050,10 @@ async fn rerank_evidence_mode_trims_before_splitting() {
+         assert!(estimate_tokens(doc) <= 112, "{doc}");
+         assert!(doc.starts_with(&format!("File: file{i:02}.rs\nLines: 1-3\n\n")));
+         if i % 3 == 0 {
+-            assert!(doc.contains("fn verify_token(token: &str) -> bool {"), "{doc}");
++            assert!(
++                doc.contains("fn verify_token(token: &str) -> bool {"),
++                "{doc}"
++            );
+         }
+     }
+     let total: u64 = single_docs.iter().map(|d| estimate_tokens(d)).sum();
+diff --git a/oce-rs/crates/oce-providers/src/rerank_input.rs b/oce-rs/crates/oce-providers/src/rerank_input.rs
+index 095f0a6..8afa8ee 100644
+--- a/oce-rs/crates/oce-providers/src/rerank_input.rs
++++ b/oce-rs/crates/oce-providers/src/rerank_input.rs
+@@ -88,7 +88,11 @@ impl RerankInputConfig {
+             min_doc_tokens: settings.input_min_doc_tokens,
+             max_doc_tokens: settings.input_max_doc_tokens,
+             window_lines: settings.input_window_lines,
+-            fallback: if settings.input_fallback.trim().eq_ignore_ascii_case("head_tail") {
++            fallback: if settings
++                .input_fallback
++                .trim()
++                .eq_ignore_ascii_case("head_tail")
++            {
+                 EvidenceFallback::HeadTail
+             } else {
+                 EvidenceFallback::Head
+@@ -213,7 +217,10 @@ fn evidence_documents(query: &str, hits: &[SearchHit], input: &RerankInputConfig
+         return texts;
+     }
+     // ASCII 小写与原文逐字节对齐：在小写串里找到的偏移可以直接切原文。
+-    let lowered: Vec<String> = hits.iter().map(|h| h.content.to_ascii_lowercase()).collect();
++    let lowered: Vec<String> = hits
++        .iter()
++        .map(|h| h.content.to_ascii_lowercase())
++        .collect();
+     let terms = QueryTerms::new(query, hits, &lowered);
+     texts
+         .into_iter()
+@@ -267,22 +274,168 @@ const DEFINITION_BONUS: f64 = 1.5;
+ 
+ /// 普通英文词的停用词：疑问词与虚词、提问里的泛化说法、到处都有的关键字、文件扩展名。
+ const STOPWORDS: &[&str] = &[
+-    "the", "and", "for", "with", "how", "does", "did", "what", "where", "which", "when", "who",
+-    "why", "are", "was", "were", "this", "that", "these", "those", "from", "into", "onto", "about",
+-    "there", "their", "them", "they", "then", "than", "have", "has", "had", "can", "could",
+-    "should", "would", "will", "shall", "may", "might", "must", "not", "but", "all", "any", "each",
+-    "its", "you", "your", "our", "out", "over", "under", "after", "before", "while", "during",
+-    "within", "without", "also", "only", "just", "like", "via", "other", "some", "such", "same",
+-    "both", "between", "here", "been", "being", "use", "used", "uses", "using", "get", "set",
+-    "make", "made", "work", "works", "happen", "happens", "code", "file", "files", "function",
+-    "functions", "method", "methods", "class", "classes", "implement", "implements",
+-    "implemented", "implementation", "logic", "find", "show", "call", "calls", "called", "define",
+-    "defined", "definition", "located", "location", "handle", "handled", "handles", "handling",
+-    "return", "returns", "value", "values", "type", "types", "public", "private", "protected",
+-    "static", "void", "new", "const", "let", "var", "def", "self", "import", "export", "default",
+-    "true", "false", "null", "none", "string", "java", "py", "ts", "tsx", "js", "jsx", "vue",
+-    "json", "yaml", "yml", "xml", "toml", "sql", "html", "css", "scss", "less", "cpp", "hpp", "txt",
+-    "properties", "gradle", "lock",
++    "the",
++    "and",
++    "for",
++    "with",
++    "how",
++    "does",
++    "did",
++    "what",
++    "where",
++    "which",
++    "when",
++    "who",
++    "why",
++    "are",
++    "was",
++    "were",
++    "this",
++    "that",
++    "these",
++    "those",
++    "from",
++    "into",
++    "onto",
++    "about",
++    "there",
++    "their",
++    "them",
++    "they",
++    "then",
++    "than",
++    "have",
++    "has",
++    "had",
++    "can",
++    "could",
++    "should",
++    "would",
++    "will",
++    "shall",
++    "may",
++    "might",
++    "must",
++    "not",
++    "but",
++    "all",
++    "any",
++    "each",
++    "its",
++    "you",
++    "your",
++    "our",
++    "out",
++    "over",
++    "under",
++    "after",
++    "before",
++    "while",
++    "during",
++    "within",
++    "without",
++    "also",
++    "only",
++    "just",
++    "like",
++    "via",
++    "other",
++    "some",
++    "such",
++    "same",
++    "both",
++    "between",
++    "here",
++    "been",
++    "being",
++    "use",
++    "used",
++    "uses",
++    "using",
++    "get",
++    "set",
++    "make",
++    "made",
++    "work",
++    "works",
++    "happen",
++    "happens",
++    "code",
++    "file",
++    "files",
++    "function",
++    "functions",
++    "method",
++    "methods",
++    "class",
++    "classes",
++    "implement",
++    "implements",
++    "implemented",
++    "implementation",
++    "logic",
++    "find",
++    "show",
++    "call",
++    "calls",
++    "called",
++    "define",
++    "defined",
++    "definition",
++    "located",
++    "location",
++    "handle",
++    "handled",
++    "handles",
++    "handling",
++    "return",
++    "returns",
++    "value",
++    "values",
++    "type",
++    "types",
++    "public",
++    "private",
++    "protected",
++    "static",
++    "void",
++    "new",
++    "const",
++    "let",
++    "var",
++    "def",
++    "self",
++    "import",
++    "export",
++    "default",
++    "true",
++    "false",
++    "null",
++    "none",
++    "string",
++    "java",
++    "py",
++    "ts",
++    "tsx",
++    "js",
++    "jsx",
++    "vue",
++    "json",
++    "yaml",
++    "yml",
++    "xml",
++    "toml",
++    "sql",
++    "html",
++    "css",
++    "scss",
++    "less",
++    "cpp",
++    "hpp",
++    "txt",
++    "properties",
++    "gradle",
++    "lock",
+ ];
+ 
+ /// 不参与中文二元组的虚词与疑问字。
+@@ -354,8 +507,7 @@ fn extract_terms(query: &str) -> Vec<(String, TermKind)> {
+         if cjk >= MAX_CJK_TERMS {
+             break;
+         }
+-        if !(is_han(pair[0]) && is_han(pair[1]))
+-            || pair.iter().any(|c| CJK_STOP_CHARS.contains(c))
++        if !(is_han(pair[0]) && is_han(pair[1])) || pair.iter().any(|c| CJK_STOP_CHARS.contains(c))
+         {
+             continue;
+         }
+@@ -557,7 +709,8 @@ fn license_end(content: &str, lines: &[LineSpan]) -> usize {
+             .map_or(0, |i| i + 1);
+     }
+     let line_comment = |t: &str| {
+-        t.starts_with("//") || (t.starts_with('#') && !t.starts_with("#!") && !t.starts_with("#include"))
++        t.starts_with("//")
++            || (t.starts_with('#') && !t.starts_with("#!") && !t.starts_with("#include"))
+     };
+     if line_comment(head) {
+         let end = (first..lines.len())
+@@ -622,11 +775,14 @@ impl<'a> Selection<'a> {
+     fn cost_with(&self, i: usize, piece: Cost) -> Cost {
+         let before = self.chosen.range(..i).next_back().map(|(&k, _)| k);
+         let after = self.chosen.range(i + 1..).next().map(|(&k, _)| k);
+-        let delta = isize::from(self.omitted(before, Some(i))) + isize::from(self.omitted(Some(i), after))
++        let delta = isize::from(self.omitted(before, Some(i)))
++            + isize::from(self.omitted(Some(i), after))
+             - isize::from(self.omitted(before, after));
+         let mut cost = self.used.plus(piece);
+         // 标记全是 ASCII，只影响字符数；delta 为 -1 时原来那个标记一定已计入 `used`，不会减成负数。
+-        cost.chars = cost.chars.saturating_add_signed(delta * MARKER_LINE.chars as isize);
++        cost.chars = cost
++            .chars
++            .saturating_add_signed(delta * MARKER_LINE.chars as isize);
+         cost
+     }
+ 
+@@ -667,9 +823,7 @@ impl<'a> Selection<'a> {
+             cost
+         };
+         let center = anchor.map_or(0, |a| {
+-            chars
+-                .partition_point(|&(b, _)| span.start + b < a)
+-                .min(n)
++            chars.partition_point(|&(b, _)| span.start + b < a).min(n)
+         });
+         let (mut lo, mut hi) = (center, center);
+         let mut slice = Cost::default();
+@@ -677,7 +831,9 @@ impl<'a> Selection<'a> {
+         while right || left {
+             if right {
+                 match chars.get(hi) {
+-                    Some(&(_, ch)) if total(lo, hi + 1, slice.plus(Cost::of_char(ch))).tokens() <= limit => {
++                    Some(&(_, ch))
++                        if total(lo, hi + 1, slice.plus(Cost::of_char(ch))).tokens() <= limit =>
++                    {
+                         slice = slice.plus(Cost::of_char(ch));
+                         hi += 1;
+                     }
+@@ -686,7 +842,9 @@ impl<'a> Selection<'a> {
+             }
+             if left {
+                 match lo.checked_sub(1).and_then(|p| chars.get(p)) {
+-                    Some(&(_, ch)) if total(lo - 1, hi, slice.plus(Cost::of_char(ch))).tokens() <= limit => {
++                    Some(&(_, ch))
++                        if total(lo - 1, hi, slice.plus(Cost::of_char(ch))).tokens() <= limit =>
++                    {
+                         slice = slice.plus(Cost::of_char(ch));
+                         lo -= 1;
+                     }
+@@ -698,15 +856,18 @@ impl<'a> Selection<'a> {
+             return false;
+         }
+         self.used = total(lo, hi, slice);
+-        self.chosen
+-            .insert(i, Some((span.start + byte_at(lo), span.start + byte_at(hi))));
++        self.chosen.insert(
++            i,
++            Some((span.start + byte_at(lo), span.start + byte_at(hi))),
++        );
+         true
+     }
+ 
+     /// 开头的声明行：跳过空行、导入行与文件头的许可证注释，按顺序选到 `limit`，遇到放不下的行即停。
+     fn add_declarations(&mut self, limit: usize) {
+         for i in license_end(self.content, self.lines)..self.lines.len() {
+-            if self.lines[i].blank || is_import_line(self.lines[i].text(self.content).trim_start()) {
++            if self.lines[i].blank || is_import_line(self.lines[i].text(self.content).trim_start())
++            {
+                 continue;
+             }
+             if !self.add(i, limit) {
+@@ -852,7 +1013,8 @@ impl<'a> Selection<'a> {
+         if self.omitted(previous, None) {
+             pieces.push(Cow::Borrowed(MARKER));
+         }
+-        let mut out = String::with_capacity(header.len() + pieces.iter().map(|p| p.len() + 1).sum::<usize>());
++        let mut out =
++            String::with_capacity(header.len() + pieces.iter().map(|p| p.len() + 1).sum::<usize>());
+         out.push_str(header);
+         for (k, piece) in pieces.iter().enumerate() {
+             if k > 0 {
+@@ -1101,7 +1263,9 @@ mod tests {
+         let needles: Vec<&str> = terms.iter().map(|(n, _)| n.as_str()).collect();
+         assert_eq!(
+             needles,
+-            ["用户", "户密", "密码", "码错", "错误", "误次", "次数", "限制"]
++            [
++                "用户", "户密", "密码", "码错", "错误", "误次", "次数", "限制"
++            ]
+         );
+         assert!(extract_terms("如何实现，在哪里？").is_empty());
+         // 弱线索（中文问句里的库名）。
+@@ -1225,8 +1389,14 @@ mod tests {
+         let bcrypt = doc.find("hashBCrypt(String raw) {").expect(doc);
+         assert!(doc.contains("Sm4Utils.encrypt(KEY, plain);"));
+         assert!(doc.contains("BCrypt.hashpw(raw, BCrypt.gensalt());"));
+-        assert!(sm4 < bcrypt && doc[sm4..bcrypt].contains("\n...\n"), "{doc}");
+-        assert!(!doc.contains("helper30"), "两个窗口之间的无关方法应省略: {doc}");
++        assert!(
++            sm4 < bcrypt && doc[sm4..bcrypt].contains("\n...\n"),
++            "{doc}"
++        );
++        assert!(
++            !doc.contains("helper30"),
++            "两个窗口之间的无关方法应省略: {doc}"
++        );
+     }
+ 
+     #[test]
+@@ -1312,7 +1482,10 @@ mod tests {
+         // 没有命中的长行：取开头一段。
+         let doc = &documents("消费位点", &hits, &evidence(40))[0];
+         let body = doc.strip_prefix("File: min.js\nLines: 1-1\n\n").expect(doc);
+-        assert!(body.starts_with("中文说明") && body.ends_with(MARKER), "{body}");
++        assert!(
++            body.starts_with("中文说明") && body.ends_with(MARKER),
++            "{body}"
++        );
+         assert!(tokens(doc) <= 40);
+     }
+ 
+@@ -1337,7 +1510,11 @@ mod tests {
+                         3 => "x".repeat(150 + next(300) as usize),
+                         4 => "中文😀".repeat(20 + next(80) as usize),
+                         5 => "import java.util.List;".to_owned(),
+-                        _ => format!("    int value{} = compute(value, {});", next(1000), next(1000)),
++                        _ => format!(
++                            "    int value{} = compute(value, {});",
++                            next(1000),
++                            next(1000)
++                        ),
+                     };
+                     content.push_str(&line);
+                     content.push_str(if next(4) == 0 { "\r\n" } else { "\n" });
+diff --git a/oce-rs/crates/oce-retrieval/src/segments.rs b/oce-rs/crates/oce-retrieval/src/segments.rs
+index b66a575..772bb41 100644
+--- a/oce-rs/crates/oce-retrieval/src/segments.rs
++++ b/oce-rs/crates/oce-retrieval/src/segments.rs
+@@ -308,7 +308,10 @@ mod tests {
+         assert_eq!(snap["rerank"]["candidates"], json!({"p50": 20, "p95": 30}));
+         assert_eq!(snap["rerank"]["unscored_calls"], 1);
+         // 实际送出量只统计报告了的记录。
+-        assert_eq!(snap["rerank"]["sent_chars"], json!({"p50": 600, "p95": 600}));
++        assert_eq!(
++            snap["rerank"]["sent_chars"],
++            json!({"p50": 600, "p95": 600})
++        );
+         assert_eq!(
+             snap["rerank"]["sent_tokens_est"],
+             json!({"p50": 210, "p95": 210})

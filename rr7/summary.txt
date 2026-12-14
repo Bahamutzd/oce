@@ -1,0 +1,16 @@
+1:===== [lock] cargo update --workspace
+5:===== [lock] exit=0 (1s)
+6:===== [fmt] cargo fmt --all --check
+420:===== [fmt] exit=1 (2s)
+421:===== [clippy] cargo clippy -p oce-config -p oce-providers -p oce-retrieval --all-targets -- -D warnings
+843:===== [clippy] exit=0 (43s)
+844:===== [test] cargo test -p oce-config -p oce-providers -p oce-retrieval --no-fail-fast
+1050:test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1262:test result: ok. 206 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.97s
+1273:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1308:test result_does_not_depend_on_candidate_input_order ... ok
+1348:test result: ok. 69 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s
+1354:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1360:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1366:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1368:===== [test] exit=0 (52s)

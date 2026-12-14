@@ -1,0 +1,9 @@
+sha=bf6df33b831eaef09b40b8474a923f8ce1cf6ccc
+run_id=49200592937
+scope=oce-config,oce-providers,oce-retrieval
+ok=0
+lock=0
+fmt=1
+clippy=0
+test=0
+finished=2026-12-14T02:47:12Z
