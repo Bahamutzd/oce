@@ -1,149 +1,226 @@
-diff --git a/oce-rs/crates/oce-store/src/symbol_backfill.rs b/oce-rs/crates/oce-store/src/symbol_backfill.rs
-index 4c3c095..ad9e451 100644
---- a/oce-rs/crates/oce-store/src/symbol_backfill.rs
-+++ b/oce-rs/crates/oce-store/src/symbol_backfill.rs
-@@ -17,15 +17,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
- use std::time::Duration;
+diff --git a/oce-rs/crates/oce-app/src/ident_warmup.rs b/oce-rs/crates/oce-app/src/ident_warmup.rs
+index d753b5f..655efd7 100644
+--- a/oce-rs/crates/oce-app/src/ident_warmup.rs
++++ b/oce-rs/crates/oce-app/src/ident_warmup.rs
+@@ -105,7 +105,10 @@ impl IdentWarmup {
+     }
  
- use chrono::Utc;
--use oce_core::symbols::SymbolOccurrence;
- use oce_core::OceResult;
-+use oce_core::symbols::SymbolOccurrence;
- use oce_db::DbPool;
- use sqlx::{QueryBuilder, Row};
- use tokio::sync::OnceCell;
+     pub fn status(&self) -> IdentWarmupStatus {
+-        self.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
++        self.status
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .clone()
+     }
  
- use crate::conn::{
--    self, IN_BATCH, Tx, WalCheckpointer, batches, on, push_in_list, rows_per_batch, shrink,
--    to_u32, with_pool_conn,
-+    self, IN_BATCH, Tx, WalCheckpointer, batches, on, push_in_list, rows_per_batch, shrink, to_u32,
-+    with_pool_conn,
- };
- 
- const META: &str = "symbol_backfill_meta";
-@@ -211,7 +211,8 @@ impl SymbolBackfillStore {
-                 let mut qb = QueryBuilder::<Db>::new(format!("DELETE FROM {META} WHERE k IN "));
-                 push_in_list(&mut qb, &keys);
-                 qb.build().execute(&mut *c).await?;
--                let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
-+                let mut qb =
-+                    QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
-                 qb.push("('target_version', NULL, ")
-                     .push_bind(target)
-                     .push("), ('started_at', ")
-@@ -230,7 +231,8 @@ impl SymbolBackfillStore {
-         let finished = Utc::now().to_rfc3339();
-         with_pool_conn!(&self.pool, conn, {
-             on!(&mut conn, |c, Db| {
--                let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
-+                let mut qb =
-+                    QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
-                 qb.push("('done_version', NULL, ")
-                     .push_bind(target)
-                     .push("), ('finished_at', ")
-@@ -480,17 +482,26 @@ impl SymbolBackfillStore {
-                     "INSERT INTO symbol_occurrences (identifier, blob_name, content_hash, kind, \
-                      start_line, end_line, created_at) ",
-                 );
--                qb.push_values(group.iter(), |mut b, (name, (id, hash, kind, start, end))| {
--                    b.push_bind(id.as_str())
--                        .push_bind(*name)
--                        .push_bind(hash.as_str())
--                        .push_bind(kind.as_str())
--                        .push_bind(i64::from(*start))
--                        .push_bind(i64::from(*end))
--                        .push_bind(now);
--                });
-+                qb.push_values(
-+                    group.iter(),
-+                    |mut b, (name, (id, hash, kind, start, end))| {
-+                        b.push_bind(id.as_str())
-+                            .push_bind(*name)
-+                            .push_bind(hash.as_str())
-+                            .push_bind(kind.as_str())
-+                            .push_bind(i64::from(*start))
-+                            .push_bind(i64::from(*end))
-+                            .push_bind(now);
-+                    },
-+                );
-                 qb.push(" ON CONFLICT (identifier, blob_name, content_hash, kind) DO NOTHING");
--                Ok::<_, sqlx::Error>(qb.build().persistent(false).execute(&mut *c).await?.rows_affected())
-+                Ok::<_, sqlx::Error>(
-+                    qb.build()
-+                        .persistent(false)
-+                        .execute(&mut *c)
-+                        .await?
-+                        .rows_affected(),
-+                )
-             })?;
+     fn update(&self, f: impl FnOnce(&mut IdentWarmupStatus)) {
+@@ -191,7 +194,10 @@ impl IdentWarmup {
+                 skipped = ?status.pages_skipped,
+                 "标识符数据启动预热完成"
+             ),
+-            Some(error) => warn!(elapsed_ms = elapsed, "标识符数据启动预热未完成（不影响查询）: {error}"),
++            Some(error) => warn!(
++                elapsed_ms = elapsed,
++                "标识符数据启动预热未完成（不影响查询）: {error}"
++            ),
          }
+     }
  
-@@ -500,11 +511,18 @@ impl SymbolBackfillStore {
-             ("rewritten_blobs", count(outcome.rewritten)),
-             ("unchanged_blobs", count(outcome.unchanged)),
-             ("skipped_blobs", count(outcome.skipped)),
--            ("deleted_rows", i64::try_from(outcome.deleted_rows).unwrap_or(i64::MAX)),
--            ("inserted_rows", i64::try_from(outcome.inserted_rows).unwrap_or(i64::MAX)),
-+            (
-+                "deleted_rows",
-+                i64::try_from(outcome.deleted_rows).unwrap_or(i64::MAX),
-+            ),
-+            (
-+                "inserted_rows",
-+                i64::try_from(outcome.inserted_rows).unwrap_or(i64::MAX),
-+            ),
-         ];
-         on!(&mut conn, |c, Db| {
--            let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES ('cursor', "));
-+            let mut qb =
-+                QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES ('cursor', "));
-             qb.push_bind(cursor)
-                 .push(", 0) ON CONFLICT (k) DO UPDATE SET v = excluded.v");
-             qb.build().execute(&mut *c).await?;
-@@ -512,7 +530,9 @@ impl SymbolBackfillStore {
-             qb.push_values(increments.iter(), |mut b, (k, n)| {
-                 b.push_bind(*k).push("NULL").push_bind(*n);
+@@ -215,7 +221,11 @@ impl IdentWarmup {
+                     let t = Instant::now();
+                     match self.store.sync_now().await {
+                         Ok(added) => {
+-                            debug!(added, elapsed_ms = ms(t.elapsed()), "签名跟随：已补齐新写入");
++                            debug!(
++                                added,
++                                elapsed_ms = ms(t.elapsed()),
++                                "签名跟随：已补齐新写入"
++                            );
+                             self.update(|s| {
+                                 s.follow_syncs += 1;
+                                 s.follow_signatures_added +=
+@@ -252,13 +262,12 @@ impl IdentWarmup {
+     pub async fn shutdown(&self) {
+         self.stop.store(true, Ordering::Release);
+         self.stop_notify.notify_waiters();
+-        let handle = self
+-            .task
+-            .lock()
+-            .unwrap_or_else(|p| p.into_inner())
+-            .take();
++        let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+         if let Some(mut handle) = handle {
+-            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle).await.is_err() {
++            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle)
++                .await
++                .is_err()
++            {
+                 handle.abort();
+             }
+         }
+diff --git a/oce-rs/crates/oce-app/src/symbol_backfill.rs b/oce-rs/crates/oce-app/src/symbol_backfill.rs
+index 2316b37..d0ab7ae 100644
+--- a/oce-rs/crates/oce-app/src/symbol_backfill.rs
++++ b/oce-rs/crates/oce-app/src/symbol_backfill.rs
+@@ -244,9 +244,9 @@ impl SymbolBackfill {
+                 this.update(|s| {
+                     s.status.state = "failed".to_owned();
+                     s.status.last_error = Some(error.to_string());
+-                    s.frozen_ms = s.started.map(|t| {
+-                        i64::try_from(t.elapsed().as_millis()).unwrap_or(i64::MAX)
+-                    });
++                    s.frozen_ms = s
++                        .started
++                        .map(|t| i64::try_from(t.elapsed().as_millis()).unwrap_or(i64::MAX));
+                 });
+             }
+             this.running.store(false, Ordering::Release);
+@@ -335,7 +335,8 @@ impl SymbolBackfill {
+                 st.batches += 1;
              });
--            qb.push(format!(" ON CONFLICT (k) DO UPDATE SET n = {META}.n + excluded.n"));
-+            qb.push(format!(
-+                " ON CONFLICT (k) DO UPDATE SET n = {META}.n + excluded.n"
-+            ));
-             qb.build().persistent(false).execute(&mut *c).await?;
-             Ok::<_, sqlx::Error>(())
-         })?;
-@@ -531,7 +551,9 @@ impl SymbolBackfillStore {
-                     "INSERT INTO {META} (k, v, n) VALUES ('lock', NULL, "
-                 ));
-                 qb.push_bind(token)
--                    .push(format!(") ON CONFLICT (k) DO UPDATE SET n = excluded.n WHERE {META}.n < "))
-+                    .push(format!(
-+                        ") ON CONFLICT (k) DO UPDATE SET n = excluded.n WHERE {META}.n < "
-+                    ))
-                     .push_bind(now * 1_000_000);
-                 Ok::<_, sqlx::Error>(qb.build().execute(&mut *c).await?.rows_affected())
-             })?
-@@ -612,10 +634,8 @@ mod tests {
- 
-     async fn file_pool() -> DbPool {
-         let n = SEQ.fetch_add(1, Ordering::SeqCst);
--        let path = std::env::temp_dir().join(format!(
--            "oce-symbol-backfill-{}-{n}.db",
--            std::process::id()
--        ));
-+        let path =
-+            std::env::temp_dir().join(format!("oce-symbol-backfill-{}-{n}.db", std::process::id()));
-         let _ = std::fs::remove_file(&path);
-         let url = format!("sqlite+aiosqlite:///{}", path.display());
-         oce_db::connect_and_migrate(&url, 4, 0).await.unwrap()
-@@ -695,7 +715,10 @@ mod tests {
-                 ));
-             }
-             if i % 2 == 0 {
--                old.push((chunks[0].content_hash.clone(), occ(&format!("local_{i}"), 1)));
-+                old.push((
-+                    chunks[0].content_hash.clone(),
-+                    occ(&format!("local_{i}"), 1),
-+                ));
-             }
-             uow.blobs().save_symbols(&bname(i), &old).await.unwrap();
+             // 占空比 ≤ 50%：停顿不短于这批的耗时，也不短于配置的最短停顿。
+-            self.pause_for(self.pause.max(batch_started.elapsed())).await;
++            self.pause_for(self.pause.max(batch_started.elapsed()))
++                .await;
          }
+         self.store.finish(SYMBOL_RULES_VERSION).await?;
+         let done = self.store.progress().await?;
+@@ -381,11 +382,7 @@ impl SymbolBackfill {
+ 
+     /// 等当前一轮结束（测试用；没有在跑时立即返回）。
+     pub async fn wait(&self) {
+-        let handle = self
+-            .task
+-            .lock()
+-            .unwrap_or_else(|p| p.into_inner())
+-            .take();
++        let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+         if let Some(handle) = handle {
+             let _ = handle.await;
+         }
+@@ -395,13 +392,12 @@ impl SymbolBackfill {
+     pub async fn shutdown(&self) {
+         self.stop.store(true, Ordering::Release);
+         self.stop_notify.notify_waiters();
+-        let handle = self
+-            .task
+-            .lock()
+-            .unwrap_or_else(|p| p.into_inner())
+-            .take();
++        let handle = self.task.lock().unwrap_or_else(|p| p.into_inner()).take();
+         if let Some(mut handle) = handle {
+-            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle).await.is_err() {
++            if tokio::time::timeout(SHUTDOWN_WAIT, &mut handle)
++                .await
++                .is_err()
++            {
+                 handle.abort();
+             }
+         }
+diff --git a/oce-rs/crates/oce-app/tests/symbol_backfill.rs b/oce-rs/crates/oce-app/tests/symbol_backfill.rs
+index 89e1b85..736e4bf 100644
+--- a/oce-rs/crates/oce-app/tests/symbol_backfill.rs
++++ b/oce-rs/crates/oce-app/tests/symbol_backfill.rs
+@@ -223,7 +223,10 @@ async fn backfill_matches_fresh_indexing() {
+     boot.start_on_boot(None);
+     boot.wait().await;
+     assert_eq!(boot.status().state, "up_to_date");
+-    assert_eq!(boot.refresh_status().await.done_version, Some(SYMBOL_RULES_VERSION));
++    assert_eq!(
++        boot.refresh_status().await.done_version,
++        Some(SYMBOL_RULES_VERSION)
++    );
+ }
+ 
+ /// 强制重跑的第一批之后停机：游标停在第一批；下次启动从游标续跑，结果与一次跑完相同，计数不重复。
+@@ -240,7 +243,10 @@ async fn interrupted_backfill_resumes_on_next_boot() {
+     wait_until("第一批完成", || first.status().batches >= 1).await;
+     let stopped_at = Instant::now();
+     first.shutdown().await;
+-    assert!(stopped_at.elapsed() < Duration::from_secs(5), "停机应打断批间停顿");
++    assert!(
++        stopped_at.elapsed() < Duration::from_secs(5),
++        "停机应打断批间停顿"
++    );
+     let status = first.status();
+     assert_eq!(status.state, "stopped", "{status:?}");
+     assert_eq!(status.processed_blobs, 2);
+@@ -268,7 +274,10 @@ async fn ident_warmup_runs_in_background_and_follows_new_writes() {
+     assert_eq!(warmup.status().state, "pending");
+     let t = Instant::now();
+     warmup.start();
+-    assert!(t.elapsed() < Duration::from_millis(200), "start 不应等待预热");
++    assert!(
++        t.elapsed() < Duration::from_millis(200),
++        "start 不应等待预热"
++    );
+     assert!(warmup.wait_finished(Duration::from_secs(30)).await);
+     let status = warmup.status();
+     assert_eq!(status.state, "done", "{status:?}");
+diff --git a/oce-rs/crates/oce-config/src/lib.rs b/oce-rs/crates/oce-config/src/lib.rs
+index 36cc903..105a87d 100644
+--- a/oce-rs/crates/oce-config/src/lib.rs
++++ b/oce-rs/crates/oce-config/src/lib.rs
+@@ -13,6 +13,6 @@ pub use loader::{ConfigError, DISABLE_DOTENV_ENV};
+ pub use personal::{personal_defaults, render_env_template_personal};
+ pub use settings::{
+     ChunkingSettings, DatabaseSettings, EmbeddingSettings, LLMSettings, LogSettings,
+-    MaintenanceSettings, MemorySettings, MilvusSettings, MonitoringSettings, NetworkSettings, RedisSettings,
+-    RerankSettings, RetrievalSettings, Settings, WorkerSettings,
++    MaintenanceSettings, MemorySettings, MilvusSettings, MonitoringSettings, NetworkSettings,
++    RedisSettings, RerankSettings, RetrievalSettings, Settings, WorkerSettings,
+ };
+diff --git a/oce-rs/crates/oce-server/src/routes/admin.rs b/oce-rs/crates/oce-server/src/routes/admin.rs
+index 8100f61..085e458 100644
+--- a/oce-rs/crates/oce-server/src/routes/admin.rs
++++ b/oce-rs/crates/oce-server/src/routes/admin.rs
+@@ -424,9 +424,8 @@ async fn report_storage(State(state): State<AppState>) -> ApiResult<Json<Value>>
+     fill_memory_ledger(&mut report);
+     let backfill = state.admin.symbol_backfill_status().await.ok();
+     let warmup = state.admin.ident_warmup_status();
+-    let mut value = serde_json::to_value(&report).map_err(|e| {
+-        ApiError::from(oce_core::OceError::infra(format!("storage report: {e}")))
+-    })?;
++    let mut value = serde_json::to_value(&report)
++        .map_err(|e| ApiError::from(oce_core::OceError::infra(format!("storage report: {e}"))))?;
+     if let Value::Object(map) = &mut value {
+         map.insert(
+             "symbol_backfill".to_owned(),
+diff --git a/oce-rs/crates/oce-server/tests/api.rs b/oce-rs/crates/oce-server/tests/api.rs
+index 6b6e2da..7d904e5 100644
+--- a/oce-rs/crates/oce-server/tests/api.rs
++++ b/oce-rs/crates/oce-server/tests/api.rs
+@@ -1496,7 +1496,13 @@ async fn symbol_backfill_routes_and_storage_fields() {
+ 
+     let (s, v) = admin_get(&h, "/admin/reports/storage").await;
+     assert_eq!(s, StatusCode::OK);
+-    for key in ["dialect", "total_table_bytes", "tables", "data_files", "vector"] {
++    for key in [
++        "dialect",
++        "total_table_bytes",
++        "tables",
++        "data_files",
++        "vector",
++    ] {
+         assert!(v.get(key).is_some(), "缺少原有字段 {key}");
+     }
+     assert_eq!(h.admin.last(), "storage");
+diff --git a/oce-rs/crates/oce-store/src/ident.rs b/oce-rs/crates/oce-store/src/ident.rs
+index fd715b7..d5e2d46 100644
+--- a/oce-rs/crates/oce-store/src/ident.rs
++++ b/oce-rs/crates/oce-store/src/ident.rs
+@@ -1765,7 +1765,13 @@ impl IdentSearchStore for SqlIdentSearchStore {
+         let mut phases = Phases::default();
+         let result = self
+             .inner
+-            .search(&needles, allowed_blob_names, top_k, max_per_path, &mut phases)
++            .search(
++                &needles,
++                allowed_blob_names,
++                top_k,
++                max_per_path,
++                &mut phases,
++            )
+             .await;
+         log_phases(&self.inner, started.elapsed(), fresh, &phases);
+         match result {

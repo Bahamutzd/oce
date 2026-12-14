@@ -1,9 +1,15 @@
 1:===== [fmt] cargo fmt --all --check
-148:===== [fmt] exit=1 (2s)
-149:===== [clippy] cargo clippy -p oce-store --all-targets --locked -- -D warnings
-471:===== [clippy] exit=0 (55s)
-472:===== [test] cargo test -p oce-store --locked --no-fail-fast
-717:test result: ok. 79 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.25s
-724:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.26s
-730:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-732:===== [test] exit=0 (56s)
+201:===== [fmt] exit=1 (1s)
+202:===== [clippy] cargo clippy --workspace --all-targets --locked -- -D warnings
+848:error[E0382]: use of moved value: `settings`
+849:   --> crates/oce-app/src/container.rs:333:39
+867:error: could not compile `oce-app` (lib) due to 1 previous error
+868:warning: build failed, waiting for other jobs to finish...
+869:error: could not compile `oce-app` (lib test) due to 1 previous error
+870:===== [clippy] exit=101 (69s)
+871:===== [test] cargo test --workspace --locked --no-fail-fast
+1147:error[E0382]: use of moved value: `settings`
+1148:   --> crates/oce-app/src/container.rs:333:39
+1172:error: could not compile `oce-app` (lib) due to 1 previous error
+1173:warning: build failed, waiting for other jobs to finish...
+1174:===== [test] exit=101 (62s)
