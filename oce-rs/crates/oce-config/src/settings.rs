@@ -98,6 +98,11 @@ pub struct EmbeddingSettings {
     /// 对应 Python `IndexingPipeline(embed_batch_size=64)`，Python 版没有对应配置）。真实 HTTP 请求的条数
     /// 仍由渠道 `max_batch_size` / `max_batch_chars` 在逻辑批内部再拆，调大只减少逻辑批之间的尾批碎片。
     pub chunk_batch_size: usize,
+    /// 查询嵌入的延迟对冲阈值毫秒（`EMBED_QUERY_HEDGE_MS`，默认 0 = 关闭，只对分组渠道池生效）：
+    /// 检索路径的查询嵌入请求超过这么久仍未返回、且组内另一个渠道此刻可放行（并发、RPM / TPM、冷却照常准入）时，
+    /// 向它并发发送同一请求，先成功的一方胜出、另一方取消；每次查询最多额外发一次。建索引与重排不对冲。
+    /// 跨平台渠道的向量数值可能略有差异，胜出方不同会让个别查询的召回有细微变化。
+    pub query_hedge_ms: u64,
 }
 
 impl Default for EmbeddingSettings {
@@ -123,6 +128,7 @@ impl Default for EmbeddingSettings {
             tpm_optimistic_start: false,
             sync_group_concurrency: 2,
             chunk_batch_size: 64,
+            query_hedge_ms: 0,
         }
     }
 }

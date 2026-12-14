@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures::future::BoxFuture;
+use futures::FutureExt;
+use futures::future::{AbortHandle, BoxFuture, abortable};
 use futures::stream::{FuturesUnordered, StreamExt};
 use oce_core::credentials::ChannelRuntimeStats;
 use oce_core::{OceError, OceResult};
@@ -24,7 +25,7 @@ use tokio::time::Instant;
 
 use crate::channel_observe::{
     BatchEnd, BatchMeta, ChannelLimits, ChannelObserver, ChannelRuntimeReport, EmbedTraffic,
-    InFlightClock,
+    HedgeEvent, InFlightClock,
 };
 use crate::embed_throttle::EmbedThrottle;
 use crate::http::{Ticket, note_query_activity, truncate};
@@ -965,9 +966,55 @@ pub(crate) trait BatchWork: Sync {
     fn limit_end(&self, _channel: &Channel, _queue: &VecDeque<usize>, _count: usize) -> BatchEnd {
         BatchEnd::FullItems
     }
+    /// 检索路径的延迟对冲阈值（只有查询嵌入给出）：某批的请求超过它仍未返回、且另一个渠道此刻可放行时，
+    /// 向那个渠道并发发送同一批，先成功的一方胜出、另一方取消。`None` = 不对冲（默认）。
+    fn hedge_after(&self) -> Option<Duration> {
+        None
+    }
 }
 
 type Completed = (usize, Vec<usize>, Result<u64, AttemptFailure>);
+/// 一次尝试结束：(尝试编号, 结果)；`None` = 同批的另一方先成功，这次尝试被取消。
+type Finished = (u64, Option<Completed>);
+
+/// 开启对冲时的一个在途批次：主请求，以及至多一个对冲请求（同一批条目、不同渠道）。
+struct Flight {
+    batch: Vec<usize>,
+    meta: BatchMeta,
+    /// 主请求发出的时刻（对冲阈值从这里算）。
+    started: Instant,
+    /// 在途的尝试：(尝试编号, 渠道下标, 取消句柄)。
+    attempts: Vec<(u64, usize, AbortHandle)>,
+    primary: usize,
+    /// 已发出的对冲请求：(尝试编号, 渠道下标)。
+    hedge: Option<(u64, usize)>,
+    /// 到点已检查过（发没发出都只检查一次）。
+    checked: bool,
+}
+
+impl Flight {
+    /// 还在等对冲时刻：只有主请求在途、还没检查过。
+    fn hedgeable(&self) -> bool {
+        !self.checked && self.hedge.is_none() && self.attempts.len() == 1
+    }
+}
+
+/// 检索路径单次尝试的绝对截止 = min(份额截止, 整轮截止 − 余量)。份额 = 剩余预算 ÷（本次 + `others(剩余预算)`
+/// 个本轮截止前还可能恢复的其它渠道），且不超过该渠道自己的 timeout；唯一可用的渠道拿满剩余预算。
+fn share_deadline(
+    deadline: Instant,
+    timeout: Duration,
+    others: impl FnOnce(Duration) -> usize,
+) -> Instant {
+    let now = Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    let others = others(remaining);
+    let limit = remaining.div_f64((others + 1) as f64).min(timeout);
+    let latest = deadline.checked_sub(ATTEMPT_MARGIN).unwrap_or(deadline);
+    (now + limit)
+        .min(latest)
+        .max(now + Duration::from_millis(1))
+}
 
 struct Dispatch {
     mode: DispatchMode,
@@ -1036,6 +1083,34 @@ impl Dispatch {
         OceError::infra(format!("{what} 失败：{reason}（最后一次错误：{last}）"))
     }
 
+    /// 检索路径：记下该条目已在这个渠道失败过。
+    fn mark_tried(&mut self, item: usize, channel_index: usize) {
+        let words = &mut self.tried[item];
+        if words.len() <= channel_index / 64 {
+            words.resize(channel_index / 64 + 1, 0);
+        }
+        words[channel_index / 64] |= 1u64 << (channel_index % 64);
+    }
+
+    /// 对冲中的一方失败、同批另一方仍在途：记下错误、标记该渠道已试过并计一次失败，但不放回队列，
+    /// 等另一方的结果（另一方也失败时再走 [`Self::on_failure`]）。请求本身的问题（Fatal）仍立即返回。
+    fn on_sibling_failure(
+        &mut self,
+        channel_index: usize,
+        batch: &[usize],
+        failure: AttemptFailure,
+    ) -> OceResult<()> {
+        self.last_error = Some(failure.message());
+        if let AttemptFailure::Fatal(error) = failure {
+            return Err(error);
+        }
+        for &item in batch {
+            self.mark_tried(item, channel_index);
+            self.failures[item] += 1;
+        }
+        Ok(())
+    }
+
     /// 处理一批失败：整批放回队首（保持原序），并检查放弃条件。
     fn on_failure(
         &mut self,
@@ -1053,11 +1128,7 @@ impl Dispatch {
         let mut abort: Option<String> = None;
         for &item in &batch {
             if self.mode == DispatchMode::Retrieval {
-                let words = &mut self.tried[item];
-                if words.len() <= channel_index / 64 {
-                    words.resize(channel_index / 64 + 1, 0);
-                }
-                words[channel_index / 64] |= 1u64 << (channel_index % 64);
+                self.mark_tried(item, channel_index);
             }
             if rate_limited && self.mode == DispatchMode::Index {
                 // 429 不计入失败次数，但从首次 429 起等待太久就放弃（对应原来的耐心重试）。
@@ -1204,8 +1275,17 @@ async fn run_inner<W: BatchWork>(
     let expire_at = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365));
     // 在途尝试所在的渠道（整轮截止时对未完成的尝试按超时故障记账）。
     let mut in_flight_channels: Vec<usize> = Vec::new();
-    let mut inflight: FuturesUnordered<BoxFuture<'_, Completed>> = FuturesUnordered::new();
+    let mut inflight: FuturesUnordered<BoxFuture<'_, Finished>> = FuturesUnordered::new();
     let mut idle_waited = Duration::ZERO;
+    // 延迟对冲：只在检索路径、本路径不止一个渠道、且工作类型给出阈值（查询嵌入）时启用。
+    // 每次调用最多额外发一次；对冲请求与普通请求一样经 `select` 准入（并发、RPM / TPM、冷却）。
+    let hedge_after = match mode {
+        DispatchMode::Retrieval if n > 1 => work.hedge_after().filter(|after| !after.is_zero()),
+        _ => None,
+    };
+    let mut hedge_budget = u32::from(hedge_after.is_some());
+    let mut flights: Vec<Flight> = Vec::new();
+    let mut next_attempt: u64 = 0;
 
     loop {
         // 先登记通知再探测：探测之后、等待之前发生的释放不会丢。
@@ -1239,19 +1319,12 @@ async fn run_inner<W: BatchWork>(
                         &state.tried,
                         retrieval_exclusive,
                     );
-                    // 检索路径：单次尝试的绝对截止 = min(份额截止, 整轮截止 − 余量)。份额 = 剩余预算 ÷
-                    //（本次 + 本轮截止前还可能恢复的其它渠道数），且不超过该渠道自己的 timeout；
-                    // 唯一可用的渠道拿满剩余预算。建索引路径不受影响（仍按渠道 timeout）。
+                    // 检索路径：单次尝试的绝对截止见 `share_deadline`（剩余预算按本轮截止前还可能恢复的
+                    // 渠道数分份）。建索引路径不受影响（仍按渠道 timeout）。
                     let attempt_deadline = deadline.map(|deadline| {
-                        let now = Instant::now();
-                        let remaining = deadline.saturating_duration_since(now);
-                        let others =
-                            set.count_recoverable(index, &estimate, &excluded, options, remaining);
-                        let limit = remaining.div_f64((others + 1) as f64).min(channel.timeout);
-                        let latest = deadline.checked_sub(ATTEMPT_MARGIN).unwrap_or(deadline);
-                        (now + limit)
-                            .min(latest)
-                            .max(now + Duration::from_millis(1))
+                        share_deadline(deadline, channel.timeout, |remaining| {
+                            set.count_recoverable(index, &estimate, &excluded, options, remaining)
+                        })
                     });
                     in_flight_channels.push(index);
                     let end = state.batch_end(work, &channel, count);
@@ -1262,15 +1335,35 @@ async fn run_inner<W: BatchWork>(
                         end,
                         traffic,
                     };
-                    inflight.push(Box::pin(execute(
-                        work,
-                        policy,
-                        lease,
-                        index,
-                        batch,
-                        attempt_deadline,
-                        meta,
-                    )));
+                    let attempt = next_attempt;
+                    next_attempt += 1;
+                    if hedge_after.is_none() {
+                        let run =
+                            execute(work, policy, lease, index, batch, attempt_deadline, meta);
+                        inflight.push(Box::pin(run.map(move |done| (attempt, Some(done)))));
+                    } else {
+                        // 可能被对冲：留一份批次，尝试可取消（另一方先成功时取消它）。
+                        let run = execute(
+                            work,
+                            policy,
+                            lease,
+                            index,
+                            batch.clone(),
+                            attempt_deadline,
+                            meta,
+                        );
+                        let (run, abort) = abortable(run);
+                        flights.push(Flight {
+                            batch,
+                            meta,
+                            started: Instant::now(),
+                            attempts: vec![(attempt, index, abort)],
+                            primary: index,
+                            hedge: None,
+                            checked: false,
+                        });
+                        inflight.push(Box::pin(run.map(move |done| (attempt, done.ok()))));
+                    }
                 }
                 Selection::Wait { hint, busy } => {
                     wait_hint = hint;
@@ -1317,10 +1410,24 @@ async fn run_inner<W: BatchWork>(
             .map_or(Duration::from_secs(1), |h| h + Duration::from_millis(1))
             .min(Duration::from_secs(1));
         let queue_empty = state.queue.is_empty();
+        // 最早到点的对冲时刻（未开启对冲、预算已用完或没有等待对冲的批次时为 `None`）。
+        let hedge_at = match hedge_after {
+            Some(after) if hedge_budget > 0 => flights
+                .iter()
+                .filter(|f| f.hedgeable())
+                .map(|f| f.started + after)
+                .min(),
+            _ => None,
+        };
+        let mut hedge_due = false;
         let completed = tokio::select! {
             done = inflight.next() => done,
             () = &mut notified, if !queue_empty => None,
             () = tokio::time::sleep(nap), if !queue_empty => None,
+            () = tokio::time::sleep_until(hedge_at.unwrap_or(expire_at)), if hedge_at.is_some() => {
+                hedge_due = true;
+                None
+            }
             () = tokio::time::sleep_until(expire_at) => {
                 // 整轮截止仍有未完成的尝试（正常情况下单次尝试的截止更早、已经记过账）：
                 // 按超时故障记账并冷却，避免挂起的渠道没有任何记录、后续检索反复耗满预算。
@@ -1334,12 +1441,126 @@ async fn run_inner<W: BatchWork>(
                 return Err(state.give_up(what, "整轮检索预算已用完"));
             }
         };
-        if let Some((index, batch, result)) = completed {
-            if let Some(pos) = in_flight_channels.iter().position(|&i| i == index) {
-                in_flight_channels.swap_remove(pos);
+        if hedge_due {
+            let now = Instant::now();
+            let due = hedge_after.and_then(|after| {
+                flights
+                    .iter()
+                    .position(|f| f.hedgeable() && f.started + after <= now)
+            });
+            if let Some(pos) = due {
+                let flight = &mut flights[pos];
+                flight.checked = true;
+                let primary = flight.primary;
+                let batch = &flight.batch;
+                let tried = &state.tried;
+                // 对冲发往主请求以外、这批条目还没失败过的渠道；准入与普通请求完全相同。
+                let excluded = |index: usize| {
+                    index == primary || batch.iter().any(|&item| bit_is_set(&tried[item], index))
+                };
+                let tokens = base
+                    + batch
+                        .iter()
+                        .map(|&item| work.item_tokens(item))
+                        .sum::<u64>();
+                let estimate = |_: &Channel| tokens;
+                let acquired = match set.select(&estimate, &excluded, options) {
+                    Selection::Acquired { lease, index } => {
+                        // 对冲必须一次发出整批（同一批条目才能互相替代）：装不下就放弃，
+                        // 未开始的 Lease 随之丢弃并退回预留的额度。
+                        let whole: VecDeque<usize> = batch.iter().copied().collect();
+                        (work.take_count(&lease.channel, &whole) >= batch.len())
+                            .then_some((lease, index))
+                    }
+                    Selection::Wait { .. } | Selection::Exhausted => None,
+                };
+                match acquired {
+                    Some((lease, index)) => {
+                        let attempt_deadline = deadline.map(|deadline| {
+                            share_deadline(deadline, lease.channel.timeout, |remaining| {
+                                set.count_recoverable(
+                                    index, &estimate, &excluded, options, remaining,
+                                )
+                            })
+                        });
+                        set.channels[primary]
+                            .observe()
+                            .record_hedge(HedgeEvent::Triggered);
+                        set.channels[index].observe().record_hedge(HedgeEvent::Sent);
+                        let attempt = next_attempt;
+                        next_attempt += 1;
+                        let run = execute(
+                            work,
+                            policy,
+                            lease,
+                            index,
+                            flight.batch.clone(),
+                            attempt_deadline,
+                            flight.meta,
+                        );
+                        let (run, abort) = abortable(run);
+                        flight.attempts.push((attempt, index, abort));
+                        flight.hedge = Some((attempt, index));
+                        in_flight_channels.push(index);
+                        inflight.push(Box::pin(run.map(move |done| (attempt, done.ok()))));
+                        hedge_budget -= 1;
+                    }
+                    None => set.channels[primary]
+                        .observe()
+                        .record_hedge(HedgeEvent::Skipped),
+                }
             }
-            if let Err(failure) = result {
-                state.on_failure(what, index, batch, failure)?;
+            continue;
+        }
+        let Some((attempt, outcome)) = completed else {
+            continue;
+        };
+        // 被取消的一方（同批另一方先成功）：取消时已从在途渠道里移除，没有结果要处理。
+        let Some((index, batch, result)) = outcome else {
+            continue;
+        };
+        if let Some(pos) = in_flight_channels.iter().position(|&i| i == index) {
+            in_flight_channels.swap_remove(pos);
+        }
+        let flight = flights
+            .iter()
+            .position(|f| f.attempts.iter().any(|a| a.0 == attempt));
+        match (flight, result) {
+            (None, Ok(_)) => {}
+            (None, Err(failure)) => state.on_failure(what, index, batch, failure)?,
+            (Some(pos), Ok(_)) => {
+                // 先成功的一方胜出（结果已由它写回）：取消同批的另一方，它不记成功也不记失败。
+                let flight = flights.swap_remove(pos);
+                for (other, other_index, abort) in &flight.attempts {
+                    if *other == attempt {
+                        continue;
+                    }
+                    abort.abort();
+                    if let Some(p) = in_flight_channels.iter().position(|i| i == other_index) {
+                        in_flight_channels.swap_remove(p);
+                    }
+                }
+                match flight.hedge {
+                    Some((hedge, hedge_index)) if hedge == attempt => {
+                        set.channels[hedge_index]
+                            .observe()
+                            .record_hedge(HedgeEvent::Won);
+                    }
+                    Some(_) => set.channels[flight.primary]
+                        .observe()
+                        .record_hedge(HedgeEvent::PrimaryWon),
+                    None => {}
+                }
+            }
+            (Some(pos), Err(failure)) => {
+                flights[pos].attempts.retain(|a| a.0 != attempt);
+                if flights[pos].attempts.is_empty() {
+                    flights.swap_remove(pos);
+                    state.on_failure(what, index, batch, failure)?;
+                } else {
+                    // 同批另一方仍在途：只记这次失败（渠道已在 `execute` 里冷却），不放回队列，等另一方。
+                    state.on_sibling_failure(index, &batch, failure)?;
+                }
             }
         }
     }

@@ -26,8 +26,8 @@ mod pool_tests;
 mod test_util;
 
 pub use channel_observe::{
-    BatchEndCounts, ChannelObservation, ChannelRuntimeReport, EmbedTraffic, HistogramBucket,
-    TrafficBreakdown, TrafficCounts, with_embed_traffic,
+    BatchEndCounts, ChannelObservation, ChannelRuntimeReport, EmbedTraffic, HedgeCounts,
+    HistogramBucket, TrafficBreakdown, TrafficCounts, with_embed_traffic,
 };
 pub use channel_pool::PoolPolicy;
 pub use credential::{

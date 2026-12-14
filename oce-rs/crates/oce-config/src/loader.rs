@@ -194,6 +194,7 @@ group!(EmbeddingSettings, "EMBED_", {
     tpm_optimistic_start: boolean,
     sync_group_concurrency: int(1, Some(16)),
     chunk_batch_size: int(1, Some(1024)),
+    query_hedge_ms: int(0, Some(60_000)),
 });
 
 group!(RerankSettings, "RERANK_", {
@@ -723,6 +724,21 @@ mod tests {
         ] {
             let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={raw}: {err}");
+        }
+    }
+
+    #[test]
+    fn query_hedge_defaults_off_and_parses() {
+        let s = Settings::from_vars(&vars(&[])).unwrap();
+        assert_eq!(s.embedding.query_hedge_ms, 0, "对冲默认关闭");
+        let s = Settings::from_vars(&vars(&[("EMBED_QUERY_HEDGE_MS", "250")])).unwrap();
+        assert_eq!(s.embedding.query_hedge_ms, 250);
+        for raw in ["-1", "60001", "x"] {
+            let err = Settings::from_vars(&vars(&[("EMBED_QUERY_HEDGE_MS", raw)])).unwrap_err();
+            assert!(
+                err.to_string().contains("EMBED_QUERY_HEDGE_MS"),
+                "{raw}: {err}"
+            );
         }
     }
 

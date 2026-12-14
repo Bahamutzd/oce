@@ -102,6 +102,11 @@ fn positive_f64(value: i64, fallback: f64) -> f64 {
     if value > 0 { value as f64 } else { fallback }
 }
 
+/// 毫秒配置：0 = 关闭。
+fn millis(ms: u64) -> Option<std::time::Duration> {
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
 fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().map(str::trim).filter(|v| !v.is_empty())
 }
@@ -269,7 +274,7 @@ impl CredentialConfiguredEmbedder {
                 )));
             }
         }
-        ChannelPoolEmbedder::new(
+        let pool = ChannelPoolEmbedder::new(
             EmbedPoolConfig {
                 model: group.model.clone(),
                 dimensions,
@@ -282,7 +287,8 @@ impl CredentialConfiguredEmbedder {
             },
             self.metrics.clone(),
         )
-        .map_err(|e| OceError::ServiceNotReady(format!("Invalid embedding group: {e}")))
+        .map_err(|e| OceError::ServiceNotReady(format!("Invalid embedding group: {e}")))?;
+        Ok(pool.with_query_hedge(millis(fb.query_hedge_ms)))
     }
 
     async fn build(&self) -> OceResult<Arc<EmbedderDelegate>> {
