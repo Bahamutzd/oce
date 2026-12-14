@@ -1,88 +1,86 @@
-         let path = p.to_string_lossy().to_string();
-         match ext {
-             "java" => {
-===== [fmt] exit=1 (1s)
-===== [clippy] cargo clippy -p oce-chunk -p oce-config --all-targets --locked -- -D warnings
+===== [fmt] cargo fmt --all --check
+===== [fmt] exit=0 (1s)
+===== [clippy] cargo clippy -p oce-chunk --all-targets --locked -- -D warnings
     Updating crates.io index
  Downloading crates ...
-  Downloaded crypto-common v0.1.7
-  Downloaded aho-corasick v1.1.5
   Downloaded block-buffer v0.10.4
-  Downloaded either v1.19.0
-  Downloaded errno v0.3.15
-  Downloaded generic-array v0.14.7
-  Downloaded tree-sitter-language v0.1.7
-  Downloaded cpufeatures v0.2.17
-  Downloaded equivalent v1.0.3
-  Downloaded itoa v1.0.19
-  Downloaded cfg-if v1.0.5
-  Downloaded tokio-macros v2.7.2
+  Downloaded async-trait v0.1.92
   Downloaded autocfg v1.5.1
+  Downloaded equivalent v1.0.3
+  Downloaded errno v0.3.15
+  Downloaded cfg-if v1.0.5
+  Downloaded crypto-common v0.1.7
+  Downloaded version_check v0.9.5
+  Downloaded generic-array v0.14.7
+  Downloaded tokio-macros v2.7.2
+  Downloaded dotenvy v0.15.7
+  Downloaded either v1.19.0
+  Downloaded crossbeam-deque v0.8.8
+  Downloaded thiserror v2.0.21
+  Downloaded bytes v1.12.2
+  Downloaded crossbeam-utils v0.8.23
+  Downloaded digest v0.10.7
+  Downloaded once_cell v1.21.4
+  Downloaded cpufeatures v0.2.17
+  Downloaded tree-sitter-language v0.1.7
+  Downloaded sha2 v0.10.9
+  Downloaded itoa v1.0.19
+  Downloaded foldhash v0.2.0
+  Downloaded zmij v1.0.23
+  Downloaded shlex v2.0.1
+  Downloaded quote v1.0.47
+  Downloaded find-msvc-tools v0.1.17
+  Downloaded signal-hook-registry v1.4.9
   Downloaded hex v0.4.3
   Downloaded thiserror-impl v2.0.21
-  Downloaded version_check v0.9.5
-  Downloaded foldhash v0.2.0
-  Downloaded shlex v2.0.1
-  Downloaded sha2 v0.10.9
-  Downloaded quote v1.0.47
-  Downloaded crossbeam-deque v0.8.8
-  Downloaded digest v0.10.7
-  Downloaded tree-sitter-html v0.23.2
-  Downloaded async-trait v0.1.92
-  Downloaded thiserror v2.0.21
-  Downloaded streaming-iterator v0.1.9
-  Downloaded dotenvy v0.15.7
-  Downloaded find-msvc-tools v0.1.17
-  Downloaded once_cell v1.21.4
-  Downloaded signal-hook-registry v1.4.9
-  Downloaded pin-project-lite v0.2.19
-  Downloaded unicode-ident v1.0.27
-  Downloaded crossbeam-utils v0.8.23
-  Downloaded crossbeam-epoch v0.9.21
   Downloaded tracing-attributes v0.1.31
-  Downloaded getrandom v0.4.4
-  Downloaded zmij v1.0.23
   Downloaded iana-time-zone v0.1.65
-  Downloaded proc-macro2 v1.0.107
+  Downloaded unicode-ident v1.0.27
+  Downloaded pin-project-lite v0.2.19
+  Downloaded tree-sitter-html v0.23.2
+  Downloaded streaming-iterator v0.1.9
+  Downloaded getrandom v0.4.4
   Downloaded serde_derive v1.0.229
-  Downloaded socket2 v0.6.5
   Downloaded num-traits v0.2.19
+  Downloaded socket2 v0.6.5
   Downloaded serde_core v1.0.229
   Downloaded tracing-core v0.1.36
-  Downloaded tree-sitter-lua v0.5.0
-  Downloaded uuid v1.26.1
   Downloaded rayon-core v1.13.0
-  Downloaded bytes v1.12.2
-  Downloaded indexmap v2.14.2
-  Downloaded serde v1.0.229
+  Downloaded tree-sitter-lua v0.5.0
+  Downloaded crossbeam-epoch v0.9.21
+  Downloaded proc-macro2 v1.0.107
+  Downloaded aho-corasick v1.1.5
+  Downloaded uuid v1.26.1
   Downloaded memchr v2.8.4
+  Downloaded serde v1.0.229
+  Downloaded mio v1.2.5
   Downloaded tree-sitter-go v0.25.0
   Downloaded typenum v1.20.1
-  Downloaded mio v1.2.5
-  Downloaded tree-sitter-javascript v0.25.0
-  Downloaded hashbrown v0.17.2
-  Downloaded tree-sitter-java v0.23.5
   Downloaded cc v1.13.0
+  Downloaded indexmap v2.14.2
+  Downloaded hashbrown v0.17.2
   Downloaded regex v1.13.2
-  Downloaded tree-sitter v0.25.10
-  Downloaded rayon v1.12.0
-  Downloaded tree-sitter-python v0.25.0
   Downloaded serde_json v1.0.157
+  Downloaded tree-sitter-javascript v0.25.0
+  Downloaded tree-sitter-python v0.25.0
+  Downloaded tree-sitter-java v0.23.5
+  Downloaded rayon v1.12.0
   Downloaded chrono v0.4.45
+  Downloaded tree-sitter v0.25.10
   Downloaded tree-sitter-c v0.24.2
-  Downloaded syn v3.0.10
   Downloaded syn v2.0.119
-  Downloaded regex-syntax v0.8.12
+  Downloaded syn v3.0.10
   Downloaded tree-sitter-rust v0.24.2
+  Downloaded regex-syntax v0.8.12
   Downloaded tree-sitter-bash v0.25.1
   Downloaded tracing v0.1.44
   Downloaded tree-sitter-ruby v0.23.1
-  Downloaded tree-sitter-php v0.25.2
   Downloaded regex-automata v0.4.19
-  Downloaded libc v0.2.191
+  Downloaded tree-sitter-php v0.25.2
   Downloaded tree-sitter-typescript v0.23.2
-  Downloaded tokio v1.54.1
+  Downloaded libc v0.2.191
   Downloaded tree-sitter-cpp v0.23.4
+  Downloaded tokio v1.54.1
   Downloaded tree-sitter-kotlin-ng v1.1.0
   Downloaded tree-sitter-swift v0.7.4
   Downloaded tree-sitter-scala v0.26.14
@@ -91,56 +89,59 @@
    Compiling shlex v2.0.1
    Compiling tree-sitter-language v0.1.7
    Compiling proc-macro2 v1.0.107
-   Compiling unicode-ident v1.0.27
    Compiling cc v1.13.0
    Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
    Compiling libc v0.2.191
    Compiling zmij v1.0.23
    Compiling version_check v0.9.5
-   Compiling generic-array v0.14.7
-    Checking typenum v1.20.1
    Compiling syn v3.0.10
+   Compiling generic-array v0.14.7
    Compiling serde_core v1.0.229
     Checking memchr v2.8.4
+    Checking typenum v1.20.1
    Compiling autocfg v1.5.1
-   Compiling num-traits v0.2.19
-   Compiling serde v1.0.229
-    Checking cfg-if v1.0.5
    Compiling crossbeam-utils v0.8.23
-   Compiling getrandom v0.4.4
-    Checking block-buffer v0.10.4
-    Checking crypto-common v0.1.7
-    Checking errno v0.3.15
+   Compiling num-traits v0.2.19
+    Checking cfg-if v1.0.5
    Compiling serde_json v1.0.157
-    Checking pin-project-lite v0.2.19
-   Compiling thiserror v2.0.21
+   Compiling getrandom v0.4.4
+   Compiling serde v1.0.229
    Compiling hashbrown v0.17.2
    Compiling equivalent v1.0.3
    Compiling crossbeam-epoch v0.9.21
-    Checking signal-hook-registry v1.4.9
+    Checking block-buffer v0.10.4
+    Checking crypto-common v0.1.7
    Compiling indexmap v2.14.2
+    Checking errno v0.3.15
+   Compiling thiserror v2.0.21
+    Checking pin-project-lite v0.2.19
+   Compiling serde_derive v1.0.229
+   Compiling foldhash v0.2.0
+   Compiling itoa v1.0.19
+   Compiling crossbeam-deque v0.8.8
+   Compiling tokio-macros v2.7.2
+   Compiling thiserror-impl v2.0.21
+    Checking signal-hook-registry v1.4.9
     Checking digest v0.10.7
     Checking socket2 v0.6.5
     Checking mio v1.2.5
-    Checking itoa v1.0.19
-    Checking cpufeatures v0.2.17
-   Compiling serde_derive v1.0.229
-   Compiling tokio-macros v2.7.2
-   Compiling thiserror-impl v2.0.21
-   Compiling foldhash v0.2.0
-   Compiling crossbeam-deque v0.8.8
-    Checking bytes v1.12.2
-    Checking iana-time-zone v0.1.65
-    Checking sha2 v0.10.9
-    Checking tokio v1.54.1
-   Compiling async-trait v0.1.92
-    Checking uuid v1.26.1
     Checking aho-corasick v1.1.5
     Checking regex-syntax v0.8.12
-    Checking chrono v0.4.45
    Compiling rayon-core v1.13.0
-    Checking hex v0.4.3
+    Checking iana-time-zone v0.1.65
+    Checking cpufeatures v0.2.17
+    Checking bytes v1.12.2
+    Checking sha2 v0.10.9
+    Checking tokio v1.54.1
+    Checking chrono v0.4.45
    Compiling tree-sitter v0.25.10
+    Checking regex-automata v0.4.19
+    Checking uuid v1.26.1
+   Compiling async-trait v0.1.92
+   Compiling tree-sitter-lua v0.5.0
+   Compiling tree-sitter-php v0.25.2
+   Compiling tree-sitter-bash v0.25.1
    Compiling tree-sitter-python v0.25.0
    Compiling tree-sitter-ruby v0.23.1
    Compiling tree-sitter-rust v0.24.2
@@ -148,7 +149,6 @@
    Compiling tree-sitter-cpp v0.23.4
    Compiling tree-sitter-swift v0.7.4
    Compiling tree-sitter-typescript v0.23.2
-    Checking regex-automata v0.4.19
    Compiling tree-sitter-html v0.23.2
    Compiling tree-sitter-java v0.23.5
    Compiling tree-sitter-javascript v0.25.0
@@ -156,25 +156,23 @@
    Compiling tree-sitter-c v0.24.2
    Compiling tree-sitter-c-sharp v0.24.0
    Compiling tree-sitter-go v0.25.0
-   Compiling tree-sitter-lua v0.5.0
-    Checking oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
-   Compiling tree-sitter-bash v0.25.1
-   Compiling tree-sitter-php v0.25.2
    Compiling syn v2.0.119
-    Checking dotenvy v0.15.7
+    Checking hex v0.4.3
     Checking once_cell v1.21.4
     Checking tracing-core v0.1.36
-    Checking regex v1.13.2
+    Checking oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
    Compiling tracing-attributes v0.1.31
+    Checking regex v1.13.2
     Checking either v1.19.0
     Checking streaming-iterator v0.1.9
+    Checking dotenvy v0.15.7
+    Checking oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
     Checking rayon v1.12.0
     Checking tracing v0.1.44
-    Checking oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
     Checking oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 28.50s
-===== [clippy] exit=0 (29s)
-===== [test] cargo test -p oce-chunk -p oce-config --locked --no-fail-fast
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 17.78s
+===== [clippy] exit=0 (18s)
+===== [test] cargo test -p oce-chunk --locked --no-fail-fast
    Compiling tree-sitter-language v0.1.7
    Compiling memchr v2.8.4
    Compiling libc v0.2.191
@@ -183,65 +181,65 @@
    Compiling typenum v1.20.1
    Compiling serde_core v1.0.229
    Compiling cfg-if v1.0.5
-   Compiling pin-project-lite v0.2.19
-   Compiling num-traits v0.2.19
+   Compiling crossbeam-utils v0.8.23
    Compiling generic-array v0.14.7
    Compiling errno v0.3.15
+   Compiling pin-project-lite v0.2.19
+   Compiling serde_json v1.0.157
    Compiling signal-hook-registry v1.4.9
-   Compiling socket2 v0.6.5
-   Compiling block-buffer v0.10.4
    Compiling crypto-common v0.1.7
-   Compiling getrandom v0.4.4
+   Compiling block-buffer v0.10.4
+   Compiling crossbeam-epoch v0.9.21
    Compiling digest v0.10.7
    Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling getrandom v0.4.4
+   Compiling num-traits v0.2.19
+   Compiling aho-corasick v1.1.5
+   Compiling serde v1.0.229
+   Compiling regex-syntax v0.8.12
    Compiling bytes v1.12.2
    Compiling iana-time-zone v0.1.65
    Compiling cpufeatures v0.2.17
-   Compiling thiserror v2.0.21
    Compiling sha2 v0.10.9
    Compiling tokio v1.54.1
-   Compiling uuid v1.26.1
-   Compiling crossbeam-utils v0.8.23
-   Compiling serde v1.0.229
-   Compiling serde_json v1.0.157
-   Compiling hex v0.4.3
    Compiling chrono v0.4.45
-   Compiling crossbeam-epoch v0.9.21
-   Compiling aho-corasick v1.1.5
-   Compiling regex-syntax v0.8.12
-   Compiling dotenvy v0.15.7
+   Compiling regex-automata v0.4.19
+   Compiling thiserror v2.0.21
    Compiling tree-sitter v0.25.10
+   Compiling uuid v1.26.1
    Compiling crossbeam-deque v0.8.8
    Compiling once_cell v1.21.4
+   Compiling hex v0.4.3
    Compiling tracing-core v0.1.36
-   Compiling regex-automata v0.4.19
-   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
-   Compiling rayon-core v1.13.0
-   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
    Compiling regex v1.13.2
-   Compiling streaming-iterator v0.1.9
+   Compiling rayon-core v1.13.0
+   Compiling dotenvy v0.15.7
+   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
    Compiling either v1.19.0
+   Compiling streaming-iterator v0.1.9
    Compiling rayon v1.12.0
+   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
    Compiling tracing v0.1.44
+   Compiling tree-sitter-go v0.25.0
+   Compiling tree-sitter-lua v0.5.0
+   Compiling tree-sitter-php v0.25.2
+   Compiling tree-sitter-bash v0.25.1
+   Compiling tree-sitter-c-sharp v0.24.0
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-cpp v0.23.4
+   Compiling tree-sitter-ruby v0.23.1
    Compiling tree-sitter-rust v0.24.2
    Compiling tree-sitter-scala v0.26.14
    Compiling tree-sitter-swift v0.7.4
    Compiling tree-sitter-typescript v0.23.2
-   Compiling tree-sitter-c v0.24.2
    Compiling tree-sitter-html v0.23.2
    Compiling tree-sitter-java v0.23.5
    Compiling tree-sitter-javascript v0.25.0
    Compiling tree-sitter-kotlin-ng v1.1.0
-   Compiling tree-sitter-c-sharp v0.24.0
-   Compiling tree-sitter-go v0.25.0
-   Compiling tree-sitter-cpp v0.23.4
-   Compiling tree-sitter-lua v0.5.0
-   Compiling tree-sitter-php v0.25.2
-   Compiling tree-sitter-bash v0.25.1
-   Compiling tree-sitter-python v0.25.0
-   Compiling tree-sitter-ruby v0.23.1
+   Compiling tree-sitter-c v0.24.2
    Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.77s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.48s
      Running unittests src/lib.rs (target/debug/build/oce-chunk/7bb23733881a05ca/out/oce_chunk-7bb23733881a05ca)
 
 running 70 tests
@@ -258,15 +256,15 @@ test cast::tests::超长单行被丢弃 ... ok
 test jsp::tests::body_顶层元素独立成块 ... ok
 test jsp::tests::jspx_xml_语法的代码被遮蔽 ... ok
 test cast::tests::关闭作用域与开启后清空等价 ... ok
-test batch::tests::parallel_matches_serial ... ok
+test jsp::tests::无模板结构回落 ... ok
 test jsp::tests::空白为空 ... ok
 test lang::tests::扩展名映射 ... ok
 test lang::tests::文件名映射大小写不敏感 ... ok
-test jsp::tests::无模板结构回落 ... ok
-test markdown::tests::小节合并 ... ok
 test markdown::tests::块带标题路径 ... ok
-test markdown::tests::无标题仍切块 ... ok
+test markdown::tests::小节合并 ... ok
 test markdown::tests::按标题分节且围栏内不切 ... ok
+test markdown::tests::无标题仍切块 ... ok
+test batch::tests::parallel_matches_serial ... ok
 test markdown::tests::空白文档无块与预算 ... ok
 test path_document::tests::反斜杠归一化且去重 ... ok
 test path_document::tests::可索引判断 ... ok
@@ -306,8 +304,8 @@ test symbols::tests::脚本语言声明关键字不跨行 ... ok
 test symbols::tests::脚本语言排除表按模式限定 ... ok
 test markdown::tests::顺序标题栈与旧实现一致 ... ok
 test symbols::tests::脚本语言标识符含美元符号且只排除歧义词 ... ok
-test symbols::tests::通用规则覆盖文档与其它语言但不记变量 ... ok
 test symbols::tests::通用规则与_csharp_保留歧义词排除 ... ok
+test symbols::tests::通用规则覆盖文档与其它语言但不记变量 ... ok
 test vue::tests::svelte_markup ... ok
 test vue::tests::template_script_合并_style_独立 ... ok
 test vue::tests::嵌套template与大小写 ... ok
@@ -316,7 +314,7 @@ test vue::tests::超大段按预算切 ... ok
 test cast::tests::深层嵌套不栈溢出且满足不变量 ... ok
 test jsp::tests::数万层嵌套不栈溢出且满足不变量 ... ok
 
-test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.17s
+test result: ok. 70 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
 
      Running tests/router_invariants.rs (target/debug/build/oce-chunk/b8b990210e7c2db4/out/router_invariants-b8b990210e7c2db4)
 
@@ -328,73 +326,49 @@ test 多语言样例满足不变量 ... ok
 test crlf_与_lf_产出一致行区间 ... ok
 test 随机输入不变量 ... ok
 
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.70s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
 
      Running tests/split_experiments.rs (target/debug/build/oce-chunk/567daed6392b540c/out/split_experiments-567daed6392b540c)
 
-running 12 tests
+running 13 tests
 test java小类开关打开后仍整体保留 ... ok
 test java不改变scope关闭时的其他语言 ... ok
 test java多方法类按成员切分且带类签名 ... ok
 test java内部类与接口 ... ok
 test vue_options_api按方法切分 ... ok
-test vue_script很长template很短且其余形态回落整段 ... ok
 test vue_composition_api与script_setup_ts ... ok
-test vue_template很长script很短 ... ok
-test 语料片段数统计 ... ignored
 test java超长方法仍按预算切开 ... ok
-test 开关打开时非java非vue语言逐位不变 ... ok
+test vue_template很长script很短 ... ok
+test vue_script很长template很短且其余形态回落整段 ... ok
+test 语料片段数统计 ... ignored
 test 关闭开关时与默认逐位相同 ... ok
+test 开关打开时非java非vue语言逐位不变 ... ok
+test tmp_stats ... FAILED
 
-test result: ok. 11 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.07s
+failures:
 
-     Running unittests src/lib.rs (target/debug/build/oce-config/e6e5592206149341/out/oce_config-e6e5592206149341)
+---- tmp_stats stdout ----
 
-running 31 tests
-test hot::tests::all_or_nothing ... ok
-test hot::tests::coerces_strings_and_numbers ... ok
-test hot::tests::out_of_range_lists_errors ... ok
-test hot::tests::effective_snapshot_shape ... ok
-test hot::tests::whitelist_is_27_and_real_fields ... ok
-test hot::tests::unknown_field_details ... ok
-test loader::tests::chunk_overlap_must_be_smaller ... ok
-test loader::tests::dimension_mismatch_rejected ... ok
-test loader::tests::defaults_when_empty ... ok
-test loader::tests::dotenv_parse_error_does_not_leak_line ... ok
-test loader::tests::embed_chunk_batch_size_default_and_range ... ok
-test loader::tests::dotenv_priority_and_disable ... ok
-test loader::tests::embed_sync_group_concurrency_default_and_range ... ok
-test loader::tests::embed_tpm_settings_default_off_and_parse ... ok
-test loader::tests::env_overrides ... ok
-test loader::tests::exact_large_scope_settings_default_off_and_parse ... ok
-test loader::tests::bool_parsing ... ok
-test loader::tests::maintenance_switches_default_and_parse ... ok
-test loader::tests::gc_switches_default_and_parse ... ok
-test loader::tests::process_env_keys_are_case_insensitive ... ok
-test loader::tests::network_switches_default_and_parse ... ok
-test loader::tests::memory_switches_default_and_parse ... ok
-test personal::tests::db_url_uses_forward_slashes_for_unix_and_windows_paths ... ok
-test personal::tests::defaults_shape ... ok
-test loader::tests::range_errors_name_the_variable ... ok
-test loader::tests::vector_reuse_and_content_switches_default_and_parse ... ok
-test personal::tests::env_file_skips_data_dir_dotenv ... ok
-test personal::tests::memory_switches_from_env_files ... ok
-test personal::tests::template_is_loadable_and_expected_keys ... ok
-test personal::tests::personal_defaults_beat_cwd_dotenv ... ok
-test personal::tests::personal_layers ... ok
+thread 'tmp_stats' (4649) panicked at crates/oce-chunk/tests/split_experiments.rs:469:5:
+STATS
+[ruoyi] java 文件 766：片段 1556 -> 1782（x1.145），正文字节 2638389 -> 2637492；vue 文件 0：片段 0 -> 0（x0.000）
+[openidea] java 文件 79：片段 305 -> 340（x1.115），正文字节 541200 -> 541082；vue 文件 0：片段 0 -> 0（x0.000）
+[admin] java 文件 0：片段 0 -> 0（x0.000），正文字节 0 -> 0；vue 文件 3：片段 26 -> 47（x1.808）
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
-test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
 
+failures:
+    tmp_stats
+
+test result: FAILED. 11 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.61s
+
+error: test failed, to rerun pass `-p oce-chunk --test split_experiments`
    Doc-tests oce_chunk
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-   Doc-tests oce_config
-
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-
-===== [test] exit=0 (16s)
+error: 1 target failed:
+    `-p oce-chunk --test split_experiments`
+===== [test] exit=101 (11s)
