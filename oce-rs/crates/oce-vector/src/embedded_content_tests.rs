@@ -944,3 +944,41 @@ async fn stop_request_ends_task_and_shutdown_leaves_write_gate_free() {
     assert!(s.write_gate.try_lock().is_ok(), "写闸空闲");
     assert_eq!(s.content_stat().vacuum, "pending", "VACUUM 留到下次启动");
 }
+
+/// 普通迁移批次也受停机信号控制：信号先到时一批都不做（批间检查），迁移状态与游标不动，
+/// 停机返回时写闸空闲、没有迁移还在写库；下次启动再正常做完。
+#[tokio::test]
+async fn stop_request_prevents_next_migration_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, meta) = (dir.path().join("v.db"), dir.path().join("meta.db"));
+    let dim = 4;
+    let rows = 2500;
+    let items: Vec<VectorItem> = (0..rows).map(|i| item(i, &blob(i % 3), dim)).collect();
+    write_meta(&meta, &items);
+    {
+        let s = EmbeddedVectorStore::open_with_opts(&db, dim, false, false, false)
+            .await
+            .unwrap();
+        s.upsert(&items).await.unwrap();
+    }
+    let deferred = ContentOptions {
+        defer_start: true,
+        ..dedup(&meta, false)
+    };
+    let s = open_content(&db, dim, false, deferred).await.unwrap();
+    s.request_stop_content_migration();
+    s.start_content_migration(None);
+    s.shutdown_content_migration().await;
+    assert!(s.content_task_finished());
+    assert!(s.write_gate.try_lock().is_ok(), "写闸空闲");
+    let stat = s.content_stat();
+    assert_eq!(stat.state, "stripping", "没做完：状态留待下次启动");
+    assert_eq!(stat.migrated_rows, 0, "停机信号先到，一批都没做");
+    drop(s);
+    let s = open_content(&db, dim, false, dedup(&meta, false))
+        .await
+        .unwrap();
+    settle(&s).await;
+    assert_eq!(s.content_stat().state, "meta");
+    assert_eq!(s.content_stat().migrated_rows, rows as i64);
+}
