@@ -38,7 +38,7 @@ pub use credential::{
 };
 pub use embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
 pub use embedder::{EmbedderConfig, OpenAIEmbedder};
-pub use http::{RetryPolicy, client_for_proxy, shared_client};
+pub use http::{HttpOptions, RetryPolicy, client_for_proxy, configure_http, shared_client};
 pub use intent::{
     OpenAIIntentProvider, TypeSafeIntentConfig, TypeSafeIntentProvider, build_typesafe_provider,
 };

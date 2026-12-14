@@ -7,7 +7,8 @@
 //! - `worker.enabled=true` 时需要可连接的 Redis（`redis.url` / `redis.queue_name`），否则走同步嵌入；
 //! - `monitoring.enabled` 控制 sink / 资源采样 / 清理任务是否装配；
 //! - `memory.*`（`OCE_VECTOR_QUANT_PATHS`、`OCE_SQLITE_IDLE_RELEASE_SECS`）在打开存储之前显式下发给向量库与
-//!   `oce_alloc`（进程级的 SQLite 空闲释放节奏），不经进程环境。
+//!   `oce_alloc`（进程级的 SQLite 空闲释放节奏），不经进程环境；
+//! - `network.*`（`OCE_HTTP2` 等）在构造任何模型 client 之前显式下发给 `oce_providers::configure_http`。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use oce_lexical::SqlLexicalSearchStore;
 use oce_metrics::{
     MetricsSinkService, MonitoringCleaner, ResourceSampler, SqlMetricsWriter, SqlReportsReader,
 };
-use oce_providers::CredentialConfiguredEmbedder;
+use oce_providers::{CredentialConfiguredEmbedder, HttpOptions, configure_http};
 use oce_queue::RedisQueue;
 use oce_store::{SqlChunkLookup, SqlIdentSearchStore, SqlUnitOfWorkFactory};
 use oce_vector::open_vector_backend;
@@ -90,6 +91,8 @@ impl Container {
         // 内存开关的有效值（可能来自个人模式 `.env` / `--env-file`）显式交给各存储，不经进程环境：
         // SQLite 空闲释放节奏是进程级的（元数据库与向量库共用），必须在打开存储之前设定。
         oce_alloc::set_sqlite_idle_release(settings.memory.sqlite_idle_release());
+        // 模型 client 的连接参数同样是进程级的：凭据委托惰性构造 client，必须在此之前设定。
+        configure_http(HttpOptions::from_settings(&settings.network));
         let pool = connect_and_migrate(
             &settings.database.url,
             settings.database.pool_size,

@@ -35,7 +35,8 @@ async-trait = "0.1"
 futures = "0.3"
 axum = { version = "0.8", features = ["macros"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+# http2：只编译进 HTTP/2 支持；模型 client 默认仍只协商 HTTP/1.1（`OCE_HTTP2` 打开才在 TLS ALPN 里提供 h2）。
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "http2"] }
 # 序列化与通用
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
