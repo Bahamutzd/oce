@@ -39,8 +39,8 @@ pub use credential::{
 pub use embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
 pub use embedder::{EmbedderConfig, OpenAIEmbedder};
 pub use http::{
-    HttpOptions, RetryPolicy, WarmOutcome, WarmTarget, client_for_proxy, configure_http,
-    query_idle_for, shared_client, warm_up,
+    HttpOptions, RetryPolicy, WarmOutcome, WarmProber, WarmTarget, client_for_proxy,
+    configure_http, query_idle_for, shared_client,
 };
 pub use intent::{
     OpenAIIntentProvider, TypeSafeIntentConfig, TypeSafeIntentProvider, build_typesafe_provider,

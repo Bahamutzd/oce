@@ -437,7 +437,7 @@ impl OpenAIEmbedder {
         WarmTarget::new(
             self.client.clone(),
             &self.config.endpoint,
-            &self.config.api_key,
+            self.config.credential_id,
             proxied,
         )
     }

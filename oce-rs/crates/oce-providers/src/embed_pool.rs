@@ -226,9 +226,9 @@ impl ChannelPoolEmbedder {
         self.set
             .first_query_tier()
             .into_iter()
-            .filter_map(|index| {
+            .filter_map(|(index, id)| {
                 let c = &self.clients[index];
-                WarmTarget::new(c.client.clone(), &c.endpoint, &c.api_key, c.proxied)
+                WarmTarget::new(c.client.clone(), &c.endpoint, id, c.proxied)
             })
             .collect()
     }

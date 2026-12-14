@@ -40,7 +40,7 @@ use crate::indexing::IndexingService;
 use crate::model_groups::EmbedDefaults;
 use crate::retrieval_service::{RetrievalService, RetrievalServiceDeps};
 use crate::runtime::{RetrievalRuntime, StackDeps};
-use crate::warmup::ModelWarmup;
+use crate::warmup::{ModelWarmup, WarmSource};
 use crate::worker::EmbedWorker;
 
 /// 装配选项；默认值即生产行为。
@@ -64,7 +64,7 @@ struct Lifecycle {
     sink: Option<Arc<MetricsSinkService>>,
     sampler: Option<Arc<ResourceSampler>>,
     cleaner: Option<Arc<MonitoringCleaner>>,
-    warmup: Option<Arc<ModelWarmup>>,
+    warmup: Option<ModelWarmup>,
 }
 
 /// 进程级容器：HTTP 层从这里取门面与监控 sink。
@@ -237,9 +237,10 @@ impl Container {
             ))
         });
 
+        // 预热任务只拿检索运行时的弱引用：容器释放后不会被它留在内存里。
         let warmup = settings.network.model_warmup.then(|| {
             ModelWarmup::new(
-                runtime.clone(),
+                Arc::downgrade(&runtime) as std::sync::Weak<dyn WarmSource>,
                 Duration::from_secs(settings.network.model_warmup_idle_secs.max(1)),
             )
         });

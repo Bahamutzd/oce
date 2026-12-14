@@ -23,7 +23,7 @@ use crate::channel_pool::PoolPolicy;
 use crate::credential::{CredentialConfiguredEmbedder, CredentialConfiguredReranker};
 use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
 use crate::embedder::{EmbedderConfig, OpenAIEmbedder};
-use crate::http::warm_up;
+use crate::http::WarmProber;
 use crate::rate_limiter::estimate_tokens;
 use crate::rerank_pool::{ChannelPoolReranker, RerankChannelConfig, RerankPoolConfig};
 use crate::reranker::{OpenAIReranker, RerankerConfig};
@@ -2175,7 +2175,7 @@ async fn rerank_runtime_reports_query_traffic_without_char_budget() {
 
 #[tokio::test]
 async fn warm_up_hits_query_primary_and_stays_out_of_business_stats() {
-    // 建索引首选 A、检索首选 B：预热只探检索路径首选层（B），用 B 的密钥。
+    // 建索引首选 A、检索首选 B：预热只探检索路径首选层（B），不带任何凭据。
     let (a, b) = (Mock::with_mode(1, Mode::Status(500, None)), Mock::new(1));
     let (base_a, base_b) = (serve(&a).await, serve(&b).await);
     let mut ca = embed_channel(1, 1, &base_a, "m");
@@ -2185,11 +2185,12 @@ async fn warm_up_hits_query_primary_and_stays_out_of_business_stats() {
     let pool = embed_pool(vec![ca, cb]);
     let targets = pool.warm_targets();
     assert_eq!(targets.len(), 1, "{targets:?}");
-    assert_eq!(targets[0].url(), format!("{base_b}/v1/models"));
-    let outcomes = warm_up(targets).await;
+    assert_eq!(targets[0].probe_url(), format!("{base_b}/v1/models"));
+    assert_eq!((targets[0].origin(), targets[0].channel()), (base_b.as_str(), 2));
+    let outcomes = WarmProber::new().warm(targets).await;
     assert_eq!(outcomes[0].status, Some(200), "{outcomes:?}");
     assert_eq!((a.warm_calls(), b.warm_calls()), (0, 1));
-    assert_eq!(b.warm_auth.lock().unwrap()[0], "Bearer key-2");
+    assert_eq!(b.warm_auth.lock().unwrap()[0], "", "探针不带密钥");
     // 不是业务请求：上游没收到嵌入请求，渠道请求数 / 失败 / 冷却 / 查询流量都不变。
     assert_eq!(a.calls() + b.calls(), 0);
     for report in pool.channel_runtime() {
@@ -2241,8 +2242,21 @@ async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
     assert_eq!(targets.len(), 2, "{targets:?}");
     assert_eq!(e.channel_stats().len(), 1);
     assert_eq!(r.channel_stats().len(), 2);
-    warm_up(targets).await;
+    assert_eq!(
+        targets.iter().map(|t| t.channel()).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    WarmProber::new().warm(targets).await;
     assert_eq!((a.warm_calls(), b.warm_calls(), c.warm_calls()), (1, 1, 0));
+    assert!(
+        a.warm_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(b.warm_auth.lock().unwrap().iter())
+            .all(String::is_empty),
+        "探针不带密钥"
+    );
     assert_eq!(a.calls() + b.calls() + c.calls(), 0);
     assert!(
         e.channel_stats()
@@ -2259,7 +2273,8 @@ async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
     let e = CredentialConfiguredEmbedder::new(single, embed_settings(), 4, None);
     let targets = e.warm_targets().await;
     assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].url(), format!("{base_c}/v1/models"));
+    assert_eq!(targets[0].probe_url(), format!("{base_c}/v1/models"));
+    assert_eq!(targets[0].channel(), 5);
     let empty = CredentialConfiguredEmbedder::new(
         Arc::new(GroupResolver::default()),
         embed_settings(),

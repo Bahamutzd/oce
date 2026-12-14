@@ -479,12 +479,12 @@ impl RerankerDelegate {
     }
 }
 
-/// 重排端点的预热目标（共享 client，与重排器实际使用的一致）。
-fn rerank_warm_target(endpoint: &str, api_key: &str) -> OceResult<Option<WarmTarget>> {
+/// 重排端点的预热目标（共享 client，与重排器实际使用的一致）；`channel` 是渠道 ID（只进日志）。
+fn rerank_warm_target(endpoint: &str, channel: i64) -> OceResult<Option<WarmTarget>> {
     Ok(WarmTarget::new(
         client_for_proxy(None)?,
         endpoint,
-        api_key,
+        channel,
         false,
     ))
 }
@@ -547,7 +547,7 @@ impl CredentialConfiguredReranker {
         let first_tier = channels.iter().map(|c| c.priority).min();
         let mut warm = Vec::new();
         for c in channels.iter().filter(|c| Some(c.priority) == first_tier) {
-            warm.extend(rerank_warm_target(&c.endpoint, &c.api_key)?);
+            warm.extend(rerank_warm_target(&c.endpoint, c.credential_id)?);
         }
         // 重排指令：环境变量 → 按分组 model 推导的默认值。
         let instruct = non_empty(&fb.instruct)
@@ -613,7 +613,7 @@ impl CredentialConfiguredReranker {
             apply_determinism(&mut config, fb);
             config
         };
-        let warm = rerank_warm_target(&config.endpoint, &config.api_key)?;
+        let warm = rerank_warm_target(&config.endpoint, config.credential_id)?;
         let reranker: Arc<dyn Reranker> =
             Arc::new(OpenAIReranker::new(config, self.metrics.clone())?);
         Ok(RerankerDelegate::single(

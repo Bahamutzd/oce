@@ -32,6 +32,7 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::api::{ReloadResult, RetrievalConfigResult};
+use crate::warmup::WarmSource;
 
 /// 长生命周期、持有连接的昂贵依赖；热改时复用，绝不重建。
 pub(crate) struct StackDeps {
@@ -268,17 +269,6 @@ impl RetrievalRuntime {
         reports
     }
 
-    /// 连接预热目标（`OCE_MODEL_WARMUP`）：查询嵌入（注入了嵌入器时跳过，检索不走它）+ 当前快照里的重排器。
-    pub(crate) async fn warm_targets(&self) -> Vec<WarmTarget> {
-        let mut targets = Vec::new();
-        if self.deps.embedder_override.is_none() {
-            targets.extend(self.deps.embedder.warm_targets().await);
-        }
-        let reranker = self.state.load().reranker.clone();
-        targets.extend(reranker.warm_targets().await);
-        targets
-    }
-
     /// 重新解析全部 kind 的生效凭据并原子替换（对应 Python `_CredentialRuntime.reload`）。
     ///
     /// 两阶段：先为 embedder、reranker、LLM 客户端、意图判定源全部构造替换委托（只解析凭据、
@@ -391,6 +381,20 @@ impl RetrievalRuntime {
         info!("retrieval reconfigured: generation={}", result.generation);
         self.state.store(snapshot);
         Ok(result)
+    }
+}
+
+/// 连接预热目标（`OCE_MODEL_WARMUP`）：查询嵌入（注入了嵌入器时跳过，检索不走它）+ 当前快照里的重排器。
+#[async_trait::async_trait]
+impl WarmSource for RetrievalRuntime {
+    async fn warm_targets(&self) -> Vec<WarmTarget> {
+        let mut targets = Vec::new();
+        if self.deps.embedder_override.is_none() {
+            targets.extend(self.deps.embedder.warm_targets().await);
+        }
+        let reranker = self.state.load().reranker.clone();
+        targets.extend(reranker.warm_targets().await);
+        targets
     }
 }
 

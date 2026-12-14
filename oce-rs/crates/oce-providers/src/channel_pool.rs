@@ -756,9 +756,13 @@ impl ChannelSet {
         }
     }
 
-    /// 检索路径首选层（检索优先级最小的一层）的渠道下标（预热用：查询会先落在这些渠道上）。
-    pub(crate) fn first_query_tier(&self) -> Vec<usize> {
-        self.query_tiers.first().cloned().unwrap_or_default()
+    /// 检索路径首选层（检索优先级最小的一层）的渠道：(下标, 渠道 ID)（预热用：查询会先落在这些渠道上）。
+    pub(crate) fn first_query_tier(&self) -> Vec<(usize, i64)> {
+        self.query_tiers.first().map_or_else(Vec::new, |tier| {
+            tier.iter()
+                .map(|&index| (index, self.channels[index].id))
+                .collect()
+        })
     }
 
     /// 参与某条路径的渠道里最长的超时（检索路径据此定整轮截止）。
