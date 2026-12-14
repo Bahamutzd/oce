@@ -190,8 +190,9 @@ docker compose up -d --build
 - `OCE_VECTOR_QUANT_PATHS`（默认开启）：设为 `off` 时只给路径表关闭 int8 粗排副本（路径检索改为对 f16 副本精确扫描），
   生产规模约省 28 MB；`OCE_VECTOR_QUANT=off` 时两张表都没有 int8 副本。
 - `OCE_MODEL_WARMUP`（默认 0，生产建议 1）/ `OCE_MODEL_WARMUP_IDLE_SECS`（默认 45）：启动后、以及查询路径空闲超过该秒数后，
-  对查询嵌入与重排的首选渠道发一次**不带任何凭据**的 `GET …/models`（不占对方额度、不计入渠道统计，401 同样说明连接已建好）
-  预先建好 TCP/TLS 连接，避免空闲后第一问付建连与凭据解析的代价（实测冷启动首问出现过 6.3 s，开启后约 0.6 s）。
+  对查询嵌入与重排首选渠道所在来源的根路径发一次 `GET {scheme}://{host}:{port}/`（不带凭据、不带端点路径与查询、不推理，
+  不计入渠道统计；任何 HTTP 响应，含 401 / 404，都说明连接已建好）预先建好 TCP/TLS 连接，
+  避免空闲后第一问付建连与凭据解析的代价（实测冷启动首问出现过 6.3 s，开启后约 0.6 s）。
   收到 429 时按 `Retry-After`（没有则 60 s 起指数退避，上限 30 min）暂停对该来源的预热；日志只记来源（`scheme://host:port`）与渠道 ID。
 - `OCE_HTTP_POOL_IDLE_SECS`（90）、`OCE_HTTP_TCP_KEEPALIVE_SECS`（15）、`OCE_HTTP_CONNECT_TIMEOUT_SECONDS`（10）：
   模型 HTTP 连接参数（协议只用 HTTP/1.1）；建连上限只截住异常建连，正常建连在百毫秒级。

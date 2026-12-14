@@ -481,8 +481,8 @@ pub struct NetworkSettings {
     /// （默认 60 秒，检索路径为预算份额）才判失败，现在 10 秒即按连接失败冷却并换渠道。
     pub http_connect_timeout_seconds: f64,
     /// 模型连接预热（`OCE_MODEL_WARMUP`，默认关闭）：服务启动后、以及查询路径空闲超过
-    /// `model_warmup_idle_secs` 后，对查询嵌入与重排的首选渠道发一个不带任何凭据的 `GET …/models`
-    /// （不占对方额度、绕过渠道池统计；401 也说明连接已建好，429 按 `Retry-After` 暂停该来源），
+    /// `model_warmup_idle_secs` 后，对查询嵌入与重排首选渠道所在来源的根路径发一个 `GET /`
+    /// （不带凭据、不推理、绕过渠道池统计；任何 HTTP 响应都说明连接已建好，429 按 `Retry-After` 暂停该来源），
     /// 让连接池里保持一条已握手的连接。
     pub model_warmup: bool,
     /// 预热的空闲阈值秒数（`OCE_MODEL_WARMUP_IDLE_SECS`，默认 45）：距上次查询路径模型调用或上次预热超过它就再探一次；

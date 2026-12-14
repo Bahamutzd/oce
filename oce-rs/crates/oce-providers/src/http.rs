@@ -152,16 +152,16 @@ const WARM_BACKOFF_BASE: Duration = Duration::from_secs(60);
 /// 429 暂停的上限（`Retry-After` 也截到这里）。
 const WARM_BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 
-/// 一个预热目标：用渠道实际使用的 client，向渠道端点同目录的 `GET …/models` 发一个**不带任何凭据**的探针。
+/// 一个预热目标：用渠道实际使用的 client，向渠道端点所在来源的根路径发 `GET {scheme}://{host}:{port}/`。
 ///
-/// 探针不带 API key，URL 里的 userinfo 与 query 也去掉了（reqwest 会把 URL 里的 userinfo 转成 Basic 认证头），
-/// 不占对方的接口额度、也不涉及密钥；服务端回 401 / 404 同样说明 TCP / TLS 已建好、连接回到了池里。
+/// 探针不带任何凭据、不推理：没有 API key，也不带端点的路径（有的网关把租户令牌放在路径里）、查询与 userinfo
+/// （reqwest 会把 URL 里的 userinfo 转成 Basic 认证头）。任何 HTTP 响应（含 401 / 404）都说明 TCP / TLS 已建好。
 /// 探针绕过渠道池（不占并发名额、不记请求数与失败、不触发冷却），也不经用量记账。
-/// 日志与 `Debug` 只给出来源（`scheme://host[:port]`）与渠道 ID，不含 userinfo、路径与查询。
+/// 日志与 `Debug` 只给出来源（`scheme://host[:port]`）与渠道 ID。
 #[derive(Clone)]
 pub struct WarmTarget {
     client: Client,
-    /// 探针地址（只用于发请求，不进日志）。
+    /// 探针地址：来源的根路径。
     url: Url,
     /// `scheme://host[:port]`：日志、去重与 429 退避都按它。
     origin: String,
@@ -182,11 +182,11 @@ impl std::fmt::Debug for WarmTarget {
 }
 
 impl WarmTarget {
-    /// `endpoint` 是渠道的完整调用地址（如 `https://api.example.com/v1/embeddings`），探针打同目录下的
-    /// `models`（`https://api.example.com/v1/models`）；不是 http / https 地址时返回 `None`。
+    /// `endpoint` 是渠道的完整调用地址（如 `https://api.example.com/v1/embeddings`），探针只打它的来源根路径
+    /// （`https://api.example.com/`）；不是 http / https 地址时返回 `None`。
     /// `channel` 是渠道 ID（只进日志），`proxied` = 该 client 走代理（独立连接池）。
     pub fn new(client: Client, endpoint: &str, channel: i64, proxied: bool) -> Option<Self> {
-        let url = models_url(endpoint)?;
+        let url = origin_root(endpoint)?;
         let origin = url.origin().ascii_serialization();
         Some(Self {
             client,
@@ -207,28 +207,20 @@ impl WarmTarget {
         self.channel
     }
 
-    /// 探针地址（测试用；日志不要用它）。
+    /// 探针地址（测试用）。
     #[cfg(test)]
     pub(crate) fn probe_url(&self) -> &str {
         self.url.as_str()
     }
 }
 
-/// 渠道端点同目录下的 `models`；只接受 http / https，去掉 userinfo、query 与 fragment。
-fn models_url(endpoint: &str) -> Option<Url> {
-    let mut url = Url::parse(endpoint.trim()).ok()?;
+/// 渠道端点所在来源的根路径 `{scheme}://{host}:{port}/`：只接受 http / https，不带路径、查询、fragment 与 userinfo。
+fn origin_root(endpoint: &str) -> Option<Url> {
+    let url = Url::parse(endpoint.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return None;
     }
-    let path = url.path().trim_end_matches('/').to_owned();
-    let dir = path.rfind('/').map_or("", |i| &path[..i]);
-    url.set_path(&format!("{dir}/models"));
-    url.set_query(None);
-    url.set_fragment(None);
-    // 有 host 的 http(s) 地址一定能清掉 userinfo。
-    url.set_username("").ok()?;
-    url.set_password(None).ok()?;
-    Some(url)
+    Url::parse(&format!("{}/", url.origin().ascii_serialization())).ok()
 }
 
 /// 一次探针的结果（只用于日志：只有来源与渠道 ID，不含 URL）。
@@ -920,29 +912,26 @@ mod tests {
     }
 
     #[test]
-    fn models_url_replaces_the_last_segment() {
-        let url = |e: &str| models_url(e).map(|u| u.to_string());
+    fn probe_targets_the_origin_root_only() {
+        let url = |e: &str| origin_root(e).map(|u| u.to_string());
         assert_eq!(
             url("https://api.siliconflow.cn/v1/embeddings").as_deref(),
-            Some("https://api.siliconflow.cn/v1/models")
+            Some("https://api.siliconflow.cn/")
         );
         assert_eq!(
             url("https://api.siliconflow.cn/v1/rerank/?x=1").as_deref(),
-            Some("https://api.siliconflow.cn/v1/models")
+            Some("https://api.siliconflow.cn/")
         );
         assert_eq!(
             url("http://127.0.0.1:8994/v1/embeddings").as_deref(),
-            Some("http://127.0.0.1:8994/v1/models")
+            Some("http://127.0.0.1:8994/")
         );
-        assert_eq!(
-            url("https://h.example/").as_deref(),
-            Some("https://h.example/models")
-        );
-        // 探针不带凭据：userinfo 与 query 去掉（路径原样保留，只用于发请求、不进日志）。
+        assert_eq!(url("https://h.example").as_deref(), Some("https://h.example/"));
+        // 不带任何路径（路径里可能是租户令牌）、查询、fragment 与 userinfo。
         assert_eq!(
             url("https://user:s3cret@gw.example:8443/t0ken-123/v1/embeddings?api_key=q#f")
                 .as_deref(),
-            Some("https://gw.example:8443/t0ken-123/v1/models")
+            Some("https://gw.example:8443/")
         );
         assert_eq!(url("ftp://h.example/v1/x"), None);
         assert_eq!(url("not a url"), None);
@@ -1047,16 +1036,15 @@ mod tests {
             shown.contains(&origin) && shown.contains("https://127.0.0.1:9"),
             "{shown}"
         );
-        // 探针本身也不带任何凭据：没有 Authorization（URL 里的 userinfo 不会被转成 Basic 认证），也没有 query。
+        // 探针本身也不带任何凭据：只请求根路径（不带路径令牌与查询），没有 Authorization
+        // （URL 里的 userinfo 不会被转成 Basic 认证）。
         let heads = heads.lock().unwrap();
         assert_eq!(heads.len(), 1);
         let head = heads[0].to_ascii_lowercase();
-        assert!(
-            head.starts_with("get /t0ken-123/v1/models http/1.1\r\n"),
-            "{head}"
-        );
-        assert!(!head.contains("authorization"), "{head}");
-        assert!(!head.contains("q-secret"), "{head}");
+        assert!(head.starts_with("get / http/1.1\r\n"), "{head}");
+        for secret in ["authorization", "t0ken", "q-secret", "alice", "s3cret"] {
+            assert!(!head.contains(secret), "{secret} 出现在探针里：{head}");
+        }
     }
 
     #[tokio::test]

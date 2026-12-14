@@ -64,7 +64,7 @@ struct Mock {
     auth: Mutex<Vec<String>>,
     batch_sizes: Mutex<Vec<usize>>,
     bodies: Mutex<Vec<Value>>,
-    /// 预热探针（`GET /v1/models`）次数与鉴权头；不计入 `calls`。
+    /// 预热探针（`GET /`）次数与鉴权头；不计入 `calls`。
     warm_calls: AtomicUsize,
     warm_auth: Mutex<Vec<String>>,
     /// 嵌入向量第 3 维写入的标记（默认 0）：故障切换测试据此看出结果来自哪个渠道。
@@ -127,8 +127,8 @@ impl Mock {
     }
 }
 
-/// 模型列表（预热探针的目标）：只记次数与鉴权头，不走 `enter`（不算业务请求、不受故障模式影响）。
-async fn models_handler(State(mock): State<Arc<Mock>>, headers: HeaderMap) -> Json<Value> {
+/// 根路径（预热探针的目标）：只记次数与鉴权头，不走 `enter`（不算业务请求、不受故障模式影响）。
+async fn root_handler(State(mock): State<Arc<Mock>>, headers: HeaderMap) -> Json<Value> {
     mock.warm_calls.fetch_add(1, Ordering::SeqCst);
     mock.warm_auth.lock().unwrap().push(
         headers
@@ -275,7 +275,7 @@ async fn serve(mock: &Arc<Mock>) -> String {
     let app = Router::new()
         .route("/v1/embeddings", post(embed_handler))
         .route("/v1/rerank", post(rerank_handler))
-        .route("/v1/models", get(models_handler))
+        .route("/", get(root_handler))
         .with_state(mock.clone());
     format!("http://{}", spawn(app).await)
 }
@@ -2185,7 +2185,7 @@ async fn warm_up_hits_query_primary_and_stays_out_of_business_stats() {
     let pool = embed_pool(vec![ca, cb]);
     let targets = pool.warm_targets();
     assert_eq!(targets.len(), 1, "{targets:?}");
-    assert_eq!(targets[0].probe_url(), format!("{base_b}/v1/models"));
+    assert_eq!(targets[0].probe_url(), format!("{base_b}/"));
     assert_eq!(
         (targets[0].origin(), targets[0].channel()),
         (base_b.as_str(), 2)
@@ -2276,7 +2276,7 @@ async fn configured_wrappers_warm_their_first_tier_and_build_delegates() {
     let e = CredentialConfiguredEmbedder::new(single, embed_settings(), 4, None);
     let targets = e.warm_targets().await;
     assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].probe_url(), format!("{base_c}/v1/models"));
+    assert_eq!(targets[0].probe_url(), format!("{base_c}/"));
     assert_eq!(targets[0].channel(), 5);
     let empty = CredentialConfiguredEmbedder::new(
         Arc::new(GroupResolver::default()),
