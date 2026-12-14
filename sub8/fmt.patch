@@ -1,0 +1,208 @@
+diff --git a/oce-rs/crates/oce-client/src/context.rs b/oce-rs/crates/oce-client/src/context.rs
+index 66e3d1c..f0c8e57 100644
+--- a/oce-rs/crates/oce-client/src/context.rs
++++ b/oce-rs/crates/oce-client/src/context.rs
+@@ -366,7 +366,11 @@ impl RetrievalLease {
+                     other => other?,
+                 }
+             };
+-            match self.core.api.retrieve(query, Some(token.as_str()), &[], &[]) {
++            match self
++                .core
++                .api
++                .retrieve(query, Some(token.as_str()), &[], &[])
++            {
+                 Err(error) if error.status_code() == Some(404) && !rebuilt => {
+                     rebuilt = true;
+                     let mut chain = lock_subset(subset);
+@@ -417,7 +421,10 @@ impl RetrievalLease {
+                         "ancestor checkpoint no longer exists on the server".into(),
+                     ));
+                 }
+-                self.core.api.checkpoint(None, &names, &[])?.new_checkpoint_id
++                self.core
++                    .api
++                    .checkpoint(None, &names, &[])?
++                    .new_checkpoint_id
+             }
+         };
+         subset.checkpoint_id = Some(token.clone());
+@@ -1518,7 +1525,8 @@ mod tests {
+ 
+     #[test]
+     fn sorted_difference_splits_added_and_deleted() {
+-        let (added, deleted) = sorted_difference(&names(&["a", "c", "e"]), &names(&["b", "c", "f"]));
++        let (added, deleted) =
++            sorted_difference(&names(&["a", "c", "e"]), &names(&["b", "c", "f"]));
+         assert_eq!(added, names(&["b", "f"]));
+         assert_eq!(deleted, names(&["a", "e"]));
+         let (added, deleted) = sorted_difference(&[], &names(&["x"]));
+diff --git a/oce-rs/crates/oce-client/src/indexer.rs b/oce-rs/crates/oce-client/src/indexer.rs
+index e6163ef..cbfcddc 100644
+--- a/oce-rs/crates/oce-client/src/indexer.rs
++++ b/oce-rs/crates/oce-client/src/indexer.rs
+@@ -710,10 +710,7 @@ impl WorkspaceIndexer {
+     pub fn subset_chain(&self, prefix: &str) -> Option<SubsetChain> {
+         let key = subset_key(prefix);
+         let table = lock(&self.shared.subsets);
+-        table
+-            .chains
+-            .get(&key)
+-            .map(|(chain, _)| lock(chain).clone())
++        table.chains.get(&key).map(|(chain, _)| lock(chain).clone())
+     }
+ 
+     /// 子目录复用祖先索引：在本工作区（祖先）的索引里只检索 `prefix/` 之下的文件，返回的载荷与
+diff --git a/oce-rs/crates/oce-client/src/mcp_server.rs b/oce-rs/crates/oce-client/src/mcp_server.rs
+index d6d4d31..610aff2 100644
+--- a/oce-rs/crates/oce-client/src/mcp_server.rs
++++ b/oce-rs/crates/oce-client/src/mcp_server.rs
+@@ -754,7 +754,11 @@ fn check_ancestor(probe: &AncestorProbe, settings: &ClientSettings) -> Result<()
+ /// 请求的目录（或它与祖先 `root` 之间的某一级目录）被祖先的忽略规则排除时，返回被排除的那一级（相对 `root`）。
+ /// 逐级用该目录自己的规则文件判定（运行时规则只在 `root` 一级生效，与祖先扫描时一致），不遍历整棵树；
+ /// 层与层之间按「任何一级排除就算排除」从严处理——判错的代价只是照原样单独建索引。
+-fn ignored_by_ancestor(root: &Path, requested: &Path, runtime_patterns: &[String]) -> Option<String> {
++fn ignored_by_ancestor(
++    root: &Path,
++    requested: &Path,
++    runtime_patterns: &[String],
++) -> Option<String> {
+     let relative = requested.strip_prefix(root).ok()?;
+     let parts: Vec<String> = relative
+         .components()
+@@ -1729,9 +1733,11 @@ impl ServerHandler for OceMcpServer {
+                 let _guard = guard;
+                 // 已持有本工作区名额：读读并发开启时按快照在锁外检索（同时在途不超过名额数）。
+                 let outcome = match (subset.as_deref(), parallel) {
+-                    (Some(prefix), true) => {
+-                        indexer.retrieve_subset_snapshot_until(&information_request, prefix, deadline)
+-                    }
++                    (Some(prefix), true) => indexer.retrieve_subset_snapshot_until(
++                        &information_request,
++                        prefix,
++                        deadline,
++                    ),
+                     (Some(prefix), false) => {
+                         indexer.retrieve_subset_until(&information_request, prefix, deadline)
+                     }
+diff --git a/oce-rs/crates/oce-client/src/state.rs b/oce-rs/crates/oce-client/src/state.rs
+index 30b353d..5d814f6 100644
+--- a/oce-rs/crates/oce-client/src/state.rs
++++ b/oce-rs/crates/oce-client/src/state.rs
+@@ -918,7 +918,9 @@ mod tests {
+             vec!["n-a", "n-b"]
+         );
+         assert_eq!(
+-            store.committed_blob_names_under("dtp_web/src", false).unwrap(),
++            store
++                .committed_blob_names_under("dtp_web/src", false)
++                .unwrap(),
+             vec!["n-a"]
+         );
+         // 不区分大小写（Windows）：`Dtp_Web/` 也算，`dtp_web0/`、`dtp_webx/` 仍不算。
+diff --git a/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs b/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs
+index a55a36b..aee79f0 100644
+--- a/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs
++++ b/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs
+@@ -126,9 +126,8 @@ fn handle(backend: &Mutex<Backend>, request: &RecordedRequest) -> (u16, String)
+         "/checkpoint-blobs" => {
+             let token = body["blobs"]["checkpoint_id"].as_str().unwrap_or("");
+             let added = names(&body["blobs"]["added_blobs"]);
+-            let deleted: BTreeSet<String> = names(&body["blobs"]["deleted_blobs"])
+-                .into_iter()
+-                .collect();
++            let deleted: BTreeSet<String> =
++                names(&body["blobs"]["deleted_blobs"]).into_iter().collect();
+             if token.is_empty() {
+                 let members: BTreeSet<String> = added
+                     .into_iter()
+@@ -147,7 +146,10 @@ fn handle(backend: &Mutex<Backend>, request: &RecordedRequest) -> (u16, String)
+                     format!("c{digest}-{count}")
+                 };
+                 state.chains.insert(id.clone(), (1, members));
+-                (200, json!({"new_checkpoint_id": format!("{id}:1")}).to_string())
++                (
++                    200,
++                    json!({"new_checkpoint_id": format!("{id}:1")}).to_string(),
++                )
+             } else {
+                 let id = token.split(':').next().unwrap_or_default().to_string();
+                 let Some((version, members)) = state.chains.get_mut(&id) else {
+@@ -394,7 +396,10 @@ fn index_ancestor_once(server: &Server, fx: &Fixture) -> (PathBuf, String) {
+ }
+ 
+ fn dtp_paths() -> Vec<String> {
+-    vec!["dtp_web/src/x.js".to_string(), "dtp_web/src/y.js".to_string()]
++    vec![
++        "dtp_web/src/x.js".to_string(),
++        "dtp_web/src/y.js".to_string(),
++    ]
+ }
+ 
+ // ---------------------------------------------------------------------------------------------
+@@ -408,8 +413,7 @@ fn subdirectory_reuses_active_ancestor_without_uploading() {
+     let mcp = mcp(&server, &fx, true);
+     let whole = ask(&mcp, &fx.web);
+     assert_eq!(paths_of(&whole).len(), 4);
+-    let ancestor_checkpoint =
+-        read_meta(&state_path(&fx.states, &fx.web), "checkpoint_id").unwrap();
++    let ancestor_checkpoint = read_meta(&state_path(&fx.states, &fx.web), "checkpoint_id").unwrap();
+ 
+     let mark = server.mark();
+     let sub = ask(&mcp, &fx.dtp);
+@@ -427,7 +431,10 @@ fn subdirectory_reuses_active_ancestor_without_uploading() {
+     );
+     // 建子集链前确认祖先的链仍在（空名单）。
+     let probe = body(&requests[0]);
+-    assert_eq!(probe["blobs"]["checkpoint_id"], ancestor_checkpoint.as_str());
++    assert_eq!(
++        probe["blobs"]["checkpoint_id"],
++        ancestor_checkpoint.as_str()
++    );
+     assert_eq!(probe["blobs"]["added_blobs"], json!([]));
+     // 新建的子集链只含该前缀下的 blob（名字按相对 R 的路径计算，服务端已有，不触发嵌入）。
+     let members = sorted(vec![
+@@ -489,7 +496,9 @@ fn ancestor_advance_updates_subset_chain_by_difference() {
+         let changed: HashSet<PathBuf> = paths.iter().cloned().collect();
+         indexer.notify_changes(changed);
+         assert_eq!(
+-            indexer.wait_until_ready(Some(Duration::from_secs(20))).unwrap(),
++            indexer
++                .wait_until_ready(Some(Duration::from_secs(20)))
++                .unwrap(),
+             WaitStatus::Ready
+         );
+     };
+@@ -606,7 +615,9 @@ fn subset_chain_lost_on_server_is_rebuilt_once() {
+     let rebuilt = read_meta(&state_path(&fx.states, &fx.web), "checkpoint_id").unwrap();
+     assert_ne!(rebuilt, ancestor);
+     assert_eq!(
+-        requests.last().map(|r| body(r)["blobs"]["checkpoint_id"].clone()),
++        requests
++            .last()
++            .map(|r| body(r)["blobs"]["checkpoint_id"].clone()),
+         Some(json!(server.chain_with(&sorted(vec![
+             blob("dtp_web/src/x.js", "x1"),
+             blob("dtp_web/src/y.js", "y1"),
+@@ -956,13 +967,19 @@ fn relative_prefix_follows_windows_normcase_and_verbatim_rules() {
+ 
+     // 非 Windows：区分大小写、按组件判断。
+     let unix = |path: &str, root: &str| relative_prefix(path, root, false);
+-    assert_eq!(unix("/w/web/dtp_web/src/", "/w/web").as_deref(), Some("dtp_web/src"));
++    assert_eq!(
++        unix("/w/web/dtp_web/src/", "/w/web").as_deref(),
++        Some("dtp_web/src")
++    );
+     assert_eq!(unix("/w/Web/dtp_web", "/w/web"), None);
+     assert_eq!(unix("/w/webapp/x", "/w/web"), None);
+     assert_eq!(unix("/w/web", "/w/web/"), None);
+ 
+     // 祖先身份：同一个根的不同写法得到同一个比较键与状态文件名（Windows 规则）。
+-    assert_eq!(path_key(r"D:\Work\Web", true), path_key("d:/work/web/", true));
++    assert_eq!(
++        path_key(r"D:\Work\Web", true),
++        path_key("d:/work/web/", true)
++    );
+     assert_eq!(
+         state_file_name(r"D:\Work\Web", true),
+         state_file_name(r"d:\work\web", true)
