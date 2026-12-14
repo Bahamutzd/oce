@@ -20,6 +20,9 @@
 //! （按平台路径分隔符分隔，对应 `--workspace-root`，可选的范围限制）与 `OCE_MAX_WORKSPACES`
 //! （同时活动的按需工作区上限，默认 8，对应 `--max-workspaces`）。
 //!
+//! `OCE_MCP_PARALLEL_RETRIEVAL`（对应 `--parallel-retrieval`，默认 `1`）：同一工作区的检索读读并发（只在取 checkpoint
+//! 快照时短暂加锁，远程请求在锁外，最多 4 个同时在途）；设为 `0` 时检索全程持有运行时锁、同一工作区串行（与 Python 版相同）。
+//!
 //! 骨架（client-core 实现，client-mcp 使用）：公开类型、字段与函数签名是两边的约定。
 
 use std::path::PathBuf;
@@ -206,6 +209,8 @@ pub struct McpConfiguration {
     pub ondemand_roots: Vec<PathBuf>,
     /// Rust 版新增：同时保持活动的按需工作区上限（`--max-workspaces` / `OCE_MAX_WORKSPACES`，默认 8）。
     pub max_workspaces: usize,
+    /// Rust 版新增：同一工作区检索读读并发（`--parallel-retrieval` / `OCE_MCP_PARALLEL_RETRIEVAL`，默认开）。
+    pub parallel_retrieval: bool,
 }
 
 /// `McpConfiguration::from_environment` 的显式参数（对应 `oce-client-mcp` 的命令行参数）。
@@ -224,6 +229,8 @@ pub struct McpOverrides {
     pub http_timeout: Option<Duration>,
     pub ondemand_roots: Option<Vec<PathBuf>>,
     pub max_workspaces: Option<usize>,
+    /// `1/true/yes/on` 或 `0/false/no/off`（不区分大小写）；`None` 时取 `OCE_MCP_PARALLEL_RETRIEVAL`，默认开。
+    pub parallel_retrieval: Option<String>,
 }
 
 impl McpConfiguration {
@@ -328,6 +335,23 @@ impl McpConfiguration {
                 "log-level must be one of: debug, info, warning, error, critical".into(),
             ));
         }
+        let parallel_text = py_strip(
+            &overrides
+                .parallel_retrieval
+                .or_else(|| env("OCE_MCP_PARALLEL_RETRIEVAL"))
+                .unwrap_or_default(),
+        )
+        .to_lowercase();
+        let parallel_retrieval = match parallel_text.as_str() {
+            // 未设置或空串：默认开。
+            "" | "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => {
+                return Err(ClientError::Configuration(
+                    "parallel-retrieval must be one of: 1, 0, true, false, yes, no, on, off".into(),
+                ));
+            }
+        };
         Ok(Self {
             client,
             workspace_roots: roots,
@@ -338,6 +362,7 @@ impl McpConfiguration {
             log_level,
             ondemand_roots,
             max_workspaces,
+            parallel_retrieval,
         })
     }
 }
@@ -665,6 +690,7 @@ mod tests {
         assert_eq!(config.initial_sync, InitialSync::Background);
         assert_eq!(config.ready_timeout, Duration::from_secs(3));
         assert_eq!(config.log_level, "warning");
+        assert!(config.parallel_retrieval, "读读并发默认开");
 
         let error = McpConfiguration::from_environment_with(
             McpOverrides {
@@ -687,5 +713,50 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("initial-sync must be one of"));
+    }
+
+    #[test]
+    fn parallel_retrieval_switch_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |pairs: &[(&str, &str)], flag: Option<&str>| {
+            let env = env_of(pairs);
+            McpConfiguration::from_environment_with(
+                McpOverrides {
+                    workspace_roots: Some(vec![dir.path().to_path_buf()]),
+                    parallel_retrieval: flag.map(str::to_string),
+                    ..Default::default()
+                },
+                &|k| env.get(k).cloned(),
+            )
+        };
+        assert!(parse(&[], None).unwrap().parallel_retrieval);
+        for on in ["", "1", "true", " Yes ", "ON"] {
+            assert!(
+                parse(&[("OCE_MCP_PARALLEL_RETRIEVAL", on)], None)
+                    .unwrap()
+                    .parallel_retrieval,
+                "{on:?}"
+            );
+        }
+        for off in ["0", "false", "No", " off "] {
+            assert!(
+                !parse(&[("OCE_MCP_PARALLEL_RETRIEVAL", off)], None)
+                    .unwrap()
+                    .parallel_retrieval,
+                "{off:?}"
+            );
+        }
+        // 命令行参数优先于环境变量。
+        assert!(
+            !parse(&[("OCE_MCP_PARALLEL_RETRIEVAL", "1")], Some("0"))
+                .unwrap()
+                .parallel_retrieval
+        );
+        let error = parse(&[("OCE_MCP_PARALLEL_RETRIEVAL", "maybe")], None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("parallel-retrieval must be one of")
+        );
     }
 }

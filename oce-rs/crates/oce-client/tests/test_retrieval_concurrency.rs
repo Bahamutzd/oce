@@ -3,7 +3,8 @@
 //!
 //! - 上下文层：用记录调用的内存替身服务端，验证租约期间链不被推进（对账、上传照常进行）、
 //!   检索与同步交错时每次检索拿到的 checkpoint 与 generation 来自同一次提交、404 恢复只重建一次且请求序列不变；
-//! - MCP 层：真实运行时 + 本地 HTTP mock（检索慢响应），4 个并发工具调用同时在途，总耗时接近单个。
+//! - MCP 层：真实运行时 + 本地 HTTP mock（检索慢响应），读读并发开启（默认）时 4 个并发工具调用同时在途、
+//!   总耗时接近单个；关闭（`OCE_MCP_PARALLEL_RETRIEVAL=0`）时串行、峰值 1；同步入口与异步入口共用每工作区 4 个名额。
 
 mod common;
 
@@ -21,7 +22,10 @@ use oce_client::identity::Sha256BlobIdentity;
 use oce_client::indexer::{
     IgnoreMatcher, IndexerBackend, MatcherFactory, WatchControl, WatchFactory,
 };
-use oce_client::mcp_server::{BackendFactory, ServerOptions, create_server, serve_transport};
+use oce_client::mcp_server::{
+    BackendFactory, MAX_CONCURRENT_CALLS_PER_WORKSPACE, OceMcpServer, ServerOptions, create_server,
+    serve_transport,
+};
 use oce_client::models::{
     BlobStatusResult, BlobUpload, CheckpointResult, MissingResult, RetrievalResult, UploadResult,
 };
@@ -501,13 +505,20 @@ fn slow_retrieval_server(
     })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn four_concurrent_mcp_retrievals_overlap_instead_of_queueing() {
-    const DELAY: Duration = Duration::from_millis(500);
-    const CALLS: usize = 4;
+/// 一个文件的工作区 + 慢检索 mock 上的 MCP server（启动时阻塞完成初始同步，计时只包含检索）。
+struct SlowRetrievalSetup {
+    server: MockServer,
+    in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+    _workspace: tempfile::TempDir,
+    _state: tempfile::TempDir,
+    mcp: OceMcpServer,
+}
+
+fn slow_retrieval_mcp(delay: Duration, parallel_retrieval: bool) -> SlowRetrievalSetup {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
-    let server = slow_retrieval_server(DELAY, Arc::clone(&in_flight), Arc::clone(&peak));
+    let server = slow_retrieval_server(delay, Arc::clone(&in_flight), Arc::clone(&peak));
     let workspace = tempfile::tempdir().unwrap();
     fs::write(workspace.path().join("main.py"), "print('hi')\n").unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -530,12 +541,24 @@ async fn four_concurrent_mcp_retrievals_overlap_instead_of_queueing() {
         }) as MatcherFactory,
     });
     let options = ServerOptions {
-        // 启动时等到初始同步完成，下面的计时只包含检索。
         initial_sync: InitialSync::Blocking,
         ready_timeout: Duration::from_secs(10),
+        parallel_retrieval,
         ..ServerOptions::default()
     };
     let mcp = create_server(&settings, options, factory).unwrap();
+    SlowRetrievalSetup {
+        server,
+        in_flight,
+        peak,
+        _workspace: workspace,
+        _state: state,
+        mcp,
+    }
+}
+
+/// 经 MCP 协议同时发出 `calls` 个检索工具调用，返回最后一个完成的耗时（并校验每个结果）。
+async fn concurrent_mcp_calls(mcp: OceMcpServer, calls: usize) -> Duration {
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     let handle = tokio::spawn(serve_transport(mcp, server_io));
     let (read_half, mut write_half) = tokio::io::split(client_io);
@@ -556,7 +579,7 @@ async fn four_concurrent_mcp_retrievals_overlap_instead_of_queueing() {
     assert!(first.contains("\"id\":1"), "{first}");
 
     let mut payload = String::new();
-    for i in 0..CALLS {
+    for i in 0..calls {
         payload.push_str(
             &json!({"jsonrpc":"2.0","id":100 + i,"method":"tools/call",
                 "params":{"name":"codebase-retrieval",
@@ -569,7 +592,7 @@ async fn four_concurrent_mcp_retrievals_overlap_instead_of_queueing() {
     write_half.write_all(payload.as_bytes()).await.unwrap();
     write_half.flush().await.unwrap();
     let mut answers: Vec<(i64, String)> = Vec::new();
-    while answers.len() < CALLS {
+    while answers.len() < calls {
         let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
             .await
             .expect("等待响应超时")
@@ -604,11 +627,71 @@ async fn four_concurrent_mcp_retrievals_overlap_instead_of_queueing() {
         assert_eq!(*id, 100 + index as i64);
         assert_eq!(answer, &format!("q{index}@cp:1"));
     }
+    last_done
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn four_concurrent_mcp_retrievals_overlap_instead_of_queueing() {
+    const DELAY: Duration = Duration::from_millis(500);
+    const CALLS: usize = 4;
+    // 默认配置即读读并发开启。
+    assert!(ServerOptions::default().parallel_retrieval);
+    let setup = slow_retrieval_mcp(DELAY, true);
+    let last_done = concurrent_mcp_calls(setup.mcp.clone(), CALLS).await;
     // 4 个检索同时在途（每工作区 4 个名额）；串行时最后一个要等 4 × 500 ms。
-    assert_eq!(peak.load(Ordering::SeqCst), CALLS, "检索没有同时在途");
+    assert_eq!(setup.peak.load(Ordering::SeqCst), CALLS, "检索没有同时在途");
     assert!(
         last_done < DELAY * 3,
         "最后一个检索 {last_done:?} 完成，接近串行的 {:?}",
         DELAY * CALLS as u32
     );
+    drop(setup.server);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parallel_retrieval_off_keeps_retrievals_serial() {
+    const DELAY: Duration = Duration::from_millis(300);
+    const CALLS: usize = 4;
+    let setup = slow_retrieval_mcp(DELAY, false);
+    let last_done = concurrent_mcp_calls(setup.mcp.clone(), CALLS).await;
+    // 关闭时检索全程持有运行时锁：同一时刻只有一个在途，最后一个要等约 4 × 300 ms。
+    assert_eq!(setup.peak.load(Ordering::SeqCst), 1, "关闭后检索仍并发");
+    assert!(
+        last_done >= DELAY * (CALLS as u32 - 1),
+        "最后一个检索 {last_done:?} 完成，不像串行"
+    );
+    assert_eq!(setup.in_flight.load(Ordering::SeqCst), 0);
+    drop(setup.server);
+}
+
+#[test]
+fn blocking_entry_shares_the_per_workspace_slots() {
+    const DELAY: Duration = Duration::from_millis(400);
+    const CALLERS: usize = 6;
+    let setup = slow_retrieval_mcp(DELAY, true);
+    // 同步入口（库调用方在多个线程里直接调用）也要经过每工作区名额：6 个调用最多 4 个同时在途。
+    let workers: Vec<_> = (0..CALLERS)
+        .map(|i| {
+            let mcp = setup.mcp.clone();
+            std::thread::spawn(move || {
+                let payload = mcp.codebase_retrieval(&format!("q{i}"), None).unwrap();
+                assert_eq!(payload.status, "ready", "{payload:?}");
+                assert_eq!(
+                    payload.formatted_retrieval.as_deref(),
+                    Some(format!("q{i}@cp:1").as_str())
+                );
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(
+        setup.peak.load(Ordering::SeqCst),
+        MAX_CONCURRENT_CALLS_PER_WORKSPACE,
+        "同步入口绕过了每工作区名额"
+    );
+    assert_eq!(setup.in_flight.load(Ordering::SeqCst), 0);
+    setup.mcp.shutdown();
+    drop(setup.server);
 }
