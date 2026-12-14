@@ -1,0 +1,103 @@
+===== [lock] cargo update --workspace
+    Updating crates.io index
+     Locking 0 packages to highest Rust 1.85 compatible versions
+note: pass `--verbose` to see 51 unchanged dependencies behind latest
+===== [lock] exit=0 (1s)
+===== [fmt] cargo fmt --all --check
+===== [fmt] exit=0 (1s)
+===== [clippy] cargo clippy -p oce-alloc --all-targets -- -D warnings
+ Downloading crates ...
+  Downloaded errno v0.3.15
+  Downloaded find-msvc-tools v0.1.17
+  Downloaded tokio-macros v2.7.2
+  Downloaded bytes v1.12.2
+  Downloaded pkg-config v0.3.34
+  Downloaded shlex v2.0.1
+  Downloaded quote v1.0.47
+  Downloaded tracing-attributes v0.1.31
+  Downloaded pin-project-lite v0.2.19
+  Downloaded signal-hook-registry v1.4.9
+  Downloaded once_cell v1.21.4
+  Downloaded socket2 v0.6.5
+  Downloaded unicode-ident v1.0.27
+  Downloaded proc-macro2 v1.0.107
+  Downloaded tracing-core v0.1.36
+  Downloaded cc v1.13.0
+  Downloaded mio v1.2.5
+  Downloaded vcpkg v0.2.15
+  Downloaded syn v3.0.10
+  Downloaded syn v2.0.119
+  Downloaded tracing v0.1.44
+  Downloaded libc v0.2.191
+  Downloaded tokio v1.54.1
+  Downloaded libsqlite3-sys v0.30.1
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling libc v0.2.191
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.17
+   Compiling cc v1.13.0
+   Compiling pkg-config v0.3.34
+   Compiling vcpkg v0.2.15
+   Compiling syn v3.0.10
+    Checking errno v0.3.15
+   Compiling syn v2.0.119
+    Checking once_cell v1.21.4
+    Checking pin-project-lite v0.2.19
+    Checking tracing-core v0.1.36
+   Compiling libsqlite3-sys v0.30.1
+    Checking signal-hook-registry v1.4.9
+    Checking mio v1.2.5
+    Checking socket2 v0.6.5
+    Checking bytes v1.12.2
+   Compiling tokio-macros v2.7.2
+    Checking tokio v1.54.1
+   Compiling tracing-attributes v0.1.31
+    Checking tracing v0.1.44
+    Checking oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.94s
+===== [clippy] exit=0 (9s)
+===== [test] cargo test -p oce-alloc --no-fail-fast
+   Compiling libc v0.2.191
+   Compiling once_cell v1.21.4
+   Compiling pin-project-lite v0.2.19
+   Compiling bytes v1.12.2
+   Compiling libsqlite3-sys v0.30.1
+   Compiling tracing-core v0.1.36
+   Compiling tracing v0.1.44
+   Compiling errno v0.3.15
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling signal-hook-registry v1.4.9
+   Compiling tokio v1.54.1
+   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.41s
+     Running unittests src/lib.rs (target/debug/build/oce-alloc/8c4f07f641dcbfa8/out/oce_alloc-8c4f07f641dcbfa8)
+
+running 15 tests
+test tests::limit_arenas_is_noop_for_zero_and_safe_to_call ... ok
+test tests::parse_proc_status_reads_memory_lines ... ok
+test tests::process_memory_is_available_on_linux ... ok
+test tests::heap_stats_reflect_live_allocations ... ok
+test tests::request_trims_soon_without_waiting_for_interval ... ok
+test tests::sqlite_idle_release_setting_and_default ... ok
+test tests::sqlite_memory_is_consistent ... ok
+test tests::request_trim_also_covers_churn_mark ... ok
+test tests::trim_now_is_safe_to_call_repeatedly ... ok
+test tests::trim_on_drop_sends_one_request ... ok
+test tests::trims_only_after_churn ... ok
+test tests::zero_interval_disables_trimmer ... ok
+test tests::request_within_min_gap_is_deferred_not_dropped ... ok
+test tests::burst_of_requests_coalesces_into_one_trim ... ok
+test tests::stale_wakeup_does_not_bypass_min_gap ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+
+   Doc-tests oce_alloc
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+===== [test] exit=0 (6s)

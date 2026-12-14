@@ -1,0 +1,10 @@
+1:===== [lock] cargo update --workspace
+5:===== [lock] exit=0 (1s)
+6:===== [fmt] cargo fmt --all --check
+7:===== [fmt] exit=0 (1s)
+8:===== [clippy] cargo clippy -p oce-alloc --all-targets -- -D warnings
+60:===== [clippy] exit=0 (9s)
+61:===== [test] cargo test -p oce-alloc --no-fail-fast
+95:test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+101:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+103:===== [test] exit=0 (6s)
