@@ -728,27 +728,27 @@ fn blocking_and_async_entries_mixed_on_a_small_blocking_pool_do_not_deadlock() {
     // 否则 runtime 析构会无限等待卡住的 blocking 任务，测试会挂起而不是失败。
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(async move {
-        tokio::time::timeout(Duration::from_secs(60), async move {
-            let sync_mcp = mcp.clone();
-            let alongside = async move {
-                let calls: Vec<_> = (0..4)
-                    .map(|i| {
-                        let mcp = sync_mcp.clone();
-                        tokio::task::spawn_blocking(move || {
-                            mcp.codebase_retrieval(&format!("q{i}"), None).unwrap()
+            tokio::time::timeout(Duration::from_secs(60), async move {
+                let sync_mcp = mcp.clone();
+                let alongside = async move {
+                    let calls: Vec<_> = (0..4)
+                        .map(|i| {
+                            let mcp = sync_mcp.clone();
+                            tokio::task::spawn_blocking(move || {
+                                mcp.codebase_retrieval(&format!("q{i}"), None).unwrap()
+                            })
                         })
-                    })
-                    .collect();
-                let mut payloads = Vec::new();
-                for call in calls {
-                    payloads.push(call.await.unwrap());
-                }
-                payloads
-            };
-            concurrent_mcp_calls_with(mcp, 4, alongside).await
+                        .collect();
+                    let mut payloads = Vec::new();
+                    for call in calls {
+                        payloads.push(call.await.unwrap());
+                    }
+                    payloads
+                };
+                concurrent_mcp_calls_with(mcp, 4, alongside).await
+            })
+            .await
         })
-        .await
-    })
     }));
     runtime.shutdown_timeout(Duration::from_secs(5));
     let finished = match finished {
