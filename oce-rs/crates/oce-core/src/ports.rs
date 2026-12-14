@@ -18,7 +18,7 @@ use crate::chain::Chain;
 use crate::chunk::{Chunk, ChunkRef, LocatedChunk};
 use crate::errors::OceResult;
 use crate::reports::VectorStoreStat;
-use crate::search::{IdentRecall, IdentTerm, PathSearchResult, SearchHit};
+use crate::search::{IdentRecall, IdentTerm, PathSearchResult, SearchHit, SelectiveExact};
 use crate::symbols::SymbolOccurrence;
 
 // ---------------------------------------------------------------------------
@@ -261,6 +261,47 @@ pub trait ExactSearchStore: Send + Sync {
         allowed_blob_names: Option<&[String]>,
         top_k: usize,
     ) -> OceResult<Vec<SearchHit>>;
+
+    /// 大检索范围下的「受限 exact」：只用 scope 内定义/端点片段数不超过 `max_definitions` 的高选择性标识符
+    /// （标识符连同它的小写变体一起计数，与 `search_exact` 的匹配口径相同），合并后至多返回 `max_hits` 条。
+    /// scope 的大小上限由调用方负责，实现不应再套用自己为完整模式设的上限；`allowed_blob_names` 为空时返回空。
+    ///
+    /// 默认实现逐个标识符调用 [`Self::search_exact`]、取 `max_definitions + 1` 条判断是否超限，
+    /// 因而仍受 `search_exact` 自身的限制；符号表实现（`oce-store`）覆盖为不受完整模式上限约束、只给留下的命中取正文。
+    async fn search_exact_selective(
+        &self,
+        identifiers: &[String],
+        allowed_blob_names: &[String],
+        max_definitions: usize,
+        max_hits: usize,
+    ) -> OceResult<SelectiveExact> {
+        let mut out = SelectiveExact::default();
+        if allowed_blob_names.is_empty() || max_hits == 0 {
+            return Ok(out);
+        }
+        let mut seen = BTreeSet::new();
+        let mut kept: Vec<SearchHit> = Vec::new();
+        for identifier in identifiers {
+            if identifier.is_empty() || !seen.insert(identifier.as_str()) {
+                continue;
+            }
+            let probe = self
+                .search_exact(
+                    std::slice::from_ref(identifier),
+                    Some(allowed_blob_names),
+                    max_definitions.saturating_add(1),
+                )
+                .await?;
+            if probe.len() > max_definitions {
+                out.dropped_identifiers += 1;
+            } else if !probe.is_empty() {
+                out.used_identifiers += 1;
+                kept.extend(probe);
+            }
+        }
+        out.hits = SelectiveExact::merge_hits(kept, max_hits);
+        Ok(out)
+    }
 }
 
 /// 标识符「出现位置」召回（grep 式）：在 scope 内找出正文含这些标识符的 chunk（含引用，不只是定义）。

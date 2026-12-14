@@ -79,6 +79,45 @@ pub struct IdentRecall {
     pub index_pending: Option<String>,
 }
 
+/// 大检索范围下「受限 exact」的召回结果（见 [`crate::ports::ExactSearchStore::search_exact_selective`]）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SelectiveExact {
+    /// 高选择性标识符的定义/端点命中，按存储自己的顺序（endpoint > definition > 大小写变体）排好，至多 `max_hits` 条。
+    pub hits: Vec<SearchHit>,
+    /// 参与召回的高选择性标识符数。
+    pub used_identifiers: usize,
+    /// 因 scope 内定义片段数超过上限（低选择性，如 `ssh`、`todo` 这类局部变量名）而跳过的标识符数。
+    pub dropped_identifiers: usize,
+}
+
+impl SelectiveExact {
+    /// 合并各标识符的命中：同一位置（blob、内容哈希、行号）只留最高分；分数降序，同分按位置排
+    /// （与符号表单次查询多个标识符时的顺序一致）；截取前 `max_hits` 条。
+    pub fn merge_hits(hits: impl IntoIterator<Item = SearchHit>, max_hits: usize) -> Vec<SearchHit> {
+        let mut best: std::collections::BTreeMap<(String, String, u32, u32), SearchHit> =
+            std::collections::BTreeMap::new();
+        for hit in hits {
+            let key = (
+                hit.blob_name.clone(),
+                hit.content_hash.clone(),
+                hit.start_line,
+                hit.end_line,
+            );
+            match best.get_mut(&key) {
+                Some(old) if old.score >= hit.score => {}
+                Some(old) => *old = hit,
+                None => {
+                    best.insert(key, hit);
+                }
+            }
+        }
+        let mut merged: Vec<SearchHit> = best.into_values().collect();
+        merged.sort_by(|a, b| b.score.total_cmp(&a.score));
+        merged.truncate(max_hits);
+        merged
+    }
+}
+
 /// 一个标识符的保底候选。
 #[derive(Debug, Clone, Default)]
 pub struct ReserveGroup {

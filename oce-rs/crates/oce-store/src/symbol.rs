@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use oce_core::OceResult;
 use oce_core::ports::ExactSearchStore;
-use oce_core::search::SearchHit;
+use oce_core::search::{SearchHit, SelectiveExact};
 use oce_core::symbols::SymbolKind;
 use oce_db::DbPool;
 use sqlx::{QueryBuilder, Row};
@@ -109,6 +109,18 @@ impl SymbolSearchStore {
     }
 
     async fn query(
+        &self,
+        identifiers: &[String],
+        allowed: Option<&[String]>,
+        top_k: usize,
+    ) -> OceResult<Vec<SearchHit>> {
+        let mut hits = self.locate(identifiers, allowed, top_k).await?;
+        self.attach_contents(&mut hits).await?;
+        Ok(hits)
+    }
+
+    /// 定位命中（不取正文）：按分数降序、同分按 (blob, 内容哈希, 行号) 排好并截取前 `top_k` 个位置。
+    async fn locate(
         &self,
         identifiers: &[String],
         allowed: Option<&[String]>,
@@ -223,7 +235,14 @@ impl SymbolSearchStore {
         // BTreeMap 的键序是稳定的次序，sort_by 稳定，所以同分按 (blob, hash, 行号) 排。
         hits.sort_by(|a, b| b.score.total_cmp(&a.score));
         hits.truncate(top_k);
-        // 正文只给最终留下的 top_k 条取：高频标识符会命中成百上千行，逐行带出整段 chunk 正文代价很大。
+        Ok(hits)
+    }
+
+    /// 给定位结果补正文。正文只给最终留下的命中取：高频标识符会命中成百上千行，逐行带出整段 chunk 正文代价很大。
+    async fn attach_contents(&self, hits: &mut [SearchHit]) -> OceResult<()> {
+        if hits.is_empty() {
+            return Ok(());
+        }
         let wanted: Vec<String> = hits
             .iter()
             .map(|h| h.content_hash.clone())
@@ -248,12 +267,44 @@ impl SymbolSearchStore {
                 contents.extend(rows);
             }
         });
-        for hit in &mut hits {
+        for hit in hits.iter_mut() {
             if let Some(content) = contents.get(&hit.content_hash) {
                 hit.content = content.clone();
             }
         }
-        Ok(hits)
+        Ok(())
+    }
+
+    /// 受限 exact 的实际查询：逐个标识符只定位不取正文，探测 `max_definitions + 1` 个位置判断选择性；
+    /// 留下的标识符的命中合并、截取 `max_hits` 条后才取正文。
+    async fn query_selective(
+        &self,
+        identifiers: &[String],
+        allowed: &[String],
+        max_definitions: usize,
+        max_hits: usize,
+    ) -> OceResult<SelectiveExact> {
+        let mut out = SelectiveExact::default();
+        let mut kept: Vec<SearchHit> = Vec::new();
+        for identifier in identifiers {
+            let probe = self
+                .locate(
+                    std::slice::from_ref(identifier),
+                    Some(allowed),
+                    max_definitions.saturating_add(1),
+                )
+                .await?;
+            if probe.len() > max_definitions {
+                out.dropped_identifiers += 1;
+            } else if !probe.is_empty() {
+                out.used_identifiers += 1;
+                kept.extend(probe);
+            }
+        }
+        let mut hits = SelectiveExact::merge_hits(kept, max_hits);
+        self.attach_contents(&mut hits).await?;
+        out.hits = hits;
+        Ok(out)
     }
 }
 
@@ -294,6 +345,44 @@ impl ExactSearchStore for SymbolSearchStore {
             Err(_) => {
                 tracing::warn!(?timeout, "symbol exact search timed out");
                 Ok(Vec::new())
+            }
+        }
+    }
+
+    /// 大检索范围的受限 exact：不套用完整模式的 `max_scope_blobs`（大小上限由管线的
+    /// `exact_large_scope_blobs` 负责），选择性按 scope 内的定义/端点位置数判断（标识符连同小写变体）。
+    /// 存储层超时的降级与 `search_exact` 相同（返回空的成功结果）。
+    async fn search_exact_selective(
+        &self,
+        identifiers: &[String],
+        allowed_blob_names: &[String],
+        max_definitions: usize,
+        max_hits: usize,
+    ) -> OceResult<SelectiveExact> {
+        let mut seen = BTreeSet::new();
+        let identifiers: Vec<String> = identifiers
+            .iter()
+            .filter(|s| !s.is_empty() && seen.insert(s.as_str()))
+            .take(MAX_IDENTIFIERS)
+            .cloned()
+            .collect();
+        if identifiers.is_empty() || allowed_blob_names.is_empty() || max_hits == 0 {
+            return Ok(SelectiveExact::default());
+        }
+        let query = self.query_selective(
+            &identifiers,
+            allowed_blob_names,
+            max_definitions,
+            max_hits,
+        );
+        let Some(timeout) = self.timeout else {
+            return query.await;
+        };
+        match tokio::time::timeout(timeout, query).await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(?timeout, "symbol selective exact search timed out");
+                Ok(SelectiveExact::default())
             }
         }
     }
@@ -532,5 +621,129 @@ mod tests {
             ));
         }
         let _ = std::io::stderr().write_all(report.as_bytes());
+    }
+
+    /// 受限 exact（openidea Q03 的形状）：`SSH` 连同小写变体在 scope 内有 41 处「定义」（`let ssh = …` 这类局部变量），
+    /// 低选择性被跳过；`SFTP` 只有两处 `sftp`，保留。不受完整模式的 scope 上限约束；不丢标识符时与一次性多标识符查询逐位相同。
+    #[tokio::test]
+    async fn selective_exact_drops_low_selectivity_identifiers() {
+        const BLOBS: i64 = 3_000;
+        let pool = oce_db::connect_and_migrate("sqlite+aiosqlite:///:memory:", 1, 0)
+            .await
+            .unwrap();
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("内存库应是 SQLite");
+        };
+        let n = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {}) ",
+            BLOBS - 1
+        );
+        let ts = "'2024-01-01T00:00:00Z'";
+        let symbol = |identifier: &str, blob: i64| {
+            format!(
+                "INSERT INTO symbol_occurrences (identifier, blob_name, content_hash, kind, start_line, end_line, created_at) \
+                 VALUES ('{identifier}', printf('%064d', {blob}), printf('c%063d', {blob}), 'definition', 1, 20, {ts})"
+            )
+        };
+        let mut statements = vec![
+            format!(
+                "{n}INSERT INTO chunks (content_hash, content, content_size, created_at) \
+                 SELECT printf('c%063d', i), 'chunk ' || i, 10, {ts} FROM n"
+            ),
+            format!(
+                "{n}INSERT INTO blobs (blob_name, path, status, last_seen, created_at) \
+                 SELECT printf('%064d', i), 'src/f' || i || '.rs', 'ready', {ts}, {ts} FROM n"
+            ),
+            format!(
+                "{n}INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index) \
+                 SELECT printf('%064d', i), printf('c%063d', i), 1, 20, 0 FROM n"
+            ),
+            // 40 个文件里的 `let ssh = …`（定义模式会把局部变量绑定也记成定义）。
+            format!(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 39) \
+                 INSERT INTO symbol_occurrences (identifier, blob_name, content_hash, kind, start_line, end_line, created_at) \
+                 SELECT 'ssh', printf('%064d', i), printf('c%063d', i), 'definition', 1, 20, {ts} FROM n"
+            ),
+        ];
+        statements.push(symbol("SSH", 200));
+        statements.push(symbol("sftp", 100));
+        statements.push(symbol("sftp", 101));
+        // 只有大小写不同的另一个名字不算 `SFTP` 的变体（变体只有小写）。
+        statements.push(symbol("SftpClient", 102));
+        // scope 外的定义不计入选择性。
+        statements.push(symbol("sftp", BLOBS - 1));
+        for sql in statements {
+            sqlx::query(&sql).execute(sqlite).await.unwrap();
+        }
+
+        let name = |i: i64| format!("{i:064}");
+        let scope: Vec<String> = (0..BLOBS - 1).map(name).collect();
+        assert!(scope.len() > LARGE_SCOPE);
+        let store = SymbolSearchStore::new(pool.clone(), 2_000, Duration::from_secs(60));
+        let ids = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        // 完整模式仍受 2000 的上限约束。
+        assert!(
+            store
+                .search_exact(&ids(&["SFTP"]), Some(&scope), 30)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let got = store
+            .search_exact_selective(&ids(&["SSH", "SFTP"]), &scope, 8, 5)
+            .await
+            .unwrap();
+        assert_eq!((got.used_identifiers, got.dropped_identifiers), (1, 1));
+        assert_eq!(
+            got.hits.iter().map(|h| h.blob_name.clone()).collect::<Vec<_>>(),
+            vec![name(100), name(101)]
+        );
+        // 命中的是小写变体：带大小写不一致的扣分；正文已取回。
+        assert!(got.hits.iter().all(|h| (h.score - 0.90).abs() < 1e-9));
+        assert_eq!(got.hits[0].content, "chunk 100");
+        assert_eq!(got.hits[0].path, "src/f100.rs");
+
+        // 阈值边界：恰好等于上限的保留，超过的跳过。
+        let at = store
+            .search_exact_selective(&ids(&["SFTP"]), &scope, 2, 5)
+            .await
+            .unwrap();
+        assert_eq!((at.used_identifiers, at.hits.len()), (1, 2));
+        let over = store
+            .search_exact_selective(&ids(&["SFTP"]), &scope, 1, 5)
+            .await
+            .unwrap();
+        assert_eq!((over.dropped_identifiers, over.hits.len()), (1, 0));
+
+        // 不丢标识符时，与一次查询多个标识符的结果逐位相同（含顺序、分数、正文），并按 max_hits 截取。
+        let all = store
+            .search_exact_selective(&ids(&["SSH", "SFTP"]), &scope, 100, 3)
+            .await
+            .unwrap();
+        assert_eq!((all.used_identifiers, all.dropped_identifiers), (2, 0));
+        let unlimited = SymbolSearchStore::new(pool.clone(), 0, Duration::from_secs(60));
+        let direct = unlimited
+            .search_exact(&ids(&["SSH", "SFTP"]), Some(&scope), 3)
+            .await
+            .unwrap();
+        assert_eq!(all.hits, direct);
+        assert_eq!(all.hits[0].blob_name, name(200));
+
+        // 空 scope、零名额、没有标识符：空结果。
+        for (identifiers, scope, max_hits) in [
+            (ids(&["SFTP"]), Vec::new(), 5),
+            (ids(&["SFTP"]), scope.clone(), 0),
+            (ids(&["", ""]), scope.clone(), 5),
+        ] {
+            assert_eq!(
+                store
+                    .search_exact_selective(&identifiers, &scope, 8, max_hits)
+                    .await
+                    .unwrap(),
+                SelectiveExact::default()
+            );
+        }
     }
 }
