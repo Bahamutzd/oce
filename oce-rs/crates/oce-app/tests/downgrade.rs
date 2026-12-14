@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use oce_app::downgrade::downgrade;
-use oce_app::{AdminApi, BlobUpload, BuildOptions, Container, RetrievalApi};
+use oce_app::{BlobUpload, BuildOptions, Container};
 use oce_config::Settings;
 use oce_core::OceResult;
 use oce_core::ports::Embedder;
@@ -130,7 +130,9 @@ async fn legacy_migrator(dir: &Path) -> sqlx::migrate::Migrator {
             std::fs::copy(entry.path(), dir.join(&name)).unwrap();
         }
     }
-    sqlx::migrate::Migrator::new(dir.to_path_buf()).await.unwrap()
+    sqlx::migrate::Migrator::new(dir.to_path_buf())
+        .await
+        .unwrap()
 }
 
 fn files() -> Vec<BlobUpload> {
@@ -152,7 +154,12 @@ async fn rollback_procedure_end_to_end() {
     // 1. 本版本默认去重：新写入的向量行不带正文。
     let c = build(root, true).await;
     wait_state(&c, "meta").await;
-    let names = c.retrieval.batch_upload(files(), None).await.unwrap().blob_names;
+    let names = c
+        .retrieval
+        .batch_upload(files(), None)
+        .await
+        .unwrap()
+        .blob_names;
     let token = c
         .retrieval
         .checkpoint(None, names, vec![])
@@ -162,7 +169,10 @@ async fn rollback_procedure_end_to_end() {
     c.shutdown().await;
     drop(c);
     let (empty, total) = vector_rows(root).await;
-    assert!(total > 0 && empty == total, "去重后正文不在向量库: {empty}/{total}");
+    assert!(
+        total > 0 && empty == total,
+        "去重后正文不在向量库: {empty}/{total}"
+    );
 
     // 2. 正文不在向量库时：预演给出阻止原因，执行被拒、不改库。
     let s = settings(root, true);
@@ -213,12 +223,11 @@ async fn rollback_procedure_end_to_end() {
         .await
         .unwrap();
     assert_eq!(max, Some(oce_db::LEGACY_SCHEMA_VERSION));
-    let (chains, blobs): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT COUNT(*) FROM chains), (SELECT COUNT(*) FROM blobs)",
-    )
-    .fetch_one(sqlite)
-    .await
-    .unwrap();
+    let (chains, blobs): (i64, i64) =
+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM chains), (SELECT COUNT(*) FROM blobs)")
+            .fetch_one(sqlite)
+            .await
+            .unwrap();
     assert_eq!((chains, blobs), (1, 3));
     pool.close().await;
 

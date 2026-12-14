@@ -303,7 +303,10 @@ mod tests {
         assert!(!args.apply);
         assert_eq!(args.data_dir.as_deref(), Some(Path::new("/x")));
         let cli = Cli::try_parse_from(["oce", "downgrade", "--apply"]).unwrap();
-        assert!(matches!(cli.command, Command::Downgrade(DowngradeArgs { apply: true, .. })));
+        assert!(matches!(
+            cli.command,
+            Command::Downgrade(DowngradeArgs { apply: true, .. })
+        ));
     }
 
     #[tokio::test]
