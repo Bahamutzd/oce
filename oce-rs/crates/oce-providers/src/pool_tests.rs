@@ -299,6 +299,7 @@ fn fast_policy() -> PoolPolicy {
         rate_window: Duration::from_secs(60),
         rate_window_slack: Duration::from_millis(10),
         index_reserve_ratio: 0.1,
+        retrieval_deadline: None,
     }
 }
 
@@ -2503,4 +2504,139 @@ async fn indexing_and_rerank_never_hedge() {
     );
     pool.rerank("q", hits(4)).await.unwrap();
     assert_eq!((ra.calls(), rb.calls()), (1, 0));
+}
+
+// ---------------------------------------------------------------------------
+// 检索路径快速失败（查询错误体短上限、整轮截止上限）
+// ---------------------------------------------------------------------------
+
+/// 每个连接都立刻回 503 头和一小段错误体，然后挂着不结束。
+async fn stalling_error_body_server() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 100000\r\n\r\npartial",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn query_path_reads_slow_error_body_briefly_indexing_keeps_one_second() {
+    let base_bad = stalling_error_body_server().await;
+    let good = Mock::tagged(1, 2);
+    let base_good = serve(&good).await;
+    let channels = || {
+        let mut bad = embed_channel(1, 1, &base_bad, "m");
+        let mut ok = embed_channel(2, 2, &base_good, "m");
+        bad.timeout_seconds = 20.0;
+        ok.timeout_seconds = 20.0;
+        vec![bad, ok]
+    };
+    // 查询：拿到 503 头后错误体只等 100 毫秒，随即换渠道。
+    let pool = embed_pool(channels());
+    let started = Instant::now();
+    let v = pool.embed_query("hello").await.unwrap();
+    assert_eq!(v[2], 2.0);
+    assert!(
+        started.elapsed() < Duration::from_millis(600),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(pool.channel_stats()[0].failures, 1, "503 照常按故障记账");
+    // 建索引：错误体仍按原来的 1 秒上限读取。
+    let pool = embed_pool(channels());
+    let started = Instant::now();
+    pool.embed_documents(&texts(1)).await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn query_deadline_caps_the_whole_round() {
+    let hung_pair = || async {
+        let (a, b) = (
+            Mock::with_mode(1, Mode::Hang),
+            Mock::with_mode(1, Mode::Hang),
+        );
+        let (base_a, base_b) = (serve(&a).await, serve(&b).await);
+        let mut ca = embed_channel(1, 1, &base_a, "m");
+        let mut cb = embed_channel(2, 2, &base_b, "m");
+        ca.timeout_seconds = 1.0;
+        cb.timeout_seconds = 1.0;
+        (a, b, embed_pool(vec![ca, cb]))
+    };
+    // 不设上限（默认）：整轮预算 = 渠道最长超时 1 秒。
+    let (_, _, pool) = hung_pair().await;
+    let started = Instant::now();
+    assert!(pool.embed_query("hello").await.is_err());
+    assert!(started.elapsed() >= Duration::from_millis(900));
+    // 上限 300 毫秒：两个渠道按剩余预算分份各试一次，约 300 毫秒内失败返回，都按超时故障记账。
+    let (a, b, pool) = hung_pair().await;
+    let pool = pool.with_query_deadline(Some(Duration::from_millis(300)));
+    let started = Instant::now();
+    assert!(pool.embed_query("hello").await.is_err());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(250) && elapsed < Duration::from_millis(800),
+        "{elapsed:?}"
+    );
+    assert_eq!((a.calls(), b.calls()), (1, 1));
+    assert!(pool.channel_stats().iter().all(|s| s.failures == 1));
+    // 建索引不受影响（没有整轮截止）：主渠道恢复后照常完成。
+    a.set_mode(Mode::Ok);
+    b.set_mode(Mode::Ok);
+    tokio::time::sleep(Duration::from_millis(450)).await; // 冷却（测试策略最长 400 毫秒）过去
+    pool.embed_documents(&texts(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn rerank_deadline_degrades_within_budget_in_both_modes() {
+    let hang = Mock::with_mode(1, Mode::Hang);
+    let base = serve(&hang).await;
+    let settings = RerankSettings {
+        enabled: true,
+        deadline_ms: 200,
+        ..RerankSettings::default()
+    };
+    // 分组模式：渠道超时 5 秒，整轮截止上限 200 毫秒。
+    let grouped = Arc::new(GroupResolver::default());
+    let mut g = group("rerank", vec![channel_cred("rerank", 1, &base, "r")]);
+    g.dimensions = None;
+    grouped.groups.lock().unwrap().insert("rerank".into(), g);
+    // 单条凭据模式：单次请求超时取 min(5 秒, 200 毫秒)。
+    let single = Arc::new(GroupResolver::default());
+    single
+        .singles
+        .lock()
+        .unwrap()
+        .insert("rerank".into(), channel_cred("rerank", 2, &base, "r"));
+    for resolver in [grouped, single] {
+        let r = CredentialConfiguredReranker::new(resolver, settings.clone(), None, None);
+        let started = Instant::now();
+        let out = r.rerank_checked("q", hits(3)).await.unwrap();
+        assert!(!out.scored, "到期降级为融合顺序");
+        assert!(
+            started.elapsed() < Duration::from_millis(800),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 }

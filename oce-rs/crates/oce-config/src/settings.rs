@@ -103,6 +103,11 @@ pub struct EmbeddingSettings {
     /// 向它并发发送同一请求，先成功的一方胜出、另一方取消；每次查询最多额外发一次。建索引与重排不对冲。
     /// 跨平台渠道的向量数值可能略有差异，胜出方不同会让个别查询的召回有细微变化。
     pub query_hedge_ms: u64,
+    /// 查询嵌入整轮截止上限毫秒（`EMBED_QUERY_DEADLINE_MS`，默认 0 = 不另设，只对分组渠道池生效）。
+    /// 原有整轮截止 = 检索路径渠道里最长的超时（默认 60 秒）；设了取两者较小值，单次尝试、故障切换、
+    /// 无可放行渠道时的等待（`retrieval_max_wait` 2 秒）与对冲都消耗这同一份预算。太短会让正常的慢请求判超时、
+    /// 渠道冷却并使检索失败。
+    pub query_deadline_ms: u64,
 }
 
 impl Default for EmbeddingSettings {
@@ -129,6 +134,7 @@ impl Default for EmbeddingSettings {
             sync_group_concurrency: 2,
             chunk_batch_size: 64,
             query_hedge_ms: 0,
+            query_deadline_ms: 0,
         }
     }
 }
@@ -160,6 +166,10 @@ pub struct RerankSettings {
     pub timeout_seconds: f64,
     /// Qwen3-Reranker 等指令感知模型的任务指令（请求体 `instruction` 字段）；空 = 不发送。
     pub instruct: Option<String>,
+    /// 一次重排调用的整轮截止上限毫秒（`RERANK_DEADLINE_MS`，默认 0 = 不另设）。分组模式：原有整轮截止 =
+    /// 渠道里最长的超时，设了取较小值，单次尝试与故障切换都消耗这份预算；单条凭据模式：单次请求超时取
+    /// `min(超时, 它)`。到期按渠道全部失败处理，降级为融合顺序（未评分），太短会损失精度。
+    pub deadline_ms: u64,
 }
 
 impl Default for RerankSettings {
@@ -179,6 +189,7 @@ impl Default for RerankSettings {
             split_reserve: 3,
             timeout_seconds: 60.0,
             instruct: None,
+            deadline_ms: 0,
         }
     }
 }
