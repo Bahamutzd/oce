@@ -28,7 +28,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use oce_core::OceResult;
@@ -37,7 +37,7 @@ use oce_core::search::{IdentRecall, IdentTerm, SearchHit};
 use oce_db::{DbPool, MAX_BIND_PARAMS};
 use sqlx::{QueryBuilder, Row};
 use tokio::sync::{Notify, OnceCell};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::conn::{IN_BATCH, batches, on, shrink, shrink_idle, with_pool_conn};
 use crate::ident_rank::{
@@ -98,6 +98,39 @@ const LOCK_LEASE_SECS: i64 = 30;
 const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(60);
 /// 默认的迟到提交检查间隔。
 const GAP_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+/// 一次召回超过这么久就按 info 记分阶段耗时（否则 debug）；进程内第一次召回总是按 info 记，
+/// 用来对照「重启后首问」与稳态的差别。
+const SLOW_SEARCH_LOG: Duration = Duration::from_millis(500);
+/// 页预热时每条语句覆盖的 rowid 个数：正文表一段约几 MB，单条语句占用池连接不超过几十毫秒。
+const WARM_ROWS: i64 = 2_048;
+
+/// 一次召回的分阶段耗时（日志用）。
+#[derive(Debug, Default)]
+struct Phases {
+    scan: Duration,
+    locate: Duration,
+    fetch: Duration,
+    /// 扫描轮数（范围内候选不足时会加深再扫一次）。
+    rounds: usize,
+    /// 进入正文验证的候选 chunk 数。
+    verified: usize,
+    /// 读回的正文字节数（验证 + 最终命中）。
+    fetched_bytes: usize,
+}
+
+/// 标识符通道数据页预热（[`SqlIdentSearchStore::warm_pages`]）的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentWarmPages {
+    /// 预读的表数与执行的语句数。
+    pub tables: usize,
+    pub statements: usize,
+    /// 扫过的行数与正文（含溢出页）字节数。
+    pub rows: i64,
+    pub content_bytes: i64,
+    pub elapsed: Duration,
+    /// 未执行的原因（非 SQLite、签名表不可用）。
+    pub skipped: Option<String>,
+}
 
 type Hash = [u8; 32];
 
@@ -134,6 +167,8 @@ struct Inner {
     /// 「水位以内是否出现迟到提交的行」检查的最小间隔。
     gap_check_interval: Duration,
     last_gap_check: std::sync::Mutex<Option<std::time::Instant>>,
+    /// 本进程是否已经记过一次召回的分阶段耗时（首问总是按 info 记）。
+    first_search_logged: AtomicBool,
 }
 
 /// 一个标识符「普通分组」的扫描结果。
@@ -310,6 +345,7 @@ impl SqlIdentSearchStore {
                 lease: std::sync::Mutex::new(None),
                 gap_check_interval: GAP_CHECK_INTERVAL,
                 last_gap_check: std::sync::Mutex::new(None),
+                first_search_logged: AtomicBool::new(false),
             }),
         }
     }
@@ -345,6 +381,98 @@ impl SqlIdentSearchStore {
             return Ok(0);
         }
         self.inner.run_sync().await
+    }
+
+    /// 签名是否落后于数据库当前指纹：落后时返回当前指纹 `Some(fp)`（调用方决定何时 [`Self::sync_now`]）。
+    /// 别的进程已经补齐（水位等于指纹）时顺带确认并返回 `None`。只读两个廉价的标量；后台跟随任务定期调用，
+    /// 让新写入的 chunk 在查询到来之前就补进签名，查询不必在 `ensure_fresh` 里等待。
+    pub async fn pending_fingerprint(&self) -> OceResult<Option<i64>> {
+        if !self.ensure_table().await {
+            return Ok(None);
+        }
+        let fp = self.inner.fingerprint().await?;
+        if self.inner.synced_fp.load(Ordering::Acquire) == fp {
+            return Ok(None);
+        }
+        if self.inner.read_watermark().await? == Some(fp) {
+            self.inner.synced_fp.store(fp, Ordering::Release);
+            return Ok(None);
+        }
+        Ok(Some(fp))
+    }
+
+    /// 预读标识符召回会碰到的数据库页（仅 SQLite），让重启后的第一次召回不必逐页冷读磁盘。
+    ///
+    /// 一次召回要读：签名段与查询位对应的签名列（`ident_sig_segs` / `ident_sig_cols`）、候选 chunk 的出现位置
+    /// （`blob_chunks` 的 content_hash 索引与行、`blobs` 的主键索引与路径）、最多 2500 个候选的正文（`chunks`，
+    /// 长正文在溢出页）。这些都是随机读：SQLite 自己的页缓存每连接只有约 2 MB（且静默后释放），稳态靠的是
+    /// 操作系统页缓存；进程重启（尤其启动时加载向量库要读几百 MB 文件）之后它们多半已被换出，第一问要付全部随机读。
+    /// 这里按 rowid 分段顺序扫这几张表（大列取 `length` 迫使读溢出页）、再整段计数它们的每个索引，
+    /// 把页读进操作系统缓存；每条语句之后让出 `pause`，不长时间占用池连接。只读，不改变任何数据与查询结果。
+    pub async fn warm_pages(&self, pause: Duration) -> OceResult<IdentWarmPages> {
+        let started = Instant::now();
+        let mut report = IdentWarmPages::default();
+        let DbPool::Sqlite(pool) = &self.inner.pool else {
+            report.skipped = Some("非 SQLite（数据库服务自有缓存）".to_owned());
+            return Ok(report);
+        };
+        if !self.ensure_table().await {
+            report.skipped = Some("签名表不可用".to_owned());
+            return Ok(report);
+        }
+        // (表, 需要读出的大列)：TEXT 的 length 要数字符所以会读出正文；BLOB 的 length 可能只看记录头，
+        // 拼接空串才会真正读出溢出页。
+        let tables: [(&str, Option<&str>); 5] = [
+            (SEGS, Some("LENGTH(hashes || '')")),
+            (COLS, None),
+            ("blob_chunks", None),
+            ("blobs", None),
+            ("chunks", Some("LENGTH(content)")),
+        ];
+        for (table, column) in tables {
+            let max: Option<i64> = sqlx::query_scalar(&format!("SELECT MAX(rowid) FROM {table}"))
+                .fetch_one(pool)
+                .await
+                .map_err(infra)?;
+            let measure = column.unwrap_or("0");
+            let sql = format!(
+                "SELECT CAST(COUNT(*) AS BIGINT), CAST(COALESCE(SUM({measure}), 0) AS BIGINT) \
+                 FROM {table} WHERE rowid > ? AND rowid <= ?"
+            );
+            let mut lo = 0i64;
+            while let Some(max) = max.filter(|m| lo < *m) {
+                let hi = lo.saturating_add(WARM_ROWS).min(max);
+                let (rows, bytes): (i64, i64) = sqlx::query_as(&sql)
+                    .bind(lo)
+                    .bind(hi)
+                    .fetch_one(pool)
+                    .await
+                    .map_err(infra)?;
+                report.rows += rows;
+                report.content_bytes += bytes;
+                report.statements += 1;
+                lo = hi;
+                tokio::time::sleep(pause).await;
+            }
+            let indexes: Vec<String> = sqlx::query_scalar(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await
+            .map_err(infra)?;
+            for index in indexes {
+                // INDEXED BY 让计数走这个索引的 b-tree，读到它的每一页。
+                let sql = format!("SELECT COUNT(*) FROM \"{table}\" INDEXED BY \"{index}\"");
+                sqlx::query(&sql).fetch_one(pool).await.map_err(infra)?;
+                report.statements += 1;
+                tokio::time::sleep(pause).await;
+            }
+            report.tables += 1;
+        }
+        shrink_idle(&self.inner.pool).await;
+        report.elapsed = started.elapsed();
+        Ok(report)
     }
 
     /// 建表；只缓存成功：短暂的 SQLITE_BUSY/连接错误不能让通道永久不可用。
@@ -644,7 +772,15 @@ impl Inner {
             Err(error) => Err(error),
         };
         match &result {
-            Ok(_) => *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = None,
+            Ok(_) => {
+                *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                // 一次完整同步本身就核对过行数（迟到提交检查）：重启后的第一个查询不必再在后台补一次，
+                // 免得它与首问抢连接、抢磁盘。
+                *self
+                    .last_gap_check
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = Some(std::time::Instant::now());
+            }
             Err(error) => {
                 warn!("标识符签名同步失败: {error}");
                 *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1327,6 +1463,7 @@ impl Inner {
         scope: &[String],
         top_k: usize,
         max_per_path: usize,
+        phases: &mut Phases,
     ) -> OceResult<IdentRecall> {
         let groups = build_groups(needles);
         if groups.is_empty() {
@@ -1338,12 +1475,17 @@ impl Inner {
         // 先按默认深度收集；若有标识符因此在范围内凑不够，再加深一次（总量仍有上限）。
         let mut depth = 1usize;
         let (mut order, mut occurrences, base_totals, base_taken) = loop {
+            phases.rounds += 1;
+            let t = Instant::now();
             let scan = self.scan(&groups, needles.len(), &shallow, depth).await?;
+            phases.scan += t.elapsed();
             let union = scan.union();
             if union.is_empty() {
                 return Ok(IdentRecall::default());
             }
+            let t = Instant::now();
             let (_, occurrences) = self.locate(&union, &scope_set).await?;
+            phases.locate += t.elapsed();
             let in_scope: HashSet<Hash> = occurrences.keys().filter_map(|h| hash_of(h)).collect();
             let (ordered, est_total, taken, shortfall) = scan.order(&in_scope);
             if shortfall && depth < SCOPE_DEPTH {
@@ -1354,8 +1496,16 @@ impl Inner {
             break (order, occurrences, est_total, taken);
         };
         order.truncate(MAX_VERIFY);
-        occurrences.retain(|h, _| order.contains(h));
+        {
+            // 用集合判断成员：候选上千时 `Vec::contains` 是平方级。
+            let kept: HashSet<&str> = order.iter().map(String::as_str).collect();
+            occurrences.retain(|h, _| kept.contains(h.as_str()));
+        }
+        phases.verified = order.len();
+        let t = Instant::now();
         let contents = self.fetch_contents(&order).await?;
+        phases.fetch += t.elapsed();
+        phases.fetched_bytes += contents.iter().map(|(_, c)| c.len()).sum::<usize>();
 
         // 先验证并提取特征，同时统计每个标识符命中的文件数（选择性）；得分要等选择性算出来才能定。
         // 正文验证完就丢弃：只有最终入选的几条才会再读一次正文，避免上千条正文同时占内存。
@@ -1494,8 +1644,11 @@ impl Inner {
                 .map(|h| h.content_hash.clone())
                 .collect()
         };
+        let t = Instant::now();
         let texts: HashMap<String, String> =
             self.fetch_contents(&wanted).await?.into_iter().collect();
+        phases.fetch += t.elapsed();
+        phases.fetched_bytes += texts.values().map(String::len).sum::<usize>();
         for hit in hits
             .iter_mut()
             .chain(reserved.iter_mut().flat_map(|g| g.hits.iter_mut()))
@@ -1547,6 +1700,39 @@ impl Inner {
     }
 }
 
+/// 记一次召回的分阶段耗时：进程内第一次或超过 [`SLOW_SEARCH_LOG`] 时按 info，其余 debug。
+/// 重启后首问慢在哪一段（等水位、读签名列、定位、读正文、验证）由这一行直接看出。
+fn log_phases(inner: &Inner, total: Duration, fresh: Duration, phases: &Phases) {
+    let first = !inner.first_search_logged.swap(true, Ordering::AcqRel);
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let verify = total.saturating_sub(fresh + phases.scan + phases.locate + phases.fetch);
+    if first || total >= SLOW_SEARCH_LOG {
+        info!(
+            first_in_process = first,
+            total_ms = ms(total),
+            ensure_fresh_ms = ms(fresh),
+            scan_ms = ms(phases.scan),
+            locate_ms = ms(phases.locate),
+            fetch_ms = ms(phases.fetch),
+            verify_ms = ms(verify),
+            rounds = phases.rounds,
+            verified = phases.verified,
+            fetched_kb = phases.fetched_bytes / 1024,
+            "标识符召回分阶段耗时"
+        );
+    } else {
+        debug!(
+            total_ms = ms(total),
+            ensure_fresh_ms = ms(fresh),
+            scan_ms = ms(phases.scan),
+            locate_ms = ms(phases.locate),
+            fetch_ms = ms(phases.fetch),
+            verify_ms = ms(verify),
+            "标识符召回分阶段耗时"
+        );
+    }
+}
+
 #[async_trait]
 impl IdentSearchStore for SqlIdentSearchStore {
     async fn search_ident(
@@ -1567,15 +1753,22 @@ impl IdentSearchStore for SqlIdentSearchStore {
         if !self.ensure_table().await {
             return Ok(pending("签名表不可用".to_owned()));
         }
+        let started = Instant::now();
         if let Err(reason) = self.inner.ensure_fresh().await {
-            warn!("标识符签名未就绪: {reason}");
+            warn!(
+                waited_ms = started.elapsed().as_millis() as u64,
+                "标识符签名未就绪: {reason}"
+            );
             return Ok(pending(reason));
         }
-        match self
+        let fresh = started.elapsed();
+        let mut phases = Phases::default();
+        let result = self
             .inner
-            .search(&needles, allowed_blob_names, top_k, max_per_path)
-            .await
-        {
+            .search(&needles, allowed_blob_names, top_k, max_per_path, &mut phases)
+            .await;
+        log_phases(&self.inner, started.elapsed(), fresh, &phases);
+        match result {
             Ok(recall) => Ok(recall),
             Err(error) => {
                 warn!("标识符出现位置召回失败: {error}");
@@ -1677,5 +1870,203 @@ mod union_tests {
         let pos = ordered.iter().position(|x| *x == h(99_999)).unwrap();
         assert_eq!(pos, 2_400);
         assert!(pos < MAX_VERIFY);
+    }
+}
+
+/// 重启后首问的计时参考（只断言正确性，耗时写进程 stderr，CI 日志里可见）。
+///
+/// 在 SQLite 文件库里造一份「生产形状」的数据（Java 文件、约三分之二的正文落在溢出页），模拟服务重启：
+/// 关池、checkpoint 并 fsync、用 `dd iflag=nocache count=0`（posix_fadvise DONTNEED）丢掉这个文件的操作系统页缓存，
+/// 再开新池。对比：冷启动首问、紧接着的第二问（稳态）、先 [`SqlIdentSearchStore::warm_pages`] 再问。
+/// 测试构建没开优化（SQLite 也是 -O0），CPU 段偏大，主要看 locate/fetch 两段的冷热差别。
+#[cfg(test)]
+mod cold_start_tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    const FILES: i64 = 6_000;
+
+    fn drop_page_cache(path: &std::path::Path) -> bool {
+        let mut ok = true;
+        for suffix in ["", "-wal", "-shm"] {
+            let file = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            if !file.exists() {
+                continue;
+            }
+            if let Ok(f) = std::fs::File::open(&file) {
+                let _ = f.sync_all();
+            }
+            let status = std::process::Command::new("dd")
+                .arg(format!("if={}", file.display()))
+                .args(["iflag=nocache", "count=0", "status=none"])
+                .status();
+            ok &= status.is_ok_and(|s| s.success());
+        }
+        ok
+    }
+
+    async fn open(url: &str) -> (DbPool, SqlIdentSearchStore) {
+        let pool = oce_db::connect_and_migrate(url, 4, 0).await.unwrap();
+        let store = SqlIdentSearchStore::new(pool.clone());
+        (pool, store)
+    }
+
+    async fn close(pool: DbPool) {
+        if let DbPool::Sqlite(p) = &pool {
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(p)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+    }
+
+    type Timed = (Vec<(String, u32)>, Duration, Duration, Phases);
+
+    async fn timed(store: &SqlIdentSearchStore, terms: &[IdentTerm], scope: &[String]) -> Timed {
+        let needles = parse_needles(terms);
+        let started = Instant::now();
+        store.inner.ensure_fresh().await.unwrap();
+        let fresh = started.elapsed();
+        let mut phases = Phases::default();
+        let recall = store
+            .inner
+            .search(&needles, scope, 12, 2, &mut phases)
+            .await
+            .unwrap();
+        let hits = recall
+            .hits
+            .iter()
+            .map(|h| (h.path.clone(), h.start_line))
+            .collect();
+        (hits, started.elapsed(), fresh, phases)
+    }
+
+    fn line(label: &str, total: Duration, fresh: Duration, p: &Phases) -> String {
+        format!(
+            "  {label:<28} total={total:>10.1?} ensure_fresh={fresh:>9.1?} scan={:>9.1?} locate={:>9.1?} \
+             fetch={:>9.1?} verified={} fetched={}KB\n",
+            p.scan,
+            p.locate,
+            p.fetch,
+            p.verified,
+            p.fetched_bytes / 1024
+        )
+    }
+
+    #[tokio::test]
+    async fn first_query_cold_vs_warm_reference() {
+        let path = std::env::temp_dir().join(format!("oce-ident-cold-{}.db", std::process::id()));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        let url = format!("sqlite+aiosqlite:///{}", path.display());
+        let (pool, store) = open(&url).await;
+        let DbPool::Sqlite(sqlite) = &pool else {
+            panic!("应是 SQLite");
+        };
+        let seed = Instant::now();
+        let n = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < {}) ",
+            FILES - 1
+        );
+        let ts = "'2024-01-01T00:00:00Z'";
+        let content = "'package com.demo.m' || (i % 50) || ';' || char(10) \
+             || CASE WHEN i % 2000 = 7 THEN '@CestcIgnore' || char(10) ELSE '' END \
+             || CASE WHEN i % 30 = 0 THEN 'import com.demo.EncryptDecryptData;' || char(10) ELSE '' END \
+             || CASE WHEN i % 4 = 0 THEN 'private UserService userService;' || char(10) ELSE '' END \
+             || 'public class Svc' || i || ' {' || char(10) || '  // ' \
+             || hex(randomblob(1400 + (i % 3) * 1000)) || char(10) || '}'";
+        for sql in [
+            format!(
+                "{n}INSERT INTO chunks (content_hash, content, content_size, created_at) \
+                 SELECT printf('%064x', i), {content}, 3000, {ts} FROM n"
+            ),
+            format!(
+                "{n}INSERT INTO blobs (blob_name, path, status, last_seen, created_at) \
+                 SELECT printf('%064x', i + 268435456), 'src/m' || (i % 50) || '/Svc' || i || '.java', \
+                 'ready', {ts}, {ts} FROM n"
+            ),
+            format!(
+                "{n}INSERT INTO blob_chunks (blob_name, content_hash, start_line, end_line, chunk_index) \
+                 SELECT printf('%064x', i + 268435456), printf('%064x', i), 1, 6, 0 FROM n"
+            ),
+        ] {
+            sqlx::query(&sql).execute(sqlite).await.unwrap();
+        }
+        let scope: Vec<String> = sqlx::query_scalar("SELECT blob_name FROM blobs")
+            .fetch_all(sqlite)
+            .await
+            .unwrap();
+        let built = store.sync_now().await.unwrap();
+        assert_eq!(built, usize::try_from(FILES).unwrap());
+        let file_mb = std::fs::metadata(&path).map_or(0, |m| m.len()) / (1024 * 1024);
+        let mut report = format!(
+            "[ident 冷启动计时参考] {FILES} 个文件，库文件约 {file_mb} MB，建库 + 签名 {:?}\n",
+            seed.elapsed()
+        );
+        drop(store);
+        close(pool).await;
+
+        let q1 = [
+            IdentTerm::strong("CestcIgnore"),
+            IdentTerm::strong("EncryptDecryptData"),
+        ];
+        let q2 = [IdentTerm::strong("UserService")];
+
+        // A：冷启动（丢掉文件页缓存，新池新 store），启动同步后直接提问。
+        let dropped = drop_page_cache(&path);
+        report.push_str(&format!("  页缓存已丢弃: {dropped}\n"));
+        let (pool, store) = open(&url).await;
+        let t = Instant::now();
+        store.sync_now().await.unwrap();
+        report.push_str(&format!("  启动同步（水位未变）{:?}\n", t.elapsed()));
+        let (cold_hits, total, fresh, p) = timed(&store, &q1, &scope).await;
+        report.push_str(&line("A 冷启动首问 q1", total, fresh, &p));
+        let (again, total, fresh, p) = timed(&store, &q1, &scope).await;
+        report.push_str(&line("A 紧接第二问 q1（同题）", total, fresh, &p));
+        assert_eq!(cold_hits, again);
+        assert!(
+            cold_hits.iter().any(|(path, _)| {
+                ["/Svc7.java", "/Svc2007.java", "/Svc4007.java"]
+                    .iter()
+                    .any(|f| path.ends_with(f))
+            }),
+            "{cold_hits:?}"
+        );
+        let (common_cold, total, fresh, p) = timed(&store, &q2, &scope).await;
+        report.push_str(&line("A 第三问 q2（常见词）", total, fresh, &p));
+        drop(store);
+        close(pool).await;
+
+        // B：同样冷启动，但先做页预热再提问。
+        let dropped = drop_page_cache(&path);
+        let (pool, store) = open(&url).await;
+        store.sync_now().await.unwrap();
+        let warm = store.warm_pages(Duration::ZERO).await.unwrap();
+        report.push_str(&format!(
+            "  B 页预热（缓存已丢弃: {dropped}）{:?}：{} 张表、{} 条语句、{} 行、正文 {} KB\n",
+            warm.elapsed,
+            warm.tables,
+            warm.statements,
+            warm.rows,
+            warm.content_bytes / 1024
+        ));
+        assert_eq!(warm.tables, 5);
+        assert!(warm.skipped.is_none());
+        assert!(warm.rows >= FILES * 3, "{warm:?}");
+        let (warm_hits, total, fresh, p) = timed(&store, &q1, &scope).await;
+        report.push_str(&line("B 预热后首问 q1", total, fresh, &p));
+        let (common_warm, total, fresh, p) = timed(&store, &q2, &scope).await;
+        report.push_str(&line("B 预热后 q2（常见词）", total, fresh, &p));
+        assert_eq!(warm_hits, cold_hits);
+        assert_eq!(common_warm, common_cold);
+        drop(store);
+        close(pool).await;
+        let _ = std::io::stderr().write_all(report.as_bytes());
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 }

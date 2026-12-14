@@ -1408,3 +1408,72 @@ async fn stripped_annotation_hits_do_not_keep_their_score() {
     assert!(codec < mix, "{ranked:?}");
     assert!(pos("anno/QzMixAnno.java").is_some() && pos("cfg/Handler.java").is_some());
 }
+
+/// 后台跟随用的落后探测：同步后为空；新写入后返回当前指纹，补齐后又为空；
+/// 另一个实例（别的进程或重启后的新 store）看到水位已与指纹一致时直接确认，不要求再同步。
+#[tokio::test]
+async fn pending_fingerprint_tracks_new_writes_and_other_instances() {
+    let pool = sqlite_pool().await;
+    let files = |from: usize| -> Vec<(String, String)> {
+        (from..from + 3)
+            .map(|i| (format!("src/P{i}.java"), format!("class P{i} {{}}")))
+            .collect()
+    };
+    seed(&pool, "follow", 0, &files(0)).await;
+    let store = SqlIdentSearchStore::new(pool.clone());
+    store.sync_now().await.unwrap();
+    assert_eq!(store.pending_fingerprint().await.unwrap(), None);
+
+    seed(&pool, "follow", 3, &files(3)).await;
+    let fp = store.pending_fingerprint().await.unwrap();
+    assert!(fp.is_some());
+    // 未同步之前一直报告落后（探测本身不推进水位）。
+    assert_eq!(store.pending_fingerprint().await.unwrap(), fp);
+    assert_eq!(store.sync_now().await.unwrap(), 3);
+    assert_eq!(store.pending_fingerprint().await.unwrap(), None);
+
+    let other = SqlIdentSearchStore::new(pool.clone());
+    assert_eq!(other.pending_fingerprint().await.unwrap(), None);
+}
+
+/// 页预热：只读、不改变召回结果；新库（签名表为空）也能跑完。
+#[tokio::test]
+async fn warm_pages_reads_tables_without_changing_results() {
+    let pool = sqlite_pool().await;
+    let empty = SqlIdentSearchStore::new(pool.clone());
+    let report = empty.warm_pages(Duration::ZERO).await.unwrap();
+    assert_eq!((report.tables, report.rows, report.skipped), (5, 0, None));
+
+    let files: Vec<(String, String)> = (0..30)
+        .map(|i| {
+            let body = if i % 10 == 0 {
+                "QzWarmTag".to_owned()
+            } else {
+                "x".repeat(5_000)
+            };
+            (
+                format!("src/W{i}.java"),
+                format!("class W{i} {{ String s = \"{body}\"; }}"),
+            )
+        })
+        .collect();
+    let names = seed(&pool, "warm", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool.clone());
+    store.sync_now().await.unwrap();
+    let before = store
+        .search_ident(&terms(&["QzWarmTag"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let report = store.warm_pages(Duration::ZERO).await.unwrap();
+    assert_eq!(report.tables, 5);
+    // blobs、blob_chunks、chunks 各 30 行，外加签名段与签名列。
+    assert!(report.rows >= 90, "{report:?}");
+    // 正文 length 迫使读出了溢出页：27 个 5000 字符以上的正文。
+    assert!(report.content_bytes >= 27 * 5_000, "{report:?}");
+    let after = store
+        .search_ident(&terms(&["QzWarmTag"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(paths(&before.hits), paths(&after.hits));
+    assert_eq!(paths(&after.hits).len(), 3);
+}
