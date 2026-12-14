@@ -23,6 +23,7 @@ use crate::api::{
     AdminApi, ChannelRuntimeReport, GcResult, QueueStatus, ReloadResult, RequeueStaleResult,
     ResetMode, ResetQueueResult, RetrievalConfigResult,
 };
+use crate::gc::IndexGc;
 use crate::indexing::IndexingService;
 use crate::model_groups::{EmbedDefaults, ModelGroupService};
 use crate::runtime::RetrievalRuntime;
@@ -64,6 +65,7 @@ pub struct AdminService {
     vector_index: Arc<dyn VectorIndex>,
     queue: Option<Arc<dyn Queue>>,
     worker: Option<Arc<EmbedWorker>>,
+    gc: Arc<IndexGc>,
     data_dir: Option<PathBuf>,
     /// 嵌入式向量库文件路径（统计文件体积用）；远程 Milvus 时为 `None`。
     vector_file: Option<PathBuf>,
@@ -83,6 +85,8 @@ pub(crate) struct AdminDeps {
     pub vector_index: Arc<dyn VectorIndex>,
     pub queue: Option<Arc<dyn Queue>>,
     pub worker: Option<Arc<EmbedWorker>>,
+    /// 索引清理（会删数据的清理同一时刻只有一个）。
+    pub gc: Arc<IndexGc>,
     pub data_dir: Option<PathBuf>,
     pub vector_file: Option<PathBuf>,
     pub hot_gate: HotConfigGate,
@@ -104,6 +108,7 @@ impl AdminService {
             vector_index: deps.vector_index,
             queue: deps.queue,
             worker: deps.worker,
+            gc: deps.gc,
             data_dir: deps.data_dir,
             vector_file: deps.vector_file,
             hot_gate: deps.hot_gate,
@@ -311,48 +316,10 @@ impl AdminApi for AdminService {
         })
     }
 
-    /// 过期数据回收。过期链删除只移除 checkpoint 分组，不动 blob；过期 blob 跳过队列在飞项
-    /// （避免删正在嵌入的 blob），其余连带清 DB/向量/路径索引。`dry_run` 只统计。
+    /// 过期数据回收（见 `gc` 模块）：链按 `max(updated_at, last_used_at)` 判定过期，blob 只有在不被任何存活链引用
+    /// 且 `last_seen` 过期时才删，队列在飞项跳过；分批短事务删除并连带向量 / 路径索引。`dry_run` 只统计。
     async fn run_gc(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult> {
-        let (expired_chains, expired_blobs) = {
-            let uow = self.indexing.uow_factory().begin().await?;
-            (
-                uow.chains().find_expired(ttl_days).await?,
-                uow.blobs().find_expired(ttl_days, limit).await?,
-            )
-        };
-        let inflight = match &self.queue {
-            Some(queue) => queue.inflight_set().await?,
-            None => BTreeSet::new(),
-        };
-        let deletable: Vec<String> = expired_blobs
-            .iter()
-            .filter(|n| !inflight.contains(*n))
-            .cloned()
-            .collect();
-        let mut result = GcResult {
-            dry_run,
-            ttl_days,
-            expired_chains: count(expired_chains.len()),
-            expired_blobs: count(expired_blobs.len()),
-            deletable_blobs: count(deletable.len()),
-            skipped_inflight: count(expired_blobs.len() - deletable.len()),
-            ..Default::default()
-        };
-        if dry_run {
-            return Ok(result);
-        }
-        {
-            let uow = self.indexing.uow_factory().begin().await?;
-            for chain_id in &expired_chains {
-                uow.chains().delete(chain_id).await?;
-            }
-            uow.commit().await?;
-        }
-        self.indexing.delete_blobs(&deletable).await?;
-        result.deleted_chains = count(expired_chains.len());
-        result.deleted_blobs = count(deletable.len());
-        Ok(result)
+        self.gc.run(ttl_days, dry_run, limit).await
     }
 
     async fn monitoring_stats(&self, window_hours: i64) -> OceResult<MonitoringStats> {

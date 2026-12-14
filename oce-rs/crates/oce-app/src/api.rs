@@ -141,16 +141,27 @@ pub struct RequeueStaleResult {
     pub requeued_count: i64,
 }
 
+/// `/admin/gc` 的结果。原有字段的含义不变，只是 blob 的「过期」收紧为「过期且不被任何存活链引用」。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct GcResult {
     pub dry_run: bool,
     pub ttl_days: i64,
+    /// `max(updated_at, last_used_at)` 早于 TTL 的链（既没同步也没被检索使用）。
     pub expired_chains: i64,
+    /// `last_seen` 早于 TTL 且不被任何存活链引用的 blob（最多 `limit` 个）。
     pub expired_blobs: i64,
+    /// 其中可删的（去掉队列在飞项）。
     pub deletable_blobs: i64,
     pub skipped_inflight: i64,
     pub deleted_chains: i64,
     pub deleted_blobs: i64,
+    /// 可删 blob 的片段向量条数（按 blob_chunks 关联行计；dry_run 时即将删除的量）。
+    pub deletable_vectors: i64,
+    /// 实际删除的片段向量条数（同上口径；路径向量每个 blob 另有至多一条，不计入）。
+    pub deleted_vectors: i64,
+    /// 实际执行的删除批数（每批一个短写事务）。
+    pub batches: i64,
+    pub elapsed_ms: i64,
 }
 
 /// `/admin/bench/retrieval-config` 的响应体。
@@ -203,6 +214,7 @@ pub trait AdminApi: Send + Sync {
     async fn queue_status(&self) -> OceResult<QueueStatus>;
     async fn reset_queue(&self, mode: ResetMode, requeue: bool) -> OceResult<ResetQueueResult>;
     async fn requeue_stale(&self, stale_hours: i64, limit: i64) -> OceResult<RequeueStaleResult>;
+    /// 有会删数据的清理正在运行时（非 dry_run）返回 `OceError::Conflict`。
     async fn run_gc(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult>;
 
     async fn monitoring_stats(&self, window_hours: i64) -> OceResult<MonitoringStats>;
