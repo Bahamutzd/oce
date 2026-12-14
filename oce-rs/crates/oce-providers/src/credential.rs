@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::channel_observe::ChannelRuntimeReport;
+use crate::channel_pool::PoolPolicy;
 use crate::embed_pool::{ChannelPoolEmbedder, EmbedChannelConfig, EmbedPoolConfig};
 use crate::embedder::{
     EmbedderConfig, OpenAIEmbedder, default_input_types, default_query_instruction,
@@ -288,7 +289,9 @@ impl CredentialConfiguredEmbedder {
             self.metrics.clone(),
         )
         .map_err(|e| OceError::ServiceNotReady(format!("Invalid embedding group: {e}")))?;
-        Ok(pool.with_query_hedge(millis(fb.query_hedge_ms)))
+        Ok(pool
+            .with_query_hedge(millis(fb.query_hedge_ms))
+            .with_query_deadline(millis(fb.query_deadline_ms)))
     }
 
     async fn build(&self) -> OceResult<Arc<EmbedderDelegate>> {
@@ -450,11 +453,15 @@ impl Embedder for CredentialConfiguredEmbedder {
 // Reranker
 // ---------------------------------------------------------------------------
 
-/// 取整精度与缓存不随凭据变化，一律取自启动配置。
+/// 取整精度与缓存不随凭据变化，一律取自启动配置；单条模式的整轮截止上限（`RERANK_DEADLINE_MS`）
+/// 就是单次请求超时的上限（单条模式只发一次请求）。
 fn apply_determinism(config: &mut RerankerConfig, fb: &RerankSettings) {
     config.score_precision = fb.score_precision;
     config.cache_size = fb.cache_size;
     config.cache_ttl_seconds = fb.cache_ttl_seconds;
+    if let Some(deadline) = millis(fb.deadline_ms) {
+        config.timeout_seconds = config.timeout_seconds.min(deadline.as_secs_f64());
+    }
 }
 
 pub struct CredentialConfiguredReranker {
@@ -560,23 +567,29 @@ impl CredentialConfiguredReranker {
             .map(str::to_owned)
             .or_else(|| default_rerank_instruction(&group.model).map(str::to_owned));
         let defaults = RerankerConfig::new(String::new(), String::new(), group.model.clone());
-        let pool = Arc::new(
-            ChannelPoolReranker::new(
-                RerankPoolConfig {
-                    model: group.model.clone(),
-                    top_n: positive_usize(group.top_n, fb.top_n),
-                    min_score: group.min_score.unwrap_or(fb.min_score),
-                    instruct,
-                    char_budget: defaults.char_budget,
-                    score_precision: fb.score_precision,
-                    cache_size: fb.cache_size,
-                    cache_ttl_seconds: fb.cache_ttl_seconds,
-                    channels,
-                },
-                self.metrics.clone(),
-            )
-            .map_err(|e| OceError::ServiceNotReady(format!("Invalid rerank group: {e}")))?,
-        );
+        let mut pool = ChannelPoolReranker::new(
+            RerankPoolConfig {
+                model: group.model.clone(),
+                top_n: positive_usize(group.top_n, fb.top_n),
+                min_score: group.min_score.unwrap_or(fb.min_score),
+                instruct,
+                char_budget: defaults.char_budget,
+                score_precision: fb.score_precision,
+                cache_size: fb.cache_size,
+                cache_ttl_seconds: fb.cache_ttl_seconds,
+                channels,
+            },
+            self.metrics.clone(),
+        )
+        .map_err(|e| OceError::ServiceNotReady(format!("Invalid rerank group: {e}")))?;
+        if let Some(deadline) = millis(fb.deadline_ms) {
+            // 整轮截止上限（`RERANK_DEADLINE_MS`）；其余策略保持默认。
+            pool = pool.with_policy(PoolPolicy {
+                retrieval_deadline: Some(deadline),
+                ..PoolPolicy::default()
+            });
+        }
+        let pool = Arc::new(pool);
         Ok(Arc::new(RerankerDelegate {
             reranker: pool.clone(),
             pool: Some(pool),

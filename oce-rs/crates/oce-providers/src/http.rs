@@ -407,9 +407,18 @@ async fn drain_small_body(mut response: Response) {
     let _ = tokio::time::timeout(DRAIN_TIMEOUT, drain).await;
 }
 
+/// 检索路径读取错误体的时间上限：错误分类只看状态码与 `Retry-After`，错误体只进错误信息；
+/// 低延迟查询不能为了一段错误文本多等 1 秒才换渠道（建索引路径仍用 `DRAIN_TIMEOUT`）。
+pub(crate) const QUERY_ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(100);
+
 /// 读取错误响应体用于错误信息：独立的字节与时间上限（同 `drain_small_body`），超时或超限就截止；
 /// 慢速 / 不结束的错误体不会长时间占着调用方的并发名额，也不会无限占内存。
-pub(crate) async fn read_error_body(mut response: Response) -> String {
+pub(crate) async fn read_error_body(response: Response) -> String {
+    read_error_body_within(response, DRAIN_TIMEOUT).await
+}
+
+/// 同 [`read_error_body`]，时间上限由调用方给（检索路径用 [`QUERY_ERROR_BODY_TIMEOUT`]）。
+pub(crate) async fn read_error_body_within(mut response: Response, limit: Duration) -> String {
     let mut body: Vec<u8> = Vec::new();
     let read = async {
         while let Ok(Some(chunk)) = response.chunk().await {
@@ -419,7 +428,7 @@ pub(crate) async fn read_error_body(mut response: Response) -> String {
             }
         }
     };
-    let _ = tokio::time::timeout(DRAIN_TIMEOUT, read).await;
+    let _ = tokio::time::timeout(limit, read).await;
     body.truncate(DRAIN_LIMIT_BYTES);
     String::from_utf8_lossy(&body).into_owned()
 }

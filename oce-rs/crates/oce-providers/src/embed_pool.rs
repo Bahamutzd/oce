@@ -30,7 +30,10 @@ use crate::embedder::{
     EmbeddingRequest, FlightRole, FlightState, QUERY_CACHE_CAPACITY, QueryCache, join_flight,
     parse_embedding_response, pool_weighted, split_text,
 };
-use crate::http::{Ticket, WarmTarget, client_for_proxy, read_error_body, retry_after};
+use crate::http::{
+    QUERY_ERROR_BODY_TIMEOUT, Ticket, WarmTarget, client_for_proxy, read_error_body,
+    read_error_body_within, retry_after,
+};
 use crate::rate_limiter::estimate_tokens;
 use crate::usage::UsageReporter;
 
@@ -191,6 +194,12 @@ impl ChannelPoolEmbedder {
             flights: Mutex::new(HashMap::new()),
             query_hedge: None,
         })
+    }
+
+    /// 检索路径（查询嵌入）整轮截止的上限（`EMBED_QUERY_DEADLINE_MS`）；`None` = 按检索路径渠道最长超时（原行为）。
+    pub fn with_query_deadline(mut self, deadline: Option<Duration>) -> Self {
+        self.set.policy.retrieval_deadline = deadline.filter(|d| !d.is_zero());
+        self
     }
 
     /// 查询嵌入的延迟对冲（`EMBED_QUERY_HEDGE_MS`）：检索路径的请求超过 `after` 仍未返回、且另一个渠道
@@ -455,7 +464,13 @@ impl BatchWork for EmbedWork<'_> {
             let status = response.status();
             if !status.is_success() {
                 let retry = retry_after(&response);
-                let text = read_error_body(response).await;
+                // 错误分类只看状态码与 Retry-After：查询路径读错误体只给 100 毫秒，慢速错误体不拖住换渠道；
+                // 建索引路径保持原来的 1 秒上限。
+                let text = if self.is_document {
+                    read_error_body(response).await
+                } else {
+                    read_error_body_within(response, QUERY_ERROR_BODY_TIMEOUT).await
+                };
                 let failure = AttemptFailure::from_status(status.as_u16(), retry, &text);
                 if let (AttemptFailure::RateLimited { .. }, Some(throttle), Some(ticket)) =
                     (&failure, &channel.embed_throttle, ticket)
