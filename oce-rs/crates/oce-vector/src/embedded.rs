@@ -516,7 +516,7 @@ struct ReaderPool {
     uses: AtomicU64,
     /// 正在借出的连接数：有连接在用时不释放（它们归还后才回到空闲池，此时收缩会白做）。
     borrowed: AtomicUsize,
-    /// 静默中（VACUUM 期间）：新开连接不带 mmap，归还的连接直接关闭而不回空闲池。
+    /// 静默中（VACUUM 期间）：新开的连接不带 mmap，归还的连接直接关闭而不回空闲池。
     /// Windows 下被映射的文件无法截短，VACUUM / 检查点收尾的截断会静默失败，文件大小不变。
     quiesced: AtomicBool,
 }
