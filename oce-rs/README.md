@@ -216,6 +216,18 @@ docker compose up -d --build
 - `EMBED_CHUNK_BATCH_SIZE`（默认 64）/ `EMBED_SYNC_GROUP_CONCURRENCY`（默认 2）：建索引的逻辑嵌入批大小与同步上传同时在途的
   blob 组数（滚动补位）。渠道实际单请求条数、字符上限、并发在模型分组的渠道上设置（`max_batch_size` / `max_batch_chars` /
   `max_concurrency`）；moark 每个密钥的吞吐基本固定，并发调高只会拉长单请求耗时，见方案 §9.15。
+- `EMBED_REUSE_VECTORS`（默认开启）：增量建索引复用向量。嵌入前按「嵌入输入指纹」（嵌入配置指纹：模型 / 分组 model、维度、
+  文档侧 input_type、切段窗口与重叠 + 含 `File:` / `Scope:` 头的完整嵌入文本的 sha256）查向量库，逐字相同的输入直接把原始向量
+  写成新 blob 自己的行（chunk_id、行号、检索范围、GC 都不变），同一轮里相同的输入只嵌入一次；路径不变时路径向量同样复用。
+  同一配置下复用的向量与重新嵌入逐位相同（确定性假模型端到端验证），换模型、维度、切段参数、路径或作用域都不会命中。
+  升级前写入的行没有指纹，文件改动一次之后开始受益。关闭时送模型的输入与旧版完全一致（新行照样记指纹）。
+  `/admin/reports/storage` 的 `vector.embed_reuse` 给出复用、同轮去重、实际嵌入条数与节省的嵌入条数。
+- `OCE_VECTOR_DEDUP_CONTENT`（默认开启）/ `OCE_VECTOR_VACUUM_AFTER_DEDUP`（默认开启）：元数据库是 SQLite 文件时，个人模式向量库
+  不再重复保存 chunk 正文，检索命中后按 content_hash 从元数据库 `chunks` 表批量回读（扫描线程内同步、预编译语句，结果逐位不变）。
+  存量由后台任务在线分批去掉（每批 1000 行一个短写事务、批间放开写入，游标存在向量库 `oce_meta` 表，可中断、重启接着做），
+  完成后做一次 VACUUM 收回磁盘（需约两倍新文件大小的临时磁盘，期间暂停向量写入，检索不受影响）。进度见 `vector.content`。
+  关闭开关会把正文补回向量库：**退回本版本之前的二进制前必须先关闭开关、等 `vector.content.state` 回到 `local`**，
+  否则旧版本会读到空正文。
 - 观测：`/admin/model-groups/runtime` 的每个渠道给出生效的并发与装批上限、成功请求耗时 p50/p95、每请求条数分布与装批结束原因、
   平均在途数与繁忙占比、按流量类型（建索引正文 / 建索引路径 / 查询）的请求数与 token；`/admin/reports/retrieval` 的
   `recent_segments` 给出最近 512 次检索送重排的候选数与输入量、拆分子问题数与最慢一路、查询嵌入、exact 执行情况的 p50/p95；

@@ -7,7 +7,8 @@
 //! 任何网络调用期间都不持有连接。代价是阶段之间没有原子性，但每一步都是幂等的
 //! （chunk 内容寻址、向量 upsert、`mark_ready` 重复执行无副作用）。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use oce_chunk::{
@@ -15,15 +16,16 @@ use oce_chunk::{
     is_ignored_source_path, is_indexable_path,
 };
 use oce_core::blob::{Blob, BlobStatus};
-use oce_core::chunk::LocatedChunk;
+use oce_core::chunk::{EmbedKey, LocatedChunk, embed_key};
 use oce_core::ports::{
     ChunkedBlobWrite, Chunker, Embedder, PathDoc, PathSearchStore, UnitOfWorkFactory, VectorIndex,
     VectorItem,
 };
+use oce_core::reports::EmbedReuseStat;
 use oce_core::{OceError, OceResult};
 use oce_providers::{EmbedTraffic, with_embed_traffic};
 use tokio::sync::{Notify, mpsc};
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 
 /// 一批送去嵌入的 chunk 数的默认值（与 Python `embed_batch_size` 一致）。
 /// 装配层按 `embedding.chunk_batch_size` 用 [`IndexingService::with_embed_batch_size`] 覆盖。
@@ -36,6 +38,9 @@ const DEFAULT_EMBED_CONCURRENCY: usize = 4;
 /// 写向量库时合并相邻批次的行数上限：流水线里已就绪的多批合成一次 upsert（一个事务），
 /// 摊薄向量库每次写入的固定开销。
 const UPSERT_COALESCE_ROWS: usize = 512;
+
+/// 增量复用向量的默认值（与配置 `EMBED_REUSE_VECTORS` 的默认值一致）。
+const DEFAULT_REUSE_VECTORS: bool = true;
 
 /// 上传内容：`(blob_name, path, content)`。
 #[derive(Debug, Clone)]
@@ -61,6 +66,9 @@ pub struct IndexingService {
     embed_concurrency: usize,
     /// 每次 `embed_documents` 的 chunk 数（逻辑批；真实 HTTP 条数由渠道再拆）。
     embed_batch_size: usize,
+    /// 增量复用向量（`EMBED_REUSE_VECTORS`）：嵌入输入与向量库里已有行逐字相同（同一嵌入配置）的
+    /// chunk 出现位置 / 路径直接复用原始向量，同一轮里相同的输入只嵌入一次。见 [`Self::with_vector_reuse`]。
+    reuse_vectors: bool,
     /// 正在 `embed_pending` 中的 blob 占用表：同一进程内同一 blob 不并发嵌入，避免重复工作。
     /// 跨进程（多实例）的正确性由条件状态更新（`mark_status_if`）兜底。
     in_flight: Arc<InFlight>,
@@ -147,6 +155,7 @@ impl IndexingService {
             embed_enabled,
             embed_concurrency: DEFAULT_EMBED_CONCURRENCY,
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
+            reuse_vectors: DEFAULT_REUSE_VECTORS,
             in_flight: Arc::new(InFlight::default()),
         }
     }
@@ -164,6 +173,19 @@ impl IndexingService {
     #[must_use]
     pub fn with_embed_batch_size(mut self, batch_size: usize) -> Self {
         self.embed_batch_size = batch_size.max(1);
+        self
+    }
+
+    /// 增量复用向量的开关（取 `embedding.reuse_vectors`）。
+    ///
+    /// 开启时，嵌入前按「嵌入输入指纹」（[`oce_core::chunk::EmbedKey`]：嵌入器的配置指纹 + 完整嵌入文本，
+    /// 含 `File:` / `Scope:` 头）查向量库：已有的直接把原始向量写成新 blob 自己的行（chunk_id、行号、scope、
+    /// GC 都不变），同一轮里指纹相同的位置只嵌入一次、共用结果，只把真正变了的输入送模型。指纹不同（换了路径、
+    /// 作用域、模型、维度、input_type、切段参数）就不会命中，所以不改变结果；嵌入器给不出指纹时不查。
+    /// 关闭时不查也不去重，送模型的输入与旧版完全一致；新写的行照样记下指纹（之后打开开关可复用）。
+    #[must_use]
+    pub fn with_vector_reuse(mut self, enabled: bool) -> Self {
+        self.reuse_vectors = enabled;
         self
     }
 
@@ -505,7 +527,8 @@ impl IndexingService {
 
     /// 阶段 2：嵌入 pending blob 的全部 chunk 并写入向量库，返回已嵌入的 chunk。
     ///
-    /// 两级流水线：嵌入批次在后台任务里并发（上限 `embed_concurrency`，**按完成顺序**交付），
+    /// 先按嵌入输入指纹复用已有向量（[`Self::with_vector_reuse`]），复用的条目不等模型、先行写入；
+    /// 其余进两级流水线：嵌入批次在后台任务里并发（上限 `embed_concurrency`，**按完成顺序**交付），
     /// 通过有界 channel 交给本任务写向量库：某个早批遇到 429/慢请求时，后面已完成的批不会被它挡住，
     /// 可先行写入（upsert 幂等，chunk 内容寻址，写入顺序不影响结果）。已就绪的批次合并成一次 upsert。
     /// 全部批次成功并写完之后才返回，调用方据此统一标 ready；任一批失败/取消则整体返回错误，
@@ -535,6 +558,16 @@ impl IndexingService {
             .into_iter()
             .map(str::to_owned)
             .collect();
+        let ChunkPlan {
+            reused,
+            units,
+            fingerprint,
+            mut stat,
+        } = self
+            .plan_chunks(located)
+            .instrument(info_span!("idx.reuse"))
+            .await;
+        stat.chunk_embedded = count(units.len());
         let concurrency = self.embed_concurrency;
         let batch_size = self.embed_batch_size;
         let embedder = self.embedder.clone();
@@ -544,24 +577,24 @@ impl IndexingService {
             use futures::StreamExt;
             // 按批移动 chunk 所有权（不复制正文）；嵌入文本只在批进入在途窗口时才生成，
             // 嵌入返回后立即释放，整组不再预生成。
-            let mut remaining = located.into_iter();
+            let mut remaining = units.into_iter();
             let batches = std::iter::from_fn(move || {
-                let batch: Vec<LocatedChunk> = remaining.by_ref().take(batch_size).collect();
+                let batch: Vec<EmbedUnit> = remaining.by_ref().take(batch_size).collect();
                 (!batch.is_empty()).then_some(batch)
             });
             let mut stream = futures::stream::iter(batches.enumerate())
-                .map(|(batch_no, chunks)| {
+                .map(|(batch_no, units)| {
                     let embedder = embedder.clone();
                     async move {
                         let texts: Vec<String> =
-                            chunks.iter().map(LocatedChunk::embedding_text).collect();
+                            units.iter().map(|u| u.chunk.embedding_text()).collect();
                         let vectors = embedder
-                            .embed_documents(&texts)
+                            .embed_documents_fingerprinted(&texts)
                             .instrument(info_span!("idx.embed"))
                             .await;
                         EmbeddedBatch {
                             batch_no,
-                            chunks,
+                            units,
                             vectors,
                         }
                     }
@@ -575,7 +608,16 @@ impl IndexingService {
             }
         }));
 
-        let mut offset = 0usize;
+        // 复用的向量不用等模型：与在途嵌入并行，先写。
+        let mut offset = reused.len();
+        for part in reused.chunks(UPSERT_COALESCE_ROWS) {
+            self.vector_index
+                .upsert(part)
+                .instrument(info_span!("idx.upsert"))
+                .await?;
+        }
+        drop(reused);
+
         let mut items: Vec<VectorItem> = Vec::new();
         let mut finished = false;
         while !finished {
@@ -595,35 +637,31 @@ impl IndexingService {
                     finished = true;
                     break;
                 };
-                let vectors = batch.vectors?;
-                if vectors.len() != batch.chunks.len() {
+                let (vectors, batch_fingerprint) = batch.vectors?;
+                if vectors.len() != batch.units.len() {
                     return Err(OceError::infra(format!(
                         "Embedding count mismatch in batch {}: expected {}, got {}",
                         batch.batch_no,
-                        batch.chunks.len(),
+                        batch.units.len(),
                         vectors.len()
                     )));
                 }
-                offset += batch.chunks.len();
+                offset += batch.units.iter().map(EmbedUnit::len).sum::<usize>();
                 received += 1;
-                // 消费 chunk 所有权：字符串字段直接移动进写入项，不再克隆正文。
-                items.extend(
-                    batch
-                        .chunks
-                        .into_iter()
-                        .zip(vectors)
-                        .map(|(chunk, vector)| VectorItem {
-                            chunk_id: chunk.chunk_id(),
-                            content_hash: chunk.content_hash,
-                            content: chunk.content,
-                            blob_name: chunk.blob_name,
-                            path: chunk.path,
-                            start_line: chunk.start_line,
-                            end_line: chunk.end_line,
-                            dense_vector: vector,
-                            embed_key: None,
-                        }),
-                );
+                // 指纹以实际产出向量的配置为准：与计划时相同就用算好的，不同（嵌入期间重载了凭据）就重算。
+                let same_config = batch_fingerprint == fingerprint;
+                for (unit, vector) in batch.units.into_iter().zip(vectors) {
+                    let key = match (&batch_fingerprint, same_config) {
+                        (_, true) => unit.key,
+                        (Some(fp), false) => Some(unit.chunk.embed_key(fp)),
+                        (None, false) => None,
+                    };
+                    // 消费 chunk 所有权：字符串字段直接移动进写入项，不再克隆正文。
+                    for copy in unit.copies {
+                        items.push(vector_item(copy, vector.clone(), key));
+                    }
+                    items.push(vector_item(unit.chunk, vector, key));
+                }
             }
             if !items.is_empty() {
                 self.vector_index
@@ -639,10 +677,81 @@ impl IndexingService {
                 "Embedding pipeline ended early: {offset}/{total} chunks"
             )));
         }
+        self.vector_index.record_embed_reuse(&stat);
         Ok(EmbeddedChunks {
             count: total,
             content_hashes,
         })
+    }
+
+    /// 复用开启时返回嵌入器的配置指纹；拿不到（未就绪等）就不复用，嵌入本身会照常报告错误。
+    async fn reuse_fingerprint(&self) -> Option<String> {
+        if !self.reuse_vectors {
+            return None;
+        }
+        match self.embedder.document_fingerprint().await {
+            Ok(fingerprint) => fingerprint,
+            Err(error) => {
+                debug!("嵌入器指纹不可用，本轮不复用向量: {error}");
+                None
+            }
+        }
+    }
+
+    /// 拆分嵌入计划：按嵌入输入指纹查向量库，已有的直接复用；其余按指纹在本轮内去重，每个不同的输入
+    /// 只送模型一次。复用关闭、嵌入器给不出指纹或查询失败时全部送模型（与旧行为相同）。
+    async fn plan_chunks(&self, located: Vec<LocatedChunk>) -> ChunkPlan {
+        let Some(fingerprint) = self.reuse_fingerprint().await else {
+            return ChunkPlan {
+                reused: Vec::new(),
+                units: located.into_iter().map(EmbedUnit::single).collect(),
+                fingerprint: None,
+                stat: EmbedReuseStat::default(),
+            };
+        };
+        let keys: Vec<EmbedKey> = located.iter().map(|c| c.embed_key(&fingerprint)).collect();
+        let mut stat = EmbedReuseStat {
+            chunk_lookups: count(keys.len()),
+            ..Default::default()
+        };
+        let found = match self.vector_index.vectors_by_embed_keys(&keys).await {
+            Ok(found) => found,
+            Err(error) => {
+                warn!(
+                    "按嵌入指纹查已有向量失败，本轮全部重新嵌入（{} 个 chunk）: {error}",
+                    keys.len()
+                );
+                HashMap::new()
+            }
+        };
+        let mut reused = Vec::new();
+        let mut units: Vec<EmbedUnit> = Vec::new();
+        let mut first: HashMap<EmbedKey, usize> = HashMap::new();
+        for (chunk, key) in located.into_iter().zip(keys) {
+            if let Some(vector) = found.get(&key) {
+                reused.push(vector_item(chunk, vector.clone(), Some(key)));
+                continue;
+            }
+            match first.entry(key) {
+                Entry::Occupied(slot) => units[*slot.get()].copies.push(chunk),
+                Entry::Vacant(slot) => {
+                    slot.insert(units.len());
+                    units.push(EmbedUnit {
+                        chunk,
+                        key: Some(key),
+                        copies: Vec::new(),
+                    });
+                }
+            }
+        }
+        stat.chunk_reused = count(reused.len());
+        stat.chunk_deduped = count(units.iter().map(|u| u.copies.len()).sum());
+        ChunkPlan {
+            reused,
+            units,
+            fingerprint: Some(fingerprint),
+            stat,
+        }
     }
 
     async fn mark_failed(&self, blobs: &mut [Blob], error: &OceError) {
@@ -670,8 +779,11 @@ impl IndexingService {
     }
 
     /// 为可索引路径算嵌入（文件名查询专用通道）。失败只记日志，返回 `None`。
+    ///
+    /// 路径文档只取决于路径：文件内容变了（新 blob）而路径没变时，按嵌入输入指纹直接复用已有的路径向量
+    /// （[`Self::with_vector_reuse`]），同一轮里同一路径的多个版本也只嵌入一次。
     async fn embed_paths(&self, blobs: &[&Blob]) -> Option<Vec<PathDoc>> {
-        self.path_store.as_ref()?;
+        let path_store = self.path_store.as_ref()?;
         let indexable: Vec<&Blob> = blobs
             .iter()
             .copied()
@@ -684,38 +796,103 @@ impl IndexingService {
             .iter()
             .map(|b| build_path_document(&b.path))
             .collect();
-        // 路径文档单独记为「建索引路径」流量，渠道观测里与正文分开统计（只影响观测，不影响调度）。
-        let embedded = with_embed_traffic(
-            EmbedTraffic::IndexPath,
-            self.embedder.embed_documents(&documents),
-        )
-        .await;
-        let vectors = match embedded {
-            Ok(v) if v.len() == indexable.len() => v,
-            Ok(_) => {
-                warn!(
-                    "path embedding count mismatch for {} blobs",
-                    indexable.len()
-                );
-                return None;
-            }
-            Err(e) => {
-                warn!("path embedding failed for {} blobs: {e}", indexable.len());
-                return None;
-            }
+        let fingerprint = self.reuse_fingerprint().await;
+        let mut stat = EmbedReuseStat::default();
+        let mut keys: Vec<Option<EmbedKey>> = match &fingerprint {
+            Some(fp) => documents.iter().map(|d| Some(embed_key(fp, d))).collect(),
+            None => vec![None; documents.len()],
         };
+        let mut vectors: Vec<Option<Vec<f32>>> = vec![None; documents.len()];
+        // 要送模型的文档（首次出现的下标）与同轮重复的 (下标, 共用的 todo 序号)。
+        let mut todo: Vec<usize> = Vec::new();
+        let mut copies: Vec<(usize, usize)> = Vec::new();
+        if fingerprint.is_some() {
+            let lookup: Vec<EmbedKey> = keys.iter().flatten().copied().collect();
+            stat.path_lookups = count(lookup.len());
+            let found = match path_store.path_vectors_by_embed_keys(&lookup).await {
+                Ok(found) => found,
+                Err(error) => {
+                    warn!("按嵌入指纹查已有路径向量失败，本轮全部重新嵌入: {error}");
+                    HashMap::new()
+                }
+            };
+            let mut first: HashMap<EmbedKey, usize> = HashMap::new();
+            for (i, key) in keys.iter().enumerate() {
+                let Some(key) = key else { continue };
+                if let Some(vector) = found.get(key) {
+                    vectors[i] = Some(vector.clone());
+                    stat.path_reused += 1;
+                    continue;
+                }
+                match first.entry(*key) {
+                    Entry::Occupied(slot) => {
+                        copies.push((i, *slot.get()));
+                        stat.path_deduped += 1;
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(todo.len());
+                        todo.push(i);
+                    }
+                }
+            }
+        } else {
+            todo = (0..documents.len()).collect();
+        }
+        if !todo.is_empty() {
+            let texts: Vec<String> = todo.iter().map(|&i| documents[i].clone()).collect();
+            // 路径文档单独记为「建索引路径」流量，渠道观测里与正文分开统计（只影响观测，不影响调度）。
+            let embedded = with_embed_traffic(
+                EmbedTraffic::IndexPath,
+                self.embedder.embed_documents_fingerprinted(&texts),
+            )
+            .await;
+            let (embedded, embedded_fingerprint) = match embedded {
+                Ok((v, fp)) if v.len() == texts.len() => (v, fp),
+                Ok(_) => {
+                    warn!(
+                        "path embedding count mismatch for {} blobs",
+                        indexable.len()
+                    );
+                    return None;
+                }
+                Err(e) => {
+                    warn!("path embedding failed for {} blobs: {e}", indexable.len());
+                    return None;
+                }
+            };
+            // 新嵌入的行按实际产出向量的配置记指纹（与计划时不同就重算，给不出就不记）。
+            if embedded_fingerprint != fingerprint {
+                for &i in &todo {
+                    keys[i] = embedded_fingerprint
+                        .as_deref()
+                        .map(|fp| embed_key(fp, &documents[i]));
+                }
+            }
+            for (&i, vector) in todo.iter().zip(embedded) {
+                vectors[i] = Some(vector);
+            }
+            for &(i, source) in &copies {
+                let source = todo[source];
+                vectors[i] = vectors[source].clone();
+                keys[i] = keys[source];
+            }
+            stat.path_embedded = count(todo.len());
+        }
+        self.vector_index.record_embed_reuse(&stat);
         Some(
             indexable
                 .iter()
                 .zip(documents)
-                .zip(vectors)
-                .map(|((blob, document), vector)| PathDoc {
-                    path_id: format!("path_{}", blob.blob_name),
-                    blob_name: blob.blob_name.clone(),
-                    path: blob.path.clone(),
-                    path_document: document,
-                    path_vector: vector,
-                    embed_key: None,
+                .zip(vectors.into_iter().zip(keys))
+                .filter_map(|((blob, document), (vector, key))| {
+                    Some(PathDoc {
+                        path_id: format!("path_{}", blob.blob_name),
+                        blob_name: blob.blob_name.clone(),
+                        path: blob.path.clone(),
+                        path_document: document,
+                        path_vector: vector?,
+                        embed_key: key,
+                    })
                 })
                 .collect(),
         )
@@ -777,14 +954,67 @@ struct EmbeddedChunks {
     content_hashes: Vec<String>,
 }
 
-/// 一批嵌入结果：chunk 与其向量随任务一起返回，向量与 chunk 的对应关系不依赖到达顺序。
+/// 一批嵌入结果：送嵌入的单元与其向量随任务一起返回，向量与单元的对应关系不依赖到达顺序。
 /// 在途批（`embed_concurrency`）、channel 容量（同值）与写入侧合并上限（`UPSERT_COALESCE_ROWS`）
 /// 共同给出「已完成未写入」的上界，没有无界的重排缓冲。
 struct EmbeddedBatch {
-    /// 批号，仅用于错误信息；配对靠 `chunks` 与 `vectors` 同属一个结果，不靠到达顺序。
+    /// 批号，仅用于错误信息；配对靠 `units` 与 `vectors` 同属一个结果，不靠到达顺序。
     batch_no: usize,
-    chunks: Vec<LocatedChunk>,
-    vectors: OceResult<Vec<Vec<f32>>>,
+    units: Vec<EmbedUnit>,
+    /// 向量与产出它们的嵌入配置指纹（同一个委托给出，见 `Embedder::embed_documents_fingerprinted`）。
+    vectors: OceResult<(Vec<Vec<f32>>, Option<String>)>,
+}
+
+/// 一条送模型的嵌入输入：`chunk` 的嵌入文本送去嵌入，`copies` 是同一轮里嵌入输入逐字相同（指纹相同）的
+/// 其它出现位置，共用这一次的结果。`key` 是按计划时的配置指纹算好的嵌入输入指纹。
+struct EmbedUnit {
+    chunk: LocatedChunk,
+    key: Option<EmbedKey>,
+    copies: Vec<LocatedChunk>,
+}
+
+impl EmbedUnit {
+    fn single(chunk: LocatedChunk) -> Self {
+        Self {
+            chunk,
+            key: None,
+            copies: Vec::new(),
+        }
+    }
+
+    /// 本单元覆盖的出现位置数。
+    fn len(&self) -> usize {
+        1 + self.copies.len()
+    }
+}
+
+/// chunk 嵌入计划：哪些直接复用已有向量，哪些要送模型。
+struct ChunkPlan {
+    /// 复用已有向量、可以直接写入的条目。
+    reused: Vec<VectorItem>,
+    units: Vec<EmbedUnit>,
+    /// 计划时的嵌入配置指纹（复用关闭或嵌入器给不出时为 `None`）。
+    fingerprint: Option<String>,
+    stat: EmbedReuseStat,
+}
+
+/// 出现位置 + 向量 → 向量库写入项（移动 chunk 的字符串，不复制正文）。
+fn vector_item(chunk: LocatedChunk, vector: Vec<f32>, key: Option<EmbedKey>) -> VectorItem {
+    VectorItem {
+        chunk_id: chunk.chunk_id(),
+        content_hash: chunk.content_hash,
+        content: chunk.content,
+        blob_name: chunk.blob_name,
+        path: chunk.path,
+        start_line: chunk.start_line,
+        end_line: chunk.end_line,
+        dense_vector: vector,
+        embed_key: key,
+    }
+}
+
+fn count(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 /// 句柄 drop 时中止后台任务。
