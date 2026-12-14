@@ -1,8 +1,8 @@
-sha=a13932c56235a7437a2101548d422b061e5619cb
-run_id=49309210890
+sha=bca3e8fa349d0e1b38717cf1cc24682ff4083ded
+run_id=49310319489
 scope=workspace
-ok=0
-fmt=1
-clippy=101
+ok=1
+fmt=0
+clippy=0
 test=0
-finished=2026-12-14T14:32:39Z
+finished=2026-12-14T14:38:10Z
