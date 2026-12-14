@@ -1,6 +1,6 @@
 //! 共享 HTTP client 与重试退避。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -143,7 +143,7 @@ pub fn query_idle_for() -> Option<Duration> {
     }
 }
 
-/// 预热探针的单次上限（含读完响应体）。
+/// 预热探针的单次上限（建连、等响应头与读完响应体一起算）。
 const WARM_TIMEOUT: Duration = Duration::from_secs(10);
 /// 预热探针最多读的响应体字节数：读完才能让 HTTP/1.1 连接回到池里；超过就丢弃（连接随之关闭）。
 const WARM_BODY_LIMIT: usize = 256 * 1024;
@@ -167,7 +167,7 @@ pub struct WarmTarget {
     origin: String,
     /// 渠道 ID（凭据 ID；环境变量回退的单条模式为 0）。
     channel: i64,
-    /// 走代理的 client 有独立连接池，不与别的目标去重。
+    /// 走代理的 client（独立连接池）：同一来源另有共享 client 的目标时，本轮让位给它。
     proxied: bool,
 }
 
@@ -228,10 +228,10 @@ fn origin_root(endpoint: &str) -> Option<Url> {
 pub struct WarmOutcome {
     pub origin: String,
     pub channel: i64,
-    /// 服务端返回的状态码；传输层失败或因 429 暂停跳过时为 `None`。
+    /// 服务端返回的状态码（收到响应头即有，之后读体失败也保留）；没收到响应头或因 429 暂停跳过时为 `None`。
     pub status: Option<u16>,
     pub elapsed: Duration,
-    /// 传输层错误（不含 URL）。
+    /// 传输层错误（不含 URL）：建连 / 发送失败，或收到响应头后读体失败。
     pub error: Option<String>,
     /// 该来源暂停预热的时长：本次收到 429 时为新定的暂停，仍在暂停期内（本轮没有发探针）时为剩余时长。
     pub paused_for: Option<Duration>,
@@ -245,7 +245,7 @@ struct Pause {
     strikes: u32,
 }
 
-/// 预热探针执行器：按来源记住 429 暂停，暂停期内不再探该来源。由预热循环长期持有。
+/// 预热探针执行器：每个来源一轮只探一次；按来源记住 429 暂停，暂停期内不再探该来源。由预热循环长期持有。
 #[derive(Debug, Default)]
 pub struct WarmProber {
     paused: HashMap<String, Pause>,
@@ -256,17 +256,24 @@ impl WarmProber {
         Self::default()
     }
 
-    /// 并发探一遍去重后的目标（共享连接池的同一来源只探一次）；仍在 429 暂停期内的来源本轮跳过。
-    /// 不改变任何渠道状态，失败只体现在返回值里。
+    /// 每个来源一轮只探一次（多个目标指向同一来源时优先用共享 client 的那个：重排与大多数渠道都用它），
+    /// 不同来源并发探；仍在 429 暂停期内的来源本轮跳过。不改变任何渠道状态，失败只体现在返回值里。
     pub async fn warm(&mut self, targets: Vec<WarmTarget>) -> Vec<WarmOutcome> {
+        let mut chosen: Vec<WarmTarget> = Vec::new();
+        for target in targets {
+            match chosen.iter_mut().find(|t| t.origin == target.origin) {
+                Some(existing) => {
+                    if existing.proxied && !target.proxied {
+                        *existing = target;
+                    }
+                }
+                None => chosen.push(target),
+            }
+        }
         let now = Instant::now();
-        let mut seen: HashSet<String> = HashSet::new();
         let mut outcomes = Vec::new();
         let mut due: Vec<WarmTarget> = Vec::new();
-        for target in targets {
-            if !target.proxied && !seen.insert(target.origin.clone()) {
-                continue;
-            }
+        for target in chosen {
             match self.remaining(&target.origin, now) {
                 Some(left) => outcomes.push(WarmOutcome {
                     origin: target.origin,
@@ -281,30 +288,25 @@ impl WarmProber {
         }
         let probed = futures::future::join_all(due.iter().map(probe)).await;
         let now = Instant::now();
-        // 同一来源（走代理的多个 client）本轮只要有一个 429 就暂停，且只计一次连续次数。
-        let limited: HashSet<String> = probed
-            .iter()
-            .filter(|(outcome, _)| outcome.status == Some(429))
-            .map(|(outcome, _)| outcome.origin.clone())
-            .collect();
-        let mut paused_now: HashSet<String> = HashSet::new();
+        // 每个来源本轮只有一个探针：连续次数每轮至多加一次，`Retry-After` 就是这次响应给的值。
         for (mut outcome, retry_after) in probed {
-            if limited.contains(&outcome.origin) {
-                if paused_now.insert(outcome.origin.clone()) {
+            match outcome.status {
+                Some(429) => {
                     outcome.paused_for = Some(self.pause(&outcome.origin, retry_after, now));
-                } else {
-                    outcome.paused_for = self.remaining(&outcome.origin, now);
                 }
-            } else if outcome.status.is_some() {
-                // 收到别的状态：该来源恢复正常。传输层失败不改变暂停状态。
-                self.paused.remove(&outcome.origin);
+                // 收到别的状态：该来源恢复正常。传输层失败（没收到响应头）不改变暂停状态。
+                Some(_) => {
+                    self.paused.remove(&outcome.origin);
+                }
+                None => {}
             }
             outcomes.push(outcome);
         }
         outcomes
     }
 
-    /// 收到 429：按 `Retry-After`（截到 1 秒与上限之间），没有时按连续次数指数退避；返回本次定的暂停时长。
+    /// 收到 429：按 `Retry-After`（截到 1 秒与上限之间），没有时按连续次数指数退避；连续次数加一。
+    /// 返回本次定的暂停时长。
     fn pause(&mut self, origin: &str, retry_after: Option<Duration>, now: Instant) -> Duration {
         let strikes = self.paused.get(origin).map_or(0, |p| p.strikes);
         let wait = match retry_after {
@@ -332,33 +334,27 @@ impl WarmProber {
     }
 }
 
-/// 发一个探针（不带任何凭据）；返回结果与 429 时的 `Retry-After`。
+/// 发一个探针（不带任何凭据）；返回结果与响应的 `Retry-After`。
 async fn probe(target: &WarmTarget) -> (WarmOutcome, Option<Duration>) {
     let started = Instant::now();
-    let attempt = async {
-        let mut response = target
-            .client
-            .get(target.url.clone())
-            .timeout(WARM_TIMEOUT)
-            .send()
-            .await?;
-        let status = response.status().as_u16();
-        let retry = retry_after(&response)
-            .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-            .map(|seconds| Duration::from_secs_f64(seconds.min(WARM_BACKOFF_MAX.as_secs_f64())));
-        let mut seen = 0usize;
-        while let Some(chunk) = response.chunk().await? {
-            seen += chunk.len();
-            if seen > WARM_BODY_LIMIT {
-                break;
-            }
-        }
-        Ok::<_, reqwest::Error>((status, retry))
-    }
-    .await;
-    let (status, retry, error) = match attempt {
-        Ok((status, retry)) => (Some(status), retry, None),
+    let sent = target
+        .client
+        .get(target.url.clone())
+        .timeout(WARM_TIMEOUT)
+        .send()
+        .await;
+    let (status, retry, error) = match sent {
         Err(error) => (None, None, Some(error.without_url().to_string())),
+        Ok(mut response) => {
+            // 收到响应头就记下状态码与 Retry-After：之后读体失败（断连、超时）也不丢 429 的退避要求。
+            let status = response.status().as_u16();
+            let retry = retry_after(&response)
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                .map(|seconds| {
+                    Duration::from_secs_f64(seconds.min(WARM_BACKOFF_MAX.as_secs_f64()))
+                });
+            (Some(status), retry, read_to_end(&mut response).await.err())
+        }
     };
     let outcome = WarmOutcome {
         origin: target.origin.clone(),
@@ -369,6 +365,28 @@ async fn probe(target: &WarmTarget) -> (WarmOutcome, Option<Duration>) {
         paused_for: None,
     };
     (outcome, retry)
+}
+
+/// 把探针的响应体读到结束：只有读完的 HTTP/1.1 响应，hyper 才会把连接放回连接池；没读完就丢弃的响应会让
+/// 连接直接关闭，预热就白做了。超过字节上限（[`WARM_BODY_LIMIT`]）或时间上限（请求的 [`WARM_TIMEOUT`]）
+/// 才放弃这条连接，并在结果里说明。
+async fn read_to_end(response: &mut Response) -> Result<(), String> {
+    let mut seen = 0usize;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                seen += chunk.len();
+                if seen > WARM_BODY_LIMIT {
+                    return Err(format!(
+                        "响应体超过 {} KiB，放弃这条连接",
+                        WARM_BODY_LIMIT / 1024
+                    ));
+                }
+            }
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(error.without_url().to_string()),
+        }
+    }
 }
 
 /// 指数退避：第 n 次重试等待 `base_delay * 2^n`，上限 `max_delay`；`Retry-After` 优先。
@@ -937,19 +955,22 @@ mod tests {
         assert_eq!(url("not a url"), None);
     }
 
-    /// 每个连接回同一份 `reply`，并记下收到的请求头（检查探针带了什么）。
+    /// 第 n 个连接回 `replies[n]`（之后都回最后一份），并记下收到的请求头（检查探针带了什么）。
     async fn recording_server(
-        reply: &'static [u8],
+        replies: Vec<&'static [u8]>,
     ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let heads: Arc<Mutex<Vec<String>>> = Arc::default();
         let seen = heads.clone();
         tokio::spawn(async move {
+            let mut accepted = 0usize;
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
+                let reply = replies[accepted.min(replies.len() - 1)];
+                accepted += 1;
                 let seen = seen.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
@@ -971,44 +992,121 @@ mod tests {
         b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     const TOO_MANY_BARE: &[u8] =
         b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const TOO_MANY_300: &[u8] =
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 300\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    const TOO_MANY_30: &[u8] =
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    /// 头里声明 100 字节的错误体，只发 7 字节就断开：收到响应头之后读体失败。
+    const TOO_MANY_THEN_CLOSED: &[u8] =
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 100\r\n\r\npartial";
 
     #[tokio::test]
-    async fn warm_probe_dedups_shared_origin_and_reports_transport_errors() {
-        let (addr, heads) = recording_server(UNAUTHORIZED).await;
+    async fn warm_probe_sends_one_probe_per_origin_and_reports_transport_errors() {
+        let (addr, heads) = recording_server(vec![UNAUTHORIZED]).await;
         let base = format!("http://{addr}");
         let client = Client::new();
-        let a = WarmTarget::new(client.clone(), &format!("{base}/v1/embeddings"), 1, false);
+        // 同一来源的多个目标（含走代理的）一轮只探一次，优先共享 client 的目标（渠道 2）。
+        let a = WarmTarget::new(client.clone(), &format!("{base}/v1/embeddings"), 1, true);
         let b = WarmTarget::new(client.clone(), &format!("{base}/v1/rerank"), 2, false);
-        // 走代理的 client 各有各的连接池：不与别的目标去重。
-        let c = WarmTarget::new(client.clone(), &format!("{base}/v1/rerank"), 3, true);
+        let c = WarmTarget::new(client.clone(), &format!("{base}/v1/rerank"), 3, false);
         // 没有服务在监听的端口：传输层错误，只体现在结果里。
         let dead = WarmTarget::new(client, "http://127.0.0.1:9/v1/embeddings", 4, false);
         let targets: Vec<WarmTarget> = [a, b, c, dead].into_iter().flatten().collect();
         assert_eq!(targets.len(), 4);
         let mut prober = WarmProber::new();
         let outcomes = prober.warm(targets).await;
-        assert_eq!(outcomes.len(), 3, "同一来源的共享 client 只探一次");
-        assert_eq!(heads.lock().unwrap().len(), 2);
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
+        assert_eq!(heads.lock().unwrap().len(), 1);
         // 401 也说明连接已建好：算成功，不暂停。
-        let reached: Vec<_> = outcomes.iter().filter(|o| o.status == Some(401)).collect();
-        assert_eq!(reached.len(), 2, "{outcomes:?}");
-        assert!(
-            reached
-                .iter()
-                .all(|o| o.origin == base && o.paused_for.is_none())
+        assert_eq!(
+            (
+                outcomes[0].origin.as_str(),
+                outcomes[0].channel,
+                outcomes[0].status
+            ),
+            (base.as_str(), 2, Some(401))
         );
         assert_eq!(
-            reached.iter().map(|o| o.channel).collect::<Vec<_>>(),
-            vec![1, 3]
+            (outcomes[0].paused_for, outcomes[0].error.as_deref()),
+            (None, None)
         );
-        let failed = outcomes.iter().find(|o| o.status.is_none()).unwrap();
+        let failed = &outcomes[1];
+        assert_eq!((failed.channel, failed.status), (4, None));
         assert!(failed.error.is_some(), "{failed:?}");
-        assert_eq!(failed.channel, 4);
+    }
+
+    /// HTTP/1.1 keep-alive 服务端：每个请求回 404 和一小段 JSON 错误体，统计 accept 次数与请求数。
+    async fn keep_alive_server() -> (std::net::SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (accepted, served) = (accepts.clone(), requests.clone());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let mut pending: Vec<u8> = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        // 请求都是不带请求体的 GET：读到空行就是一个完整请求。
+                        let end = loop {
+                            if let Some(i) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break i + 4;
+                            }
+                            match socket.read(&mut buf).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => pending.extend_from_slice(&buf[..n]),
+                            }
+                        };
+                        pending.drain(..end);
+                        served.fetch_add(1, Ordering::SeqCst);
+                        let body = br#"{"error":"not found"}"#;
+                        let head = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        if socket.write_all(head.as_bytes()).await.is_err()
+                            || socket.write_all(body).await.is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepts, requests)
+    }
+
+    #[tokio::test]
+    async fn warm_probe_leaves_the_connection_in_the_pool_for_the_next_request() {
+        let (addr, accepts, requests) = keep_alive_server().await;
+        let base = format!("http://{addr}");
+        let client = Client::new();
+        let target =
+            WarmTarget::new(client.clone(), &format!("{base}/v1/embeddings"), 1, false).unwrap();
+        let outcomes = WarmProber::new().warm(vec![target]).await;
+        assert_eq!(outcomes[0].status, Some(404), "{outcomes:?}");
+        assert!(outcomes[0].error.is_none(), "{outcomes:?}");
+        // 探针把响应体读完，连接回到池里：紧接着的业务请求复用它，服务端只 accept 过一次。
+        for _ in 0..2 {
+            let response = client
+                .get(format!("{base}/v1/embeddings"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 404);
+            response.bytes().await.unwrap();
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "探针之后的请求重新建了连接");
     }
 
     #[tokio::test]
     async fn warm_probe_sends_no_credentials_and_logs_only_origin_and_channel() {
-        let (addr, heads) = recording_server(UNAUTHORIZED).await;
+        let (addr, heads) = recording_server(vec![UNAUTHORIZED]).await;
         let secret_endpoint =
             format!("http://alice:s3cret@{addr}/t0ken-123/v1/embeddings?api_key=q-secret");
         let target = WarmTarget::new(Client::new(), &secret_endpoint, 7, false).unwrap();
@@ -1050,7 +1148,7 @@ mod tests {
     #[tokio::test]
     async fn warm_probe_pauses_origin_after_429() {
         // Retry-After：按它暂停，暂停期内不再发探针。
-        let (addr, heads) = recording_server(TOO_MANY).await;
+        let (addr, heads) = recording_server(vec![TOO_MANY]).await;
         let target =
             WarmTarget::new(Client::new(), &format!("http://{addr}/v1/rerank"), 1, false).unwrap();
         let mut prober = WarmProber::new();
@@ -1066,7 +1164,7 @@ mod tests {
             "{left:?}"
         );
         // 没有 Retry-After：指数退避（60 s 起）。别的来源不受影响。
-        let (bare, bare_heads) = recording_server(TOO_MANY_BARE).await;
+        let (bare, bare_heads) = recording_server(vec![TOO_MANY_BARE]).await;
         let other =
             WarmTarget::new(Client::new(), &format!("http://{bare}/v1/rerank"), 2, false).unwrap();
         let outcomes = prober.warm(vec![target, other]).await;
@@ -1076,26 +1174,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_probe_pauses_an_origin_once_per_round() {
-        // 两个走代理（各自连接池、不去重）的目标指向同一来源，同一轮都收到无 Retry-After 的 429：
-        // 只暂停一次、只计一次连续次数（60 s 而不是 120 s）。
-        let (addr, heads) = recording_server(TOO_MANY_BARE).await;
+    async fn warm_probe_keeps_the_429_pause_when_the_body_read_fails() {
+        // 收到 429 + Retry-After 的响应头后连接被断开（错误体没读完）：状态码与 Retry-After 已在响应头里拿到，
+        // 照样暂停 120 s，暂停期内不再发探针。
+        let (addr, heads) = recording_server(vec![TOO_MANY_THEN_CLOSED]).await;
+        let target =
+            WarmTarget::new(Client::new(), &format!("http://{addr}/v1/rerank"), 1, false).unwrap();
+        let mut prober = WarmProber::new();
+        let first = prober.warm(vec![target.clone()]).await;
+        assert_eq!(first[0].status, Some(429), "{first:?}");
+        assert!(first[0].error.is_some(), "读体失败应记在结果里：{first:?}");
+        assert_eq!(first[0].paused_for, Some(Duration::from_secs(120)));
+        let second = prober.warm(vec![target]).await;
+        assert_eq!(heads.lock().unwrap().len(), 1, "暂停期内又发了探针");
+        assert!(second[0].paused_for.is_some());
+    }
+
+    #[tokio::test]
+    async fn warm_probe_counts_one_strike_per_origin_per_round() {
+        // 同一来源的多个目标（共享 client 与走代理的）一轮只发一个探针：后面排着的 401 / 429 都不会被发出，
+        // 这一轮的暂停只由这一个响应决定（Retry-After 300 s），连续次数只加一。
+        let (addr, heads) = recording_server(vec![TOO_MANY_300, UNAUTHORIZED, TOO_MANY_30]).await;
         let endpoint = format!("http://{addr}/v1/rerank");
-        let targets: Vec<WarmTarget> = [1, 2]
+        let targets: Vec<WarmTarget> = [(1, true), (2, false), (3, true)]
             .into_iter()
-            .filter_map(|channel| WarmTarget::new(Client::new(), &endpoint, channel, true))
+            .filter_map(|(channel, proxied)| {
+                WarmTarget::new(Client::new(), &endpoint, channel, proxied)
+            })
             .collect();
         let mut prober = WarmProber::new();
-        let outcomes = prober.warm(targets).await;
-        assert_eq!(heads.lock().unwrap().len(), 2);
-        assert_eq!(outcomes.len(), 2);
-        assert!(
-            outcomes
-                .iter()
-                .all(|o| o.status == Some(429) && o.paused_for == Some(WARM_BACKOFF_BASE)),
-            "{outcomes:?}"
+        let outcomes = prober.warm(targets.clone()).await;
+        assert_eq!(heads.lock().unwrap().len(), 1);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            (outcomes[0].channel, outcomes[0].status, outcomes[0].paused_for),
+            (2, Some(429), Some(Duration::from_secs(300)))
         );
         assert_eq!(prober.paused[&format!("http://{addr}")].strikes, 1);
+        let next = prober.warm(targets).await;
+        assert_eq!(heads.lock().unwrap().len(), 1, "暂停期内又发了探针");
+        assert_eq!(next.len(), 1);
+        assert!(next[0].paused_for.unwrap() > Duration::from_secs(290));
     }
 
     #[test]
@@ -1125,7 +1244,7 @@ mod tests {
 
     #[tokio::test]
     async fn warm_pause_expires_and_success_resets_it() {
-        let (addr, heads) = recording_server(UNAUTHORIZED).await;
+        let (addr, heads) = recording_server(vec![UNAUTHORIZED]).await;
         let target =
             WarmTarget::new(Client::new(), &format!("http://{addr}/v1/x"), 1, false).unwrap();
         let mut prober = WarmProber::new();
