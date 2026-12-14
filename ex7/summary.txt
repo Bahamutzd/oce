@@ -1,0 +1,27 @@
+1:===== [fmt] cargo fmt --all --check
+153:===== [fmt] exit=1 (3s)
+154:===== [clippy] cargo clippy -p oce-core -p oce-store -p oce-config -p oce-intent -p oce-retrieval --all-targets --locked -- -D warnings
+491:error: doc list item without indentation
+492:    --> crates/oce-retrieval/src/pipeline.rs:1643:9
+506:error: could not compile `oce-retrieval` (lib) due to 1 previous error
+507:warning: build failed, waiting for other jobs to finish...
+508:error: could not compile `oce-retrieval` (lib test) due to 1 previous error
+509:===== [clippy] exit=101 (64s)
+510:===== [test] cargo test -p oce-core -p oce-store -p oce-config -p oce-intent -p oce-retrieval --locked --no-fail-fast
+682:test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+702:test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+741:test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+748:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+761:test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+773:test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+786:test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+821:test result_does_not_depend_on_candidate_input_order ... ok
+860:test result: ok. 68 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.86s
+970:test result: ok. 74 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.86s
+977:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.27s
+983:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+989:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+995:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1001:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1007:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1009:===== [test] exit=0 (68s)
