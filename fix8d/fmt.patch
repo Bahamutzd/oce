@@ -1,0 +1,150 @@
+diff --git a/oce-rs/crates/oce-chunk/src/symbols.rs b/oce-rs/crates/oce-chunk/src/symbols.rs
+index 8ae2355..9ea0ccf 100644
+--- a/oce-rs/crates/oce-chunk/src/symbols.rs
++++ b/oce-rs/crates/oce-chunk/src/symbols.rs
+@@ -110,9 +110,7 @@ static SCRIPT_DECL: Pattern = Lazy::new(|| {
+ /// JS/TS 模块顶层的 `const/let/var`：只认顶格的行。函数体、`describe(() => { … })` 里的局部变量都有缩进；
+ /// 切块保留原文缩进，所以按行首判断在 chunk 内同样成立。
+ static SCRIPT_TOP_BINDING: Pattern = Lazy::new(|| {
+-    compile(
+-        r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)",
+-    )
++    compile(r"(?m)^(?:declare[ \t]+)?(?:const|let|var)[ \t]+([A-Za-z_$][A-Za-z0-9_$]*)")
+ });
+ /// `export const/let/var`：任意缩进（`namespace`/`declare module` 里的导出成员）。
+ static SCRIPT_EXPORT_BINDING: Pattern = Lazy::new(|| {
+@@ -871,7 +869,10 @@ mod tests {
+         let src = "export default function\nfetchValue() { return 1 }\n\nexport class\nWidget {}\n\nexport const enum\nColor { Red }\n\nconst enum\nMode { A }\n\nexport const enum /* explanation */ Hidden { B }\nconst value =\n  type\nconst next = 2\n";
+         for path in ["a.ts", "a.js"] {
+             let defs = defs_of(path, src);
+-            assert_has(&defs, &["fetchValue", "Widget", "Color", "Mode", "value", "next"]);
++            assert_has(
++                &defs,
++                &["fetchValue", "Widget", "Color", "Mode", "value", "next"],
++            );
+             assert_lacks(&defs, &["enum"]);
+             // `type` 后不跨行：下一行的 `const` 不是定义名。
+             assert_lacks(&defs, &["const"]);
+diff --git a/oce-rs/crates/oce-vector/src/content_state.rs b/oce-rs/crates/oce-vector/src/content_state.rs
+index 3277007..1270646 100644
+--- a/oce-rs/crates/oce-vector/src/content_state.rs
++++ b/oce-rs/crates/oce-vector/src/content_state.rs
+@@ -81,7 +81,10 @@ pub fn inspect_for_downgrade(path: &Path) -> OceResult<Option<VectorDowngradeChe
+ /// 元数据库没有 `blobs` / `blob_chunks` 表或没有 ready 的切块 blob 时没有可核对的内容，返回 `None`。
+ pub fn verify_vector_matches_meta(vector: &Path, meta: &Path) -> OceResult<Option<String>> {
+     let err = |e: rusqlite::Error| {
+-        OceError::Infrastructure(format!("核对向量库与元数据库失败 {}: {e}", vector.display()))
++        OceError::Infrastructure(format!(
++            "核对向量库与元数据库失败 {}: {e}",
++            vector.display()
++        ))
+     };
+     let open = |p: &Path| {
+         rusqlite::Connection::open_with_flags(
+@@ -260,8 +263,11 @@ mod tests {
+         for i in 0..20 {
+             m.execute("INSERT INTO blobs VALUES (?1, 'ready')", [format!("b{i}")])
+                 .unwrap();
+-            m.execute("INSERT INTO blob_chunks VALUES (?1, 'h')", [format!("b{i}")])
+-                .unwrap();
++            m.execute(
++                "INSERT INTO blob_chunks VALUES (?1, 'h')",
++                [format!("b{i}")],
++            )
++            .unwrap();
+         }
+         m.execute_batch(
+             "INSERT INTO blobs VALUES ('pending1', 'pending'); INSERT INTO blobs VALUES ('nochunk', 'ready')",
+@@ -285,7 +291,11 @@ mod tests {
+             )
+             .unwrap();
+         }
+-        assert!(verify_vector_matches_meta(&vector, &meta).unwrap().is_some());
++        assert!(
++            verify_vector_matches_meta(&vector, &meta)
++                .unwrap()
++                .is_some()
++        );
+         // 全覆盖放行。
+         for i in 10..20 {
+             v.execute(
+@@ -310,7 +320,8 @@ mod tests {
+         .unwrap();
+         assert_eq!(verify_vector_matches_meta(&vector, &meta).unwrap(), None);
+         // 元数据库没有就绪切块：没有可核对的内容。
+-        m.execute_batch("UPDATE blobs SET status = 'pending'").unwrap();
++        m.execute_batch("UPDATE blobs SET status = 'pending'")
++            .unwrap();
+         v.execute_batch("DELETE FROM chunks").unwrap();
+         assert_eq!(verify_vector_matches_meta(&vector, &meta).unwrap(), None);
+     }
+diff --git a/oce-rs/crates/oce-vector/src/embedded.rs b/oce-rs/crates/oce-vector/src/embedded.rs
+index e08711e..a3454b2 100644
+--- a/oce-rs/crates/oce-vector/src/embedded.rs
++++ b/oce-rs/crates/oce-vector/src/embedded.rs
+@@ -1401,10 +1401,14 @@ fn sweep_batch(
+     if dry {
+         // 只数孤儿行（按整个 blob 计，与真正删除的口径一致），不写库。
+         let mut count = tx
+-            .prepare_cached(&format!("SELECT COUNT(*) FROM {table} WHERE blob_name = ?1"))
++            .prepare_cached(&format!(
++                "SELECT COUNT(*) FROM {table} WHERE blob_name = ?1"
++            ))
+             .map_err(db)?;
+         for name in &orphans {
+-            deleted += count.query_row([name], |r| r.get::<_, i64>(0)).map_err(db)?;
++            deleted += count
++                .query_row([name], |r| r.get::<_, i64>(0))
++                .map_err(db)?;
+         }
+         drop(count);
+         drop(tx);
+@@ -2029,7 +2033,10 @@ async fn bind_identity(pool: &SqlitePool, meta: &Path) -> OceResult<Result<(), S
+                 meta.display()
+             )));
+         };
+-        let hit = sample.iter().filter(|n| present.contains(n.as_str())).count();
++        let hit = sample
++            .iter()
++            .filter(|n| present.contains(n.as_str()))
++            .count();
+         let ratio = hit as f64 / sample.len() as f64;
+         if ratio < ASSOC_MIN_RATIO {
+             return Ok(Err(format!(
+@@ -2178,7 +2185,9 @@ async fn open_content(pool: &SqlitePool, opts: &ContentOptions) -> OceResult<Con
+                 match bind_identity(pool, meta).await? {
+                     Ok(()) => confirmed = true,
+                     Err(why) => {
+-                        tracing::error!("向量库与元数据库的关联核验没有通过，身份保持未确认（不做破坏性清理）: {why}");
++                        tracing::error!(
++                            "向量库与元数据库的关联核验没有通过，身份保持未确认（不做破坏性清理）: {why}"
++                        );
+                         bind_blocked = Some(why);
+                     }
+                 }
+diff --git a/oce-rs/crates/oce-vector/src/embedded_content_tests.rs b/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
+index f0b5bc0..d74a17d 100644
+--- a/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
++++ b/oce-rs/crates/oce-vector/src/embedded_content_tests.rs
+@@ -1114,7 +1114,10 @@ async fn matched_identity_sweeps_only_below_orphan_ratio_threshold() {
+     let stat = s.content_stat();
+     assert_eq!(stat.orphan_rows_deleted, 0);
+     assert!(
+-        stat.sweep_skipped.as_deref().unwrap_or("").contains("安全阈值"),
++        stat.sweep_skipped
++            .as_deref()
++            .unwrap_or("")
++            .contains("安全阈值"),
+         "{stat:?}"
+     );
+     assert_eq!(stored(&db).len(), 30, "一行都没删");
+@@ -1507,8 +1510,5 @@ async fn refill_completes_when_missing_rows_vanished_meanwhile() {
+     .unwrap();
+     let rest = migrate_batch(&mut conn, &pool, ContentState::Refilling, 1000, 2500, true).unwrap();
+     assert!(rest.done && rest.stalled.is_none(), "{rest:?}");
+-    assert_eq!(
+-        kv_get(&conn, META_STATE).unwrap().as_deref(),
+-        Some("local")
+-    );
++    assert_eq!(kv_get(&conn, META_STATE).unwrap().as_deref(), Some("local"));
+ }
