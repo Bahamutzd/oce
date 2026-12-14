@@ -170,6 +170,24 @@ pub struct RerankSettings {
     /// 渠道里最长的超时，设了取较小值，单次尝试与故障切换都消耗这份预算；单条凭据模式：单次请求超时取
     /// `min(超时, 它)`。到期按渠道全部失败处理，降级为融合顺序（未评分），太短会损失精度。
     pub deadline_ms: u64,
+    /// 送给重排模型的文档怎么裁剪（`RERANK_INPUT_MODE`）：`chars`（默认，与此前逐位一致：总字符预算按水位线均分，
+    /// 超额的候选只保留开头）或 `evidence`（总 token 预算按水位线均分，超额的候选保留路径行号头、开头声明行与
+    /// 查询线索命中处的证据窗口）。两种模式都发送全部候选；只影响发给模型的文本，返回给用户的片段不变。
+    pub input_mode: String,
+    /// `chars` 模式的总字符预算（`RERANK_INPUT_CHAR_BUDGET`）。
+    pub input_char_budget: usize,
+    /// `evidence` 模式的文档总 token 预算（`RERANK_INPUT_TOKEN_BUDGET`）：按 `estimate_tokens` 粗估
+    /// （中日韩字符 1 字 1 token，其余 3 字符 1 token），不含查询、指令与模型模板。
+    pub input_token_budget: usize,
+    /// `evidence` 模式单个文档的 token 下限 / 上限（`RERANK_INPUT_MIN_DOC_TOKENS` / `RERANK_INPUT_MAX_DOC_TOKENS`）。
+    /// 下限优先于总预算：候选数 × 下限超过总预算时每个超长候选仍给到下限（总量 ≤ 候选数 × 下限）。
+    pub input_min_doc_tokens: usize,
+    pub input_max_doc_tokens: usize,
+    /// `evidence` 模式证据窗口在命中行前后各保留的行数（`RERANK_INPUT_WINDOW_LINES`）；预算有余时窗口再向两侧扩展。
+    pub input_window_lines: usize,
+    /// `evidence` 模式下候选正文里没有任何查询线索时的裁剪（`RERANK_INPUT_FALLBACK`）：
+    /// `head`（默认，只留开头，同 `chars` 模式的取法）或 `head_tail`（开头约 2/3 + 结尾约 1/3）。
+    pub input_fallback: String,
 }
 
 impl Default for RerankSettings {
@@ -190,6 +208,13 @@ impl Default for RerankSettings {
             timeout_seconds: 60.0,
             instruct: None,
             deadline_ms: 0,
+            input_mode: "chars".into(),
+            input_char_budget: 32_000,
+            input_token_budget: 8_000,
+            input_min_doc_tokens: 64,
+            input_max_doc_tokens: 512,
+            input_window_lines: 4,
+            input_fallback: "head".into(),
         }
     }
 }

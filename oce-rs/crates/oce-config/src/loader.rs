@@ -119,6 +119,22 @@ pub(crate) fn string(raw: &str) -> Parsed<String> {
     Ok(raw.to_string())
 }
 
+/// 取值受限的字符串字段（大小写不敏感、去首尾空白，存小写）；错误文案同 pydantic `Literal`。
+pub(crate) fn choice(options: &'static [&'static str]) -> impl Fn(&str) -> Parsed<String> {
+    move |raw| {
+        let value = raw.trim().to_ascii_lowercase();
+        if options.contains(&value.as_str()) {
+            return Ok(value);
+        }
+        let quoted: Vec<String> = options.iter().map(|o| format!("'{o}'")).collect();
+        let listed = match quoted.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+            _ => quoted.concat(),
+        };
+        Err(format!("Input should be {listed}"))
+    }
+}
+
 /// `str | None` 字段：空串视为未设置（Python 会得到空串，下游同样当作无值处理）。
 pub(crate) fn opt_string(raw: &str) -> Parsed<Option<String>> {
     Ok(if raw.is_empty() {
@@ -214,6 +230,13 @@ group!(RerankSettings, "RERANK_", {
     timeout_seconds: float(Bound::Gt(0.0), None),
     instruct: opt_string,
     deadline_ms: int(0, Some(600_000)),
+    input_mode: choice(&["chars", "evidence"]),
+    input_char_budget: int(1_000, Some(1_000_000)),
+    input_token_budget: int(256, Some(1_000_000)),
+    input_min_doc_tokens: int(16, Some(32_768)),
+    input_max_doc_tokens: int(32, Some(32_768)),
+    input_window_lines: int(0, Some(50)),
+    input_fallback: choice(&["head", "head_tail"]),
 });
 
 group!(LLMSettings, "LLM_", {
@@ -551,6 +574,56 @@ mod tests {
             let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
             assert!(err.to_string().contains(var), "{var}={raw}: {err}");
         }
+    }
+
+    #[test]
+    fn rerank_input_settings() {
+        // 默认保持此前的行为：按 32000 字符预算裁剪。
+        let s = Settings::from_vars(&HashMap::new()).unwrap();
+        assert_eq!(s.rerank.input_mode, "chars");
+        assert_eq!(s.rerank.input_char_budget, 32_000);
+        assert_eq!(s.rerank.input_token_budget, 8_000);
+        assert_eq!(
+            (s.rerank.input_min_doc_tokens, s.rerank.input_max_doc_tokens),
+            (64, 512)
+        );
+        assert_eq!(s.rerank.input_window_lines, 4);
+        assert_eq!(s.rerank.input_fallback, "head");
+        let s = Settings::from_vars(&vars(&[
+            ("RERANK_INPUT_MODE", " Evidence "),
+            ("RERANK_INPUT_CHAR_BUDGET", "24000"),
+            ("RERANK_INPUT_TOKEN_BUDGET", "6000"),
+            ("RERANK_INPUT_MIN_DOC_TOKENS", "96"),
+            ("RERANK_INPUT_MAX_DOC_TOKENS", "256"),
+            ("RERANK_INPUT_WINDOW_LINES", "0"),
+            ("RERANK_INPUT_FALLBACK", "HEAD_TAIL"),
+        ]))
+        .unwrap();
+        assert_eq!(s.rerank.input_mode, "evidence");
+        assert_eq!(s.rerank.input_char_budget, 24_000);
+        assert_eq!(s.rerank.input_token_budget, 6_000);
+        assert_eq!(
+            (s.rerank.input_min_doc_tokens, s.rerank.input_max_doc_tokens),
+            (96, 256)
+        );
+        assert_eq!(s.rerank.input_window_lines, 0);
+        assert_eq!(s.rerank.input_fallback, "head_tail");
+        for (var, raw) in [
+            ("RERANK_INPUT_MODE", "tokens"),
+            ("RERANK_INPUT_FALLBACK", "tail"),
+            ("RERANK_INPUT_TOKEN_BUDGET", "100"),
+            ("RERANK_INPUT_MIN_DOC_TOKENS", "8"),
+            ("RERANK_INPUT_WINDOW_LINES", "51"),
+        ] {
+            let err = Settings::from_vars(&vars(&[(var, raw)])).unwrap_err();
+            assert!(err.to_string().contains(var), "{var}={raw}: {err}");
+        }
+        let err = Settings::from_vars(&vars(&[("RERANK_INPUT_MODE", "x")])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Input should be 'chars' or 'evidence'"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -138,6 +138,19 @@ EMBED_API_KEY=your_embedding_api_key_here
 # RERANK_SPLIT_TARGETS=true
 # 每个子问题保证进入结果的前几名；0 = 不保底
 # RERANK_SPLIT_RESERVE=3
+# 送给重排模型的文档裁剪方式：chars = 总字符预算均分、超长片段只留开头；
+# evidence = 总 token 预算均分，超长片段保留路径行号、开头声明与问题线索命中处的上下文窗口
+# RERANK_INPUT_MODE=chars
+# chars 模式的总字符预算
+# RERANK_INPUT_CHAR_BUDGET=32000
+# evidence 模式的总 token 预算（粗估）与单个片段的 token 下限 / 上限
+# RERANK_INPUT_TOKEN_BUDGET=8000
+# RERANK_INPUT_MIN_DOC_TOKENS=64
+# RERANK_INPUT_MAX_DOC_TOKENS=512
+# evidence 模式命中行前后各保留的行数
+# RERANK_INPUT_WINDOW_LINES=4
+# evidence 模式片段里没有问题线索时：head = 只留开头；head_tail = 开头 + 结尾
+# RERANK_INPUT_FALLBACK=head
 
 # ======================== LLM（可选：语义重排 / 查询改写 / 意图判定） ========================
 
