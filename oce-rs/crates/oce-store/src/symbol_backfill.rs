@@ -17,15 +17,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use chrono::Utc;
-use oce_core::symbols::SymbolOccurrence;
 use oce_core::OceResult;
+use oce_core::symbols::SymbolOccurrence;
 use oce_db::DbPool;
 use sqlx::{QueryBuilder, Row};
 use tokio::sync::OnceCell;
 
 use crate::conn::{
-    self, IN_BATCH, Tx, WalCheckpointer, batches, on, push_in_list, rows_per_batch, shrink,
-    to_u32, with_pool_conn,
+    self, IN_BATCH, Tx, WalCheckpointer, batches, on, push_in_list, rows_per_batch, shrink, to_u32,
+    with_pool_conn,
 };
 
 const META: &str = "symbol_backfill_meta";
@@ -211,7 +211,8 @@ impl SymbolBackfillStore {
                 let mut qb = QueryBuilder::<Db>::new(format!("DELETE FROM {META} WHERE k IN "));
                 push_in_list(&mut qb, &keys);
                 qb.build().execute(&mut *c).await?;
-                let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
+                let mut qb =
+                    QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
                 qb.push("('target_version', NULL, ")
                     .push_bind(target)
                     .push("), ('started_at', ")
@@ -230,7 +231,8 @@ impl SymbolBackfillStore {
         let finished = Utc::now().to_rfc3339();
         with_pool_conn!(&self.pool, conn, {
             on!(&mut conn, |c, Db| {
-                let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
+                let mut qb =
+                    QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES "));
                 qb.push("('done_version', NULL, ")
                     .push_bind(target)
                     .push("), ('finished_at', ")
@@ -480,17 +482,26 @@ impl SymbolBackfillStore {
                     "INSERT INTO symbol_occurrences (identifier, blob_name, content_hash, kind, \
                      start_line, end_line, created_at) ",
                 );
-                qb.push_values(group.iter(), |mut b, (name, (id, hash, kind, start, end))| {
-                    b.push_bind(id.as_str())
-                        .push_bind(*name)
-                        .push_bind(hash.as_str())
-                        .push_bind(kind.as_str())
-                        .push_bind(i64::from(*start))
-                        .push_bind(i64::from(*end))
-                        .push_bind(now);
-                });
+                qb.push_values(
+                    group.iter(),
+                    |mut b, (name, (id, hash, kind, start, end))| {
+                        b.push_bind(id.as_str())
+                            .push_bind(*name)
+                            .push_bind(hash.as_str())
+                            .push_bind(kind.as_str())
+                            .push_bind(i64::from(*start))
+                            .push_bind(i64::from(*end))
+                            .push_bind(now);
+                    },
+                );
                 qb.push(" ON CONFLICT (identifier, blob_name, content_hash, kind) DO NOTHING");
-                Ok::<_, sqlx::Error>(qb.build().persistent(false).execute(&mut *c).await?.rows_affected())
+                Ok::<_, sqlx::Error>(
+                    qb.build()
+                        .persistent(false)
+                        .execute(&mut *c)
+                        .await?
+                        .rows_affected(),
+                )
             })?;
         }
 
@@ -500,11 +511,18 @@ impl SymbolBackfillStore {
             ("rewritten_blobs", count(outcome.rewritten)),
             ("unchanged_blobs", count(outcome.unchanged)),
             ("skipped_blobs", count(outcome.skipped)),
-            ("deleted_rows", i64::try_from(outcome.deleted_rows).unwrap_or(i64::MAX)),
-            ("inserted_rows", i64::try_from(outcome.inserted_rows).unwrap_or(i64::MAX)),
+            (
+                "deleted_rows",
+                i64::try_from(outcome.deleted_rows).unwrap_or(i64::MAX),
+            ),
+            (
+                "inserted_rows",
+                i64::try_from(outcome.inserted_rows).unwrap_or(i64::MAX),
+            ),
         ];
         on!(&mut conn, |c, Db| {
-            let mut qb = QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES ('cursor', "));
+            let mut qb =
+                QueryBuilder::<Db>::new(format!("INSERT INTO {META} (k, v, n) VALUES ('cursor', "));
             qb.push_bind(cursor)
                 .push(", 0) ON CONFLICT (k) DO UPDATE SET v = excluded.v");
             qb.build().execute(&mut *c).await?;
@@ -512,7 +530,9 @@ impl SymbolBackfillStore {
             qb.push_values(increments.iter(), |mut b, (k, n)| {
                 b.push_bind(*k).push("NULL").push_bind(*n);
             });
-            qb.push(format!(" ON CONFLICT (k) DO UPDATE SET n = {META}.n + excluded.n"));
+            qb.push(format!(
+                " ON CONFLICT (k) DO UPDATE SET n = {META}.n + excluded.n"
+            ));
             qb.build().persistent(false).execute(&mut *c).await?;
             Ok::<_, sqlx::Error>(())
         })?;
@@ -531,7 +551,9 @@ impl SymbolBackfillStore {
                     "INSERT INTO {META} (k, v, n) VALUES ('lock', NULL, "
                 ));
                 qb.push_bind(token)
-                    .push(format!(") ON CONFLICT (k) DO UPDATE SET n = excluded.n WHERE {META}.n < "))
+                    .push(format!(
+                        ") ON CONFLICT (k) DO UPDATE SET n = excluded.n WHERE {META}.n < "
+                    ))
                     .push_bind(now * 1_000_000);
                 Ok::<_, sqlx::Error>(qb.build().execute(&mut *c).await?.rows_affected())
             })?
@@ -612,10 +634,8 @@ mod tests {
 
     async fn file_pool() -> DbPool {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "oce-symbol-backfill-{}-{n}.db",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("oce-symbol-backfill-{}-{n}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let url = format!("sqlite+aiosqlite:///{}", path.display());
         oce_db::connect_and_migrate(&url, 4, 0).await.unwrap()
@@ -695,7 +715,10 @@ mod tests {
                 ));
             }
             if i % 2 == 0 {
-                old.push((chunks[0].content_hash.clone(), occ(&format!("local_{i}"), 1)));
+                old.push((
+                    chunks[0].content_hash.clone(),
+                    occ(&format!("local_{i}"), 1),
+                ));
             }
             uow.blobs().save_symbols(&bname(i), &old).await.unwrap();
         }
