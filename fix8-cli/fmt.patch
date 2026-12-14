@@ -1,0 +1,58 @@
+diff --git a/oce-rs/crates/oce-client/src/util.rs b/oce-rs/crates/oce-client/src/util.rs
+index 343cc86..2ed6726 100644
+--- a/oce-rs/crates/oce-client/src/util.rs
++++ b/oce-rs/crates/oce-client/src/util.rs
+@@ -351,10 +351,16 @@ mod tests {
+         assert_eq!("ⱥ".len(), 3);
+         assert_eq!(strip_path_prefix("ⱥ/src/a.rs", "Ⱥ", true), Some("src/a.rs"));
+         assert_eq!(strip_path_prefix("Ⱥ/src/a.rs", "ⱥ", true), Some("src/a.rs"));
+-        assert_eq!(strip_path_prefix("ⱥ\\src\\a.rs", "Ⱥ/src", true), Some("a.rs"));
++        assert_eq!(
++            strip_path_prefix("ⱥ\\src\\a.rs", "Ⱥ/src", true),
++            Some("a.rs")
++        );
+         // 区分大小写时不匹配。
+         assert_eq!(strip_path_prefix("ⱥ/src/a.rs", "Ⱥ", false), None);
+-        assert_eq!(strip_path_prefix("DTP_Web/src/a.js", "dtp_web", false), None);
++        assert_eq!(
++            strip_path_prefix("DTP_Web/src/a.js", "dtp_web", false),
++            None
++        );
+         // 多级前缀、首尾 `/`、`\` 分隔（只在 windows 规则下算分隔符）。
+         assert_eq!(
+             strip_path_prefix("dtp_web/src/a.js", "dtp_web/src", false),
+@@ -368,10 +374,16 @@ mod tests {
+             strip_path_prefix("DTP_Web\\Src/a.js", "dtp_web/src", true),
+             Some("a.js")
+         );
+-        assert_eq!(strip_path_prefix("dtp_web\\src\\a.js", "dtp_web", false), None);
++        assert_eq!(
++            strip_path_prefix("dtp_web\\src\\a.js", "dtp_web", false),
++            None
++        );
+         // 前缀等于整条路径、名字前缀相同的兄弟目录、不在前缀下、空前缀：都是 `None`。
+         assert_eq!(strip_path_prefix("dtp_web/src", "dtp_web/src", false), None);
+-        assert_eq!(strip_path_prefix("dtp_web/src/", "dtp_web/src", false), None);
++        assert_eq!(
++            strip_path_prefix("dtp_web/src/", "dtp_web/src", false),
++            None
++        );
+         assert_eq!(strip_path_prefix("dtp_webx/a.js", "dtp_web", true), None);
+         assert_eq!(strip_path_prefix("dtp_web0/a.js", "dtp_web", false), None);
+         assert_eq!(strip_path_prefix("other/a.js", "dtp_web", true), None);
+diff --git a/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs b/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs
+index 811c42b..5a283e1 100644
+--- a/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs
++++ b/oce-rs/crates/oce-client/tests/test_ancestor_reuse.rs
+@@ -743,7 +743,10 @@ fn uncertain_subset_advance_invalidates_local_subset() {
+     assert_eq!(create["blobs"]["added_blobs"], json!(members));
+     let rebuilt = subset_token().expect("已重建");
+     assert_ne!(rebuilt, first);
+-    assert_eq!(body(&requests[2])["blobs"]["checkpoint_id"], rebuilt.as_str());
++    assert_eq!(
++        body(&requests[2])["blobs"]["checkpoint_id"],
++        rebuilt.as_str()
++    );
+     mcp.shutdown();
+ }
+ 

@@ -1,0 +1,8 @@
+sha=3eca1dd26d3677ec141bd2b731d752a7968e01f5
+run_id=49270713758
+scope=oce-client
+ok=0
+fmt=1
+clippy=0
+test=0
+finished=2026-12-14T11:01:13Z
