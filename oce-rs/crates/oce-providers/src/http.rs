@@ -949,7 +949,10 @@ mod tests {
             url("http://127.0.0.1:8994/v1/embeddings").as_deref(),
             Some("http://127.0.0.1:8994/")
         );
-        assert_eq!(url("https://h.example").as_deref(), Some("https://h.example/"));
+        assert_eq!(
+            url("https://h.example").as_deref(),
+            Some("https://h.example/")
+        );
         // 不带任何路径（路径里可能是租户令牌）、查询、fragment 与 userinfo。
         assert_eq!(
             url("https://user:s3cret@gw.example:8443/t0ken-123/v1/embeddings?api_key=q#f")
@@ -1106,7 +1109,11 @@ mod tests {
             response.bytes().await.unwrap();
         }
         assert_eq!(requests.load(Ordering::SeqCst), 3);
-        assert_eq!(accepts.load(Ordering::SeqCst), 1, "探针之后的请求重新建了连接");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "探针之后的请求重新建了连接"
+        );
     }
 
     #[tokio::test]
@@ -1212,7 +1219,11 @@ mod tests {
         assert_eq!(heads.lock().unwrap().len(), 1);
         assert_eq!(outcomes.len(), 1);
         assert_eq!(
-            (outcomes[0].channel, outcomes[0].status, outcomes[0].paused_for),
+            (
+                outcomes[0].channel,
+                outcomes[0].status,
+                outcomes[0].paused_for
+            ),
             (2, Some(429), Some(Duration::from_secs(300)))
         );
         assert_eq!(prober.paused[&format!("http://{addr}")].strikes, 1);
@@ -1266,10 +1277,11 @@ mod tests {
     fn error_body_copies_at_most_the_cap() {
         // 已有 6 KiB，下一块又是 6 KiB：只复制 2 KiB，缓冲区从不超过 8 KiB。
         let mut body = Vec::with_capacity(DRAIN_LIMIT_BYTES);
+        let reserved = body.capacity();
         assert!(!append_capped(&mut body, &[b'a'; 6 * 1024], DRAIN_LIMIT_BYTES));
         assert!(append_capped(&mut body, &[b'b'; 6 * 1024], DRAIN_LIMIT_BYTES));
         assert_eq!(body.len(), DRAIN_LIMIT_BYTES);
-        assert_eq!(body.capacity(), DRAIN_LIMIT_BYTES, "不应为整块扩容");
+        assert_eq!(body.capacity(), reserved, "不应为整块扩容");
         assert_eq!(body.iter().filter(|&&b| b == b'b').count(), 2 * 1024);
         // 已满之后的块一个字节也不复制。
         assert!(append_capped(&mut body, b"more", DRAIN_LIMIT_BYTES));
