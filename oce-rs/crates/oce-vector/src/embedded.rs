@@ -1309,7 +1309,16 @@ fn migrate_batch(
             .map_err(db)?
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0);
-        let total = prior + missing;
+        let mut total = prior + missing;
+        if last && total == 0 {
+            // 宣布回到 local 之前做一次全表完整性核验：不论游标之前怎么走的（例如旧版本跳过了缺失正文、
+            // 留下非零游标后升级），只要还有空正文行就不能完成——保持 refilling、游标归零重补一遍。
+            total = tx
+                .query_row("SELECT COUNT(*) FROM chunks WHERE content = ''", [], |r| {
+                    r.get(0)
+                })
+                .map_err(db)?;
+        }
         if last && total > 0 {
             done = false;
             stalled = Some(total);

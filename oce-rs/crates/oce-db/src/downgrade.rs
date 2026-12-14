@@ -7,7 +7,8 @@
 //!    旧二进制运行期间按旧规则写入的符号因此也会被重写；
 //! 3. `DELETE FROM _sqlx_migrations WHERE version = 8`。
 //!
-//! 三步在同一个事务里；已经是版本 7 的库什么也不做（幂等）。库里有高于 8 的迁移（比本二进制还新）、或有失败未清理的迁移时拒绝。
+//! 三步在同一个事务里；已经是版本 7 的库什么也不做（幂等）。执行前先确认目标确实是 OCE 的元数据库：已应用迁移的版本集合必须恰好
+//! 是 0001–0007 或 0001–0008，且每条的 checksum 与本二进制内嵌迁移一致；有高于 8 的迁移（比本二进制还新）、失败未清理的迁移时也拒绝。
 //! 降级后的 schema 与只跑 0001–0007 建出的库逐表、逐索引一致（见测试）。PostgreSQL 的写法与 SQLite 同构，**未实跑**。
 
 use oce_core::{OceError, OceResult};
@@ -27,6 +28,8 @@ pub struct DowngradeReport {
     pub dialect: &'static str,
     /// 降级前库里已应用的最高迁移版本（还没有任何迁移时为 `None`）。
     pub from_version: Option<i64>,
+    /// 元数据库里是否有 chunk 记录（有有效索引）：此时向量库文件不存在应拒绝降级。
+    pub has_chunks: bool,
     /// 要执行（预演）或已执行的语句，按执行顺序；为空表示已经是旧版本的 schema。
     pub statements: Vec<String>,
     /// 是否真的执行了（`apply` 且有要做的事）。
@@ -35,15 +38,23 @@ pub struct DowngradeReport {
 
 /// 降级前探测到的库状态。
 struct Probe {
-    from_version: Option<i64>,
-    /// 失败未清理的迁移（sqlx 的「dirty」）。
-    dirty: Option<i64>,
-    has_v8: bool,
+    /// `_sqlx_migrations` 里的全部记录：(版本, checksum, 是否成功)，按版本升序。
+    applied: Vec<(i64, Vec<u8>, bool)>,
     has_column: bool,
     has_backfill_table: bool,
+    /// 元数据库里有没有 chunk 记录（有有效索引）：向量库文件找不到时据此拒绝降级。
+    has_chunks: bool,
 }
 
 impl Probe {
+    fn from_version(&self) -> Option<i64> {
+        self.applied.iter().map(|a| a.0).max()
+    }
+
+    fn has_v8(&self) -> bool {
+        self.applied.iter().any(|a| a.0 == 8)
+    }
+
     fn statements(&self, pg: bool) -> Vec<&'static str> {
         let mut out = Vec::new();
         if self.has_column {
@@ -56,17 +67,61 @@ impl Probe {
         if self.has_backfill_table {
             out.push("DROP TABLE IF EXISTS symbol_backfill_meta");
         }
-        if self.has_v8 {
+        if self.has_v8() {
             out.push("DELETE FROM _sqlx_migrations WHERE version = 8");
         }
         out
     }
+
+    /// 确认目标库确实是 OCE 的元数据库：已应用迁移的版本集合必须恰好是 0001–0007 或 0001–0008，
+    /// 且每条记录的 checksum 与本二进制内嵌的迁移完全一致；失败未清理的迁移、比本二进制还新的迁移一律拒绝。
+    /// 任何不符都拒绝（配错到别的使用 SQLx 的项目时，不能删它的迁移记录、不能执行 DDL）。
+    fn validate(&self, pg: bool) -> OceResult<()> {
+        if self.applied.is_empty() {
+            return Err(OceError::Conflict(
+                "_sqlx_migrations 里没有任何迁移记录，不是 OCE 的元数据库（检查 DB_URL）"
+                    .to_owned(),
+            ));
+        }
+        if let Some((version, ..)) = self.applied.iter().find(|a| !a.2) {
+            return Err(OceError::Conflict(format!(
+                "迁移 {version} 处于失败未清理状态，拒绝降级；请先恢复备份"
+            )));
+        }
+        if let Some(version) = self.from_version().filter(|v| *v > KNOWN_SCHEMA_VERSION) {
+            return Err(OceError::Conflict(format!(
+                "数据库迁移版本 {version} 高于本命令认识的 {KNOWN_SCHEMA_VERSION}，拒绝降级；请用对应版本的 oce 执行降级"
+            )));
+        }
+        let migrator = if pg {
+            sqlx::migrate!("./migrations/postgres")
+        } else {
+            sqlx::migrate!("./migrations/sqlite")
+        };
+        let versions: Vec<i64> = self.applied.iter().map(|a| a.0).collect();
+        let want_v7: Vec<i64> = (1..=LEGACY_SCHEMA_VERSION).collect();
+        let want_v8: Vec<i64> = (1..=KNOWN_SCHEMA_VERSION).collect();
+        if versions != want_v7 && versions != want_v8 {
+            return Err(OceError::Conflict(format!(
+                "数据库的迁移版本集合 {versions:?} 不是 OCE 的 0001–0007 或 0001–0008，不像是 OCE 的元数据库，拒绝降级（检查 DB_URL）"
+            )));
+        }
+        for (version, checksum, _) in &self.applied {
+            let embedded = migrator
+                .iter()
+                .find(|m| m.version == *version)
+                .map(|m| &*m.checksum);
+            if embedded != Some(checksum.as_slice()) {
+                return Err(OceError::Conflict(format!(
+                    "迁移 {version} 的 checksum 与本二进制内嵌的不一致，不是 OCE 的元数据库（或版本不匹配），拒绝降级"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
-const MAX_VERSION: &str = "SELECT MAX(version) FROM _sqlx_migrations";
-const DIRTY_VERSION: &str =
-    "SELECT version FROM _sqlx_migrations WHERE NOT success ORDER BY version LIMIT 1";
-const HAS_V8: &str = "SELECT COUNT(*) FROM _sqlx_migrations WHERE version = 8";
+const APPLIED: &str = "SELECT version, checksum, success FROM _sqlx_migrations ORDER BY version";
 
 async fn probe_sqlite(pool: &SqlitePool) -> Result<Option<Probe>, sqlx::Error> {
     let table = |name: &'static str| async move {
@@ -82,11 +137,7 @@ async fn probe_sqlite(pool: &SqlitePool) -> Result<Option<Probe>, sqlx::Error> {
         return Ok(None);
     }
     Ok(Some(Probe {
-        from_version: sqlx::query_scalar(MAX_VERSION).fetch_one(pool).await?,
-        dirty: sqlx::query_scalar(DIRTY_VERSION)
-            .fetch_optional(pool)
-            .await?,
-        has_v8: sqlx::query_scalar::<_, i64>(HAS_V8).fetch_one(pool).await? > 0,
+        applied: sqlx::query_as(APPLIED).fetch_all(pool).await?,
         has_column: sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM pragma_table_info('chains') WHERE name = 'last_used_at'",
         )
@@ -94,6 +145,11 @@ async fn probe_sqlite(pool: &SqlitePool) -> Result<Option<Probe>, sqlx::Error> {
         .await?
             > 0,
         has_backfill_table: table("symbol_backfill_meta").await?,
+        has_chunks: table("chunks").await?
+            && sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM (SELECT 1 FROM chunks LIMIT 1)")
+                .fetch_one(pool)
+                .await?
+                > 0,
     }))
 }
 
@@ -113,11 +169,7 @@ async fn probe_pg(pool: &PgPool) -> Result<Option<Probe>, sqlx::Error> {
         return Ok(None);
     }
     Ok(Some(Probe {
-        from_version: sqlx::query_scalar(MAX_VERSION).fetch_one(pool).await?,
-        dirty: sqlx::query_scalar(DIRTY_VERSION)
-            .fetch_optional(pool)
-            .await?,
-        has_v8: sqlx::query_scalar::<_, i64>(HAS_V8).fetch_one(pool).await? > 0,
+        applied: sqlx::query_as(APPLIED).fetch_all(pool).await?,
         has_column: sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() \
              AND table_name = 'chains' AND column_name = 'last_used_at'",
@@ -126,6 +178,11 @@ async fn probe_pg(pool: &PgPool) -> Result<Option<Probe>, sqlx::Error> {
         .await?
             > 0,
         has_backfill_table: table("symbol_backfill_meta").await?,
+        has_chunks: table("chunks").await?
+            && sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM (SELECT 1 FROM chunks LIMIT 1) t")
+                .fetch_one(pool)
+                .await?
+                > 0,
     }))
 }
 
@@ -144,16 +201,7 @@ pub async fn downgrade_to_v7(pool: &DbPool, apply: bool) -> OceResult<DowngradeR
                 .to_owned(),
         )
     })?;
-    if let Some(version) = probe.dirty {
-        return Err(OceError::Conflict(format!(
-            "迁移 {version} 处于失败未清理状态，拒绝降级；请先恢复备份"
-        )));
-    }
-    if let Some(version) = probe.from_version.filter(|v| *v > KNOWN_SCHEMA_VERSION) {
-        return Err(OceError::Conflict(format!(
-            "数据库迁移版本 {version} 高于本命令认识的 {KNOWN_SCHEMA_VERSION}，拒绝降级；请用对应版本的 oce 执行降级"
-        )));
-    }
+    probe.validate(pg)?;
     let statements = probe.statements(pg);
     let applied = apply && !statements.is_empty();
     if applied {
@@ -182,7 +230,8 @@ pub async fn downgrade_to_v7(pool: &DbPool, apply: bool) -> OceResult<DowngradeR
     }
     Ok(DowngradeReport {
         dialect: pool.dialect(),
-        from_version: probe.from_version,
+        from_version: probe.from_version(),
+        has_chunks: probe.has_chunks,
         statements: statements.into_iter().map(str::to_owned).collect(),
         applied,
     })

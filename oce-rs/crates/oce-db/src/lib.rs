@@ -125,6 +125,43 @@ pub async fn connect(url: &str, pool_size: u32, max_overflow: u32) -> OceResult<
     }
 }
 
+/// 降级命令专用的连接池（`oce downgrade`）：SQLite 文件必须已存在（不创建）、**不改日志模式**（按文件头里记录的
+/// 现有模式设置，等于空操作）；`apply = false`（预演）时以只读方式打开，保证不改库；PostgreSQL 与 [`connect`] 相同。
+/// 只读打开 WAL 库可能产生空的 `-wal` / `-shm` 辅助文件，数据库本体不会被改动。
+pub async fn connect_for_downgrade(url: &str, apply: bool) -> OceResult<DbPool> {
+    let DbTarget::Sqlite(Some(path)) = parse_db_url(url)? else {
+        return connect(url, 1, 0).await;
+    };
+    // SQLite 文件头偏移 18 的「写版本」：2 = WAL，其余为回滚日志。设成与现状相同的模式 = 不切换。
+    let mode = {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut header = [0u8; 1];
+        let mut file = std::fs::File::open(&path).map_err(OceError::infra)?;
+        file.seek(SeekFrom::Start(18)).map_err(OceError::infra)?;
+        file.read_exact(&mut header).map_err(OceError::infra)?;
+        if header[0] == 2 {
+            SqliteJournalMode::Wal
+        } else {
+            SqliteJournalMode::Delete
+        }
+    };
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(false)
+        .read_only(!apply)
+        .journal_mode(mode)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(30))
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_with(options)
+        .await
+        .map_err(OceError::infra)?;
+    Ok(DbPool::Sqlite(pool))
+}
+
 /// 执行内置迁移（幂等）。
 pub async fn migrate(pool: &DbPool) -> OceResult<()> {
     match pool {
