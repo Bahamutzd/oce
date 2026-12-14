@@ -47,7 +47,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn from_version(&self) -> Option<i64> {
+    fn max_version(&self) -> Option<i64> {
         self.applied.iter().map(|a| a.0).max()
     }
 
@@ -88,7 +88,7 @@ impl Probe {
                 "迁移 {version} 处于失败未清理状态，拒绝降级；请先恢复备份"
             )));
         }
-        if let Some(version) = self.from_version().filter(|v| *v > KNOWN_SCHEMA_VERSION) {
+        if let Some(version) = self.max_version().filter(|v| *v > KNOWN_SCHEMA_VERSION) {
             return Err(OceError::Conflict(format!(
                 "数据库迁移版本 {version} 高于本命令认识的 {KNOWN_SCHEMA_VERSION}，拒绝降级；请用对应版本的 oce 执行降级"
             )));
@@ -232,7 +232,7 @@ pub async fn downgrade_to_v7(pool: &DbPool, apply: bool) -> OceResult<DowngradeR
     }
     Ok(DowngradeReport {
         dialect: pool.dialect(),
-        from_version: probe.from_version(),
+        from_version: probe.max_version(),
         has_chunks: probe.has_chunks,
         statements: statements.into_iter().map(str::to_owned).collect(),
         applied,
