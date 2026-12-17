@@ -422,13 +422,36 @@ async fn incremental_sync_does_not_repeat_existing_content() {
         .await
         .unwrap();
     assert_eq!(paths(&recall.hits), vec!["b/D.java"]);
+
+    // 删掉 D（最大 id，指纹回退 → 整体重建，D 的条目随之消失），再以新 blob 上传同样的内容：
+    // 更早的行已不存在，按「首次出现」照常追加，能召回。
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    uow.blobs().delete_many(&names[4..]).await.unwrap();
+    uow.commit().await.unwrap();
+    store.sync_now().await.unwrap();
+    assert_eq!(sig_entries(&pool).await, 3);
+    let again = seed(
+        &pool,
+        "dup",
+        20,
+        &[("c/D.java".to_owned(), "class D { QzOnlyD d; }".to_owned())],
+    )
+    .await;
+    assert_eq!(store.sync_now().await.unwrap(), 1);
+    let recall = store
+        .search_ident(&terms(&["QzOnlyD"]), &again, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(paths(&recall.hits), vec!["c/D.java"]);
 }
 
-/// 删掉大量 chunk 而没有新写入（最大 id 不变，走「水位 = 指纹」分支）时，残留条目超过阈值也会整体重建。
+/// 删掉大量 chunk 而没有新写入（最大 id 不变，走「水位 = 指纹」分支）时，残留条目超过
+/// 「chunk 数 × 1.25 + 1000」就整体重建，没超过不重建；开始监听之前的同步不做这种整理。
 #[tokio::test]
 async fn stale_entries_trigger_rebuild_without_new_rows() {
     let pool = sqlite_pool().await;
-    let files: Vec<(String, String)> = (0..1_300)
+    let files: Vec<(String, String)> = (0..11_500)
         .map(|i| {
             (
                 format!("s/F{i}.java"),
@@ -439,26 +462,36 @@ async fn stale_entries_trigger_rebuild_without_new_rows() {
     let names = seed(&pool, "stale", 0, &files).await;
     let store = SqlIdentSearchStore::new(pool.clone());
     store.sync_now().await.unwrap();
-    assert_eq!(sig_entries(&pool).await, 1_300);
-
-    // 删掉前 1200 个（连同不再被引用的 chunk）：最后几行还在，MAX(id) 不变。
+    assert_eq!(sig_entries(&pool).await, 11_500);
     let factory = SqlUnitOfWorkFactory::new(pool.clone());
-    let uow = factory.begin().await.unwrap();
-    uow.blobs().delete_many(&names[..1_200]).await.unwrap();
-    uow.commit().await.unwrap();
+    let delete = |range: std::ops::Range<usize>| {
+        let (factory, names) = (&factory, &names);
+        async move {
+            let uow = factory.begin().await.unwrap();
+            uow.blobs().delete_many(&names[range]).await.unwrap();
+            uow.commit().await.unwrap();
+        }
+    };
+
+    // 删前 2000 个（连同不再被引用的 chunk）：最后几行还在，MAX(id) 不变。
+    // 9500 × 1.25 + 1000 = 12875 ≥ 11500，不重建。
+    delete(0..2_000).await;
     store.sync_now().await.unwrap();
-    assert_eq!(
-        sig_entries(&pool).await,
-        100,
-        "1300 > 100 × 1.25 + 1000，应重建"
-    );
+    assert_eq!(sig_entries(&pool).await, 11_500);
+
+    // 再删 1500 个：8000 × 1.25 + 1000 = 11000 < 11500（旧的 2 倍阈值 17000 不会触发）。
+    delete(2_000..3_500).await;
+    store.sync_before_listen().await.unwrap();
+    assert_eq!(sig_entries(&pool).await, 11_500, "监听前的同步不整理");
+    store.sync_now().await.unwrap();
+    assert_eq!(sig_entries(&pool).await, 8_000, "超过阈值应重建");
 
     let recall = store
-        .search_ident(&terms(&["qzstale1250"]), &names[1_200..], 5, 2)
+        .search_ident(&terms(&["qzstale11250"]), &names[3_500..], 5, 2)
         .await
         .unwrap();
     assert!(recall.index_pending.is_none());
-    assert_eq!(paths(&recall.hits), vec!["s/F1250.java"]);
+    assert_eq!(paths(&recall.hits), vec!["s/F11250.java"]);
 }
 
 /// 与暴力 grep 对照：候选数不触顶时，签名预过滤 + 验证必须与逐个 chunk 子串匹配得到同一集合（无漏判）。

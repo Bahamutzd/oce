@@ -96,6 +96,8 @@ const SYNC_FLUSH: usize = 512;
 /// 积到约四分之一就重建一次（6 万 chunk 时约 25 秒的后台 CPU）。
 const REBUILD_WASTE_DIV: i64 = 4;
 const REBUILD_SLACK: i64 = 1_000;
+/// 一次召回里扫描签名的最多次数（段在扫描期间被整体重建替换时重扫）。
+const SCAN_ATTEMPTS: usize = 3;
 /// 默认的就绪等待上限。
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
 /// 同步锁租约（秒）：持有者每处理一批就续租，进程崩溃后最多这么久被别人接管。
@@ -379,13 +381,22 @@ impl SqlIdentSearchStore {
         self
     }
 
-    /// 同步补齐签名并返回新写入的签名数；服务启动（开始监听之前）与测试使用。
+    /// 同步补齐签名并返回新写入的签名数；启动预热、签名跟随与测试使用。删除留下的残留条目过多时顺带整体重建。
     /// 失败时返回错误：调用方只记日志，后续查询会再次尝试，并在未就绪时明确提示。
     pub async fn sync_now(&self) -> OceResult<usize> {
         if !self.ensure_table().await {
             return Ok(0);
         }
-        self.inner.run_sync().await
+        self.inner.run_sync(true).await
+    }
+
+    /// 开始监听之前的同步：只做查询正确性需要的部分（首次构建、迟到提交后的重建、增量补齐），
+    /// 残留条目的整理留给监听后的启动预热与定期核对，不让升级后的首次启动等一次整体重建。
+    pub async fn sync_before_listen(&self) -> OceResult<usize> {
+        if !self.ensure_table().await {
+            return Ok(0);
+        }
+        self.inner.run_sync(false).await
     }
 
     /// 签名是否落后于数据库当前指纹：落后时返回当前指纹 `Some(fp)`（调用方决定何时 [`Self::sync_now`]）。
@@ -761,7 +772,8 @@ impl Inner {
     }
 
     /// 单飞执行一次同步；已有同步在跑时等它结束。返回本次写入的签名数。
-    async fn run_sync(self: &Arc<Self>) -> OceResult<usize> {
+    /// `compact`：是否在残留条目过多时整体重建（见 [`Self::sync_once`]）。
+    async fn run_sync(self: &Arc<Self>, compact: bool) -> OceResult<usize> {
         if self.syncing.swap(true, Ordering::AcqRel) {
             let notified = self.done.notified();
             tokio::pin!(notified);
@@ -773,7 +785,7 @@ impl Inner {
         }
         let result = match self.acquire_lock().await {
             Ok(()) => {
-                let r = self.sync_once().await;
+                let r = self.sync_once(compact).await;
                 self.release_lock().await;
                 r
             }
@@ -803,7 +815,7 @@ impl Inner {
     fn spawn_sync(self: &Arc<Self>) {
         let inner = self.clone();
         tokio::spawn(async move {
-            let _ = inner.run_sync().await;
+            let _ = inner.run_sync(true).await;
         });
     }
 
@@ -865,7 +877,7 @@ impl Inner {
         }
     }
 
-    async fn sync_once(&self) -> OceResult<usize> {
+    async fn sync_once(&self, compact: bool) -> OceResult<usize> {
         let fp = self.fingerprint().await?;
         // 先取行数再读内容：期间才提交的行只会让下次核对偏保守（多一次重建），不会漏。
         let rows_fp = self.count_upto(fp).await?;
@@ -899,8 +911,8 @@ impl Inner {
             _ => (self.rebuild(fp, rows_fp).await?, true),
         };
         // 删除留下的残留条目过多时整体重建（旧索引继续可用）。没有新行时也核对：GC 删掉大量 chunk 之后，
-        // 启动预热或定期的迟到提交检查就会触发，不必等到下一次有新写入。
-        let added = if rebuilt {
+        // 启动预热或定期的迟到提交检查就会触发，不必等到下一次有新写入。开始监听之前不做（`compact` 为 false）。
+        let added = if rebuilt || !compact {
             added
         } else {
             let (entries, live) = self.entry_counts().await?;
@@ -936,38 +948,39 @@ impl Inner {
         })
     }
 
-    /// 新增 chunk 总是伴随 `id` 更大的 blob_chunks 行：只处理 `(from, to]` 范围内首次出现的 content_hash，
+    /// 新增 chunk 总是伴随 `id` 更大的 blob_chunks 行：只处理 `(from, to]` 范围内出现的 content_hash，
     /// 追加到最后一段（段满了开新段）。
     ///
-    /// 已有 `id <= lo` 的行引用的内容不再追加：水位以内的行都已覆盖（迟到提交会触发整体重建），前面窗口的
-    /// 行已在本次构建里；签名条目只在整体重建时删除，所以那份内容的条目一定还在。增量同步改一个文件会让它
-    /// 没变的 chunk 也出现在新 blob 的行里，原来每次都重复追加，频繁同步的仓库几天就积出大量重复条目，
-    /// 占满扫描的候选名额、拖慢召回。
+    /// SQLite 上跳过已有 `id <= lo` 的行引用过的内容：写事务串行，`id` 的分配顺序就是提交顺序，水位以内的行
+    /// 在补齐时都已存在并被覆盖（前面窗口的行已在本次构建里）；签名条目只在整体重建时删除，重建从 chunks 表
+    /// 全量读，所以那份内容的条目一定还在。增量同步改一个文件会让它没变的 chunk 也出现在新 blob 的行里，
+    /// 原来每次都重复追加，频繁同步的仓库几天就积出大量重复条目，占满扫描的候选名额、拖慢召回。
+    /// PostgreSQL 的 BIGSERIAL 可能晚提交较小的 id，与删除叠加时迟到检查（按行数）看不出来，那里沿用逐窗口
+    /// 全部追加（重复条目无害，残留过多时由整体重建收回）。
+    ///
+    /// 没有新内容时不读写尾段；写回前续租一次，租约已被别的进程接管就放弃本轮（不覆盖它写的段与水位）。
     async fn sync_incremental(&self, from: i64, to: i64, rows: i64) -> OceResult<usize> {
-        let mut builder = match self.last_segment().await? {
-            Some((id, n)) if n < SEG_CHUNKS => self.load_segment(id, n).await?,
-            Some((id, _)) => SegBuilder::new(id + 1),
-            None => SegBuilder::new(1),
-        };
+        let dedup = matches!(self.pool, DbPool::Sqlite(_));
+        let mut builder: Option<SegBuilder> = None;
         let mut added = 0usize;
         let mut lo = from;
         while lo < to {
             let hi = (lo + ID_WINDOW).min(to);
             let hashes: Vec<String> = with_pool_conn!(&self.pool, conn, {
                 on!(&mut conn, |c, Db| {
-                    // 内容哈希索引按 (content_hash, id) 有序，NOT EXISTS 是一次索引区间探测。
                     let mut qb = QueryBuilder::<Db>::new(
                         "SELECT DISTINCT bc.content_hash AS content_hash FROM blob_chunks bc WHERE bc.id > ",
                     );
-                    qb.push_bind(lo)
-                        .push(" AND bc.id <= ")
-                        .push_bind(hi)
-                        .push(
+                    qb.push_bind(lo).push(" AND bc.id <= ").push_bind(hi);
+                    if dedup {
+                        // 内容哈希索引按 (content_hash, rowid) 有序，NOT EXISTS 是一次索引区间探测。
+                        qb.push(
                             " AND NOT EXISTS (SELECT 1 FROM blob_chunks o \
                              WHERE o.content_hash = bc.content_hash AND o.id <= ",
                         )
                         .push_bind(lo)
                         .push(")");
+                    }
                     let rows = qb.build().fetch_all(&mut *c).await?;
                     let mut parsed = Vec::with_capacity(rows.len());
                     for r in rows {
@@ -977,11 +990,24 @@ impl Inner {
                 })?
             });
             for group in hashes.chunks(SYNC_FLUSH) {
-                added += self.add_hashes(&mut builder, group).await?;
+                // 第一次真有新内容时才读回未满的尾段。
+                let mut b = match builder.take() {
+                    Some(b) => b,
+                    None => match self.last_segment().await? {
+                        Some((id, n)) if n < SEG_CHUNKS => self.load_segment(id, n).await?,
+                        Some((id, _)) => SegBuilder::new(id + 1),
+                        None => SegBuilder::new(1),
+                    },
+                };
+                added += self.add_hashes(&mut b, group).await?;
+                builder = Some(b);
             }
             lo = hi;
         }
-        self.write_segment(&builder).await?;
+        self.refresh_lease().await?;
+        if let Some(b) = &builder {
+            self.write_segment(b).await?;
+        }
         self.write_state(to, rows).await?;
         Ok(added)
     }
@@ -1185,6 +1211,31 @@ impl Inner {
     /// 读取查询需要的列、按位与得到候选，返回 (候选 content_hash, 每个标识符「普通分组」的命中总数)。
     /// 候选顺序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错（保证每个标识符都有候选进入验证）；
     /// 命中总数不受收集上限约束，用来估计标识符有多常见（含少量误判）。
+    /// 全部段的 `(段号, 条目数)`，按段号升序。
+    async fn seg_list(&self) -> OceResult<Vec<(i64, usize)>> {
+        let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id");
+        macro_rules! all {
+            ($pool:expr) => {{
+                let rows = sqlx::query(&sql).fetch_all($pool).await.map_err(infra)?;
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    out.push((
+                        r.try_get::<i64, _>("seg_id").map_err(infra)?,
+                        usize::try_from(r.try_get::<i64, _>("n").map_err(infra)?).unwrap_or(0),
+                    ));
+                }
+                out
+            }};
+        }
+        Ok(match &self.pool {
+            DbPool::Sqlite(p) => all!(p),
+            DbPool::Postgres(p) => all!(p),
+        })
+    }
+
+    /// 扫描签名。段列表、列与段内 hash 分几条语句读：整体重建恰好在其间删掉旧段时，读不到的列会被当成
+    /// 「这一段没有命中」而静默漏召回。读完后复核段号集合，变了（重建切换过）就重扫，最多 [`SCAN_ATTEMPTS`] 次；
+    /// 尾段条目数随增量追加变化不影响已读到的列，不触发重扫。
     async fn scan(
         &self,
         groups: &[Group],
@@ -1192,31 +1243,36 @@ impl Inner {
         shallow: &[bool],
         depth: usize,
     ) -> OceResult<ScanOut> {
-        let segs: Vec<(i64, usize)> = {
-            let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id");
-            macro_rules! all {
-                ($pool:expr) => {{
-                    let rows = sqlx::query(&sql).fetch_all($pool).await.map_err(infra)?;
-                    let mut out = Vec::with_capacity(rows.len());
-                    for r in rows {
-                        out.push((
-                            r.try_get::<i64, _>("seg_id").map_err(infra)?,
-                            usize::try_from(r.try_get::<i64, _>("n").map_err(infra)?).unwrap_or(0),
-                        ));
-                    }
-                    out
-                }};
-            }
-            match &self.pool {
-                DbPool::Sqlite(p) => all!(p),
-                DbPool::Postgres(p) => all!(p),
-            }
+        let same_ids = |a: &[(i64, usize)], b: &[(i64, usize)]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0)
         };
+        let mut attempt = 1;
+        loop {
+            let segs = self.seg_list().await?;
+            let out = self
+                .scan_segs(&segs, groups, needle_count, shallow, depth)
+                .await?;
+            if attempt >= SCAN_ATTEMPTS || same_ids(&segs, &self.seg_list().await?) {
+                return Ok(out);
+            }
+            debug!(attempt, "扫描期间签名段被整体重建替换，重扫");
+            attempt += 1;
+        }
+    }
+
+    async fn scan_segs(
+        &self,
+        segs: &[(i64, usize)],
+        groups: &[Group],
+        needle_count: usize,
+        shallow: &[bool],
+        depth: usize,
+    ) -> OceResult<ScanOut> {
         // 需要的列号并集；列键 = 段号 × COL_STRIDE + 位号。
         let wanted_bits: BTreeSet<usize> =
             groups.iter().flat_map(|g| g.bits.iter().copied()).collect();
         let mut keys: Vec<i64> = Vec::with_capacity(segs.len() * wanted_bits.len());
-        for (id, _) in &segs {
+        for (id, _) in segs {
             keys.extend(wanted_bits.iter().map(|b| id * COL_STRIDE + *b as i64));
         }
         let mut columns: HashMap<i64, Vec<u64>> = HashMap::with_capacity(keys.len());

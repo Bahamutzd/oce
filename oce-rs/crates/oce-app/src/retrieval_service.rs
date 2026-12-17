@@ -1,9 +1,11 @@
 //! 数据面服务：实现 [`RetrievalApi`]（对应 Python `application/service.py::RetrievalApplication`
 //! 与 `commands/checkpoint.py`、`queries/status.py`、`queries/search.py`）。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
@@ -32,6 +34,8 @@ const SYNC_EMBED_BLOB_BATCH: usize = 32;
 /// `GC_RECENT_GRACE_HOURS`（默认 6 小时）的宽限，查缺到 checkpoint 之间的窗口因此受保护；
 /// 一小时内刷新过的不再写，绝大多数查缺请求只多一条只读查询、不开写事务。
 const SEEN_REFRESH_AFTER_SECS: i64 = 3600;
+/// 检索带 `added_blobs` 时刷新 `last_seen` 的节流表最多记多少份名单（超出清空重记，最坏多核对一次）。
+const ADDED_SEEN_ENTRIES: usize = 64;
 /// checkpoint 响应里最多列出多少个缺失成员（客户端补传后，下一次 checkpoint 会列出其余的）。
 const MISSING_MEMBERS_LIMIT: i64 = 5000;
 // 超出上限时响应带 `missing_has_more`，客户端补传并等就绪后再发一次 checkpoint 取下一批。
@@ -117,6 +121,8 @@ pub struct RetrievalService {
     /// 同步嵌入同时在途的 blob 组数（`embedding.sync_group_concurrency`）。
     sync_group_concurrency: usize,
     added_cache: AddedScopeCache,
+    /// `added_blobs` 名单（按内容散列）-> 上次核对 `last_seen` 的时刻：同一份名单一小时内只核对一次。
+    added_seen: Mutex<HashMap<u64, Instant>>,
     /// 检索按 checkpoint 使用链时刷新 `last_used_at`（GC 据此不把只检索、不同步的链判为过期）。
     /// 与 GC 共用：还没写进库的使用记录 GC 同样当作在用。
     chain_usage: Arc<ChainUsageRecorder>,
@@ -162,6 +168,7 @@ impl RetrievalService {
             store_query_text,
             sync_group_concurrency,
             added_cache: AddedScopeCache::default(),
+            added_seen: Mutex::new(HashMap::new()),
         }
     }
 
@@ -266,20 +273,47 @@ impl RetrievalService {
         if found.is_empty() {
             return;
         }
-        let before = chrono::Utc::now() - chrono::Duration::seconds(SEEN_REFRESH_AFTER_SECS);
-        let result = async {
-            let stale = self.lookup.ready_seen_before(&found, before).await?;
-            if stale.is_empty() {
-                return OceResult::Ok(());
-            }
-            let uow = self.uow_factory.begin().await?;
-            uow.blobs().touch_last_seen(&stale).await?;
-            uow.commit().await
-        }
-        .await;
-        if let Err(error) = result {
+        if let Err(error) =
+            touch_stale_seen(self.lookup.as_ref(), self.uow_factory.as_ref(), &found).await
+        {
             warn!(%error, "查缺命中后刷新 blob last_seen 失败（不影响查缺结果）");
         }
+    }
+
+    /// 检索直接用 `added_blobs` 声明的文件不在任何链里，`last_seen` 只在上传时写过：只靠 `added_blobs`
+    /// 检索、从不建 checkpoint 的客户端，文件会在 `GC_ORPHAN_TTL_DAYS` 后被自动清理，之后检索静默缺结果
+    /// （没有 checkpoint 的补传提示）。这里在后台把其中已就绪、一小时内没刷新过的刷新一次；同一份名单
+    /// 一小时内只核对一次，绝大多数检索不增加数据库访问，也不等它。
+    fn refresh_added_seen(&self, added: &[String]) {
+        let key = {
+            let mut hasher = DefaultHasher::new();
+            added.hash(&mut hasher);
+            hasher.finish()
+        };
+        let now = Instant::now();
+        let every = Duration::from_secs(SEEN_REFRESH_AFTER_SECS.unsigned_abs());
+        {
+            let mut seen = self.added_seen.lock().unwrap_or_else(|p| p.into_inner());
+            if seen
+                .get(&key)
+                .is_some_and(|at| now.saturating_duration_since(*at) < every)
+            {
+                return;
+            }
+            if seen.len() >= ADDED_SEEN_ENTRIES {
+                seen.clear();
+            }
+            seen.insert(key, now);
+        }
+        let (lookup, uow_factory) = (self.lookup.clone(), self.uow_factory.clone());
+        let names = added.to_vec();
+        tokio::spawn(async move {
+            if let Err(error) =
+                touch_stale_seen(lookup.as_ref(), uow_factory.as_ref(), &names).await
+            {
+                warn!(%error, "刷新检索名单里 blob 的 last_seen 失败（不影响检索结果）");
+            }
+        });
     }
 
     /// `(checkpoint 成员 ∪ added) − deleted`，返回已排序去重的工作集。全库检索已禁用：必须声明
@@ -369,6 +403,9 @@ impl RetrievalService {
             }
         }
         let scope = self.resolve_scope(checkpoint_id, added, deleted).await?;
+        if !added.is_empty() {
+            self.refresh_added_seen(added);
+        }
         // 取一次栈快照：热改换栈不影响本次请求。
         let stack = self.runtime.stack();
         let outcome = stack
@@ -390,6 +427,23 @@ impl RetrievalService {
             ),
         })
     }
+}
+
+/// 把 `names` 里已就绪、`last_seen` 早于一小时前的 blob 刷新为现在（GC 据此判定它们仍在用）。
+/// 先只读筛选，没有要刷新的就不开写事务。
+async fn touch_stale_seen(
+    lookup: &dyn ChunkLookup,
+    uow_factory: &dyn UnitOfWorkFactory,
+    names: &[String],
+) -> OceResult<()> {
+    let before = chrono::Utc::now() - chrono::Duration::seconds(SEEN_REFRESH_AFTER_SECS);
+    let stale = lookup.ready_seen_before(names, before).await?;
+    if stale.is_empty() {
+        return Ok(());
+    }
+    let uow = uow_factory.begin().await?;
+    uow.blobs().touch_last_seen(&stale).await?;
+    uow.commit().await
 }
 
 /// `(base ∪ added) − deleted`；`base` 必须已排序去重，结果同样有序去重。

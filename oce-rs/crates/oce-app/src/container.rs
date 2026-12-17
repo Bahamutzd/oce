@@ -184,13 +184,13 @@ impl Container {
             Arc::new(SqlUnitOfWorkFactory::new(pool.clone()));
         let chunk_lookup: Arc<dyn ChunkLookup> = Arc::new(SqlChunkLookup::new(pool.clone()));
         // 标识符出现位置召回的 trigram 签名：在开始监听之前同步补齐（已索引的仓库首次全量构建，之后只比水位），
-        // 与向量加载同一阶段；失败不挡启动，查询时会明确提示索引未就绪。
+        // 与向量加载同一阶段；失败不挡启动，查询时会明确提示索引未就绪。残留条目的整理（整体重建）留到监听后。
         let ident_store = Arc::new(SqlIdentSearchStore::new(pool.clone()).with_ready_wait(
             Duration::from_secs_f64(settings.retrieval.ident_ready_wait_seconds.max(0.0)),
         ));
         if settings.retrieval.ident_enabled {
             let started = std::time::Instant::now();
-            match ident_store.sync_now().await {
+            match ident_store.sync_before_listen().await {
                 Ok(added) => tracing::info!(
                     added,
                     elapsed_ms = started.elapsed().as_millis() as u64,
