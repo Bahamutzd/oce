@@ -1,0 +1,18 @@
+diff --git a/oce-rs/crates/oce-app/tests/gc.rs b/oce-rs/crates/oce-app/tests/gc.rs
+index 5f747fb..5b2e020 100644
+--- a/oce-rs/crates/oce-app/tests/gc.rs
++++ b/oce-rs/crates/oce-app/tests/gc.rs
+@@ -467,7 +467,12 @@ async fn retrieval_by_added_blobs_keeps_orphans_alive() {
+     // 刷新在后台：等到 3 天 TTL 的预演只剩没被用到的两个。
+     let mut expired = 0;
+     for _ in 0..250 {
+-        expired = env.admin().run_gc(3, true, 1000).await.unwrap().expired_blobs;
++        expired = env
++            .admin()
++            .run_gc(3, true, 1000)
++            .await
++            .unwrap()
++            .expired_blobs;
+         if expired == 2 {
+             break;
+         }

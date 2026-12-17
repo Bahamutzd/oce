@@ -1,8 +1,9 @@
-sha=9472d4e22abb2a6bf02a182caace53672b8d5f5f
-run_id=50018428934
+sha=1c2d05e418836fe293c119f4ebf8a275fe8c9594
+run_id=50019589572
 scope=oce-config,oce-store,oce-app,oce-server
 ok=0
-fmt=0
+fmt=1
 clippy=0
 test=0
-finished=2026-12-17T09:21:44Z
+release=0
+finished=2026-12-17T09:28:53Z
