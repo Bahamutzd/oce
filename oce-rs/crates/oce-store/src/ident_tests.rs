@@ -365,6 +365,98 @@ async fn deletion_keeps_old_index_usable_and_rebuild_drops_stale_entries() {
     assert_eq!(recall.hits.len(), 5);
 }
 
+/// 签名表的条目总数（各段 `n` 之和）。
+async fn sig_entries(pool: &DbPool) -> i64 {
+    const SQL: &str = "SELECT CAST(COALESCE(SUM(n), 0) AS BIGINT) FROM ident_sig_segs";
+    match pool {
+        DbPool::Sqlite(p) => sqlx::query_scalar(SQL).fetch_one(p).await.unwrap(),
+        DbPool::Postgres(p) => sqlx::query_scalar(SQL).fetch_one(p).await.unwrap(),
+    }
+}
+
+/// 增量同步只追加首次出现的内容：新 blob 引用已有签名的 chunk（增量同步改了文件、其余片段不变，
+/// 或同一份代码换了路径）时不再重复追加；按内容定位仍能找到新旧两个文件。
+#[tokio::test]
+async fn incremental_sync_does_not_repeat_existing_content() {
+    let pool = sqlite_pool().await;
+    let shared = "class Shared { QzSharedMarker s; }".to_owned();
+    let mut names = seed(
+        &pool,
+        "dup",
+        0,
+        &[
+            ("a/Shared.java".to_owned(), shared.clone()),
+            ("a/B.java".to_owned(), "class B { QzOnlyB b; }".to_owned()),
+            ("a/C.java".to_owned(), "class C { QzOnlyC c; }".to_owned()),
+        ],
+    )
+    .await;
+    let store = SqlIdentSearchStore::new(pool.clone());
+    store.sync_now().await.unwrap();
+    assert_eq!(sig_entries(&pool).await, 3);
+
+    names.extend(
+        seed(
+            &pool,
+            "dup",
+            10,
+            &[
+                ("b/Shared.java".to_owned(), shared.clone()),
+                ("b/D.java".to_owned(), "class D { QzOnlyD d; }".to_owned()),
+            ],
+        )
+        .await,
+    );
+    let added = store.sync_now().await.unwrap();
+    assert_eq!(added, 1, "只有 D 是新内容");
+    assert_eq!(sig_entries(&pool).await, 4);
+
+    let recall = store
+        .search_ident(&terms(&["QzSharedMarker"]), &names, 10, 2)
+        .await
+        .unwrap();
+    let found: BTreeSet<&str> = paths(&recall.hits).into_iter().collect();
+    assert_eq!(found, BTreeSet::from(["a/Shared.java", "b/Shared.java"]));
+    let recall = store
+        .search_ident(&terms(&["QzOnlyD"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(paths(&recall.hits), vec!["b/D.java"]);
+}
+
+/// 删掉大量 chunk 而没有新写入（最大 id 不变，走「水位 = 指纹」分支）时，残留条目超过阈值也会整体重建。
+#[tokio::test]
+async fn stale_entries_trigger_rebuild_without_new_rows() {
+    let pool = sqlite_pool().await;
+    let files: Vec<(String, String)> = (0..1_300)
+        .map(|i| {
+            (
+                format!("s/F{i}.java"),
+                format!("class F{i} {{ int qzstale{i}; }}"),
+            )
+        })
+        .collect();
+    let names = seed(&pool, "stale", 0, &files).await;
+    let store = SqlIdentSearchStore::new(pool.clone());
+    store.sync_now().await.unwrap();
+    assert_eq!(sig_entries(&pool).await, 1_300);
+
+    // 删掉前 1200 个（连同不再被引用的 chunk）：最后几行还在，MAX(id) 不变。
+    let factory = SqlUnitOfWorkFactory::new(pool.clone());
+    let uow = factory.begin().await.unwrap();
+    uow.blobs().delete_many(&names[..1_200]).await.unwrap();
+    uow.commit().await.unwrap();
+    store.sync_now().await.unwrap();
+    assert_eq!(sig_entries(&pool).await, 100, "1300 > 100 × 1.25 + 1000，应重建");
+
+    let recall = store
+        .search_ident(&terms(&["qzstale1250"]), &names[1_200..], 5, 2)
+        .await
+        .unwrap();
+    assert!(recall.index_pending.is_none());
+    assert_eq!(paths(&recall.hits), vec!["s/F1250.java"]);
+}
+
 /// 与暴力 grep 对照：候选数不触顶时，签名预过滤 + 验证必须与逐个 chunk 子串匹配得到同一集合（无漏判）。
 #[tokio::test]
 async fn matches_brute_force_grep() {

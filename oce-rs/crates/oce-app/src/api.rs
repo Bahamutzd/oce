@@ -157,9 +157,11 @@ pub struct RequeueStaleResult {
 pub struct GcResult {
     pub dry_run: bool,
     pub ttl_days: i64,
+    /// 不被任何存活链引用的 blob 的过期天数：自动清理取 `GC_ORPHAN_TTL_DAYS`（不超过 `ttl_days`），手动 GC 与 `ttl_days` 相同。
+    pub orphan_ttl_days: i64,
     /// `max(updated_at, last_used_at)` 早于 TTL 的链（既没同步也没被检索使用）。
     pub expired_chains: i64,
-    /// `last_seen` 早于 TTL 且不被任何存活链引用的 blob（最多 `limit` 个）。
+    /// `last_seen` 早于 `orphan_ttl_days` 且不被任何存活链引用的 blob（最多 `limit` 个）。
     pub expired_blobs: i64,
     /// 其中可删的（去掉队列在飞项）。
     pub deletable_blobs: i64,
@@ -238,6 +240,8 @@ pub struct GcStatus {
     pub auto_enabled: bool,
     pub auto_interval_hours: i64,
     pub ttl_days: i64,
+    /// 自动清理里不被存活链引用的 blob 的过期天数（`GC_ORPHAN_TTL_DAYS` 与 `ttl_days` 中较小者）。
+    pub orphan_ttl_days: i64,
     /// 是否有会删数据的清理正在运行。
     pub running: bool,
     pub next_auto_at: Option<DateTime<Utc>>,

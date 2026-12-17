@@ -398,6 +398,58 @@ async fn auto_gc_runs_after_start_and_reports_last_result() {
     env.container.shutdown().await;
 }
 
+/// 自动清理对不被任何存活链引用的 blob 用 `GC_ORPHAN_TTL_DAYS`（这里 3 天）：5 天没同步的孤儿删掉，2 天的留着；
+/// 存活链的成员再旧也不删。手动 GC 仍按请求里的 `ttl_days`（30 天时 5 天的孤儿不算过期）。
+#[tokio::test]
+async fn auto_gc_drops_orphan_blobs_after_orphan_ttl() {
+    let env = Env::new(|s| {
+        s.gc.auto_initial_delay_seconds = 0;
+        s.gc.auto_interval_hours = 1;
+        s.gc.ttl_days = 30;
+        s.gc.orphan_ttl_days = 3;
+    })
+    .await;
+    let kept = env.upload(files("member", 2)).await;
+    env.checkpoint(&kept).await;
+    let stale = env.upload(files("superseded", 2)).await;
+    let recent = env.upload(files("pending", 2)).await;
+    env.age_blobs(5).await;
+    env.exec(
+        "UPDATE blobs SET last_seen = ?1 WHERE path LIKE ?2",
+        Utc::now() - chrono::Duration::days(2),
+        Some("pending/%"),
+    )
+    .await;
+
+    let manual = env.admin().run_gc(30, true, 1000).await.unwrap();
+    assert_eq!(
+        (manual.orphan_ttl_days, manual.expired_blobs),
+        (30, 0),
+        "手动 GC 按 ttl_days"
+    );
+    let status = env.admin().gc_status().await.unwrap();
+    assert_eq!((status.ttl_days, status.orphan_ttl_days), (30, 3));
+
+    env.container.start().await.unwrap();
+    let mut record = None;
+    for _ in 0..250 {
+        if let Some(r) = env.admin().gc_status().await.unwrap().last_auto {
+            record = Some(r);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let record = record.expect("自动清理应在启动后运行一轮");
+    assert!(record.error.is_none(), "{:?}", record.error);
+    let result = record.result.unwrap();
+    assert_eq!(result.orphan_ttl_days, 3);
+    assert_eq!((result.deleted_chains, result.deleted_blobs), (0, 2));
+    assert_eq!(env.unknown(&stale).await, 2, "超过 3 天的孤儿被清理");
+    assert_eq!(env.unknown(&recent).await, 0, "不到 3 天的孤儿保留");
+    assert_eq!(env.unknown(&kept).await, 0, "存活链的成员保留");
+    env.container.shutdown().await;
+}
+
 /// 自动清理关闭（任一开关为 0）：不装配任务，状态与链列表如实反映。
 #[tokio::test]
 async fn auto_gc_can_be_disabled() {

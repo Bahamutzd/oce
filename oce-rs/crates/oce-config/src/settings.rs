@@ -521,7 +521,7 @@ impl Default for NetworkSettings {
 }
 
 /// 索引清理（GC，环境变量前缀 `GC_`）。自动清理默认开启：每 `auto_interval_hours` 小时删除
-/// `ttl_days` 天内既没同步、也没被检索使用的链，以及不被任何存活链引用、且这么多天没再上传/同步的 blob。
+/// `ttl_days` 天内既没同步、也没被检索使用的链，以及不被任何存活链引用、且 `orphan_ttl_days` 天没再上传/同步的 blob。
 /// 手动 `POST /admin/gc` 与按链删除不受这里的开关影响（`batch_size` 除外）。
 #[derive(Debug, Clone, Serialize)]
 pub struct GcSettings {
@@ -529,6 +529,10 @@ pub struct GcSettings {
     pub auto_interval_hours: u64,
     /// 自动清理的过期天数（`GC_TTL_DAYS`，默认 30；0 = 关闭自动清理）。
     pub ttl_days: i64,
+    /// 自动清理里不被任何存活链引用的 blob 的过期天数（`GC_ORPHAN_TTL_DAYS`，默认 3；超过 `ttl_days` 时按 `ttl_days`）。
+    /// 增量同步替换下来的旧版本文件就是这种 blob：留着没有用处，还占向量内存、拖慢标识符召回（每次都要扫到再丢掉）。
+    /// 设成与 `GC_TTL_DAYS` 相同即恢复「同样等 30 天」的旧行为；宽限（`GC_RECENT_GRACE_HOURS`）照常生效。
+    pub orphan_ttl_days: i64,
     /// 服务启动后首次自动清理前等待的秒数（`GC_AUTO_INITIAL_DELAY_SECONDS`，默认 600）：
     /// 避开启动加载与客户端重连后的首轮同步。
     pub auto_initial_delay_seconds: u64,
@@ -545,6 +549,7 @@ impl Default for GcSettings {
         Self {
             auto_interval_hours: 24,
             ttl_days: 30,
+            orphan_ttl_days: 3,
             auto_initial_delay_seconds: 600,
             batch_size: 500,
             recent_grace_hours: 6,

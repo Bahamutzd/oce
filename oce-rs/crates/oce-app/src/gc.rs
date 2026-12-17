@@ -1,8 +1,10 @@
 //! 索引清理（GC）：记录链的最后使用时间、安全 GC、按链删除与自动清理。
 //!
-//! 过期判定（同一轮用同一个 `cutoff = now - ttl_days`）：
-//! - 链：`max(updated_at, last_used_at) < cutoff`——这段时间既没同步推进、也没被检索使用；
-//! - blob：`last_seen < cutoff`（这段时间没上传、也没随所在链同步刷新）**且**不被任何存活链引用。
+//! 过期判定（同一轮用同一组截止时间）：
+//! - 链：`max(updated_at, last_used_at) < now - ttl_days`——这段时间既没同步推进、也没被检索使用；
+//! - blob：`last_seen < now - orphan_ttl_days`（这段时间没上传、也没随所在链同步刷新）**且**不被任何存活链引用。
+//!   自动清理的 `orphan_ttl_days` 取 `GC_ORPHAN_TTL_DAYS`（默认 3，不超过 `ttl_days`）：增量同步替换下来的旧版本
+//!   文件不必等满 30 天；手动 GC 两者都用请求里的 `ttl_days`。
 //!   只被检索、长期不同步的链，成员的 `last_seen` 会很旧，但链本身存活，成员一个都不删。
 //!
 //! 删除分批进行，每批一个短写事务，删前在同一事务里复核（`BlobRepository::delete_unreferenced`：
@@ -255,6 +257,8 @@ pub(crate) struct IndexGc {
     auto_enabled: bool,
     auto_interval_hours: i64,
     auto_ttl_days: i64,
+    /// 自动清理里不被存活链引用的 blob 的过期天数（`GC_ORPHAN_TTL_DAYS` 与 `auto_ttl_days` 中较小者）。
+    auto_orphan_ttl_days: i64,
     /// `GC_RECENT_GRACE_HOURS`：`last_seen` 晚于「本轮开始 − 宽限」的 blob 一律不删（见模块说明）。
     recent_grace: chrono::Duration,
     /// 检索的链使用记录：还没写进库的使用，清理把这些链当作在用（不按过期删除）。
@@ -283,6 +287,7 @@ impl IndexGc {
             auto_enabled: settings.auto_enabled(),
             auto_interval_hours: i64::try_from(settings.auto_interval_hours).unwrap_or(i64::MAX),
             auto_ttl_days: settings.ttl_days,
+            auto_orphan_ttl_days: settings.orphan_ttl_days.min(settings.ttl_days),
             // 配置上限 720 小时；这里再夹一次，换算不会溢出。
             recent_grace: chrono::Duration::hours(
                 i64::try_from(settings.recent_grace_hours.min(MAX_GRACE_HOURS)).unwrap_or(0),
@@ -385,7 +390,7 @@ impl IndexGc {
         }
     }
 
-    /// 手动 GC（`/admin/gc`）：`limit` 是本次最多检查的过期 blob 数。
+    /// 手动 GC（`/admin/gc`）：`limit` 是本次最多检查的过期 blob 数。链与 blob 都按 `ttl_days` 判定过期。
     pub(crate) async fn run(
         &self,
         ttl_days: i64,
@@ -393,15 +398,24 @@ impl IndexGc {
         limit: i64,
     ) -> OceResult<GcResult> {
         let _guard = if dry_run { None } else { Some(self.lock()?) };
-        self.run_locked(ttl_days, dry_run, limit).await
+        self.run_locked(ttl_days, ttl_days, dry_run, limit).await
     }
 
-    async fn run_locked(&self, ttl_days: i64, dry_run: bool, limit: i64) -> OceResult<GcResult> {
+    /// `orphan_ttl_days`：不被任何存活链引用的 blob 的过期天数（不晚于链的 `ttl_days`）。
+    async fn run_locked(
+        &self,
+        ttl_days: i64,
+        orphan_ttl_days: i64,
+        dry_run: bool,
+        limit: i64,
+    ) -> OceResult<GcResult> {
         let started = Instant::now();
         let started_at = Utc::now();
         let ttl = ttl_days.clamp(-MAX_TTL_DAYS, MAX_TTL_DAYS);
+        let orphan_ttl = orphan_ttl_days.clamp(-MAX_TTL_DAYS, MAX_TTL_DAYS).min(ttl);
+        // 链按 `cutoff` 判定存活；blob 的 `last_seen` 按自己的截止时间（再叠加宽限）判定。
         let cutoff = cutoff_for(ttl);
-        let seen_before = self.seen_before(started_at, cutoff);
+        let seen_before = self.seen_before(started_at, cutoff_for(orphan_ttl));
         if !dry_run {
             self.retry_vector_deletes().await;
         }
@@ -413,6 +427,7 @@ impl IndexGc {
         let mut result = GcResult {
             dry_run,
             ttl_days,
+            orphan_ttl_days: orphan_ttl,
             expired_chains: count(expired_chains.len()),
             ..Default::default()
         };
@@ -602,6 +617,7 @@ impl IndexGc {
             auto_enabled: self.auto_enabled,
             auto_interval_hours: self.auto_interval_hours,
             ttl_days: self.auto_ttl_days,
+            orphan_ttl_days: self.auto_orphan_ttl_days,
             running: self.running.try_lock().is_err(),
             next_auto_at: state.next_auto_at,
             last_auto: state.last_auto.clone(),
@@ -618,7 +634,7 @@ impl IndexGc {
     /// 自动清理一轮：不限条数，跑到没有候选为止；已有清理在运行就跳过本轮。结果记日志并留作状态报表。
     pub(crate) async fn run_auto(&self) {
         let started_at = Utc::now();
-        let ttl_days = self.auto_ttl_days;
+        let (ttl_days, orphan_ttl_days) = (self.auto_ttl_days, self.auto_orphan_ttl_days);
         let record = match self.running.try_lock() {
             Err(_) => {
                 info!(ttl_days, "索引自动清理跳过：已有清理在运行");
@@ -631,11 +647,14 @@ impl IndexGc {
                 }
             }
             Ok(_guard) => {
-                let outcome = self.run_locked(ttl_days, false, i64::MAX).await;
+                let outcome = self
+                    .run_locked(ttl_days, orphan_ttl_days, false, i64::MAX)
+                    .await;
                 match &outcome {
                     Ok(r) => {
                         info!(
                             ttl_days,
+                            orphan_ttl_days,
                             expired_chains = r.expired_chains,
                             deleted_chains = r.deleted_chains,
                             expired_blobs = r.expired_blobs,

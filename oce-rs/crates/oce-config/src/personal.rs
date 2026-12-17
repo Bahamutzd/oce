@@ -193,6 +193,8 @@ EMBED_API_KEY=your_embedding_api_key_here
 # 每天自动清理 30 天内既没同步、也没被检索使用的索引（仍在使用的链的文件不会被删）；任一项设为 0 关闭
 # GC_AUTO_INTERVAL_HOURS=24
 # GC_TTL_DAYS=30
+# 不属于任何索引的文件（多为增量同步替换下来的旧版本）保留天数
+# GC_ORPHAN_TTL_DAYS=3
 "#
     .to_string()
 }

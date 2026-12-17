@@ -91,6 +91,11 @@ const SYNC_PAGE: i64 = 2_000;
 const ID_WINDOW: i64 = 20_000;
 /// 同步时凑够多少个缺失 chunk 就读正文、算签名。
 const SYNC_FLUSH: usize = 512;
+/// 签名条目数超过「现有 chunk 数 ×（1 + 1/REBUILD_WASTE_DIV）+ REBUILD_SLACK」时整体重建（旧索引继续可用）。
+/// 增量同步只追加新内容，多余条目只剩被删 chunk 的残留：它们占扫描的候选名额、拖慢扫描与定位，
+/// 积到约四分之一就重建一次（6 万 chunk 时约 25 秒的后台 CPU）。
+const REBUILD_WASTE_DIV: i64 = 4;
+const REBUILD_SLACK: i64 = 1_000;
 /// 默认的就绪等待上限。
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
 /// 同步锁租约（秒）：持有者每处理一批就续租，进程崩溃后最多这么久被别人接管。
@@ -866,7 +871,7 @@ impl Inner {
         let rows_fp = self.count_upto(fp).await?;
         let watermark = self.read_watermark().await?;
         let stored_rows = self.read_meta("covered_rows").await?;
-        let added = match watermark {
+        let (added, rebuilt) = match watermark {
             Some(w) if w <= fp => {
                 let rows_w = if w == fp {
                     rows_fp
@@ -879,28 +884,32 @@ impl Inner {
                         rows_w,
                         stored_rows, "水位以内出现迟到提交的行，重建标识符签名"
                     );
-                    self.rebuild(fp, rows_fp).await?
+                    (self.rebuild(fp, rows_fp).await?, true)
                 } else if w == fp {
                     if stored_rows != Some(rows_fp) {
                         // 删除让行数变少：下调，免得之后的迟到提交被旧的大数掩盖。
                         self.write_meta("covered_rows", rows_fp).await?;
                     }
-                    0
+                    (0, false)
                 } else {
-                    let added = self.sync_incremental(w, fp, rows_fp).await?;
-                    // 删除留下的多余签名过多时整体重建（旧索引继续可用）。
-                    let (entries, live) = self.entry_counts().await?;
-                    if entries > live * 2 + 1_000 {
-                        debug!(entries, live, "标识符签名多余条目过多，重建");
-                        let rebuilt = self.rebuild(fp, rows_fp).await?;
-                        self.synced_fp.store(fp, Ordering::Release);
-                        return Ok(added + rebuilt);
-                    }
-                    added
+                    (self.sync_incremental(w, fp, rows_fp).await?, false)
                 }
             }
             // 没有水位（首次）或指纹回退（行被删后 id 可能被复用）：整体重建。
-            _ => self.rebuild(fp, rows_fp).await?,
+            _ => (self.rebuild(fp, rows_fp).await?, true),
+        };
+        // 删除留下的残留条目过多时整体重建（旧索引继续可用）。没有新行时也核对：GC 删掉大量 chunk 之后，
+        // 启动预热或定期的迟到提交检查就会触发，不必等到下一次有新写入。
+        let added = if rebuilt {
+            added
+        } else {
+            let (entries, live) = self.entry_counts().await?;
+            if entries > live + live / REBUILD_WASTE_DIV + REBUILD_SLACK {
+                debug!(entries, live, "标识符签名多余条目过多，重建");
+                added + self.rebuild(fp, rows_fp).await?
+            } else {
+                added
+            }
         };
         self.synced_fp.store(fp, Ordering::Release);
         shrink_idle(&self.pool).await;
@@ -927,8 +936,13 @@ impl Inner {
         })
     }
 
-    /// 新增 chunk 总是伴随 `id` 更大的 blob_chunks 行：只处理 `(from, to]` 范围内出现的 content_hash，
-    /// 追加到最后一段（段满了开新段）。其中可能有已有签名的 chunk（内容去重后被新 blob 引用），重复条目无害。
+    /// 新增 chunk 总是伴随 `id` 更大的 blob_chunks 行：只处理 `(from, to]` 范围内首次出现的 content_hash，
+    /// 追加到最后一段（段满了开新段）。
+    ///
+    /// 已有 `id <= lo` 的行引用的内容不再追加：水位以内的行都已覆盖（迟到提交会触发整体重建），前面窗口的
+    /// 行已在本次构建里；签名条目只在整体重建时删除，所以那份内容的条目一定还在。增量同步改一个文件会让它
+    /// 没变的 chunk 也出现在新 blob 的行里，原来每次都重复追加，频繁同步的仓库几天就积出大量重复条目，
+    /// 占满扫描的候选名额、拖慢召回。
     async fn sync_incremental(&self, from: i64, to: i64, rows: i64) -> OceResult<usize> {
         let mut builder = match self.last_segment().await? {
             Some((id, n)) if n < SEG_CHUNKS => self.load_segment(id, n).await?,
@@ -941,10 +955,19 @@ impl Inner {
             let hi = (lo + ID_WINDOW).min(to);
             let hashes: Vec<String> = with_pool_conn!(&self.pool, conn, {
                 on!(&mut conn, |c, Db| {
+                    // 内容哈希索引按 (content_hash, id) 有序，NOT EXISTS 是一次索引区间探测。
                     let mut qb = QueryBuilder::<Db>::new(
-                        "SELECT DISTINCT content_hash FROM blob_chunks WHERE id > ",
+                        "SELECT DISTINCT bc.content_hash AS content_hash FROM blob_chunks bc WHERE bc.id > ",
                     );
-                    qb.push_bind(lo).push(" AND id <= ").push_bind(hi);
+                    qb.push_bind(lo)
+                        .push(" AND bc.id <= ")
+                        .push_bind(hi)
+                        .push(
+                            " AND NOT EXISTS (SELECT 1 FROM blob_chunks o \
+                             WHERE o.content_hash = bc.content_hash AND o.id <= ",
+                        )
+                        .push_bind(lo)
+                        .push(")");
                     let rows = qb.build().fetch_all(&mut *c).await?;
                     let mut parsed = Vec::with_capacity(rows.len());
                     for r in rows {

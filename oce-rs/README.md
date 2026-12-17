@@ -264,7 +264,9 @@ docker compose up -d --build
 或检索（检索请求带 checkpoint 时刷新这条链的 `last_used_at`，同一条链约 10 分钟最多写一次，后台写、不阻塞检索）。
 
 - 链：`max(最后同步, 最后检索使用)` 早于 TTL 的链被删除（只删工作集记录，不影响其它链）。
-- blob（文件的切块、符号与向量）：`last_seen`（最后上传或随所在链同步的时间）早于 TTL，**且不被任何存活链引用**时才删除。
+- blob（文件的切块、符号与向量）：**不被任何存活链引用**，且 `last_seen`（最后上传或随所在链同步的时间）早于
+  `GC_ORPHAN_TTL_DAYS`（默认 3 天，不超过 TTL）时才删除。增量同步替换下来的旧版本文件就是这种 blob，留着只占向量内存、
+  拖慢标识符召回；客户端之后若还要用到，会经查缺或 checkpoint 的 `missing_blob_names` 补传。
   只检索、长期不同步的工作区，链本身存活，它的文件一个都不会删；多条链共享的文件只要还有一条链存活就保留。
   队列里正在嵌入的 blob 跳过。删除分批（每批一个短写事务，批间暂停让出写锁），删前在同一事务里复核引用与 `last_seen`。
 - **宽限**（`GC_RECENT_GRACE_HOURS`，默认 6 小时）：手动 GC、自动清理与按链删除都不删 `last_seen` 晚于「本轮开始 − 宽限」
@@ -289,13 +291,15 @@ docker compose up -d --build
 |---|---|---|
 | `GC_AUTO_INTERVAL_HOURS` | 24 | 自动清理间隔小时数；0 = 关闭自动清理 |
 | `GC_TTL_DAYS` | 30 | 多少天没被使用算过期；0 = 关闭自动清理 |
+| `GC_ORPHAN_TTL_DAYS` | 3 | 自动清理里不被任何存活链引用的 blob 多少天没上传 / 同步算过期（超过 `GC_TTL_DAYS` 时按它）；设成与 `GC_TTL_DAYS` 相同即恢复旧行为 |
 | `GC_AUTO_INITIAL_DELAY_SECONDS` | 600 | 启动后首次自动清理前等待的秒数 |
 | `GC_BATCH_SIZE` | 500 | 每批（一个写事务）最多删除的 blob 数（手动 GC 与按链删除同样适用） |
 | `GC_RECENT_GRACE_HOURS` | 6 | 宽限小时数：最近这么久被上传 / 同步 / 查缺命中过的 blob 不删；0 = 不设宽限 |
 
 运维接口（运维 key）：
 
-- `POST /admin/gc` `{"ttl_days":30,"dry_run":true,"limit":1000}`：手动清理，规则同上；`dry_run` 默认 true，`limit` 为本次最多检查的过期 blob 数。
+- `POST /admin/gc` `{"ttl_days":30,"dry_run":true,"limit":1000}`：手动清理，规则同上（链与 blob 都按 `ttl_days`，不用 `GC_ORPHAN_TTL_DAYS`）；
+  `dry_run` 默认 true，`limit` 为本次最多检查的过期 blob 数。
   响应在原有字段外新增 `deletable_vectors` / `deleted_vectors`（片段向量条数，按切块关联行计）、`batches`、`elapsed_ms`。
 - `GET /admin/chains`：列出全部链（`chain_id`、`version`、`total_blobs` 成员数、`created_at`、`updated_at` 最后同步、
   `last_used_at` 最后检索使用、`last_active_at`、自动清理开启时的 `expires_at`）。
