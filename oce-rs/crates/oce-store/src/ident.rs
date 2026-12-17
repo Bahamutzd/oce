@@ -841,18 +841,6 @@ impl Inner {
 
     /// 查询前确认签名已覆盖到数据库当前指纹。`Err(原因)` 表示索引未就绪（上层要明确提示）。
     async fn ensure_fresh(self: &Arc<Self>) -> Result<(), String> {
-        // 有重建标记、本进程却没在同步：上一次重建没走完，恢复重建也失败了（例如磁盘满）。标记之后的段被扫描排除，
-        // 可能缺内容（回退到旧版本又升级时有效段也在其后）：明确提示未就绪并在后台再试，而不是静默少召回。
-        if !self.syncing.load(Ordering::Acquire)
-            && self
-                .read_meta(REBUILD_FROM)
-                .await
-                .map_err(|e| e.to_string())?
-                .is_some()
-        {
-            self.spawn_sync();
-            return Err("签名重建未完成，正在重新整体重建".to_owned());
-        }
         let fp = self.fingerprint().await.map_err(|e| e.to_string())?;
         if self.synced_fp.load(Ordering::Acquire) == fp {
             // 指纹没变也要隔一段时间核对一次行数：迟到提交的行 id 比水位小，指纹看不出来。
@@ -1129,9 +1117,9 @@ impl Inner {
     /// 已有旧一代时先记下新一代的起始段号（[`REBUILD_FROM`]），扫描在切换之前只看旧一代；切换（删旧一代、撤标记、
     /// 写水位与行数）在同一事务里。
     ///
-    /// 恢复：开始时已有标记，说明上一次重建没走完。标记之后的段本来就不可见，马上又要完整重建，先删掉它们
-    /// （反复中断不会累积半成品；期间若有不认识标记的旧版本程序往后追加或重建过段，也一并重建回来），
-    /// 新一代从标记处开始，切换前同样不可见。
+    /// 恢复：开始时已有标记，说明上一次重建没走完。标记之后的段本来就不可见，马上又要完整重建，先删掉它们，
+    /// 同一事务里作废水位（反复中断不会累积半成品；期间若有不认识标记的旧版本程序往后追加或重建过段，也一并重建回来；
+    /// 恢复再被打断时，任何版本的程序都会因为没有水位而整体重建，查询期间提示未就绪），新一代从标记处开始，切换前同样不可见。
     ///
     /// SQLite 上只收 `id <= fp` 的行引用的内容：重建期间新写入的内容留给之后从 `fp` 起的增量（它只追加首次出现的
     /// 内容），否则会被两边各收一次、重复计数。PostgreSQL 不按更早行去重，照旧收全表。
@@ -1139,12 +1127,19 @@ impl Inner {
         let upto_fp = matches!(self.pool, DbPool::Sqlite(_));
         let mark = self.read_meta(REBUILD_FROM).await?;
         if let Some(from) = mark {
+            // 删半成品的同一事务里作废水位与行数：之后不论哪个版本的程序接手（包括不认识标记的旧版本），
+            // 看到没有水位都会整体重建，不会把空了一截的签名当成已就绪。
+            self.refresh_lease().await?;
             self.run_in_tx(&[
                 (
                     format!("DELETE FROM {COLS} WHERE ck >= {}", from.saturating_mul(COL_STRIDE)),
                     None,
                 ),
                 (format!("DELETE FROM {SEGS} WHERE seg_id >= {from}"), None),
+                (
+                    format!("DELETE FROM {META} WHERE k IN ('watermark', 'covered_rows')"),
+                    None,
+                ),
             ])
             .await?;
         }
@@ -1202,12 +1197,21 @@ impl Inner {
         let mut stmts: Vec<(String, Option<i64>)> = Vec::new();
         if old_max > 0 {
             stmts.push((
-                format!("DELETE FROM {COLS} WHERE ck < {}", (old_max + 1) * COL_STRIDE),
+                format!(
+                    "DELETE FROM {COLS} WHERE ck < {}",
+                    (old_max + 1) * COL_STRIDE
+                ),
                 None,
             ));
-            stmts.push((format!("DELETE FROM {SEGS} WHERE seg_id <= {old_max}"), None));
+            stmts.push((
+                format!("DELETE FROM {SEGS} WHERE seg_id <= {old_max}"),
+                None,
+            ));
         }
-        stmts.push((format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'"), None));
+        stmts.push((
+            format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'"),
+            None,
+        ));
         stmts.push((self.upsert_meta_sql("covered_rows"), Some(rows)));
         stmts.push((self.upsert_meta_sql("watermark"), Some(fp)));
         self.run_in_tx(&stmts).await?;
