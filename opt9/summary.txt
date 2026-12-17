@@ -1,34 +1,22 @@
 1:===== [fmt] cargo fmt --all --check
-2:===== [fmt] exit=0 (3s)
-3:===== [clippy] cargo clippy -p oce-config -p oce-store -p oce-app -p oce-server --all-targets --locked -- -D warnings
-592:===== [clippy] exit=0 (80s)
-593:===== [test] cargo test -p oce-config -p oce-store -p oce-app -p oce-server --locked --no-fail-fast
-885:test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.84s
-909:test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.94s
-917:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
-925:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
-940:test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
-948:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
-958:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
-968:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
-980:test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
-990:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.35s
-997:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
-1008:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.17s
-1017:test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.49s
-1026:test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.71s
-1034:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
-1071:test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
-1090:test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
-1096:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1140:test result: ok. 38 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
-1154:test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
-1292:test result: ok. 93 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 14.54s
-1299:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.19s
-1305:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1311:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1317:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1323:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-1325:===== [test] exit=0 (133s)
-1326:===== [release] cargo build --release --locked --bin oce --bin oce-fake-model
-1642:===== [release] exit=0 (198s)
+2:error: unexpected closing delimiter: `}`
+3:    --> /home/runner/work/oce/oce/oce-rs/crates/oce-store/src/ident.rs:1892:1
+15:===== [fmt] exit=1 (3s)
+16:===== [clippy] cargo clippy -p oce-db -p oce-config -p oce-store -p oce-app -p oce-server --all-targets --locked -- -D warnings
+27:error: unexpected closing delimiter: `}`
+28:    --> crates/oce-store/src/ident.rs:1892:1
+40:error: could not compile `oce-store` (lib) due to 1 previous error
+41:warning: build failed, waiting for other jobs to finish...
+42:===== [clippy] exit=101 (8s)
+43:===== [test] cargo test -p oce-db -p oce-config -p oce-store -p oce-app -p oce-server --locked --no-fail-fast
+53:error: unexpected closing delimiter: `}`
+54:    --> crates/oce-store/src/ident.rs:1892:1
+65:error: could not compile `oce-store` (lib) due to 1 previous error
+66:warning: build failed, waiting for other jobs to finish...
+67:===== [test] exit=101 (3s)
+68:===== [release] cargo build --release --locked --bin oce --bin oce-fake-model
+83:error: unexpected closing delimiter: `}`
+84:    --> crates/oce-store/src/ident.rs:1892:1
+95:error: could not compile `oce-store` (lib) due to 1 previous error
+96:warning: build failed, waiting for other jobs to finish...
+97:===== [release] exit=101 (19s)
