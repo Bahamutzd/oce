@@ -1,16 +1,14 @@
-diff --git a/oce-rs/crates/oce-store/src/ident_tests.rs b/oce-rs/crates/oce-store/src/ident_tests.rs
-index bcad234..020632d 100644
---- a/oce-rs/crates/oce-store/src/ident_tests.rs
-+++ b/oce-rs/crates/oce-store/src/ident_tests.rs
-@@ -503,7 +503,10 @@ async fn half_built_generation_is_ignored_and_cleaned_up() {
-         "gen",
-         0,
-         &[
--            ("g/A.java".to_owned(), "class A { QzGenMarker a; }".to_owned()),
-+            (
-+                "g/A.java".to_owned(),
-+                "class A { QzGenMarker a; }".to_owned(),
-+            ),
-             ("g/B.java".to_owned(), "class B { int other; }".to_owned()),
-         ],
-     )
+diff --git a/oce-rs/crates/oce-app/src/retrieval_service.rs b/oce-rs/crates/oce-app/src/retrieval_service.rs
+index 1aaf44f..b151347 100644
+--- a/oce-rs/crates/oce-app/src/retrieval_service.rs
++++ b/oce-rs/crates/oce-app/src/retrieval_service.rs
+@@ -356,8 +356,7 @@ impl RetrievalService {
+             let _release = Release(state.clone());
+             let mut next = Some((key, targets));
+             while let Some((key, names)) = next {
+-                let result =
+-                    touch_stale_seen(lookup.as_ref(), uow_factory.as_ref(), &names).await;
++                let result = touch_stale_seen(lookup.as_ref(), uow_factory.as_ref(), &names).await;
+                 if let Err(error) = &result {
+                     warn!(%error, "刷新检索名单里 blob 的 last_seen 失败（下一次检索再试，不影响检索结果）");
+                 }
