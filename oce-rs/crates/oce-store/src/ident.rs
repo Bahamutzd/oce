@@ -1235,7 +1235,6 @@ impl Inner {
             DbPool::Postgres(p) => in_tx!(p.begin()),
         }
     }
-    }
 
     /// 把一段（chunk 列表 + 全部非零列）在一个事务里 upsert 落库。
     async fn write_segment(&self, b: &SegBuilder) -> OceResult<()> {
