@@ -494,9 +494,10 @@ async fn stale_entries_trigger_rebuild_without_new_rows() {
 }
 
 /// 整体重建做到一半（新一代已写出部分段、还没切换）时扫描只看旧一代：新旧同时可见会重复计数、挤掉候选名额。
-/// 模拟：把现有段复制成段号 +100 的「新一代」并写入标记，再删掉旧一代的列——标记在时扫描只看旧一代，
-/// 什么都召回不到（证明新一代确实被排除）。进程在切换前退出留下的标记，下一次同步（含开始监听之前的那次）
-/// 直接完整重建：旧一代、半成品与标记一起清掉，只剩一份完整签名。
+/// 模拟：把现有段复制成段号 +100 的「新一代」并写入标记，再删掉旧一代的列。
+/// - 标记在时扫描只看旧一代（段 1）；
+/// - 进程里没有同步在跑却有标记，说明上一次重建没走完：查询明确提示未就绪（不静默少召回）并在后台恢复；
+/// - 下一次同步（含开始监听之前的那次）完整重建：旧一代、半成品与标记一起清掉，只剩一份完整签名。
 #[tokio::test]
 async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
     let pool = sqlite_pool().await;
@@ -505,16 +506,14 @@ async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
         "gen",
         0,
         &[
-            (
-                "g/A.java".to_owned(),
-                "class A { QzGenMarker a; }".to_owned(),
-            ),
+            ("g/A.java".to_owned(), "class A { QzGenMarker a; }".to_owned()),
             ("g/B.java".to_owned(), "class B { int other; }".to_owned()),
         ],
     )
     .await;
     let store = SqlIdentSearchStore::new(pool.clone());
     store.sync_now().await.unwrap();
+    assert_eq!(store.published_segments().await, vec![1]);
     let stride = i64::try_from(crate::ident_rank::SIG_BITS_N).unwrap();
     let DbPool::Sqlite(p) = &pool else {
         unreachable!()
@@ -530,13 +529,14 @@ async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
     ] {
         sqlx::query(&sql).execute(p).await.unwrap();
     }
+    assert_eq!(store.published_segments().await, vec![1], "未发布的新一代不参与扫描");
 
     let recall = store
         .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
         .await
         .unwrap();
-    assert!(recall.index_pending.is_none());
-    assert!(recall.hits.is_empty(), "未发布的新一代不应参与扫描");
+    assert!(recall.index_pending.is_some(), "遗留标记应提示未就绪");
+    assert!(recall.hits.is_empty());
 
     store.sync_before_listen().await.unwrap();
     let marker: Option<i64> =
@@ -550,6 +550,7 @@ async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
         .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
         .await
         .unwrap();
+    assert!(recall.index_pending.is_none());
     assert_eq!(paths(&recall.hits), vec!["g/A.java"]);
 }
 

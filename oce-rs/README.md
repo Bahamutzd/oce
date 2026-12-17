@@ -381,7 +381,8 @@ TTL 很短的 GC，自动清理保持默认的每天一次、30 天 TTL。
    内嵌的迁移一致，否则拒绝（`DB_URL` 配到别的 SQLx 项目时不会动它）；再**实际检查**向量库：元数据库里有 chunk 记录却找不到向量库
    文件、向量库里有空正文行（不论记录的状态是什么）都拒绝。预演全程只读：元数据库用只读连接（不创建文件、不切日志模式，
    WAL 库只读打开可能留下空的 `-wal` / `-shm`），向量库以只读方式打开；`--apply` 才用读写连接（同样不切日志模式）。
-   它在一个事务里 `ALTER TABLE chains DROP COLUMN last_used_at`、`DROP TABLE symbol_backfill_meta`、
+   它在一个事务里 `DROP INDEX IF EXISTS ix_symbol_occurrences_content_hash`（启动时补建的性能索引，见下）、
+   `ALTER TABLE chains DROP COLUMN last_used_at`、`DROP TABLE symbol_backfill_meta`、
    `DELETE FROM _sqlx_migrations WHERE version = 8`；不跑迁移、不创建数据目录或空库，已降级过的库什么都不做；
    向量库正文不在本地（状态不是 `local`）、库里有比 0008 更新或失败未清理的迁移时拒绝（退出码 1，不改库）；
 5. 换回旧二进制启动。
@@ -394,10 +395,16 @@ TTL 很短的 GC，自动清理保持默认的每天一次、30 天 TTL。
 等价于在一个事务里执行（**PG 未实跑，只做了静态核对**）：
 
 ```sql
+DROP INDEX IF EXISTS ix_symbol_occurrences_content_hash;
 ALTER TABLE chains DROP COLUMN IF EXISTS last_used_at;
 DROP TABLE IF EXISTS symbol_backfill_meta;
 DELETE FROM _sqlx_migrations WHERE version = 8;
 ```
+
+**启动时补建的性能索引**：`ix_symbol_occurrences_content_hash`（`symbol_occurrences.content_hash` 有指向 chunks 的级联外键，
+没有它时 GC 每删一个不再被引用的 chunk 都要整表扫一遍符号表、整段持有写锁）。每次启动 `CREATE INDEX IF NOT EXISTS`，
+首次在大库上要几秒。不进迁移：旧版本程序遇到不认识的迁移会拒绝启动，而多一个索引对它无害，回退到上一个同为迁移 0008 的版本
+（如 `12678be`）直接换回程序即可，不必降级。
 
 ## 测试
 

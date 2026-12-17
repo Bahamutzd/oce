@@ -171,7 +171,30 @@ pub async fn migrate(pool: &DbPool) -> OceResult<()> {
     .map_err(OceError::infra)
 }
 
-/// 连接并迁移，服务启动时用。
+/// 启动时补建的性能索引（名字, 建索引语句；两种方言同一写法）。不进迁移：旧版本程序遇到不认识的已应用迁移会拒绝
+/// 启动，回退就得先 `oce downgrade`；多一个索引对旧版本无害，回退仍是直接换回程序（`oce downgrade` 会顺带删掉，
+/// 降级后的 schema 与旧版本逐索引一致）。
+///
+/// `symbol_occurrences.content_hash` 有指向 chunks 的级联外键却没有以它开头的索引：GC 每删一个不再被引用的 chunk，
+/// 级联检查都要整表扫一遍符号表（线上 30 万行时 339 个旧版本文件的一批删除要 4 分多钟，整段持有写锁）。
+pub const RUNTIME_INDEXES: [(&str, &str); 1] = [(
+    "ix_symbol_occurrences_content_hash",
+    "CREATE INDEX IF NOT EXISTS ix_symbol_occurrences_content_hash ON symbol_occurrences (content_hash)",
+)];
+
+/// 补建 [`RUNTIME_INDEXES`]（已有时什么都不做）。首次在大库上建要几秒，在开始监听之前完成。
+pub async fn ensure_runtime_indexes(pool: &DbPool) -> OceResult<()> {
+    for (_, sql) in RUNTIME_INDEXES {
+        match pool {
+            DbPool::Sqlite(p) => sqlx::query(sql).execute(p).await.map(|_| ()),
+            DbPool::Postgres(p) => sqlx::query(sql).execute(p).await.map(|_| ()),
+        }
+        .map_err(OceError::infra)?;
+    }
+    Ok(())
+}
+
+/// 连接、迁移并补建运行时索引，服务启动时用。
 pub async fn connect_and_migrate(
     url: &str,
     pool_size: u32,
@@ -179,6 +202,7 @@ pub async fn connect_and_migrate(
 ) -> OceResult<DbPool> {
     let pool = connect(url, pool_size, max_overflow).await?;
     migrate(&pool).await?;
+    ensure_runtime_indexes(&pool).await?;
     Ok(pool)
 }
 

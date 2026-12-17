@@ -393,6 +393,18 @@ impl SqlIdentSearchStore {
         self.inner.run_sync(true).await
     }
 
+    /// 扫描会看的段号（不含整体重建中未发布的新一代）。测试用。
+    #[cfg(test)]
+    pub(crate) async fn published_segments(&self) -> Vec<i64> {
+        self.inner
+            .seg_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     /// 开始监听之前的同步：只做查询正确性需要的部分（首次构建、迟到提交后的重建、增量补齐），
     /// 残留条目的整理留给监听后的启动预热与定期核对，不让升级后的首次启动等一次整体重建。
     pub async fn sync_before_listen(&self) -> OceResult<usize> {
@@ -602,12 +614,17 @@ impl Inner {
         row.transpose().map_err(infra)
     }
 
-    async fn write_meta(&self, key: &str, value: i64) -> OceResult<()> {
-        let sql = format!(
+    /// 写一个元数据键的语句（一个整数参数）。
+    fn upsert_meta_sql(&self, key: &str) -> String {
+        format!(
             "INSERT INTO {META} (k, v) VALUES ('{key}', {}) \
              ON CONFLICT (k) DO UPDATE SET v = excluded.v",
             self.placeholder(1)
-        );
+        )
+    }
+
+    async fn write_meta(&self, key: &str, value: i64) -> OceResult<()> {
+        let sql = self.upsert_meta_sql(key);
         match &self.pool {
             DbPool::Sqlite(p) => sqlx::query(&sql).bind(value).execute(p).await.map(|_| ()),
             DbPool::Postgres(p) => sqlx::query(&sql).bind(value).execute(p).await.map(|_| ()),
@@ -824,6 +841,18 @@ impl Inner {
 
     /// 查询前确认签名已覆盖到数据库当前指纹。`Err(原因)` 表示索引未就绪（上层要明确提示）。
     async fn ensure_fresh(self: &Arc<Self>) -> Result<(), String> {
+        // 有重建标记、本进程却没在同步：上一次重建没走完，恢复重建也失败了（例如磁盘满）。标记之后的段被扫描排除，
+        // 可能缺内容（回退到旧版本又升级时有效段也在其后）：明确提示未就绪并在后台再试，而不是静默少召回。
+        if !self.syncing.load(Ordering::Acquire)
+            && self
+                .read_meta(REBUILD_FROM)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            self.spawn_sync();
+            return Err("签名重建未完成，正在重新整体重建".to_owned());
+        }
         let fp = self.fingerprint().await.map_err(|e| e.to_string())?;
         if self.synced_fp.load(Ordering::Acquire) == fp {
             // 指纹没变也要隔一段时间核对一次行数：迟到提交的行 id 比水位小，指纹看不出来。
@@ -881,10 +910,8 @@ impl Inner {
     }
 
     async fn sync_once(&self, compact: bool) -> OceResult<usize> {
-        // 上一次整体重建没走完（进程退出、出错或租约被接管）：标记还在，扫描继续只看旧一代。不按段号删半成品
-        // （期间若有不认识标记的旧版本程序往后追加过段，会连它们一起删掉、那些内容永久缺签名），也不只撤标记
-        // （半成品变成重复条目，数据量小时达不到整理阈值，长期挤占候选名额）：本轮直接完整重建一次，
-        // 重建沿用这个标记，切换时把旧一代、半成品与标记一起删掉。开始监听之前也做（只在重建被打断后发生）。
+        // 上一次整体重建没走完（进程退出、出错或租约被接管）：标记还在，扫描只看旧一代。本轮直接完整重建一次
+        // （见 [`Self::rebuild`] 的恢复说明）；开始监听之前也做，只在重建被打断后发生。
         let stale_mark = self.read_meta(REBUILD_FROM).await?;
         if let Some(from) = stale_mark {
             warn!(from, "上一次标识符签名重建未完成，重新整体重建");
@@ -927,6 +954,9 @@ impl Inner {
         let added = if rebuilt || !compact {
             added
         } else {
+            // 增量已经提交：先发布就绪，等着它的查询不必再等后面的整理（整理期间旧一代照常可用）。
+            self.synced_fp.store(fp, Ordering::Release);
+            self.done.notify_waiters();
             let (entries, live) = self.entry_counts().await?;
             if entries > live + live / REBUILD_WASTE_DIV + REBUILD_SLACK {
                 debug!(entries, live, "标识符签名多余条目过多，重建");
@@ -1096,20 +1126,36 @@ impl Inner {
     }
 
     /// 整体重建：新段号接在现有最大段号之后，完成后才删除旧段，期间旧索引继续可用。
-    /// 已有旧一代时先记下新一代的起始段号（[`REBUILD_FROM`]），扫描在切换之前只看旧一代。
+    /// 已有旧一代时先记下新一代的起始段号（[`REBUILD_FROM`]），扫描在切换之前只看旧一代；切换（删旧一代、撤标记、
+    /// 写水位与行数）在同一事务里。
+    ///
+    /// 恢复：开始时已有标记，说明上一次重建没走完。标记之后的段本来就不可见，马上又要完整重建，先删掉它们
+    /// （反复中断不会累积半成品；期间若有不认识标记的旧版本程序往后追加或重建过段，也一并重建回来），
+    /// 新一代从标记处开始，切换前同样不可见。
     ///
     /// SQLite 上只收 `id <= fp` 的行引用的内容：重建期间新写入的内容留给之后从 `fp` 起的增量（它只追加首次出现的
     /// 内容），否则会被两边各收一次、重复计数。PostgreSQL 不按更早行去重，照旧收全表。
     async fn rebuild(&self, fp: i64, rows: i64) -> OceResult<usize> {
         let upto_fp = matches!(self.pool, DbPool::Sqlite(_));
-        let old_max = self.last_segment().await?.map_or(0, |(id, _)| id);
-        // 已有标记（上一次重建没走完）就沿用：它更小，继续把半成品挡在扫描之外。写标记前先续租，
-        // 租约已被别的进程接管就不写（免得挡住它刚发布的一代）。
-        if old_max > 0 && self.read_meta(REBUILD_FROM).await?.is_none() {
-            self.refresh_lease().await?;
-            self.write_meta(REBUILD_FROM, old_max + 1).await?;
+        let mark = self.read_meta(REBUILD_FROM).await?;
+        if let Some(from) = mark {
+            self.run_in_tx(&[
+                (
+                    format!("DELETE FROM {COLS} WHERE ck >= {}", from.saturating_mul(COL_STRIDE)),
+                    None,
+                ),
+                (format!("DELETE FROM {SEGS} WHERE seg_id >= {from}"), None),
+            ])
+            .await?;
         }
-        let mut builder = SegBuilder::new(old_max + 1);
+        let old_max = self.last_segment().await?.map_or(0, |(id, _)| id);
+        let start = mark.map_or(old_max + 1, |from| from.max(old_max + 1));
+        // 写标记前先续租：租约已被别的进程接管就不写（免得挡住它刚发布的一代）。
+        if old_max > 0 && mark.is_none() {
+            self.refresh_lease().await?;
+            self.write_meta(REBUILD_FROM, start).await?;
+        }
+        let mut builder = SegBuilder::new(start);
         let mut added = 0usize;
         let mut pending: Vec<String> = Vec::new();
         let mut after = String::new();
@@ -1151,33 +1197,34 @@ impl Inner {
             added += self.add_hashes(&mut builder, &pending).await?;
         }
         self.write_segment(&builder).await?;
+        // 切换：删旧一代（没有旧一代时不删）、撤掉标记、写水位与行数在同一事务里，读者要么看到旧一代、要么看到
+        // 新一代；中途退出也不会出现「新一代已发布、水位还是旧的」而让之后的增量重复追加。
+        let mut stmts: Vec<(String, Option<i64>)> = Vec::new();
         if old_max > 0 {
-            // 切换：删旧一代与撤掉标记在同一事务里，读者要么看到旧一代、要么看到新一代。
-            self.drop_segments(
-                &format!("seg_id <= {old_max}"),
-                &format!("ck < {}", (old_max + 1) * COL_STRIDE),
-            )
-            .await?;
-        } else {
-            // 没有旧一代（首次构建，或段已被清空）：不删任何段，只撤掉可能遗留的标记，免得它挡住新段。
-            self.drop_segments("seg_id < 0", "ck < 0").await?;
+            stmts.push((
+                format!("DELETE FROM {COLS} WHERE ck < {}", (old_max + 1) * COL_STRIDE),
+                None,
+            ));
+            stmts.push((format!("DELETE FROM {SEGS} WHERE seg_id <= {old_max}"), None));
         }
-        self.write_state(fp, rows).await?;
+        stmts.push((format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'"), None));
+        stmts.push((self.upsert_meta_sql("covered_rows"), Some(rows)));
+        stmts.push((self.upsert_meta_sql("watermark"), Some(fp)));
+        self.run_in_tx(&stmts).await?;
         Ok(added)
     }
 
-    /// 在一个事务里删除满足条件的段与列，并撤掉 [`REBUILD_FROM`] 标记。
-    async fn drop_segments(&self, seg_cond: &str, col_cond: &str) -> OceResult<()> {
-        let stmts = [
-            format!("DELETE FROM {COLS} WHERE {col_cond}"),
-            format!("DELETE FROM {SEGS} WHERE {seg_cond}"),
-            format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'"),
-        ];
+    /// 在一个事务里依次执行语句（各自可带一个整数参数）。
+    async fn run_in_tx(&self, stmts: &[(String, Option<i64>)]) -> OceResult<()> {
         macro_rules! in_tx {
             ($begin:expr) => {{
                 let mut tx = $begin.await.map_err(infra)?;
-                for sql in &stmts {
-                    sqlx::query(sql).execute(&mut *tx).await.map_err(infra)?;
+                for (sql, arg) in stmts {
+                    let mut q = sqlx::query(sql);
+                    if let Some(v) = arg {
+                        q = q.bind(*v);
+                    }
+                    q.execute(&mut *tx).await.map_err(infra)?;
                 }
                 tx.commit().await.map_err(infra)
             }};
@@ -1187,6 +1234,7 @@ impl Inner {
             DbPool::Sqlite(p) => in_tx!(p.begin_with("BEGIN IMMEDIATE")),
             DbPool::Postgres(p) => in_tx!(p.begin()),
         }
+    }
     }
 
     /// 把一段（chunk 列表 + 全部非零列）在一个事务里 upsert 落库。

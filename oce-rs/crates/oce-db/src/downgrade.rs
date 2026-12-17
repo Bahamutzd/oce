@@ -5,16 +5,17 @@
 //! 1. `ALTER TABLE chains DROP COLUMN last_used_at`（0008 新增；SQLite 3.35+ 支持，内置的 SQLite 是 3.46）；
 //! 2. `DROP TABLE symbol_backfill_meta`（符号回填进度，不进迁移，旧二进制不认识它）。删掉后再次升级会按新规则重新回填一遍，
 //!    旧二进制运行期间按旧规则写入的符号因此也会被重写；
-//! 3. `DELETE FROM _sqlx_migrations WHERE version = 8`。
+//! 3. `DELETE FROM _sqlx_migrations WHERE version = 8`；
+//! 4. `DROP INDEX IF EXISTS` 启动时补建的性能索引（[`crate::RUNTIME_INDEXES`]，不进迁移，旧二进制没有它）。
 //!
-//! 三步在同一个事务里；已经是版本 7 的库什么也不做（幂等）。执行前先确认目标确实是 OCE 的元数据库：已应用迁移的版本集合必须恰好
+//! 各步在同一个事务里；已经是版本 7 的库什么也不做（幂等）。执行前先确认目标确实是 OCE 的元数据库：已应用迁移的版本集合必须恰好
 //! 是 0001–0007 或 0001–0008，且每条的 checksum 与本二进制内嵌迁移一致；有高于 8 的迁移（比本二进制还新）、失败未清理的迁移时也拒绝。
 //! 降级后的 schema 与只跑 0001–0007 建出的库逐表、逐索引一致（见测试）。PostgreSQL 的写法与 SQLite 同构，**未实跑**。
 
 use oce_core::{OceError, OceResult};
 use sqlx::{PgPool, SqlitePool};
 
-use crate::DbPool;
+use crate::{DbPool, RUNTIME_INDEXES};
 
 /// 旧二进制（v0.3.1 / `3e2e8da`）认识的最高迁移版本。
 pub const LEGACY_SCHEMA_VERSION: i64 = 7;
@@ -42,6 +43,8 @@ struct Probe {
     applied: Vec<(i64, Vec<u8>, bool)>,
     has_column: bool,
     has_backfill_table: bool,
+    /// 已存在的启动时补建索引（[`RUNTIME_INDEXES`] 的名字）。
+    runtime_indexes: Vec<&'static str>,
     /// 元数据库里有没有 chunk 记录（有有效索引）：向量库文件找不到时据此拒绝降级。
     has_chunks: bool,
 }
@@ -55,20 +58,26 @@ impl Probe {
         self.applied.iter().any(|a| a.0 == 8)
     }
 
-    fn statements(&self, pg: bool) -> Vec<&'static str> {
-        let mut out = Vec::new();
+    fn statements(&self, pg: bool) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for name in &self.runtime_indexes {
+            out.push(format!("DROP INDEX IF EXISTS {name}"));
+        }
         if self.has_column {
-            out.push(if pg {
-                "ALTER TABLE chains DROP COLUMN IF EXISTS last_used_at"
-            } else {
-                "ALTER TABLE chains DROP COLUMN last_used_at"
-            });
+            out.push(
+                if pg {
+                    "ALTER TABLE chains DROP COLUMN IF EXISTS last_used_at"
+                } else {
+                    "ALTER TABLE chains DROP COLUMN last_used_at"
+                }
+                .to_owned(),
+            );
         }
         if self.has_backfill_table {
-            out.push("DROP TABLE IF EXISTS symbol_backfill_meta");
+            out.push("DROP TABLE IF EXISTS symbol_backfill_meta".to_owned());
         }
         if self.has_v8() {
-            out.push("DELETE FROM _sqlx_migrations WHERE version = 8");
+            out.push("DELETE FROM _sqlx_migrations WHERE version = 8".to_owned());
         }
         out
     }
@@ -145,6 +154,21 @@ async fn probe_sqlite(pool: &SqlitePool) -> Result<Option<Probe>, sqlx::Error> {
         .await?
             > 0,
         has_backfill_table: table("symbol_backfill_meta").await?,
+        runtime_indexes: {
+            let mut found = Vec::new();
+            for (name, _) in RUNTIME_INDEXES {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+                )
+                .bind(name)
+                .fetch_one(pool)
+                .await?;
+                if n > 0 {
+                    found.push(name);
+                }
+            }
+            found
+        },
         has_chunks: table("chunks").await?
             && sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM (SELECT 1 FROM chunks LIMIT 1)")
                 .fetch_one(pool)
@@ -178,6 +202,21 @@ async fn probe_pg(pool: &PgPool) -> Result<Option<Probe>, sqlx::Error> {
         .await?
             > 0,
         has_backfill_table: table("symbol_backfill_meta").await?,
+        runtime_indexes: {
+            let mut found = Vec::new();
+            for (name, _) in RUNTIME_INDEXES {
+                let n: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = $1",
+                )
+                .bind(name)
+                .fetch_one(pool)
+                .await?;
+                if n > 0 {
+                    found.push(name);
+                }
+            }
+            found
+        },
         has_chunks: table("chunks").await?
             && sqlx::query_scalar::<_, i64>(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM chunks LIMIT 1) t",
@@ -234,7 +273,7 @@ pub async fn downgrade_to_v7(pool: &DbPool, apply: bool) -> OceResult<DowngradeR
         dialect: pool.dialect(),
         from_version: probe.max_version(),
         has_chunks: probe.has_chunks,
-        statements: statements.into_iter().map(str::to_owned).collect(),
+        statements,
         applied,
     })
 }
@@ -396,11 +435,11 @@ mod tests {
         // 旧二进制在新库上启动失败（问题本身）。
         assert!(legacy.run(&a).await.is_err(), "旧迁移器应拒绝含 0008 的库");
 
-        // 预演：报告三步，不改库。
+        // 预演：报告四步（删启动时补建的索引、删列、删派生表、删迁移记录），不改库。
         let plan = downgrade_to_v7(&pool, false).await.unwrap();
         assert_eq!(plan.dialect, "sqlite");
         assert_eq!(plan.from_version, Some(8));
-        assert_eq!(plan.statements.len(), 3, "{plan:?}");
+        assert_eq!(plan.statements.len(), 4, "{plan:?}");
         assert!(!plan.applied);
         assert_eq!(
             count(

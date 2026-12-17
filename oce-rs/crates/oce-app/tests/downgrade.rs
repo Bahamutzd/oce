@@ -202,7 +202,8 @@ async fn rollback_procedure_end_to_end() {
     let statements = plan.db.statements.join("; ");
     assert!(
         statements.contains("DROP COLUMN last_used_at")
-            && statements.contains("DELETE FROM _sqlx_migrations WHERE version = 8"),
+            && statements.contains("DELETE FROM _sqlx_migrations WHERE version = 8")
+            && statements.contains("DROP INDEX IF EXISTS ix_symbol_occurrences_content_hash"),
         "{statements}"
     );
     let done = downgrade(&s, true).await.unwrap();
