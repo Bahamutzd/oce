@@ -882,13 +882,16 @@ impl Inner {
 
     async fn sync_once(&self, compact: bool) -> OceResult<usize> {
         if let Some(from) = self.read_meta(REBUILD_FROM).await? {
-            // 上一次整体重建没走完（进程退出、出错或租约被接管）：丢掉做了一半的新一代，旧一代一直在用。
-            warn!(from, "清理未完成的标识符签名重建");
-            self.drop_segments(
-                &format!("seg_id >= {from}"),
-                &format!("ck >= {}", from.saturating_mul(COL_STRIDE)),
-            )
-            .await?;
+            // 上一次整体重建没走完（进程退出、出错或租约被接管）：只撤掉标记，做了一半的新一代变成普通的
+            // 重复条目（无害，残留过多时由整理收回）。不删这些段：期间若有不认识标记的旧版本程序往后追加过段，
+            // 按段号删会连它们一起删掉，那些内容就永久缺签名。
+            warn!(from, "上一次标识符签名重建未完成，撤掉标记");
+            let sql = format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'");
+            match &self.pool {
+                DbPool::Sqlite(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
+                DbPool::Postgres(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
+            }
+            .map_err(infra)?;
         }
         let fp = self.fingerprint().await?;
         // 先取行数再读内容：期间才提交的行只会让下次核对偏保守（多一次重建），不会漏。
@@ -1097,7 +1100,11 @@ impl Inner {
 
     /// 整体重建：新段号接在现有最大段号之后，完成后才删除旧段，期间旧索引继续可用。
     /// 已有旧一代时先记下新一代的起始段号（[`REBUILD_FROM`]），扫描在切换之前只看旧一代。
+    ///
+    /// SQLite 上只收 `id <= fp` 的行引用的内容：重建期间新写入的内容留给之后从 `fp` 起的增量（它只追加首次出现的
+    /// 内容），否则会被两边各收一次、重复计数。PostgreSQL 不按更早行去重，照旧收全表。
     async fn rebuild(&self, fp: i64, rows: i64) -> OceResult<usize> {
+        let upto_fp = matches!(self.pool, DbPool::Sqlite(_));
         let old_max = self.last_segment().await?.map_or(0, |(id, _)| id);
         if old_max > 0 {
             self.write_meta(REBUILD_FROM, old_max + 1).await?;
@@ -1110,10 +1117,18 @@ impl Inner {
             let page: Vec<String> = with_pool_conn!(&self.pool, conn, {
                 on!(&mut conn, |c, Db| {
                     let mut qb = QueryBuilder::<Db>::new(
-                        "SELECT content_hash FROM chunks WHERE content_hash > ",
+                        "SELECT ch.content_hash AS content_hash FROM chunks ch WHERE ch.content_hash > ",
                     );
-                    qb.push_bind(after.as_str())
-                        .push(" ORDER BY content_hash LIMIT ")
+                    qb.push_bind(after.as_str());
+                    if upto_fp {
+                        qb.push(
+                            " AND EXISTS (SELECT 1 FROM blob_chunks bc \
+                             WHERE bc.content_hash = ch.content_hash AND bc.id <= ",
+                        )
+                        .push_bind(fp)
+                        .push(")");
+                    }
+                    qb.push(" ORDER BY ch.content_hash LIMIT ")
                         .push_bind(SYNC_PAGE);
                     let rows = qb.build().fetch_all(&mut *c).await?;
                     let mut parsed = Vec::with_capacity(rows.len());

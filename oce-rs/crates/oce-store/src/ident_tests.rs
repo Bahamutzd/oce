@@ -494,16 +494,21 @@ async fn stale_entries_trigger_rebuild_without_new_rows() {
 }
 
 /// 整体重建做到一半（新一代已写出部分段、还没切换）时扫描只看旧一代：新旧同时可见会重复计数、挤掉候选名额。
-/// 进程在切换前退出留下的半成品，下一次同步开头清掉。这里用复制段与列、写入标记模拟做了一半的新一代。
+/// 模拟：把现有段复制成段号 +100 的「新一代」并写入标记，再删掉旧一代的列——标记在时扫描只看旧一代，
+/// 什么都召回不到（证明新一代确实被排除）。进程在切换前退出留下的标记，下一次同步开头撤掉（段不删），
+/// 之后新一代可见、照常召回。
 #[tokio::test]
-async fn half_built_generation_is_ignored_and_cleaned_up() {
+async fn half_built_generation_is_ignored_until_marker_is_cleared() {
     let pool = sqlite_pool().await;
     let names = seed(
         &pool,
         "gen",
         0,
         &[
-            ("g/A.java".to_owned(), "class A { QzGenMarker a; }".to_owned()),
+            (
+                "g/A.java".to_owned(),
+                "class A { QzGenMarker a; }".to_owned(),
+            ),
             ("g/B.java".to_owned(), "class B { int other; }".to_owned()),
         ],
     )
@@ -520,28 +525,27 @@ async fn half_built_generation_is_ignored_and_cleaned_up() {
         format!(
             "INSERT INTO ident_sig_cols (ck, bits) SELECT ck + 100 * {stride}, bits FROM ident_sig_cols"
         ),
+        format!("DELETE FROM ident_sig_cols WHERE ck < 100 * {stride}"),
         "INSERT INTO ident_sig_meta (k, v) VALUES ('rebuild_from', 101)".to_owned(),
     ] {
         sqlx::query(&sql).execute(p).await.unwrap();
     }
-    assert_eq!(sig_entries(&pool).await, 4);
 
     let recall = store
         .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
         .await
         .unwrap();
     assert!(recall.index_pending.is_none());
-    assert_eq!(paths(&recall.hits), vec!["g/A.java"]);
+    assert!(recall.hits.is_empty(), "未发布的新一代不应参与扫描");
 
-    // 下一次同步：做了一半的新一代与标记一起清掉，旧一代原样保留。
     store.sync_now().await.unwrap();
-    assert_eq!(sig_entries(&pool).await, 2);
     let marker: Option<i64> =
         sqlx::query_scalar("SELECT v FROM ident_sig_meta WHERE k = 'rebuild_from'")
             .fetch_optional(p)
             .await
             .unwrap();
     assert_eq!(marker, None);
+    assert_eq!(sig_entries(&pool).await, 4, "段不删，只撤标记");
     let recall = store
         .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
         .await
