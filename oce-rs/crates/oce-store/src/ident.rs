@@ -164,6 +164,8 @@ struct Inner {
     ready_wait: Duration,
     table_ready: OnceCell<()>,
     syncing: AtomicBool,
+    /// 发现了遗留重建标记、恢复重建还没成功：期间查询一律提示未就绪（见 `ensure_fresh`）。
+    recovering: AtomicBool,
     /// 本进程已确认覆盖到的 `MAX(blob_chunks.id)`；`i64::MIN` 表示尚未确认。
     synced_fp: AtomicI64,
     /// 同步任务结束（无论成败）时唤醒等待者。
@@ -348,6 +350,7 @@ impl SqlIdentSearchStore {
                 ready_wait: DEFAULT_READY_WAIT,
                 table_ready: OnceCell::new(),
                 syncing: AtomicBool::new(false),
+                recovering: AtomicBool::new(false),
                 synced_fp: AtomicI64::new(i64::MIN),
                 done: Notify::new(),
                 last_error: std::sync::Mutex::new(None),
@@ -841,6 +844,14 @@ impl Inner {
 
     /// 查询前确认签名已覆盖到数据库当前指纹。`Err(原因)` 表示索引未就绪（上层要明确提示）。
     async fn ensure_fresh(self: &Arc<Self>) -> Result<(), String> {
+        if self.recovering.load(Ordering::Acquire) {
+            // 遗留重建标记的恢复还没成功（例如作废水位的事务就失败了）：标记之后的段被扫描排除，旧水位又可能
+            // 仍与指纹一致，这时放行会静默少召回。恢复成功前一律提示未就绪，并在后台重试。
+            if !self.syncing.load(Ordering::Acquire) {
+                self.spawn_sync();
+            }
+            return Err("签名重建未完成，正在重新整体重建".to_owned());
+        }
         let fp = self.fingerprint().await.map_err(|e| e.to_string())?;
         if self.synced_fp.load(Ordering::Acquire) == fp {
             // 指纹没变也要隔一段时间核对一次行数：迟到提交的行 id 比水位小，指纹看不出来。
@@ -903,6 +914,7 @@ impl Inner {
         let stale_mark = self.read_meta(REBUILD_FROM).await?;
         if let Some(from) = stale_mark {
             warn!(from, "上一次标识符签名重建未完成，重新整体重建");
+            self.recovering.store(true, Ordering::Release);
         }
         let fp = self.fingerprint().await?;
         // 先取行数再读内容：期间才提交的行只会让下次核对偏保守（多一次重建），不会漏。
@@ -910,7 +922,11 @@ impl Inner {
         let watermark = self.read_watermark().await?;
         let stored_rows = self.read_meta("covered_rows").await?;
         let (added, rebuilt) = match watermark {
-            _ if stale_mark.is_some() => (self.rebuild(fp, rows_fp).await?, true),
+            _ if stale_mark.is_some() => {
+                let added = self.rebuild(fp, rows_fp).await?;
+                self.recovering.store(false, Ordering::Release);
+                (added, true)
+            }
             Some(w) if w <= fp => {
                 let rows_w = if w == fp {
                     rows_fp
@@ -1035,10 +1051,11 @@ impl Inner {
             lo = hi;
         }
         self.refresh_lease().await?;
-        if let Some(b) = &builder {
-            self.write_segment(b).await?;
+        match &builder {
+            // 尾段与水位、行数同一事务：中途退出不会出现「段已写、水位还是旧的」而在重试时重复追加。
+            Some(b) => self.write_segment(b, Some((to, rows))).await?,
+            None => self.write_state(to, rows).await?,
         }
-        self.write_state(to, rows).await?;
         Ok(added)
     }
 
@@ -1105,7 +1122,7 @@ impl Inner {
         let total = sigs.len();
         for (hash, sig) in sigs {
             if builder.is_full() {
-                self.write_segment(builder).await?;
+                self.write_segment(builder, None).await?;
                 *builder = SegBuilder::new(builder.id + 1);
             }
             builder.add(hash, &sig);
@@ -1194,7 +1211,7 @@ impl Inner {
         if !pending.is_empty() {
             added += self.add_hashes(&mut builder, &pending).await?;
         }
-        self.write_segment(&builder).await?;
+        self.write_segment(&builder, None).await?;
         // 切换：删旧一代（没有旧一代时不删）、撤掉标记、写水位与行数在同一事务里，读者要么看到旧一代、要么看到
         // 新一代；中途退出也不会出现「新一代已发布、水位还是旧的」而让之后的增量重复追加。
         let mut stmts: Vec<(String, Option<i64>)> = Vec::new();
@@ -1243,11 +1260,18 @@ impl Inner {
         }
     }
 
-    /// 把一段（chunk 列表 + 全部非零列）在一个事务里 upsert 落库。
-    async fn write_segment(&self, b: &SegBuilder) -> OceResult<()> {
+    /// 把一段（chunk 列表 + 全部非零列）在一个事务里 upsert 落库；`state` 为 `Some((水位, 行数))` 时同一事务里一起写。
+    async fn write_segment(&self, b: &SegBuilder, state: Option<(i64, i64)>) -> OceResult<()> {
         if b.hashes.is_empty() {
+            if let Some((watermark, rows)) = state {
+                self.write_state(watermark, rows).await?;
+            }
             return Ok(());
         }
+        let (up_rows, up_watermark) = (
+            self.upsert_meta_sql("covered_rows"),
+            self.upsert_meta_sql("watermark"),
+        );
         let mut hash_blob = Vec::with_capacity(b.hashes.len() * 32);
         for h in &b.hashes {
             hash_blob.extend_from_slice(h);
@@ -1295,6 +1319,13 @@ impl Inner {
                         qb.push(" ON CONFLICT (ck) DO UPDATE SET bits = excluded.bits");
                         qb.build().persistent(false).execute(&mut *c).await?;
                     }
+                    if let Some((watermark, rows)) = state {
+                        sqlx::query::<Db>(&up_rows).bind(rows).execute(&mut *c).await?;
+                        sqlx::query::<Db>(&up_watermark)
+                            .bind(watermark)
+                            .execute(&mut *c)
+                            .await?;
+                    }
                     Ok(())
                 }
                 .await;
@@ -1313,9 +1344,6 @@ impl Inner {
         Ok(())
     }
 
-    /// 读取查询需要的列、按位与得到候选，返回 (候选 content_hash, 每个标识符「普通分组」的命中总数)。
-    /// 候选顺序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错（保证每个标识符都有候选进入验证）；
-    /// 命中总数不受收集上限约束，用来估计标识符有多常见（含少量误判）。
     /// 已发布段的 `(段号, 条目数)`，按段号升序（不含整体重建中做到一半的新一代）。
     async fn seg_list(&self) -> OceResult<Vec<(i64, usize)>> {
         let sql = format!(
@@ -1375,6 +1403,9 @@ impl Inner {
         }
     }
 
+    /// 读取查询需要的列、按位与得到候选，返回 (候选 content_hash, 每个标识符「普通分组」的命中总数)。
+    /// 候选顺序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错（保证每个标识符都有候选进入验证）；
+    /// 命中总数不受收集上限约束，用来估计标识符有多常见（含少量误判）。
     async fn scan_segs(
         &self,
         segs: &[(i64, usize)],
