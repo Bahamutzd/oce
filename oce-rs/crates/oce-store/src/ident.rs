@@ -912,9 +912,11 @@ impl Inner {
         // 上一次整体重建没走完（进程退出、出错或租约被接管）：标记还在，扫描只看旧一代。本轮直接完整重建一次
         // （见 [`Self::rebuild`] 的恢复说明）；开始监听之前也做，只在重建被打断后发生。
         let stale_mark = self.read_meta(REBUILD_FROM).await?;
+        // 每轮按库里是否还有遗留标记设置：标记被别的进程恢复后撤掉时，本进程不会一直卡在「恢复中」。
+        self.recovering
+            .store(stale_mark.is_some(), Ordering::Release);
         if let Some(from) = stale_mark {
             warn!(from, "上一次标识符签名重建未完成，重新整体重建");
-            self.recovering.store(true, Ordering::Release);
         }
         let fp = self.fingerprint().await?;
         // 先取行数再读内容：期间才提交的行只会让下次核对偏保守（多一次重建），不会漏。
