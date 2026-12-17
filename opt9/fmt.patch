@@ -1,0 +1,70 @@
+diff --git a/oce-rs/crates/oce-store/src/ident.rs b/oce-rs/crates/oce-store/src/ident.rs
+index 1e9317d..28fd7a3 100644
+--- a/oce-rs/crates/oce-store/src/ident.rs
++++ b/oce-rs/crates/oce-store/src/ident.rs
+@@ -1141,7 +1141,10 @@ impl Inner {
+         if let Some(from) = mark {
+             self.run_in_tx(&[
+                 (
+-                    format!("DELETE FROM {COLS} WHERE ck >= {}", from.saturating_mul(COL_STRIDE)),
++                    format!(
++                        "DELETE FROM {COLS} WHERE ck >= {}",
++                        from.saturating_mul(COL_STRIDE)
++                    ),
+                     None,
+                 ),
+                 (format!("DELETE FROM {SEGS} WHERE seg_id >= {from}"), None),
+@@ -1202,12 +1205,21 @@ impl Inner {
+         let mut stmts: Vec<(String, Option<i64>)> = Vec::new();
+         if old_max > 0 {
+             stmts.push((
+-                format!("DELETE FROM {COLS} WHERE ck < {}", (old_max + 1) * COL_STRIDE),
++                format!(
++                    "DELETE FROM {COLS} WHERE ck < {}",
++                    (old_max + 1) * COL_STRIDE
++                ),
++                None,
++            ));
++            stmts.push((
++                format!("DELETE FROM {SEGS} WHERE seg_id <= {old_max}"),
+                 None,
+             ));
+-            stmts.push((format!("DELETE FROM {SEGS} WHERE seg_id <= {old_max}"), None));
+         }
+-        stmts.push((format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'"), None));
++        stmts.push((
++            format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'"),
++            None,
++        ));
+         stmts.push((self.upsert_meta_sql("covered_rows"), Some(rows)));
+         stmts.push((self.upsert_meta_sql("watermark"), Some(fp)));
+         self.run_in_tx(&stmts).await?;
+diff --git a/oce-rs/crates/oce-store/src/ident_tests.rs b/oce-rs/crates/oce-store/src/ident_tests.rs
+index 3f58686..a379e55 100644
+--- a/oce-rs/crates/oce-store/src/ident_tests.rs
++++ b/oce-rs/crates/oce-store/src/ident_tests.rs
+@@ -506,7 +506,10 @@ async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
+         "gen",
+         0,
+         &[
+-            ("g/A.java".to_owned(), "class A { QzGenMarker a; }".to_owned()),
++            (
++                "g/A.java".to_owned(),
++                "class A { QzGenMarker a; }".to_owned(),
++            ),
+             ("g/B.java".to_owned(), "class B { int other; }".to_owned()),
+         ],
+     )
+@@ -529,7 +532,11 @@ async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
+     ] {
+         sqlx::query(&sql).execute(p).await.unwrap();
+     }
+-    assert_eq!(store.published_segments().await, vec![1], "未发布的新一代不参与扫描");
++    assert_eq!(
++        store.published_segments().await,
++        vec![1],
++        "未发布的新一代不参与扫描"
++    );
+ 
+     let recall = store
+         .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)

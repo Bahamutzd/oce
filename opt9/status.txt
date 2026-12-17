@@ -1,9 +1,9 @@
-sha=6026faa601d6ae5f794644d81f0271dba637479f
-run_id=50026017684
+sha=db51f080615a470cce4191bb73bcca0457344a3e
+run_id=50026291788
 scope=oce-db,oce-config,oce-store,oce-app,oce-server
 ok=0
 fmt=1
-clippy=101
-test=101
-release=101
-finished=2026-12-17T09:58:22Z
+clippy=0
+test=0
+release=0
+finished=2026-12-17T10:02:14Z
