@@ -495,10 +495,10 @@ async fn stale_entries_trigger_rebuild_without_new_rows() {
 
 /// 整体重建做到一半（新一代已写出部分段、还没切换）时扫描只看旧一代：新旧同时可见会重复计数、挤掉候选名额。
 /// 模拟：把现有段复制成段号 +100 的「新一代」并写入标记，再删掉旧一代的列——标记在时扫描只看旧一代，
-/// 什么都召回不到（证明新一代确实被排除）。进程在切换前退出留下的标记，下一次同步开头撤掉（段不删），
-/// 之后新一代可见、照常召回。
+/// 什么都召回不到（证明新一代确实被排除）。进程在切换前退出留下的标记，下一次同步（含开始监听之前的那次）
+/// 直接完整重建：旧一代、半成品与标记一起清掉，只剩一份完整签名。
 #[tokio::test]
-async fn half_built_generation_is_ignored_until_marker_is_cleared() {
+async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
     let pool = sqlite_pool().await;
     let names = seed(
         &pool,
@@ -538,14 +538,14 @@ async fn half_built_generation_is_ignored_until_marker_is_cleared() {
     assert!(recall.index_pending.is_none());
     assert!(recall.hits.is_empty(), "未发布的新一代不应参与扫描");
 
-    store.sync_now().await.unwrap();
+    store.sync_before_listen().await.unwrap();
     let marker: Option<i64> =
         sqlx::query_scalar("SELECT v FROM ident_sig_meta WHERE k = 'rebuild_from'")
             .fetch_optional(p)
             .await
             .unwrap();
     assert_eq!(marker, None);
-    assert_eq!(sig_entries(&pool).await, 4, "段不删，只撤标记");
+    assert_eq!(sig_entries(&pool).await, 2, "重建后只剩一份完整签名");
     let recall = store
         .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
         .await

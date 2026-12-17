@@ -881,17 +881,13 @@ impl Inner {
     }
 
     async fn sync_once(&self, compact: bool) -> OceResult<usize> {
-        if let Some(from) = self.read_meta(REBUILD_FROM).await? {
-            // 上一次整体重建没走完（进程退出、出错或租约被接管）：只撤掉标记，做了一半的新一代变成普通的
-            // 重复条目（无害，残留过多时由整理收回）。不删这些段：期间若有不认识标记的旧版本程序往后追加过段，
-            // 按段号删会连它们一起删掉，那些内容就永久缺签名。
-            warn!(from, "上一次标识符签名重建未完成，撤掉标记");
-            let sql = format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'");
-            match &self.pool {
-                DbPool::Sqlite(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
-                DbPool::Postgres(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
-            }
-            .map_err(infra)?;
+        // 上一次整体重建没走完（进程退出、出错或租约被接管）：标记还在，扫描继续只看旧一代。不按段号删半成品
+        // （期间若有不认识标记的旧版本程序往后追加过段，会连它们一起删掉、那些内容永久缺签名），也不只撤标记
+        // （半成品变成重复条目，数据量小时达不到整理阈值，长期挤占候选名额）：本轮直接完整重建一次，
+        // 重建沿用这个标记，切换时把旧一代、半成品与标记一起删掉。开始监听之前也做（只在重建被打断后发生）。
+        let stale_mark = self.read_meta(REBUILD_FROM).await?;
+        if let Some(from) = stale_mark {
+            warn!(from, "上一次标识符签名重建未完成，重新整体重建");
         }
         let fp = self.fingerprint().await?;
         // 先取行数再读内容：期间才提交的行只会让下次核对偏保守（多一次重建），不会漏。
@@ -899,6 +895,7 @@ impl Inner {
         let watermark = self.read_watermark().await?;
         let stored_rows = self.read_meta("covered_rows").await?;
         let (added, rebuilt) = match watermark {
+            _ if stale_mark.is_some() => (self.rebuild(fp, rows_fp).await?, true),
             Some(w) if w <= fp => {
                 let rows_w = if w == fp {
                     rows_fp
@@ -1106,7 +1103,10 @@ impl Inner {
     async fn rebuild(&self, fp: i64, rows: i64) -> OceResult<usize> {
         let upto_fp = matches!(self.pool, DbPool::Sqlite(_));
         let old_max = self.last_segment().await?.map_or(0, |(id, _)| id);
-        if old_max > 0 {
+        // 已有标记（上一次重建没走完）就沿用：它更小，继续把半成品挡在扫描之外。写标记前先续租，
+        // 租约已被别的进程接管就不写（免得挡住它刚发布的一代）。
+        if old_max > 0 && self.read_meta(REBUILD_FROM).await?.is_none() {
+            self.refresh_lease().await?;
             self.write_meta(REBUILD_FROM, old_max + 1).await?;
         }
         let mut builder = SegBuilder::new(old_max + 1);
@@ -1158,6 +1158,9 @@ impl Inner {
                 &format!("ck < {}", (old_max + 1) * COL_STRIDE),
             )
             .await?;
+        } else {
+            // 没有旧一代（首次构建，或段已被清空）：不删任何段，只撤掉可能遗留的标记，免得它挡住新段。
+            self.drop_segments("seg_id < 0", "ck < 0").await?;
         }
         self.write_state(fp, rows).await?;
         Ok(added)

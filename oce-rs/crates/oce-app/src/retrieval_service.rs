@@ -71,7 +71,7 @@ struct AddedScope {
 struct AddedSeen {
     /// 名单 -> 上次核对的时刻：同一份名单一小时内只核对一次。
     checked: HashMap<u64, Instant>,
-    /// 后台任务忙时排队的名单（有界）。
+    /// 后台任务忙时排队的名单（有界，先进先出）。
     pending: Vec<(u64, Arc<[String]>)>,
     /// 后台任务在跑：同一时刻只有一个，它跑完手上的就接着取队列。
     running: bool,
@@ -365,7 +365,8 @@ impl RetrievalService {
                     if result.is_err() {
                         guard.checked.remove(&key);
                     }
-                    let next = guard.pending.pop();
+                    // 先进先出：持续有新名单进来时，先排队的也轮得到。
+                    let next = (!guard.pending.is_empty()).then(|| guard.pending.remove(0));
                     match &next {
                         Some((k, _)) => guard.mark_checked(*k, Instant::now()),
                         None => guard.running = false,
