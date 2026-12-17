@@ -451,7 +451,8 @@ async fn auto_gc_drops_orphan_blobs_after_orphan_ttl() {
 }
 
 /// 只靠 `added_blobs` 检索、从不建 checkpoint 的文件：检索在后台刷新它们的 `last_seen`，
-/// 孤儿清理（这里用 3 天 TTL 的手动 GC 模拟）不删；没被检索用到的同龄孤儿照删。
+/// 孤儿清理（这里用 3 天 TTL 的手动 GC 模拟）不删；同一请求里被 `deleted_blobs` 排除的、
+/// 没被检索用到的同龄孤儿照删。
 #[tokio::test]
 async fn retrieval_by_added_blobs_keeps_orphans_alive() {
     let env = Env::new(|_| {}).await;
@@ -460,14 +461,24 @@ async fn retrieval_by_added_blobs_keeps_orphans_alive() {
     env.age_blobs(5).await;
     let hit = env
         .api()
-        .retrieve("adhoc handler request", None, used.clone(), vec![])
+        .retrieve(
+            "adhoc handler request",
+            None,
+            concat(&idle, &used),
+            idle.clone(),
+        )
         .await
         .unwrap();
     assert!(hit.formatted_retrieval.contains("adhoc/mod_"));
     // 刷新在后台：等到 3 天 TTL 的预演只剩没被用到的两个。
     let mut expired = 0;
     for _ in 0..250 {
-        expired = env.admin().run_gc(3, true, 1000).await.unwrap().expired_blobs;
+        expired = env
+            .admin()
+            .run_gc(3, true, 1000)
+            .await
+            .unwrap()
+            .expired_blobs;
         if expired == 2 {
             break;
         }

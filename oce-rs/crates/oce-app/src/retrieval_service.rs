@@ -4,6 +4,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,7 @@ const SYNC_EMBED_BLOB_BATCH: usize = 32;
 /// 一小时内刷新过的不再写，绝大多数查缺请求只多一条只读查询、不开写事务。
 const SEEN_REFRESH_AFTER_SECS: i64 = 3600;
 /// 检索带 `added_blobs` 时刷新 `last_seen` 的节流表最多记多少份名单（超出清空重记，最坏多核对一次）。
-const ADDED_SEEN_ENTRIES: usize = 64;
+const ADDED_SEEN_ENTRIES: usize = 256;
 /// checkpoint 响应里最多列出多少个缺失成员（客户端补传后，下一次 checkpoint 会列出其余的）。
 const MISSING_MEMBERS_LIMIT: i64 = 5000;
 // 超出上限时响应带 `missing_has_more`，客户端补传并等就绪后再发一次 checkpoint 取下一批。
@@ -121,8 +122,10 @@ pub struct RetrievalService {
     /// 同步嵌入同时在途的 blob 组数（`embedding.sync_group_concurrency`）。
     sync_group_concurrency: usize,
     added_cache: AddedScopeCache,
-    /// `added_blobs` 名单（按内容散列）-> 上次核对 `last_seen` 的时刻：同一份名单一小时内只核对一次。
-    added_seen: Mutex<HashMap<u64, Instant>>,
+    /// `added_blobs − deleted_blobs`（排序去重后按内容散列）-> 上次核对 `last_seen` 的时刻：同一份名单一小时内只核对一次。
+    added_seen: Arc<Mutex<HashMap<u64, Instant>>>,
+    /// 正在后台核对 `last_seen`：同一时刻只跑一个。
+    added_seen_running: Arc<AtomicBool>,
     /// 检索按 checkpoint 使用链时刷新 `last_used_at`（GC 据此不把只检索、不同步的链判为过期）。
     /// 与 GC 共用：还没写进库的使用记录 GC 同样当作在用。
     chain_usage: Arc<ChainUsageRecorder>,
@@ -168,7 +171,8 @@ impl RetrievalService {
             store_query_text,
             sync_group_concurrency,
             added_cache: AddedScopeCache::default(),
-            added_seen: Mutex::new(HashMap::new()),
+            added_seen: Arc::new(Mutex::new(HashMap::new())),
+            added_seen_running: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -282,36 +286,54 @@ impl RetrievalService {
 
     /// 检索直接用 `added_blobs` 声明的文件不在任何链里，`last_seen` 只在上传时写过：只靠 `added_blobs`
     /// 检索、从不建 checkpoint 的客户端，文件会在 `GC_ORPHAN_TTL_DAYS` 后被自动清理，之后检索静默缺结果
-    /// （没有 checkpoint 的补传提示）。这里在后台把其中已就绪、一小时内没刷新过的刷新一次；同一份名单
-    /// 一小时内只核对一次，绝大多数检索不增加数据库访问，也不等它。
-    fn refresh_added_seen(&self, added: &[String]) {
+    /// （没有 checkpoint 的补传提示）。这里在后台把其中已就绪、一小时内没刷新过的刷新一次。
+    ///
+    /// `targets` 是排序去重后的 `added − deleted`（被排除的文件不保活；名单换序不算新名单）。同一份名单一小时内
+    /// 只核对一次，同一时刻只有一个后台任务（正在跑时本次不记节流，之后的检索照样会核对）；失败放开节流位。
+    /// 极小的窗口：刷新还没落库时恰好跑完的自动清理仍可能删掉刚过期的文件（之后的检索就看不到它）。
+    fn refresh_added_seen(&self, targets: Arc<[String]>) {
+        if targets.is_empty() {
+            return;
+        }
         let key = {
             let mut hasher = DefaultHasher::new();
-            added.hash(&mut hasher);
+            targets.hash(&mut hasher);
             hasher.finish()
         };
         let now = Instant::now();
         let every = Duration::from_secs(SEEN_REFRESH_AFTER_SECS.unsigned_abs());
+        let fresh = self
+            .added_seen
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .is_some_and(|at| now.saturating_duration_since(*at) < every);
+        if fresh || self.added_seen_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
         {
             let mut seen = self.added_seen.lock().unwrap_or_else(|p| p.into_inner());
-            if seen
-                .get(&key)
-                .is_some_and(|at| now.saturating_duration_since(*at) < every)
-            {
-                return;
-            }
             if seen.len() >= ADDED_SEEN_ENTRIES {
                 seen.clear();
             }
             seen.insert(key, now);
         }
         let (lookup, uow_factory) = (self.lookup.clone(), self.uow_factory.clone());
-        let names = added.to_vec();
+        let (seen, running) = (self.added_seen.clone(), self.added_seen_running.clone());
         tokio::spawn(async move {
+            /// 任务结束（含 panic）时放开「正在跑」。
+            struct Release(Arc<AtomicBool>);
+            impl Drop for Release {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _release = Release(running);
             if let Err(error) =
-                touch_stale_seen(lookup.as_ref(), uow_factory.as_ref(), &names).await
+                touch_stale_seen(lookup.as_ref(), uow_factory.as_ref(), &targets).await
             {
-                warn!(%error, "刷新检索名单里 blob 的 last_seen 失败（不影响检索结果）");
+                seen.lock().unwrap_or_else(|p| p.into_inner()).remove(&key);
+                warn!(%error, "刷新检索名单里 blob 的 last_seen 失败（下一次检索再试，不影响检索结果）");
             }
         });
     }
@@ -404,7 +426,13 @@ impl RetrievalService {
         }
         let scope = self.resolve_scope(checkpoint_id, added, deleted).await?;
         if !added.is_empty() {
-            self.refresh_added_seen(added);
+            // 没有 checkpoint 时工作集就是排序去重后的 added − deleted，直接复用。
+            let targets: Arc<[String]> = if checkpoint_id.is_some_and(|c| !c.is_empty()) {
+                merge_scope(&[], added, deleted).into()
+            } else {
+                scope.clone()
+            };
+            self.refresh_added_seen(targets);
         }
         // 取一次栈快照：热改换栈不影响本次请求。
         let stack = self.runtime.stack();

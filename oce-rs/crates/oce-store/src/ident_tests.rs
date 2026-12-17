@@ -447,11 +447,11 @@ async fn incremental_sync_does_not_repeat_existing_content() {
 }
 
 /// 删掉大量 chunk 而没有新写入（最大 id 不变，走「水位 = 指纹」分支）时，残留条目超过
-/// 「chunk 数 × 1.25 + 1000」就整体重建，没超过不重建；开始监听之前的同步不做这种整理。
+/// 「chunk 数 × 1.25 + 1000」就整体重建，恰好等于不重建；开始监听之前的同步不做这种整理。
 #[tokio::test]
 async fn stale_entries_trigger_rebuild_without_new_rows() {
     let pool = sqlite_pool().await;
-    let files: Vec<(String, String)> = (0..11_500)
+    let files: Vec<(String, String)> = (0..1_300)
         .map(|i| {
             (
                 format!("s/F{i}.java"),
@@ -462,7 +462,7 @@ async fn stale_entries_trigger_rebuild_without_new_rows() {
     let names = seed(&pool, "stale", 0, &files).await;
     let store = SqlIdentSearchStore::new(pool.clone());
     store.sync_now().await.unwrap();
-    assert_eq!(sig_entries(&pool).await, 11_500);
+    assert_eq!(sig_entries(&pool).await, 1_300);
     let factory = SqlUnitOfWorkFactory::new(pool.clone());
     let delete = |range: std::ops::Range<usize>| {
         let (factory, names) = (&factory, &names);
@@ -473,25 +473,80 @@ async fn stale_entries_trigger_rebuild_without_new_rows() {
         }
     };
 
-    // 删前 2000 个（连同不再被引用的 chunk）：最后几行还在，MAX(id) 不变。
-    // 9500 × 1.25 + 1000 = 12875 ≥ 11500，不重建。
-    delete(0..2_000).await;
+    // 删前 1060 个（连同不再被引用的 chunk）：最后几行还在，MAX(id) 不变。剩 240：240 + 60 + 1000 = 1300，不重建。
+    delete(0..1_060).await;
     store.sync_now().await.unwrap();
-    assert_eq!(sig_entries(&pool).await, 11_500);
+    assert_eq!(sig_entries(&pool).await, 1_300);
 
-    // 再删 1500 个：8000 × 1.25 + 1000 = 11000 < 11500（旧的 2 倍阈值 17000 不会触发）。
-    delete(2_000..3_500).await;
+    // 再删 1 个，剩 239：239 + 59 + 1000 = 1298 < 1300（旧的 2 倍阈值 1478 不会触发）。
+    delete(1_060..1_061).await;
     store.sync_before_listen().await.unwrap();
-    assert_eq!(sig_entries(&pool).await, 11_500, "监听前的同步不整理");
+    assert_eq!(sig_entries(&pool).await, 1_300, "监听前的同步不整理");
     store.sync_now().await.unwrap();
-    assert_eq!(sig_entries(&pool).await, 8_000, "超过阈值应重建");
+    assert_eq!(sig_entries(&pool).await, 239, "超过阈值应重建");
 
     let recall = store
-        .search_ident(&terms(&["qzstale11250"]), &names[3_500..], 5, 2)
+        .search_ident(&terms(&["qzstale1250"]), &names[1_061..], 5, 2)
         .await
         .unwrap();
     assert!(recall.index_pending.is_none());
-    assert_eq!(paths(&recall.hits), vec!["s/F11250.java"]);
+    assert_eq!(paths(&recall.hits), vec!["s/F1250.java"]);
+}
+
+/// 整体重建做到一半（新一代已写出部分段、还没切换）时扫描只看旧一代：新旧同时可见会重复计数、挤掉候选名额。
+/// 进程在切换前退出留下的半成品，下一次同步开头清掉。这里用复制段与列、写入标记模拟做了一半的新一代。
+#[tokio::test]
+async fn half_built_generation_is_ignored_and_cleaned_up() {
+    let pool = sqlite_pool().await;
+    let names = seed(
+        &pool,
+        "gen",
+        0,
+        &[
+            ("g/A.java".to_owned(), "class A { QzGenMarker a; }".to_owned()),
+            ("g/B.java".to_owned(), "class B { int other; }".to_owned()),
+        ],
+    )
+    .await;
+    let store = SqlIdentSearchStore::new(pool.clone());
+    store.sync_now().await.unwrap();
+    let stride = i64::try_from(crate::ident_rank::SIG_BITS_N).unwrap();
+    let DbPool::Sqlite(p) = &pool else {
+        unreachable!()
+    };
+    for sql in [
+        "INSERT INTO ident_sig_segs (seg_id, n, hashes) SELECT seg_id + 100, n, hashes FROM ident_sig_segs"
+            .to_owned(),
+        format!(
+            "INSERT INTO ident_sig_cols (ck, bits) SELECT ck + 100 * {stride}, bits FROM ident_sig_cols"
+        ),
+        "INSERT INTO ident_sig_meta (k, v) VALUES ('rebuild_from', 101)".to_owned(),
+    ] {
+        sqlx::query(&sql).execute(p).await.unwrap();
+    }
+    assert_eq!(sig_entries(&pool).await, 4);
+
+    let recall = store
+        .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert!(recall.index_pending.is_none());
+    assert_eq!(paths(&recall.hits), vec!["g/A.java"]);
+
+    // 下一次同步：做了一半的新一代与标记一起清掉，旧一代原样保留。
+    store.sync_now().await.unwrap();
+    assert_eq!(sig_entries(&pool).await, 2);
+    let marker: Option<i64> =
+        sqlx::query_scalar("SELECT v FROM ident_sig_meta WHERE k = 'rebuild_from'")
+            .fetch_optional(p)
+            .await
+            .unwrap();
+    assert_eq!(marker, None);
+    let recall = store
+        .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
+        .await
+        .unwrap();
+    assert_eq!(paths(&recall.hits), vec!["g/A.java"]);
 }
 
 /// 与暴力 grep 对照：候选数不触顶时，签名预过滤 + 验证必须与逐个 chunk 子串匹配得到同一集合（无漏判）。

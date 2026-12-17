@@ -98,6 +98,9 @@ const REBUILD_WASTE_DIV: i64 = 4;
 const REBUILD_SLACK: i64 = 1_000;
 /// 一次召回里扫描签名的最多次数（段在扫描期间被整体重建替换时重扫）。
 const SCAN_ATTEMPTS: usize = 3;
+/// 元数据键：整体重建进行中时新一代的起始段号。扫描不看段号不小于它的段（做到一半的新一代与旧一代同时可见
+/// 会重复计数、挤掉候选名额）；切换（删旧一代）与撤掉这个键在同一事务里。
+const REBUILD_FROM: &str = "rebuild_from";
 /// 默认的就绪等待上限。
 const DEFAULT_READY_WAIT: Duration = Duration::from_secs(2);
 /// 同步锁租约（秒）：持有者每处理一批就续租，进程崩溃后最多这么久被别人接管。
@@ -878,6 +881,15 @@ impl Inner {
     }
 
     async fn sync_once(&self, compact: bool) -> OceResult<usize> {
+        if let Some(from) = self.read_meta(REBUILD_FROM).await? {
+            // 上一次整体重建没走完（进程退出、出错或租约被接管）：丢掉做了一半的新一代，旧一代一直在用。
+            warn!(from, "清理未完成的标识符签名重建");
+            self.drop_segments(
+                &format!("seg_id >= {from}"),
+                &format!("ck >= {}", from.saturating_mul(COL_STRIDE)),
+            )
+            .await?;
+        }
         let fp = self.fingerprint().await?;
         // 先取行数再读内容：期间才提交的行只会让下次核对偏保守（多一次重建），不会漏。
         let rows_fp = self.count_upto(fp).await?;
@@ -1084,8 +1096,12 @@ impl Inner {
     }
 
     /// 整体重建：新段号接在现有最大段号之后，完成后才删除旧段，期间旧索引继续可用。
+    /// 已有旧一代时先记下新一代的起始段号（[`REBUILD_FROM`]），扫描在切换之前只看旧一代。
     async fn rebuild(&self, fp: i64, rows: i64) -> OceResult<usize> {
         let old_max = self.last_segment().await?.map_or(0, |(id, _)| id);
+        if old_max > 0 {
+            self.write_meta(REBUILD_FROM, old_max + 1).await?;
+        }
         let mut builder = SegBuilder::new(old_max + 1);
         let mut added = 0usize;
         let mut pending: Vec<String> = Vec::new();
@@ -1121,21 +1137,38 @@ impl Inner {
         }
         self.write_segment(&builder).await?;
         if old_max > 0 {
-            let seg_sql = format!("DELETE FROM {SEGS} WHERE seg_id <= {old_max}");
-            let col_sql = format!(
-                "DELETE FROM {COLS} WHERE ck < {}",
-                (old_max + 1) * COL_STRIDE
-            );
-            for sql in [col_sql, seg_sql] {
-                match &self.pool {
-                    DbPool::Sqlite(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
-                    DbPool::Postgres(p) => sqlx::query(&sql).execute(p).await.map(|_| ()),
-                }
-                .map_err(infra)?;
-            }
+            // 切换：删旧一代与撤掉标记在同一事务里，读者要么看到旧一代、要么看到新一代。
+            self.drop_segments(
+                &format!("seg_id <= {old_max}"),
+                &format!("ck < {}", (old_max + 1) * COL_STRIDE),
+            )
+            .await?;
         }
         self.write_state(fp, rows).await?;
         Ok(added)
+    }
+
+    /// 在一个事务里删除满足条件的段与列，并撤掉 [`REBUILD_FROM`] 标记。
+    async fn drop_segments(&self, seg_cond: &str, col_cond: &str) -> OceResult<()> {
+        let stmts = [
+            format!("DELETE FROM {COLS} WHERE {col_cond}"),
+            format!("DELETE FROM {SEGS} WHERE {seg_cond}"),
+            format!("DELETE FROM {META} WHERE k = '{REBUILD_FROM}'"),
+        ];
+        macro_rules! in_tx {
+            ($begin:expr) => {{
+                let mut tx = $begin.await.map_err(infra)?;
+                for sql in &stmts {
+                    sqlx::query(sql).execute(&mut *tx).await.map_err(infra)?;
+                }
+                tx.commit().await.map_err(infra)
+            }};
+        }
+        match &self.pool {
+            // 与本库其它写事务一致：SQLite 一开始就取写锁，不在读锁升级时撞 BUSY。
+            DbPool::Sqlite(p) => in_tx!(p.begin_with("BEGIN IMMEDIATE")),
+            DbPool::Postgres(p) => in_tx!(p.begin()),
+        }
     }
 
     /// 把一段（chunk 列表 + 全部非零列）在一个事务里 upsert 落库。
@@ -1211,9 +1244,13 @@ impl Inner {
     /// 读取查询需要的列、按位与得到候选，返回 (候选 content_hash, 每个标识符「普通分组」的命中总数)。
     /// 候选顺序：先「处理/定义」类分组，再把各标识符的普通分组轮流交错（保证每个标识符都有候选进入验证）；
     /// 命中总数不受收集上限约束，用来估计标识符有多常见（含少量误判）。
-    /// 全部段的 `(段号, 条目数)`，按段号升序。
+    /// 已发布段的 `(段号, 条目数)`，按段号升序（不含整体重建中做到一半的新一代）。
     async fn seg_list(&self) -> OceResult<Vec<(i64, usize)>> {
-        let sql = format!("SELECT seg_id, n FROM {SEGS} ORDER BY seg_id");
+        let sql = format!(
+            "SELECT seg_id, n FROM {SEGS} WHERE seg_id < COALESCE(\
+             (SELECT v FROM {META} WHERE k = '{REBUILD_FROM}'), {}) ORDER BY seg_id",
+            i64::MAX
+        );
         macro_rules! all {
             ($pool:expr) => {{
                 let rows = sqlx::query(&sql).fetch_all($pool).await.map_err(infra)?;
@@ -1233,9 +1270,9 @@ impl Inner {
         })
     }
 
-    /// 扫描签名。段列表、列与段内 hash 分几条语句读：整体重建恰好在其间删掉旧段时，读不到的列会被当成
-    /// 「这一段没有命中」而静默漏召回。读完后复核段号集合，变了（重建切换过）就重扫，最多 [`SCAN_ATTEMPTS`] 次；
-    /// 尾段条目数随增量追加变化不影响已读到的列，不触发重扫。
+    /// 扫描签名。段列表、列与段内 hash 分几条语句读：整体重建恰好在其间切换（删掉旧一代）时，读不到的列会被
+    /// 当成「这一段没有命中」而静默漏召回。读完后复核段号集合，变了就重扫，最多 [`SCAN_ATTEMPTS`] 次，仍不一致
+    /// 就报错（上层提示索引未就绪）；尾段条目数随增量追加变化不影响已读到的列，不触发重扫。
     async fn scan(
         &self,
         groups: &[Group],
@@ -1252,8 +1289,14 @@ impl Inner {
             let out = self
                 .scan_segs(&segs, groups, needle_count, shallow, depth)
                 .await?;
-            if attempt >= SCAN_ATTEMPTS || same_ids(&segs, &self.seg_list().await?) {
+            if same_ids(&segs, &self.seg_list().await?) {
                 return Ok(out);
+            }
+            if attempt >= SCAN_ATTEMPTS {
+                // 不返回可能缺段的结果：上层按「索引未就绪」明确提示，而不是静默少召回。
+                return Err(oce_core::OceError::infra(
+                    "签名段在扫描期间反复切换（整体重建中）",
+                ));
             }
             debug!(attempt, "扫描期间签名段被整体重建替换，重扫");
             attempt += 1;
