@@ -356,8 +356,7 @@ impl RetrievalService {
             let _release = Release(state.clone());
             let mut next = Some((key, targets));
             while let Some((key, names)) = next {
-                let result =
-                    touch_stale_seen(lookup.as_ref(), uow_factory.as_ref(), &names).await;
+                let result = touch_stale_seen(lookup.as_ref(), uow_factory.as_ref(), &names).await;
                 if let Err(error) = &result {
                     warn!(%error, "刷新检索名单里 blob 的 last_seen 失败（下一次检索再试，不影响检索结果）");
                 }
