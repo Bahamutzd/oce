@@ -1,9 +1,6 @@
-sha=034a14ef278b1f9101c6c10a9073fd0d29a851fd
-run_id=50027268074
-scope=oce-db,oce-config,oce-store,oce-app,oce-server
+sha=f90ffdc72cbd2bb8eddffdd4335dd13f28df3e9a
+run_id=50028797860
+scope=
 ok=0
-fmt=1
-clippy=0
-test=0
-release=0
-finished=2026-12-17T10:08:03Z
+rcs=missing
+finished=2026-12-17T10:12:49Z
