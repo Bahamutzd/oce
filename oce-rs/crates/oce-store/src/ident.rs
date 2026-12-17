@@ -1132,7 +1132,10 @@ impl Inner {
             self.refresh_lease().await?;
             self.run_in_tx(&[
                 (
-                    format!("DELETE FROM {COLS} WHERE ck >= {}", from.saturating_mul(COL_STRIDE)),
+                    format!(
+                        "DELETE FROM {COLS} WHERE ck >= {}",
+                        from.saturating_mul(COL_STRIDE)
+                    ),
                     None,
                 ),
                 (format!("DELETE FROM {SEGS} WHERE seg_id >= {from}"), None),

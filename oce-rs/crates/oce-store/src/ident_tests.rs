@@ -553,11 +553,12 @@ async fn half_built_generation_is_ignored_and_rebuilt_after_interruption() {
             .unwrap();
     assert_eq!(marker, None);
     assert_eq!(sig_entries(&pool).await, 2, "重建后只剩一份完整签名");
-    let state: Vec<(String, i64)> =
-        sqlx::query_as("SELECT k, v FROM ident_sig_meta WHERE k IN ('watermark', 'covered_rows') ORDER BY k")
-            .fetch_all(p)
-            .await
-            .unwrap();
+    let state: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT k, v FROM ident_sig_meta WHERE k IN ('watermark', 'covered_rows') ORDER BY k",
+    )
+    .fetch_all(p)
+    .await
+    .unwrap();
     assert_eq!(state.len(), 2, "水位与行数写回：{state:?}");
     let recall = store
         .search_ident(&terms(&["QzGenMarker"]), &names, 10, 2)
