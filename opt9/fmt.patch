@@ -1,0 +1,17 @@
+diff --git a/oce-rs/crates/oce-store/src/ident_tests.rs b/oce-rs/crates/oce-store/src/ident_tests.rs
+index 6c3f9c3..d6f1852 100644
+--- a/oce-rs/crates/oce-store/src/ident_tests.rs
++++ b/oce-rs/crates/oce-store/src/ident_tests.rs
+@@ -447,7 +447,11 @@ async fn stale_entries_trigger_rebuild_without_new_rows() {
+     uow.blobs().delete_many(&names[..1_200]).await.unwrap();
+     uow.commit().await.unwrap();
+     store.sync_now().await.unwrap();
+-    assert_eq!(sig_entries(&pool).await, 100, "1300 > 100 × 1.25 + 1000，应重建");
++    assert_eq!(
++        sig_entries(&pool).await,
++        100,
++        "1300 > 100 × 1.25 + 1000，应重建"
++    );
+ 
+     let recall = store
+         .search_ident(&terms(&["qzstale1250"]), &names[1_200..], 5, 2)
