@@ -41,7 +41,8 @@ static MAPPING: LazyLock<Regex> = LazyLock::new(|| {
 
 /// 查询是在找 HTTP 接口（而不是 Java interface 的实现关系）。
 pub fn asks_for_http_endpoint(query: &str) -> bool {
-    if INTERFACE_MARKERS_ZH.iter().any(|m| query.contains(m)) || has_ascii_word(query, &INTERFACE_WORDS)
+    if INTERFACE_MARKERS_ZH.iter().any(|m| query.contains(m))
+        || has_ascii_word(query, &INTERFACE_WORDS)
     {
         return false;
     }
@@ -122,7 +123,8 @@ fn mapped_method_has_body(after: &str) -> Option<bool> {
             break;
         }
         i += 1;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
         {
             i += 1;
         }
