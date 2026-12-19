@@ -52,14 +52,35 @@ const MAPPING_ANNOTATIONS: [&str; 11] = [
 /// 声明里出现这些关键字说明是类型声明（类、接口、枚举、record），不是方法。
 const TYPE_KEYWORDS: [&str; 4] = ["class", "interface", "enum", "record"];
 
-/// 查询是在找 HTTP 接口（而不是 Java interface 的实现关系）。像路径的词（含 `/`、`\` 或带扩展名）先去掉，
-/// 「`src/api/OrderService.java` 在哪」这类文件定位不因路径里的 `api` 触发。
+/// 明确在找声明式客户端的声明（「Feign 接口声明在哪」）时不提升：客户端标记与声明标记同时出现才算，
+/// 只提到 Feign（「Feign 调用的服务端接口在哪」）仍然提升。客户端标记按子串匹配（`OrderFeignClient` 也算）。
+const CLIENT_MARKERS: [&str; 4] = ["feign", "httpexchange", "retrofit", "客户端"];
+const CLIENT_WORDS: [&str; 2] = ["client", "clients"];
+const DECLARATION_MARKERS_ZH: [&str; 3] = ["声明", "定义", "签名"];
+const DECLARATION_WORDS: [&str; 8] = [
+    "declare",
+    "declares",
+    "declared",
+    "declaration",
+    "define",
+    "defined",
+    "definition",
+    "signature",
+];
+
+/// 查询是在找 HTTP 接口（而不是 Java interface 的实现关系、也不是声明式客户端本身）。
+/// 像路径的 ASCII 片段（含 `/`、`\` 或带扩展名）先换成空格，「`src/api/OrderService.java` 在哪」不因路径里的
+/// `api` 触发，「哪个控制器处理/api/orders」里的「控制器」仍然算。
 pub fn asks_for_http_endpoint(query: &str) -> bool {
-    let text: String = query
-        .split_whitespace()
-        .filter(|t| !looks_like_path(t))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let text = mask_paths(query);
+    let lower = text.to_lowercase();
+    let wants_client_declaration = (CLIENT_MARKERS.iter().any(|m| lower.contains(m))
+        || has_ascii_word(&text, &CLIENT_WORDS))
+        && (DECLARATION_MARKERS_ZH.iter().any(|m| text.contains(m))
+            || has_ascii_word(&text, &DECLARATION_WORDS));
+    if wants_client_declaration {
+        return false;
+    }
     if STRONG_MARKERS_ZH.iter().any(|m| text.contains(m)) || has_ascii_word(&text, &STRONG_WORDS) {
         return true;
     }
@@ -68,7 +89,35 @@ pub fn asks_for_http_endpoint(query: &str) -> bool {
         && !has_ascii_word(&text, &INTERFACE_WORDS)
 }
 
+/// 把连续的 ASCII 非空白片段里像路径的（去掉两端引号、反引号、括号与标点后判断）换成空格；中文与其余内容原样保留。
+fn mask_paths(query: &str) -> String {
+    let mut out = String::with_capacity(query.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        let trimmed = run.trim_matches(|c: char| "`'\"()[]<>{},;:?!".contains(c));
+        if looks_like_path(trimmed) {
+            out.push(' ');
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for c in query.chars() {
+        if c.is_ascii() && !c.is_ascii_whitespace() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
 fn looks_like_path(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
     if token.contains('/') || token.contains('\\') {
         return true;
     }
@@ -208,6 +257,8 @@ fn mapped_method_has_body(bytes: &[u8], start: usize) -> Option<bool> {
             }
             b'{' => return saw_params.then_some(true),
             b';' => return saw_params.then_some(false),
+            // 代码状态下出现孤立的 `*/`：片段是从块注释中间切开的，前面的注解其实在注释里，放弃这次匹配。
+            b'*' if bytes.get(i + 1) == Some(&b'/') => return None,
             b'"' | b'\'' => i = skip_literal(bytes, i)?,
             b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = skip_comment(bytes, i)?,
             b if b.is_ascii_alphabetic() => {

@@ -3777,6 +3777,12 @@ fn endpoint_queries_are_recognised() {
         // 有明确的 HTTP 信号时，「实现 / implements」不再排除。
         "创建订单的 HTTP 接口实现在哪个 Controller？",
         "Which controller implements the create order endpoint?",
+        // 路径只屏蔽路径本身，相邻的中文信号保留。
+        "哪个控制器处理/api/orders？",
+        "/orders/create接口在哪里",
+        "创建订单的HTTP/REST接口",
+        // 只提到 Feign、没说要找声明：仍是在找服务端接口。
+        "Feign 调用的创建订单服务端接口在哪",
     ] {
         assert!(asks_for_http_endpoint(q), "{q}");
     }
@@ -3788,6 +3794,11 @@ fn endpoint_queries_are_recognised() {
         "OrderService interface",
         // 路径里的 api 不算。
         "src/api/OrderService.java 在哪",
+        "`api.java` 在哪里",
+        // 明确在找声明式客户端的声明。
+        "创建订单的 Feign 接口声明在哪？",
+        "OrderFeignClient 接口定义在哪里？",
+        "Which Feign client declares the create order API?",
     ] {
         assert!(!asks_for_http_endpoint(q), "{q}");
     }
@@ -3817,6 +3828,8 @@ fn handler_detection_tells_controllers_from_declarative_clients() {
         "web/OrderResource.java",
         "    @POST\n    // 创建\n    @Path(\"/orders\")\n    public Response create(@QueryParam(\"q(x)\") String q) throws IOException {\n"
     ));
+    // 片段从块注释中间切开：注解其实在注释里，不算。
+    assert!(!handler(" * @GetMapping(\"/old\")\n */\npublic void helper() {}"));
     // 注释掉的注解、块注释与字符串里的注解都不算。
     assert!(!handler(
         "// @PostMapping(\"/old\")\npublic void helper() {}"
@@ -3950,9 +3963,65 @@ async fn pipeline_promotes_handlers_only_when_rerank_scored() {
     ] {
         assert_eq!(run(reranker, 0).await[0], ORDER_FEIGN);
     }
-    // 补足项（模型淘汰、按融合顺序补回的 Controller）不参与提升，留在模型幸存者之后。
-    let only_feign = scripted(vec![(ORDER_FEIGN, 0.996), (ORDER_DTO, 0.995)]);
+    // 补足项（模型淘汰、按融合顺序补回的 Controller）不参与提升，留在模型幸存者之后：
+    // 补回的分数封顶为最后一个幸存者的 0.897，落在打平窗口内，提升放错位置就会把它提到 Feign 前面。
+    let only_feign = scripted(vec![(ORDER_FEIGN, 0.898), (ORDER_DTO, 0.897)]);
     let kept = run(Arc::new(only_feign), 4).await;
     assert_eq!(&kept[..2], &[ORDER_FEIGN, ORDER_DTO]);
     assert!(kept.contains(&PORTAL_CTRL.to_owned()));
+}
+
+/// 拆分重排时按最终采用的结果判断是否带模型分数：合并结果、原问题已评分而某个子问题未评分（采用原问题）都提升；
+/// 原问题两次都未评分（回退融合顺序）不提升。
+#[tokio::test]
+async fn split_rerank_promotes_handlers_by_the_adopted_result() {
+    let q = "`PortalOrderController` 和 `OrderController` 里创建订单的接口在哪里";
+    let subs = oce_intent::split_target_queries(q).expect("两个代码线索的问题应当拆分");
+    let recall: Vec<SearchHit> = ORDER_RERANK
+        .iter()
+        .enumerate()
+        .map(|(i, (p, _))| order_hit(p, 0.900 - 0.001 * i as f64))
+        .collect();
+    let run = |reranker: Arc<dyn Reranker>| {
+        let recall = recall.clone();
+        async move {
+            let mut h = deps_with(
+                FakeStore {
+                    default: recall,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            h.deps.reranker = reranker;
+            let pipeline = RetrievalPipeline::new(h.deps, settings(), false)
+                .with_rerank_split_targets(true)
+                .with_rerank_split_reserve(0);
+            let blobs = all_blobs(&[PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN, ORDER_DTO, ORDER_IMPL]);
+            let out = pipeline
+                .search_with_intent(q, &blobs, QueryIntent::Feature)
+                .await
+                .unwrap();
+            assert!(out.audit.segments.split_queries >= 2, "应当走拆分重排");
+            hit_paths(out.hits)
+        }
+    };
+    let scripted = || {
+        let mut tables = vec![(q, ORDER_RERANK.to_vec())];
+        tables.extend(subs.iter().map(|s| (s.as_str(), ORDER_RERANK.to_vec())));
+        ScriptedReranker::new(tables)
+    };
+    // 各路都评分：合并结果，在原问题幸存者里提升。
+    let merged = run(Arc::new(ExplicitReporting(Arc::new(scripted())))).await;
+    assert_eq!(&merged[..3], &[PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN]);
+    // 某个子问题显式未评分：采用原问题的评分结果，照样提升。
+    let mut sub_unscored = scripted();
+    sub_unscored.passthrough = vec![subs[0].clone()];
+    let original = run(Arc::new(ExplicitReporting(Arc::new(sub_unscored)))).await;
+    assert_eq!(&original[..3], &[PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN]);
+    // 原问题未评分：回退再调一次原问题仍未评分，保持融合顺序。
+    let mut original_unscored = scripted();
+    original_unscored.passthrough = vec![q.to_owned()];
+    let fused = run(Arc::new(ExplicitReporting(Arc::new(original_unscored)))).await;
+    assert_eq!(fused[0], ORDER_FEIGN);
 }
