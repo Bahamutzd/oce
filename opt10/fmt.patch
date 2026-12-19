@@ -1,0 +1,115 @@
+diff --git a/oce-rs/crates/oce-retrieval/src/endpoints.rs b/oce-rs/crates/oce-retrieval/src/endpoints.rs
+index 7bb86a1..79c6f03 100644
+--- a/oce-rs/crates/oce-retrieval/src/endpoints.rs
++++ b/oce-rs/crates/oce-retrieval/src/endpoints.rs
+@@ -41,7 +41,8 @@ static MAPPING: LazyLock<Regex> = LazyLock::new(|| {
+ 
+ /// 查询是在找 HTTP 接口（而不是 Java interface 的实现关系）。
+ pub fn asks_for_http_endpoint(query: &str) -> bool {
+-    if INTERFACE_MARKERS_ZH.iter().any(|m| query.contains(m)) || has_ascii_word(query, &INTERFACE_WORDS)
++    if INTERFACE_MARKERS_ZH.iter().any(|m| query.contains(m))
++        || has_ascii_word(query, &INTERFACE_WORDS)
+     {
+         return false;
+     }
+@@ -122,7 +123,8 @@ fn mapped_method_has_body(after: &str) -> Option<bool> {
+             break;
+         }
+         i += 1;
+-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
++        while i < bytes.len()
++            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+         {
+             i += 1;
+         }
+diff --git a/oce-rs/crates/oce-retrieval/tests/retrieval.rs b/oce-rs/crates/oce-retrieval/tests/retrieval.rs
+index 1e69d9a..a3aca6b 100644
+--- a/oce-rs/crates/oce-retrieval/tests/retrieval.rs
++++ b/oce-rs/crates/oce-retrieval/tests/retrieval.rs
+@@ -3741,15 +3741,33 @@ fn order_candidates() -> Vec<SearchHit> {
+     vec![
+         java_hit(ORDER_FEIGN, FEIGN_CREATE, 0.996),
+         java_hit(PORTAL_CTRL, PORTAL_CREATE, 0.995),
+-        java_hit(ORDER_CTRL, &PORTAL_CREATE.replace("portalOrderService", "orderService"), 0.994),
+-        java_hit(ORDER_DTO, "public class OrderCreateRequestDTO {\n    private String id;\n}", 0.991),
+-        java_hit(ORDER_IMPL, "public String create(OrderCreateRequestDTO dto) {\n    return save(dto);\n}", 0.990),
++        java_hit(
++            ORDER_CTRL,
++            &PORTAL_CREATE.replace("portalOrderService", "orderService"),
++            0.994,
++        ),
++        java_hit(
++            ORDER_DTO,
++            "public class OrderCreateRequestDTO {\n    private String id;\n}",
++            0.991,
++        ),
++        java_hit(
++            ORDER_IMPL,
++            "public String create(OrderCreateRequestDTO dto) {\n    return save(dto);\n}",
++            0.990,
++        ),
+     ]
+ }
+ 
+ #[test]
+ fn endpoint_queries_are_recognised() {
+-    for q in ["创建订单的接口", "创建订单API在哪", "创建订单的 Controller", "create order api", "订单相关的路由"] {
++    for q in [
++        "创建订单的接口",
++        "创建订单API在哪",
++        "创建订单的 Controller",
++        "create order api",
++        "订单相关的路由",
++    ] {
+         assert!(asks_for_http_endpoint(q), "{q}");
+     }
+     for q in [
+@@ -3775,21 +3793,30 @@ fn handler_detection_tells_controllers_from_declarative_clients() {
+     let jaxrs = "    @POST\n    // 创建\n    @Path(\"/orders\")\n    public Response create(@QueryParam(\"q(x)\") String q) throws IOException {\n";
+     assert!(defines_http_handler("web/OrderResource.java", jaxrs));
+     // 方法签名被切到下一个片段：判断不了，不算。
+-    assert!(!defines_http_handler(PORTAL_CTRL, "    @PostMapping(\"/create\")\n    @Operation(summary = \"创建订单\")\n    public SimpleResult<String> create(@Valid"));
++    assert!(!defines_http_handler(
++        PORTAL_CTRL,
++        "    @PostMapping(\"/create\")\n    @Operation(summary = \"创建订单\")\n    public SimpleResult<String> create(@Valid"
++    ));
+     // 只认 Java 文件。
+     assert!(!defines_http_handler("web/order.ts", PORTAL_CREATE));
+ }
+ 
+ #[test]
+ fn handlers_move_ahead_only_within_the_tied_head() {
+-    let ordered = |hits: Vec<SearchHit>| -> Vec<String> {
+-        hits.into_iter().map(|h| h.path).collect()
+-    };
++    let ordered =
++        |hits: Vec<SearchHit>| -> Vec<String> { hits.into_iter().map(|h| h.path).collect() };
+     let out = promote_http_handlers("创建订单的接口", order_candidates(), source_priority_factor);
+     // 头部（与第一名相差 ≤ 0.005，含 0.991）里两个 Controller 挪到最前、彼此按分数；其余保持原相对顺序；0.990 在头部之外不动。
+-    assert_eq!(ordered(out), vec![PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN, ORDER_DTO, ORDER_IMPL]);
++    assert_eq!(
++        ordered(out),
++        vec![PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN, ORDER_DTO, ORDER_IMPL]
++    );
+     // 不是在问接口：不动。
+-    let out = promote_http_handlers("订单创建的实现逻辑", order_candidates(), source_priority_factor);
++    let out = promote_http_handlers(
++        "订单创建的实现逻辑",
++        order_candidates(),
++        source_priority_factor,
++    );
+     assert_eq!(ordered(out), ordered(order_candidates()));
+     // 模型明确拉开差距（超出打平窗口）：不动。
+     let mut spread = order_candidates();
+@@ -3817,7 +3844,10 @@ async fn pipeline_promotes_handlers_only_when_rerank_scored() {
+             h.deps.reranker = reranker;
+             let pipeline = RetrievalPipeline::new(h.deps, settings(), false);
+             let blobs = all_blobs(&[PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN, ORDER_DTO, ORDER_IMPL]);
+-            let out = pipeline.search_with_intent(q, &blobs, QueryIntent::Feature).await.unwrap();
++            let out = pipeline
++                .search_with_intent(q, &blobs, QueryIntent::Feature)
++                .await
++                .unwrap();
+             out.hits.into_iter().map(|h| h.path).collect::<Vec<_>>()
+         }
+     };

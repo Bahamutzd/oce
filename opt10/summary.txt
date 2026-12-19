@@ -1,0 +1,40 @@
+1:===== [fmt] cargo fmt --all --check
+111:===== [fmt] exit=1 (2s)
+112:===== [clippy] cargo clippy -p oce-retrieval -p oce-config -p oce-providers -p oce-app --all-targets --locked -- -D warnings
+668:===== [clippy] exit=0 (68s)
+669:===== [test] cargo test -p oce-retrieval -p oce-config -p oce-providers -p oce-app --locked --no-fail-fast
+944:test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.60s
+968:test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.57s
+976:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+984:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+999:test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.48s
+1007:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+1017:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.91s
+1027:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+1039:test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s
+1049:test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.78s
+1056:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+1067:test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.15s
+1076:test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+1085:test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+1093:test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+1130:test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1341:test result: ok. 205 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.57s
+1353:test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1366:test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+1400:test pipeline_promotes_handlers_only_when_rerank_scored ... FAILED
+1405:test result_does_not_depend_on_candidate_input_order ... ok
+1444:failures:
+1446:---- pipeline_promotes_handlers_only_when_rerank_scored stdout ----
+1448:thread 'pipeline_promotes_handlers_only_when_rerank_scored' (10636) panicked at crates/oce-retrieval/tests/retrieval.rs:3832:5:
+1455:failures:
+1458:test result: FAILED. 71 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+1460:error: test failed, to rerun pass `-p oce-retrieval --test retrieval`
+1465:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1471:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1477:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1483:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+1485:error: 1 target failed:
+1487:===== [test] exit=101 (112s)
+1488:===== [release] cargo build --release --locked --bin oce --bin oce-fake-model
+1820:===== [release] exit=0 (201s)

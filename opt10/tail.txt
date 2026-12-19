@@ -1,0 +1,400 @@
+test split_rerank_judges_the_confidence_floor_on_real_scores ... ok
+test split_rerank_is_skipped_for_llm_rerank_and_translate_mode ... ok
+test split_rerank_falls_back_to_single_query_when_a_sub_query_fails ... ok
+test split_rerank_keeps_the_degraded_path_when_the_original_query_fails ... ok
+test split_rerank_keeps_sub_results_whose_scores_equal_the_input ... ok
+test split_rerank_lets_the_original_query_decide_the_order ... ok
+test split_rerank_is_inert_without_multiple_strong_targets ... ok
+test split_rerank_reserves_each_sub_query_top_candidates ... ok
+test split_rerank_stops_waiting_once_a_sub_query_fails ... ok
+test split_reserve_evicts_surplus_chunks_before_single_chunk_files ... ok
+test split_reserve_does_not_evict_counted_identifier_members ... ok
+test split_reserve_evicts_the_latest_chunk_of_a_full_file ... ok
+test split_reserve_fills_in_at_its_merged_position ... ok
+test split_rerank_keeps_the_general_query_hit_stable ... ok
+test top_n_reserve_protects_counted_members_when_reselecting ... ok
+test top_n_reserve_skips_selected_and_fills_the_missing_handler ... ok
+test translate_mode_skips_ascii_and_keeps_first_line ... ok
+test translate_mode_appends_english_hint_to_rerank_query ... ok
+test usage_intent_spreads_across_files ... ok
+test translate_mode_hint_reaches_rerank_in_path_branch_too ... ok
+test weighted_rrf_fusion_ranks_shared_hits_first ... ok
+test split_rerank_lets_the_original_query_take_the_last_quota ... ok
+
+failures:
+
+---- pipeline_promotes_handlers_only_when_rerank_scored stdout ----
+
+thread 'pipeline_promotes_handlers_only_when_rerank_scored' (10636) panicked at crates/oce-retrieval/tests/retrieval.rs:3832:5:
+assertion `left == right` failed
+  left: ["base/service/OrderFeignClient.java", "api/portal/web/PortalOrderController.java", "service-order/web/OrderController.java"]
+ right: ["api/portal/web/PortalOrderController.java", "service-order/web/OrderController.java", "base/service/OrderFeignClient.java"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    pipeline_promotes_handlers_only_when_rerank_scored
+
+test result: FAILED. 71 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
+
+error: test failed, to rerun pass `-p oce-retrieval --test retrieval`
+   Doc-tests oce_app
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_config
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_providers
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests oce_retrieval
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 1 target failed:
+    `-p oce-retrieval --test retrieval`
+===== [test] exit=101 (112s)
+===== [release] cargo build --release --locked --bin oce --bin oce-fake-model
+ Downloading crates ...
+  Downloaded block-buffer v0.12.2
+  Downloaded ctrlc v3.5.4
+  Downloaded const-oid v0.10.3
+  Downloaded crypto-common v0.2.2
+  Downloaded ref-cast-impl v1.0.27
+  Downloaded powerfmt v0.2.1
+  Downloaded symlink v0.1.0
+  Downloaded time-core v0.1.7
+  Downloaded matchers v0.2.0
+  Downloaded dyn-clone v1.0.20
+  Downloaded utf8-zero v0.8.1
+  Downloaded thread_local v1.1.10
+  Downloaded num-conv v0.1.0
+  Downloaded same-file v1.0.6
+  Downloaded ref-cast v1.0.27
+  Downloaded tracing-serde v0.2.0
+  Downloaded inotify-sys v0.1.8
+  Downloaded notify-types v2.1.0
+  Downloaded tracing-log v0.2.0
+  Downloaded crossbeam-channel v0.5.17
+  Downloaded pastey v0.2.3
+  Downloaded schemars_derive v1.2.3
+  Downloaded walkdir v2.5.1
+  Downloaded nu-ansi-term v0.50.3
+  Downloaded inotify v0.11.5
+  Downloaded time-macros v0.2.25
+  Downloaded digest v0.11.3
+  Downloaded hybrid-array v0.4.15
+  Downloaded serde_derive_internals v0.30.0
+  Downloaded tracing-appender v0.2.5
+  Downloaded deranged v0.5.9
+  Downloaded sha2 v0.11.3
+  Downloaded sharded-slab v0.1.7
+  Downloaded unicode-general-category v1.1.0
+  Downloaded notify v8.2.1
+  Downloaded schemars v1.2.3
+  Downloaded ureq-proto v0.7.2
+  Downloaded jiff-core v1.1.1
+  Downloaded time v0.3.45
+  Downloaded ureq v3.6.0
+  Downloaded tracing-subscriber v0.3.23
+  Downloaded nix v0.32.0
+  Downloaded jiff v1.1.1
+  Downloaded rmcp v3.12.1
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.17
+   Compiling serde v1.0.229
+   Compiling libc v0.2.191
+   Compiling cc v1.13.0
+   Compiling serde_core v1.0.229
+   Compiling version_check v0.9.5
+   Compiling syn v3.0.10
+   Compiling cfg-if v1.0.5
+   Compiling syn v2.0.119
+   Compiling pin-project-lite v0.2.19
+   Compiling log v0.4.35
+   Compiling memchr v2.8.4
+   Compiling generic-array v0.14.7
+   Compiling tree-sitter-language v0.1.7
+   Compiling bytes v1.12.2
+   Compiling autocfg v1.5.1
+   Compiling zmij v1.0.23
+   Compiling once_cell v1.21.4
+   Compiling itoa v1.0.19
+   Compiling errno v0.3.15
+   Compiling futures-core v0.3.34
+   Compiling signal-hook-registry v1.4.9
+   Compiling mio v1.2.5
+   Compiling synstructure v0.14.0
+   Compiling socket2 v0.6.5
+   Compiling icu_normalizer_data v2.1.1
+   Compiling icu_properties_data v2.1.2
+   Compiling ring v0.17.14
+   Compiling futures-sink v0.3.34
+   Compiling stable_deref_trait v1.2.1
+   Compiling serde_derive v1.0.229
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling displaydoc v0.2.7
+   Compiling tokio-macros v2.7.2
+   Compiling tracing-attributes v0.1.31
+   Compiling zerofrom v0.1.8
+   Compiling tokio v1.54.1
+   Compiling yoke v0.8.4
+   Compiling tracing-core v0.1.36
+   Compiling thiserror v2.0.21
+   Compiling zerovec v0.11.9
+   Compiling smallvec v1.16.6
+   Compiling num-traits v0.2.19
+   Compiling subtle v2.6.1
+   Compiling tracing v0.1.44
+   Compiling thiserror-impl v2.0.21
+   Compiling futures-macro v0.3.34
+   Compiling futures-channel v0.3.34
+   Compiling slab v0.4.12
+   Compiling serde_json v1.0.157
+   Compiling typenum v1.20.1
+   Compiling futures-io v0.3.34
+   Compiling futures-task v0.3.34
+   Compiling futures-util v0.3.34
+   Compiling percent-encoding v2.3.2
+   Compiling parking_lot_core v0.9.12
+   Compiling tinystr v0.8.5
+   Compiling writeable v0.6.4
+   Compiling litemap v0.8.3
+   Compiling icu_locale_core v2.1.1
+   Compiling crypto-common v0.1.7
+   Compiling block-buffer v0.10.4
+   Compiling potential_utf v0.1.6
+   Compiling zerotrie v0.2.5
+   Compiling crossbeam-utils v0.8.23
+   Compiling icu_collections v2.1.1
+   Compiling digest v0.10.7
+   Compiling icu_provider v2.1.1
+   Compiling form_urlencoded v1.2.3
+   Compiling getrandom v0.2.17
+   Compiling equivalent v1.0.3
+   Compiling zeroize v1.9.2
+   Compiling vcpkg v0.2.15
+   Compiling pkg-config v0.3.34
+   Compiling rustls-pki-types v1.16.0
+   Compiling icu_properties v2.1.2
+   Compiling icu_normalizer v2.1.1
+   Compiling hashbrown v0.17.2
+   Compiling zerocopy v0.8.66
+   Compiling utf_types v1.0.0
+   Compiling utf8_iter v1.1.0
+   Compiling indexmap v2.14.2
+   Compiling idna_adapter v1.2.1
+   Compiling zerocopy-derive v0.8.66
+   Compiling untrusted v0.9.0
+   Compiling scopeguard v1.2.0
+   Compiling cpufeatures v0.2.17
+   Compiling foldhash v0.2.0
+   Compiling iana-time-zone v0.1.65
+   Compiling chrono v0.4.45
+   Compiling sha2 v0.10.9
+   Compiling lock_api v0.4.14
+   Compiling idna v1.1.0
+   Compiling either v1.19.0
+   Compiling rustls v0.23.48
+   Compiling ryu v1.0.23
+   Compiling url v2.5.9
+   Compiling getrandom v0.4.4
+   Compiling webpki-roots v1.0.12
+   Compiling foldhash v0.1.5
+   Compiling allocator-api2 v0.2.22
+   Compiling rustls-webpki v0.103.17
+   Compiling hex v0.4.3
+   Compiling hashbrown v0.15.5
+   Compiling parking_lot v0.12.5
+   Compiling serde_urlencoded v0.7.1
+   Compiling async-trait v0.1.92
+   Compiling parking v2.2.1
+   Compiling heck v0.5.0
+   Compiling crc-catalog v2.5.0
+   Compiling crc v3.4.0
+   Compiling event-listener v5.4.2
+   Compiling ppv-lite86 v0.2.21
+   Compiling tokio-stream v0.1.19
+   Compiling webpki-roots v0.26.11
+   Compiling crossbeam-queue v0.3.14
+   Compiling uuid v1.26.1
+   Compiling futures-intrusive v0.5.0
+   Compiling hashlink v0.10.0
+   Compiling rand_core v0.6.4
+   Compiling libsqlite3-sys v0.30.1
+   Compiling futures-executor v0.3.34
+   Compiling http v1.6.0
+   Compiling base64 v0.22.1
+   Compiling tinyvec v1.13.3
+   Compiling bitflags v2.13.2
+   Compiling http-body v1.1.0
+   Compiling unicode-normalization v0.1.26
+   Compiling sqlx-core v0.8.6
+   Compiling rand_chacha v0.3.1
+   Compiling oce-core v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-core)
+   Compiling atoi v2.0.0
+   Compiling hmac v0.12.1
+   Compiling spin v0.9.9
+   Compiling unicode-bidi v0.3.18
+   Compiling dotenvy v0.15.7
+   Compiling unicode-properties v0.1.5
+   Compiling stringprep v0.1.5
+   Compiling flume v0.11.1
+   Compiling hkdf v0.12.4
+   Compiling rand v0.8.8
+   Compiling md-5 v0.10.6
+   Compiling tower-service v0.3.3
+   Compiling byteorder v1.5.1
+   Compiling home v0.5.11
+   Compiling httparse v1.10.1
+   Compiling whoami v1.6.1
+   Compiling sqlx-sqlite v0.8.6
+   Compiling sqlx-postgres v0.8.6
+   Compiling try-lock v0.2.5
+   Compiling want v0.3.2
+   Compiling sqlx-macros-core v0.8.6
+   Compiling sync_wrapper v1.0.3
+   Compiling aho-corasick v1.1.5
+   Compiling crossbeam-epoch v0.9.21
+   Compiling tower-layer v0.3.3
+   Compiling atomic-waker v1.1.2
+   Compiling crc32fast v1.5.6
+   Compiling regex-syntax v0.8.12
+   Compiling httpdate v1.0.3
+   Compiling hyper v1.13.0
+   Compiling regex-automata v0.4.19
+   Compiling sqlx-macros v0.8.6
+   Compiling http-body-util v0.1.5
+   Compiling ipnet v2.12.3
+   Compiling crossbeam-deque v0.8.8
+   Compiling simd-adler32 v0.3.10
+   Compiling base64 v0.23.1
+   Compiling adler2 v2.0.1
+   Compiling miniz_oxide v0.9.1
+   Compiling hyper-util v0.1.21
+   Compiling tower v0.5.3
+   Compiling tokio-util v0.7.20
+   Compiling rayon-core v1.13.0
+   Compiling flate2 v1.1.11
+   Compiling ahash v0.8.16
+   Compiling compression-core v0.4.34
+   Compiling rustversion v1.0.23
+   Compiling compression-codecs v0.4.49
+   Compiling oce-config v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-config)
+   Compiling futures v0.3.34
+   Compiling utf8parse v0.2.2
+   Compiling anstyle-parse v1.0.1
+   Compiling rayon v1.12.0
+   Compiling async-compression v0.4.54
+   Compiling regex v1.13.2
+   Compiling tokio-rustls v0.26.6
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling anstyle v1.0.15
+   Compiling anstyle-query v1.1.6
+   Compiling colorchoice v1.0.6
+   Compiling libm v0.2.16
+   Compiling anstream v1.0.1
+   Compiling hyper-rustls v0.27.10
+   Compiling tower-http v0.6.11
+   Compiling arc-swap v1.9.5
+   Compiling hashbrown v0.14.5
+   Compiling tree-sitter v0.25.10
+   Compiling num-integer v0.1.47
+   Compiling tree-sitter-javascript v0.25.0
+   Compiling tree-sitter-kotlin-ng v1.1.0
+   Compiling tree-sitter-lua v0.5.0
+   Compiling tree-sitter-php v0.25.2
+   Compiling tree-sitter-python v0.25.0
+   Compiling tree-sitter-ruby v0.23.1
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-scala v0.26.14
+   Compiling tree-sitter-swift v0.7.4
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling tree-sitter-bash v0.25.1
+   Compiling tree-sitter-c v0.24.2
+   Compiling tree-sitter-c-sharp v0.24.0
+   Compiling tree-sitter-cpp v0.23.4
+   Compiling tree-sitter-go v0.25.0
+   Compiling tree-sitter-html v0.23.2
+   Compiling tree-sitter-java v0.23.5
+   Compiling pulp v0.21.5
+   Compiling mime v0.3.18
+   Compiling fastrand v2.5.0
+   Compiling clap_lex v1.1.2
+   Compiling strsim v0.11.1
+   Compiling bytemuck v1.25.2
+   Compiling backon v1.7.0
+   Compiling clap_builder v4.6.10
+   Compiling num-complex v0.4.6
+   Compiling axum-core v0.5.6
+   Compiling hashlink v0.9.1
+   Compiling num-bigint v0.4.8
+   Compiling reqwest v0.12.28
+   Compiling combine v4.6.9
+   Compiling clap_derive v4.6.9
+   Compiling itertools v0.13.0
+   Compiling axum-macros v0.5.1
+   Compiling serde_path_to_error v0.1.20
+   Compiling socket2 v0.5.10
+   Compiling streaming-iterator v0.1.9
+   Compiling fallible-iterator v0.3.0
+   Compiling fallible-streaming-iterator v0.1.9
+   Compiling lazy_static v1.5.1
+   Compiling matchit v0.8.4
+   Compiling sha1_smol v1.0.1
+   Compiling powerfmt v0.2.1
+   Compiling reborrow v0.5.5
+   Compiling deranged v0.5.9
+   Compiling axum v0.8.9
+   Compiling redis v0.27.6
+   Compiling sharded-slab v0.1.7
+   Compiling clap v4.6.10
+   Compiling oce-alloc v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-alloc)
+   Compiling rusqlite v0.32.1
+   Compiling sysinfo v0.33.1
+   Compiling sqlx v0.8.6
+   Compiling oce-db v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-db)
+   Compiling oce-lexical v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-lexical)
+   Compiling oce-intent v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-intent)
+   Compiling matchers v0.2.0
+   Compiling half v2.7.1
+   Compiling tracing-serde v0.2.0
+   Compiling tracing-log v0.2.0
+   Compiling thread_local v1.1.10
+   Compiling num-conv v0.1.0
+   Compiling nu-ansi-term v0.50.3
+   Compiling time-core v0.1.7
+   Compiling time v0.3.45
+   Compiling tracing-subscriber v0.3.23
+   Compiling oce-vector v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-vector)
+   Compiling oce-retrieval v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-retrieval)
+   Compiling oce-credentials v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-credentials)
+   Compiling oce-metrics v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-metrics)
+   Compiling oce-store v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-store)
+   Compiling oce-queue v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-queue)
+   Compiling oce-chunk v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-chunk)
+   Compiling oce-providers v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-providers)
+   Compiling crossbeam-channel v0.5.17
+   Compiling oce-server v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-server)
+   Compiling symlink v0.1.0
+   Compiling oce-fake-model v0.3.1 (/home/runner/work/oce/oce/oce-rs/tools/fake-model)
+   Compiling tracing-appender v0.2.5
+   Compiling oce-app v0.3.1 (/home/runner/work/oce/oce/oce-rs/crates/oce-app)
+    Finished `release` profile [optimized] target(s) in 3m 21s
+===== [release] exit=0 (201s)
