@@ -209,6 +209,7 @@ group!(RerankSettings, "RERANK_", {
     score_precision: int(0, Some(6)),
     cache_size: int(0, Some(100_000)),
     cache_ttl_seconds: float(Bound::Ge(0.0), None),
+    char_budget: int(1_000, Some(10_000_000)),
     split_targets: boolean,
     split_reserve: int(0, Some(10)),
     timeout_seconds: float(Bound::Gt(0.0), None),
@@ -537,6 +538,7 @@ mod tests {
         assert_eq!(s.rerank.score_precision, 3);
         assert_eq!(s.rerank.cache_size, 512);
         assert_eq!(s.rerank.cache_ttl_seconds, 600.0);
+        assert_eq!(s.rerank.char_budget, 32_000);
         // 多目标问题按子问题重排默认开启，每个子问题保底前 3 名。
         assert!(s.rerank.split_targets);
         assert_eq!(s.rerank.split_reserve, 3);
@@ -544,6 +546,7 @@ mod tests {
             ("RERANK_SCORE_PRECISION", "2"),
             ("RERANK_CACHE_SIZE", "0"),
             ("RERANK_CACHE_TTL_SECONDS", "30"),
+            ("RERANK_CHAR_BUDGET", "64000"),
             ("RERANK_SPLIT_TARGETS", "false"),
             ("RERANK_SPLIT_RESERVE", "0"),
         ]))
@@ -551,6 +554,7 @@ mod tests {
         assert_eq!(s.rerank.score_precision, 2);
         assert_eq!(s.rerank.cache_size, 0);
         assert_eq!(s.rerank.cache_ttl_seconds, 30.0);
+        assert_eq!(s.rerank.char_budget, 64_000);
         assert!(!s.rerank.split_targets);
         assert_eq!(s.rerank.split_reserve, 0);
         let s = Settings::from_vars(&vars(&[

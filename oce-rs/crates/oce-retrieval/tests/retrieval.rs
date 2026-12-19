@@ -17,8 +17,8 @@ use oce_core::search::{IdentRecall, IdentTerm, PathSearchResult, ReserveGroup, S
 use oce_retrieval::selector::CoverageSelector;
 use oce_retrieval::{
     ExactRun, IDENT_PENDING_NOTICE, LLMReranker, QueryRewriter, RetrievalDeps, RetrievalPipeline,
-    RetrievalSegments, SegmentStats, format_retrieval, format_retrieval_with_notice,
-    source_priority_factor,
+    RetrievalSegments, SegmentStats, asks_for_http_endpoint, defines_http_handler,
+    format_retrieval, format_retrieval_with_notice, promote_http_handlers, source_priority_factor,
 };
 use serde_json::Value;
 
@@ -3693,4 +3693,149 @@ async fn plain_rerank_counts_unscored_from_the_explicit_report() {
     // 3. 真正未评分（Noop）仍记为未评分。
     let (_, calls, unscored) = run(Arc::new(NoopReranker) as Arc<dyn Reranker>).await;
     assert_eq!((calls, unscored), (1, 1));
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 接口提升
+// ---------------------------------------------------------------------------
+
+const PORTAL_CTRL: &str = "api/portal/web/PortalOrderController.java";
+const ORDER_CTRL: &str = "service-order/web/OrderController.java";
+const ORDER_FEIGN: &str = "base/service/OrderFeignClient.java";
+const ORDER_DTO: &str = "base/request/OrderCreateRequestDTO.java";
+const ORDER_IMPL: &str = "service-order/service/impl/OrderServiceImpl.java";
+
+const PORTAL_CREATE: &str = r#"
+    @GetMapping("/detail/{id}")
+    @Operation(summary = "订单详情(含明细)")
+    public SimpleResult<PortalOrderDetailResponse> detail(@PathVariable("id") String id) {
+        return SimpleResult.resultSuccess(portalOrderService.detail(id));
+    }
+
+    @PostMapping("/create")
+    @Operation(summary = "创建订单")
+    public SimpleResult<String> create(@Valid @RequestBody PortalOrderCreateRequest request) {
+        portalOrderService.create(request);
+        return SimpleResult.resultSuccess();
+    }
+"#;
+
+const FEIGN_CREATE: &str = r#"
+    @PostMapping("/v1.0/order/create")
+    @Operation(description = "创建订单")
+    SimpleResult<String> createRaw(@Valid @RequestBody OrderCreateRequestDTO request);
+
+    @PostMapping(value = "/v1.0/order/cancel", consumes = "application/json")
+    SimpleResult<String> cancelRaw(@Valid @RequestBody OrderCancelRequestDTO request);
+"#;
+
+fn java_hit(path: &str, content: &str, score: f64) -> SearchHit {
+    SearchHit {
+        content: content.to_owned(),
+        ..hit(path, 10, 40, score)
+    }
+}
+
+/// 「创建订单的接口」里重排给出的打平分数（取 3 位小数后）：Feign 声明第一，门户与后端 Controller 紧随其后。
+fn order_candidates() -> Vec<SearchHit> {
+    vec![
+        java_hit(ORDER_FEIGN, FEIGN_CREATE, 0.996),
+        java_hit(PORTAL_CTRL, PORTAL_CREATE, 0.995),
+        java_hit(ORDER_CTRL, &PORTAL_CREATE.replace("portalOrderService", "orderService"), 0.994),
+        java_hit(ORDER_DTO, "public class OrderCreateRequestDTO {\n    private String id;\n}", 0.991),
+        java_hit(ORDER_IMPL, "public String create(OrderCreateRequestDTO dto) {\n    return save(dto);\n}", 0.990),
+    ]
+}
+
+#[test]
+fn endpoint_queries_are_recognised() {
+    for q in ["创建订单的接口", "创建订单API在哪", "创建订单的 Controller", "create order api", "订单相关的路由"] {
+        assert!(asks_for_http_endpoint(q), "{q}");
+    }
+    for q in [
+        "数据字典的缓存刷新是怎么实现的",
+        "rapid start 是什么",
+        "OrderService 接口的实现类在哪里",
+        "which class implements OrderService",
+        "OrderService interface",
+    ] {
+        assert!(!asks_for_http_endpoint(q), "{q}");
+    }
+}
+
+#[test]
+fn handler_detection_tells_controllers_from_declarative_clients() {
+    assert!(defines_http_handler(PORTAL_CTRL, PORTAL_CREATE));
+    // Feign 客户端：映射注解后是以 `;` 结尾的声明。
+    assert!(!defines_http_handler(ORDER_FEIGN, FEIGN_CREATE));
+    // 只有类头（类上的 @RequestMapping 后面是类声明）。
+    let header = "@RequestMapping(\"/portal/v1.0/order\")\n@RestController\n@Tag(name = \"前台门户订单\")\npublic class PortalOrderController {\n";
+    assert!(!defines_http_handler(PORTAL_CTRL, header));
+    // JAX-RS、带注释、参数里带括号的字符串。
+    let jaxrs = "    @POST\n    // 创建\n    @Path(\"/orders\")\n    public Response create(@QueryParam(\"q(x)\") String q) throws IOException {\n";
+    assert!(defines_http_handler("web/OrderResource.java", jaxrs));
+    // 方法签名被切到下一个片段：判断不了，不算。
+    assert!(!defines_http_handler(PORTAL_CTRL, "    @PostMapping(\"/create\")\n    @Operation(summary = \"创建订单\")\n    public SimpleResult<String> create(@Valid"));
+    // 只认 Java 文件。
+    assert!(!defines_http_handler("web/order.ts", PORTAL_CREATE));
+}
+
+#[test]
+fn handlers_move_ahead_only_within_the_tied_head() {
+    let ordered = |hits: Vec<SearchHit>| -> Vec<String> {
+        hits.into_iter().map(|h| h.path).collect()
+    };
+    let out = promote_http_handlers("创建订单的接口", order_candidates(), source_priority_factor);
+    // 头部（与第一名相差 ≤ 0.005，含 0.991）里两个 Controller 挪到最前、彼此按分数；其余保持原相对顺序；0.990 在头部之外不动。
+    assert_eq!(ordered(out), vec![PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN, ORDER_DTO, ORDER_IMPL]);
+    // 不是在问接口：不动。
+    let out = promote_http_handlers("订单创建的实现逻辑", order_candidates(), source_priority_factor);
+    assert_eq!(ordered(out), ordered(order_candidates()));
+    // 模型明确拉开差距（超出打平窗口）：不动。
+    let mut spread = order_candidates();
+    spread[1].score = 0.97;
+    spread[2].score = 0.96;
+    let out = promote_http_handlers("创建订单的接口", spread.clone(), source_priority_factor);
+    assert_eq!(ordered(out), ordered(spread));
+}
+
+#[tokio::test]
+async fn pipeline_promotes_handlers_only_when_rerank_scored() {
+    let q = "创建订单的接口";
+    let candidates = order_candidates();
+    let run = |reranker: Arc<dyn Reranker>| {
+        let candidates = candidates.clone();
+        async move {
+            let mut h = deps_with(
+                FakeStore {
+                    default: candidates,
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            h.deps.reranker = reranker;
+            let pipeline = RetrievalPipeline::new(h.deps, settings(), false);
+            let blobs = all_blobs(&[PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN, ORDER_DTO, ORDER_IMPL]);
+            let out = pipeline.search_with_intent(q, &blobs, QueryIntent::Feature).await.unwrap();
+            out.hits.into_iter().map(|h| h.path).collect::<Vec<_>>()
+        }
+    };
+    let table = vec![
+        (ORDER_FEIGN, 0.996),
+        (PORTAL_CTRL, 0.995),
+        (ORDER_CTRL, 0.994),
+        (ORDER_DTO, 0.991),
+        (ORDER_IMPL, 0.990),
+    ];
+    let scored = run(Arc::new(ScriptedReranker::new(vec![(q, table)])) as Arc<dyn Reranker>).await;
+    assert_eq!(&scored[..3], &[PORTAL_CTRL, ORDER_CTRL, ORDER_FEIGN]);
+    // 重排失败、退回融合顺序：分数是召回分数，不按「打平」调整，融合第一名（Feign）仍在最前。
+    let mut failing = ScriptedReranker::new(vec![]);
+    failing.failing = vec![q.to_owned()];
+    let fused = run(Arc::new(failing) as Arc<dyn Reranker>).await;
+    assert_eq!(fused[0], ORDER_FEIGN);
+    // 未启用重排（Noop）同样不调整。
+    let noop = run(Arc::new(NoopReranker) as Arc<dyn Reranker>).await;
+    assert_eq!(noop[0], ORDER_FEIGN);
 }

@@ -30,6 +30,7 @@ use tokio::sync::OnceCell;
 use tracing::{debug, info, warn};
 
 use crate::audit::RetrievalAudit;
+use crate::endpoints::promote_http_handlers;
 use crate::llm::{LLMReranker, QueryRewriter};
 use crate::ranking::{
     path_query_priority_factor, promote_symbol_endpoints, source_priority_factor,
@@ -696,6 +697,8 @@ impl RetrievalPipeline {
         let meter = RerankMeter::new();
         let docs = TextCost::of_documents(&hits);
         audit.segments.rerank_candidates = Some(hits.len());
+        // 分数来自重排模型时才能按分数判断「打平」；降级（失败、全被淘汰后回退融合顺序）时是召回分数，量纲不同。
+        let mut rerank_scored = true;
         let split = match &split_queries {
             Some(queries) => {
                 audit.segments.split_queries = queries.len();
@@ -737,6 +740,7 @@ impl RetrievalPipeline {
                     Ok(first) => (first, Vec::new()),
                     Err(error) => {
                         warn!("Rerank failed: {error}, keeping fused order");
+                        rerank_scored = false;
                         (hits, Vec::new())
                     }
                 }
@@ -745,6 +749,7 @@ impl RetrievalPipeline {
         // 候选被 min_score 全部淘汰时 API 返回空：回退到重排前的融合顺序，而不是整条查询返回空结果。
         if reranked.is_empty() && tail.is_empty() && split_extra.is_empty() {
             reranked = fused_order.clone();
+            rerank_scored = false;
         }
         audit.add_stage("rerank", elapsed_ms(t));
         meter.fill_segments(&mut audit.segments);
@@ -766,6 +771,10 @@ impl RetrievalPipeline {
         }
         if promote_intent == Some(QueryIntent::Symbol) {
             hits = promote_symbol_endpoints(query, &(self.symbol_extractor)(query), hits);
+        }
+        // LLM 重排的分数是另一种量纲、且本身已按语义判断先后，不再按结构调整。
+        if !use_llm && rerank_scored && meter.unscored.load(Ordering::Relaxed) == 0 {
+            hits = promote_http_handlers(query, hits, factor);
         }
 
         let t = Instant::now();
