@@ -134,9 +134,6 @@ EMBED_API_KEY=your_embedding_api_key_here
 # 重排结果进程内缓存条数与存活秒数（候选不变时同一问题结果逐位一致）；0 = 关闭
 # RERANK_CACHE_SIZE=512
 # RERANK_CACHE_TTL_SECONDS=600
-# 一次重排发送的文档总字符上限：候选原文合计不超过时原样发送，超过时截断长文档（保留开头）。
-# 自部署重排服务（如 llama.cpp n_ctx=32768）保持 32000；硅基流动等云端接口可调大（如 64000）
-# RERANK_CHAR_BUDGET=32000
 # 多目标问题（如「SM4 和 BCrypt 的实现在哪里」）按子问题分别重排，每个片段取最高分
 # RERANK_SPLIT_TARGETS=true
 # 每个子问题保证进入结果的前几名；0 = 不保底

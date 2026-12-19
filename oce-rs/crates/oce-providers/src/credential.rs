@@ -476,12 +476,11 @@ impl Embedder for CredentialConfiguredEmbedder {
 // Reranker
 // ---------------------------------------------------------------------------
 
-/// 取整精度、缓存与发送字符上限不随凭据变化，一律取自启动配置。
+/// 取整精度与缓存不随凭据变化，一律取自启动配置。
 fn apply_determinism(config: &mut RerankerConfig, fb: &RerankSettings) {
     config.score_precision = fb.score_precision;
     config.cache_size = fb.cache_size;
     config.cache_ttl_seconds = fb.cache_ttl_seconds;
-    config.char_budget = fb.char_budget;
 }
 
 pub struct CredentialConfiguredReranker {
@@ -586,6 +585,7 @@ impl CredentialConfiguredReranker {
         let instruct = non_empty(&fb.instruct)
             .map(str::to_owned)
             .or_else(|| default_rerank_instruction(&group.model).map(str::to_owned));
+        let defaults = RerankerConfig::new(String::new(), String::new(), group.model.clone());
         let pool = Arc::new(
             ChannelPoolReranker::new(
                 RerankPoolConfig {
@@ -593,7 +593,7 @@ impl CredentialConfiguredReranker {
                     top_n: positive_usize(group.top_n, fb.top_n),
                     min_score: group.min_score.unwrap_or(fb.min_score),
                     instruct,
-                    char_budget: fb.char_budget,
+                    char_budget: defaults.char_budget,
                     score_precision: fb.score_precision,
                     cache_size: fb.cache_size,
                     cache_ttl_seconds: fb.cache_ttl_seconds,

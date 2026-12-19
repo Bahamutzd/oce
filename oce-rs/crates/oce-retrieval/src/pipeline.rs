@@ -697,7 +697,8 @@ impl RetrievalPipeline {
         let meter = RerankMeter::new();
         let docs = TextCost::of_documents(&hits);
         audit.segments.rerank_candidates = Some(hits.len());
-        // 分数来自重排模型时才能按分数判断「打平」；降级（失败、全被淘汰后回退融合顺序）时是召回分数，量纲不同。
+        // 采用的结果是否带重排模型的分数：拆分合并 / 原问题结果一定是；单查询取最终那次调用的报告；
+        // 失败、全部被淘汰后回退融合顺序时是召回分数，量纲不同（HTTP 接口提升据此决定做不做）。
         let mut rerank_scored = true;
         let split = match &split_queries {
             Some(queries) => {
@@ -733,11 +734,14 @@ impl RetrievalPipeline {
                     .rerank_scored(&rerank_query, hits.clone(), &meter)
                     .await
                 {
-                    Ok(first) if use_llm => {
+                    Ok((first, _)) if use_llm => {
                         self.rerank_until_exhausted(&rerank_query, hits, first, &meter)
                             .await
                     }
-                    Ok(first) => (first, Vec::new()),
+                    Ok((first, scored)) => {
+                        rerank_scored = scored;
+                        (first, Vec::new())
+                    }
                     Err(error) => {
                         warn!("Rerank failed: {error}, keeping fused order");
                         rerank_scored = false;
@@ -758,6 +762,11 @@ impl RetrievalPipeline {
         // 只在子问题里幸存的候选另放在 `split_extra`，到选择阶段再按「原问题的选择尽量不动」接上。
         let filled = self.fill_to_min_keep(&fused_order, &reranked, &tail);
         let mut hits = apply_source_priority(reranked, factor);
+        // HTTP 接口提升只在模型评过分的幸存者之间按「打平」调整，紧接源码优先排序（输入须按加权分数降序）：
+        // 续评分的 tail、补足项都排在它之后；LLM 重排（另一种量纲、本身已按语义定先后）时不做。
+        if !use_llm && rerank_scored {
+            hits = promote_http_handlers(query, hits, factor);
+        }
         hits.extend(apply_source_priority(tail, factor));
         // 补足项排在所有幸存者之后，不参与源码优先重排。
         hits.extend(filled);
@@ -771,10 +780,6 @@ impl RetrievalPipeline {
         }
         if promote_intent == Some(QueryIntent::Symbol) {
             hits = promote_symbol_endpoints(query, &(self.symbol_extractor)(query), hits);
-        }
-        // LLM 重排的分数是另一种量纲、且本身已按语义判断先后，不再按结构调整。
-        if !use_llm && rerank_scored && meter.unscored.load(Ordering::Relaxed) == 0 {
-            hits = promote_http_handlers(query, hits, factor);
         }
 
         let t = Instant::now();
@@ -1094,13 +1099,13 @@ impl RetrievalPipeline {
     /// 「未评分」的观测取 reranker 显式报告的 `RerankOutcome::scored`：全部候选低于 `min_score` 的空结果、
     /// 精确召回原分数 1.0 而重排分数取整后也是 1.0，都是真实评分，不能凭「分数没变」记成未评分。
     /// 是否取整重排仍按「有没有分数被替换」判断，与此前完全相同（各实现的 `rerank_checked().hits`
-    /// 与 `rerank()` 一致，检索结果不变）。
+    /// 与 `rerank()` 一致，检索结果不变）。返回值另带这份报告，供调用方判断采用的结果是否带模型分数。
     async fn rerank_scored(
         &self,
         query: &str,
         hits: Vec<SearchHit>,
         meter: &RerankMeter,
-    ) -> OceResult<Vec<SearchHit>> {
+    ) -> OceResult<(Vec<SearchHit>, bool)> {
         let input: HashMap<HitKey, f64> =
             hits.iter().map(|h| (search_hit_key(h), h.score)).collect();
         let outcome = self.deps.reranker.rerank_checked(query, hits).await?;
@@ -1117,7 +1122,7 @@ impl RetrievalPipeline {
             }
             sort_rerank_output(&mut out);
         }
-        Ok(out)
+        Ok((out, outcome.scored))
     }
 
     /// 同 `rerank_sub_query`，另记分段观测：真正开始时记输入量（失败短路后没开始的不算），完成时记耗时（各路取最慢）。
@@ -1209,7 +1214,7 @@ impl RetrievalPipeline {
             }
             meter.sent(query, TextCost::of_documents(&residual));
             let round = match self.rerank_scored(query, residual.clone(), meter).await {
-                Ok(round) => round,
+                Ok((round, _)) => round,
                 Err(error) => {
                     warn!("Rerank continuation failed: {error}");
                     return (survivors, residual);

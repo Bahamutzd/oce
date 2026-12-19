@@ -177,9 +177,11 @@ docker compose up -d --build
 - `RERANK_SCORE_PRECISION`（默认 3）/ `RERANK_CACHE_SIZE`（默认 512，0 关闭）/ `RERANK_CACHE_TTL_SECONDS`（默认 600）：结果确定性。
   远端 rerank 分数每次有细微波动，边界候选时有时无；分数先取整到 N 位小数再排序、比较 `RERANK_MIN_SCORE`，rerank 输出同分按路径、起始行、内容哈希排；
   再加进程内 LRU 缓存（键 = 查询 + 模型 + 按序候选内容哈希），候选不变时同一问题结果逐位一致（取整消不掉跨越取整边界/阈值的抖动，缓存补上）。
-- `RERANK_CHAR_BUDGET`（默认 32000，范围 1000–10000000）：一次重排发送的文档总字符上限。候选原文合计不超过时原样发送；
-  超过时按水位线截断：短文档原样保留，长文档截到同一长度（保留开头）。默认值照顾自部署重排服务（如 llama.cpp `n_ctx=32768`）；
-  硅基流动等按每对查询-文档单独计长的云端接口可以调大，30 个候选的原文合计中位数约 5.6 万字。
+- HTTP 接口提升（无开关）：问题在问 HTTP 接口时（「路由 / 控制器 / 端点 / 请求地址」或 api、endpoint、controller、http 等整词；
+  只有「接口」一个信号、同时又说「实现类 / interface / implements」时按 Java interface 处理，不算），API 重排后与第一名相差不超过
+  0.005 的头部里，定义了 Java 处理方法的片段（Spring `@XxxMapping`、JAX-RS `@GET` 等注解且方法带方法体）稳定地排到最前，
+  Feign 等声明式客户端的同名声明（方法以 `;` 结尾）排在其后；模型明确拉开差距的不动。重排失败、未启用、全部被淘汰回退融合顺序、
+  用 LLM 重排时都不做。见 [`../docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md) §9.20。
 - `RERANK_SPLIT_TARGETS`（默认开启）/ `RERANK_SPLIT_RESERVE`（默认 3，范围 0–10，0 = 不保底）：多目标问题按子问题分别重排。
   问题里有 2–4 个强代码线索（如「用户密码支持哪些加密方式，SM4 和 BCrypt 的实现在哪里」）时，拆成通用子问题
   （「用户密码支持哪些加密方式」）与每个目标一个子问题，连同原问题本身（整句兜底）各自对全部候选并发 rerank。

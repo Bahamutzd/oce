@@ -158,10 +158,6 @@ pub struct RerankSettings {
     pub cache_size: usize,
     /// 缓存存活秒数（`RERANK_CACHE_TTL_SECONDS`）；0 = 关闭。
     pub cache_ttl_seconds: f64,
-    /// 一次重排发送的文档总字符上限（`RERANK_CHAR_BUDGET`）：候选原文合计不超过时原样发送，
-    /// 超过时按水位线截断长文档（保留开头）。默认 32000 照顾自部署重排服务（如 llama.cpp `n_ctx=32768`）；
-    /// 硅基流动等按每对查询-文档单独计算长度的云端接口可以调大，长片段不再只剩开头。
-    pub char_budget: usize,
     /// 多目标问题（2–4 个强代码线索）按子问题分别重排、每个候选取最高分（`RERANK_SPLIT_TARGETS`）：
     /// 只与其中一个目标相关的片段不再因整句分数贴着截断线而时有时无。
     pub split_targets: bool,
@@ -185,7 +181,6 @@ impl Default for RerankSettings {
             score_precision: 3,
             cache_size: 512,
             cache_ttl_seconds: 600.0,
-            char_budget: 32_000,
             split_targets: true,
             split_reserve: 3,
             timeout_seconds: 60.0,

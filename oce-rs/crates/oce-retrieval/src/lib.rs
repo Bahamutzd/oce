@@ -1,4 +1,5 @@
-//! 检索管线：dense+exact+path -> RRF 融合 -> source priority -> LLM rerank -> HTTP 接口提升 -> coverage select -> formatter
+//! 检索管线：dense+exact+path -> RRF 融合 -> rerank -> source priority -> HTTP 接口提升（仅 API rerank 评过分时）
+//! / LLM rerank -> coverage select -> formatter
 //!
 //! 对应 Python `domain/services/{retrieval,formatter,selector,llm}`。管线内的并发一律在当前任务里做
 //! （`futures::join!/join_all`、`FuturesUnordered`、`tokio::select!`），不使用 `tokio::spawn`
