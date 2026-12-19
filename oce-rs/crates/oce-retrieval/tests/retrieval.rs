@@ -3742,7 +3742,9 @@ fn order_hit(path: &str, score: f64) -> SearchHit {
         ORDER_CTRL => PORTAL_CREATE.replace("portalOrderService", "orderService"),
         ORDER_FEIGN => FEIGN_CREATE.to_owned(),
         ORDER_DTO => "public class OrderCreateRequestDTO {\n    private String id;\n}".to_owned(),
-        _ => "public String create(OrderCreateRequestDTO dto) {\n    return save(dto);\n}".to_owned(),
+        _ => {
+            "public String create(OrderCreateRequestDTO dto) {\n    return save(dto);\n}".to_owned()
+        }
     };
     java_hit(path, &content, score)
 }
@@ -3816,7 +3818,9 @@ fn handler_detection_tells_controllers_from_declarative_clients() {
         "    @POST\n    // 创建\n    @Path(\"/orders\")\n    public Response create(@QueryParam(\"q(x)\") String q) throws IOException {\n"
     ));
     // 注释掉的注解、块注释与字符串里的注解都不算。
-    assert!(!handler("// @PostMapping(\"/old\")\npublic void helper() {}"));
+    assert!(!handler(
+        "// @PostMapping(\"/old\")\npublic void helper() {}"
+    ));
     assert!(!handler(
         "/* @GetMapping(\"/old\") public String old() { return \"\"; } */\nvoid x();"
     ));
@@ -3827,7 +3831,9 @@ fn handler_detection_tells_controllers_from_declarative_clients() {
     assert!(handler(
         "@PostMapping(/* old route ( */ \"/orders\")\npublic void create() {}"
     ));
-    assert!(!handler("@PostMapping(\"/orders\")\nvoid create(/* ) { */ String id);"));
+    assert!(!handler(
+        "@PostMapping(\"/orders\")\nvoid create(/* ) { */ String id);"
+    ));
     // 方法签名被切到下一个片段：判断不了，不算。
     assert!(!handler(
         "    @PostMapping(\"/create\")\n    @Operation(summary = \"创建订单\")\n    public SimpleResult<String> create(@Valid"
@@ -3863,11 +3869,19 @@ fn handlers_move_ahead_only_within_the_tied_head() {
         java_hit("docs/OrderController.java", PORTAL_CREATE, 0.995),
     ];
     assert_eq!(
-        hit_paths(promote_http_handlers(q, weighted.clone(), source_priority_factor)),
+        hit_paths(promote_http_handlers(
+            q,
+            weighted.clone(),
+            source_priority_factor
+        )),
         hit_paths(weighted)
     );
     // 不是在问接口：不动。
-    let out = promote_http_handlers("订单创建的实现逻辑", order_hits(&ORDER_RERANK), source_priority_factor);
+    let out = promote_http_handlers(
+        "订单创建的实现逻辑",
+        order_hits(&ORDER_RERANK),
+        source_priority_factor,
+    );
     assert_eq!(hit_paths(out), hit_paths(order_hits(&ORDER_RERANK)));
     // 模型明确拉开差距（Controller 在窗口之外）：不动。
     let spread = order_hits(&[
@@ -3878,7 +3892,11 @@ fn handlers_move_ahead_only_within_the_tied_head() {
         (ORDER_CTRL, 0.96),
     ]);
     assert_eq!(
-        hit_paths(promote_http_handlers(q, spread.clone(), source_priority_factor)),
+        hit_paths(promote_http_handlers(
+            q,
+            spread.clone(),
+            source_priority_factor
+        )),
         hit_paths(spread)
     );
 }

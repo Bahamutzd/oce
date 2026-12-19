@@ -120,7 +120,8 @@ pub fn defines_http_handler(path: &str, content: &str) -> bool {
             b'@' => {
                 let (name, end) = annotation_name(bytes, i + 1);
                 let last = name.rsplit('.').next().unwrap_or(name);
-                if MAPPING_ANNOTATIONS.contains(&last) && mapped_method_has_body(bytes, end) == Some(true)
+                if MAPPING_ANNOTATIONS.contains(&last)
+                    && mapped_method_has_body(bytes, end) == Some(true)
                 {
                     return true;
                 }
@@ -212,8 +213,8 @@ fn mapped_method_has_body(bytes: &[u8], start: usize) -> Option<bool> {
             b if b.is_ascii_alphabetic() => {
                 let (word, end) = annotation_name(bytes, i);
                 // `record` 只是上下文关键字：紧跟 `(` 时是叫 record 的方法。
-                let method_named_record =
-                    word == "record" && skip_trivia(bytes, end).and_then(|j| bytes.get(j)) == Some(&b'(');
+                let method_named_record = word == "record"
+                    && skip_trivia(bytes, end).and_then(|j| bytes.get(j)) == Some(&b'(');
                 if TYPE_KEYWORDS.contains(&word) && !method_named_record {
                     return None;
                 }
