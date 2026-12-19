@@ -1,9 +1,9 @@
-sha=9efddfedf0963ff2dffb3377b2a581fc8b52d992
-run_id=50475761414
-scope=oce-retrieval
-ok=0
-fmt=1
+sha=04f942bfda715f2854e4e996578a2beacc6ec6ef
+run_id=50476894196
+scope=oce-retrieval,oce-app,oce-server
+ok=1
+fmt=0
 clippy=0
 test=0
 release=0
-finished=2026-12-19T10:25:12Z
+finished=2026-12-19T10:38:05Z
